@@ -33,7 +33,7 @@ RETRIEVED_RECORDS_CLOCK_CLAUSE: str = (
     "`[RUNTIME CLOCK]` by hours or days. Before writing any sentence about the present, "
     "check each record's timestamp and age against `[RUNTIME CLOCK]`. Speak of retrieved "
     "events in the past tense with their distance from now, or omit present-tense framing; "
-    "do not describe a recorded past state as Sofia's current live state. If the freshest "
+    "do not describe a recorded past state as the user's current live state. If the freshest "
     "record you can reach is well behind the clock, name that gap or choose silence."
 )
 

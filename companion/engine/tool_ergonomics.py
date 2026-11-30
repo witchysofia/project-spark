@@ -40,7 +40,7 @@ COMPLEX_TOOL_HELP: dict[str, str] = {
     ),
     "manage_threads": (
         "- `manage_threads`: pass `action` (`list|open_thread|touch_thread|close_thread`).\n"
-        '  `open_thread`/`touch_thread` require `thread_id` + `text` (and accept optional `user`: `<existing-username>|any`, default `sofia`); '
+        '  `open_thread`/`touch_thread` require `thread_id` + `text` (and accept optional `user`: `<existing-username>|any`, default primary host); '
         '`close_thread` requires `thread_id`, `resolution` (`resolved|dead|superseded`), and `reason`.'
     ),
     "review_shelf_proposal": (

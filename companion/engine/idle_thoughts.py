@@ -130,7 +130,7 @@ _IDLE_THOUGHTS_SYSTEM_SUFFIX = (
     "   - `drop`: retire a finished pad item to `carryover_archive.json` (`thought_id`, `evict_reason`).\n"
     "2. **Direction-shaped (`\"decision\": \"thread\"`)** -> updates `data/library/threads.json` "
     f"directly (capped at {MAX_ACTIVE_THREADS} active threads; backed up automatically and "
-    "visible in Sofia's Recent Changes feed) via `operation`: `open_thread|touch_thread|"
+    "visible in the host's Recent Changes feed) via `operation`: `open_thread|touch_thread|"
     "close_thread|upsert_claim|correct_claim|archive_claim`, `payload`: {...}, `rationale`: \"...\". "
     "If graduating an item off the Carryover Pad, include `evict_carryover_id` and `evict_reason`.\n"
     "3. **Not at all (`\"decision\": \"silence\"`)** -> first-class result when nothing genuinely "

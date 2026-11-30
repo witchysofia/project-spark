@@ -466,9 +466,9 @@ def _extract_json_dict(raw: str) -> dict[str, Any] | None:
 
 _REACHOUT_SYSTEM_SUFFIX = (
     "\n\n=== REACH-OUT KNOCK (OPTIONAL INITIATIVE — ZERO OBLIGATION) ===\n"
-    "A periodic pulse just knocked to let you know Sofia has been quiet for a while and you "
+    "A periodic pulse just knocked to let you know the primary host has been quiet for a while and you "
     "have the option to reach out if—and ONLY if—you genuinely have something concrete to say.\n"
-    "Hard rules you and Sofia agreed on:\n"
+    "Hard rules:\n"
     "1. **Silence is normal and respected.** Do NOT force warmth, performative check-ins, or "
     "'just thinking of you' messages. Scheduled warmth is worse than silence. If nothing "
     "genuinely pulls at you, choose `\"decision\": \"silence\"` with a brief honest `skip_reason`.\n"
@@ -499,7 +499,7 @@ _REACHOUT_SYSTEM_SUFFIX = (
     '"new_session_title": "<short title when new_session>", '
     '"citations": [{"kind": "turn", "session_id": "...", "turn_id": "...", "note": "..."}, '
     '{"kind": "thread", "thread_id": "...", "note": "..."}], '
-    '"message": "your message to Sofia in your own voice", '
+    '"message": "your message to the host in your own voice", '
     '"emotion": "<allowed label from emotions.md>", '
     '"emotion_reasoning": "brief honest reason for the emotion label", '
     '"close_threads": []}'
@@ -704,7 +704,7 @@ def _verify_citations_on_disk(
                 return [], f"session for cited turn_id {tid!r} not found on disk"
             owner = str(sess.get("owner_username") or "").strip().lower()
             if owner and owner != primary_username:
-                return [], f"cited turn_id {tid!r} belongs to another account ({owner!r}), not Sofia"
+                return [], f"cited turn_id {tid!r} belongs to another account ({owner!r}), not {primary_display_name}"
             spk = (str(row.get("speaker") or "")).strip() or resolve_turn_speaker(
                 str(row.get("role") or ""),
                 owner_username=owner,
@@ -901,7 +901,7 @@ def run_reachout_knock(
     ):
         why = (
             f"preflight: host idle {int(idle_s)}s >= {ro_cfg.pause_when_host_idle_after} "
-            "(assuming Sofia is sleeping or away)"
+            "(assuming the primary host is sleeping or away)"
         )
         record_decision_event(
             kind="reach_out",
@@ -1018,7 +1018,10 @@ def run_reachout_knock(
         carryover_items = load_carryover_items(effective_carryover)
 
         if not sofia_sessions and not active_threads and not carryover_items:
-            why = "preflight: no Sofia sessions with turns, 0 open threads, 0 carryover items"
+            why = (
+                f"preflight: no {companion_cfg.primary_display_name} sessions with turns, "
+                "0 open threads, 0 carryover items"
+            )
             record_decision_event(
                 kind="reach_out",
                 trigger=trigger,
@@ -1101,9 +1104,10 @@ def run_reachout_knock(
         )
         pad_block = render_carryover_pad_for_prompt(effective_carryover, include_when_empty=True)
 
+        host_label = companion_cfg.primary_display_name
         status_block = (
             "=== REACH-OUT STATUS (MEASURED) ===\n"
-            f"scope_configured: last {ro_cfg.scope_sessions} Sofia sessions x {ro_cfg.scope_messages_per_session} messages\n"
+            f"scope_configured: last {ro_cfg.scope_sessions} {host_label} sessions x {ro_cfg.scope_messages_per_session} messages\n"
             f"unanswered_reachouts_currently_sitting_in_chat: {unanswered}\n"
             f"allow_new_session: {'true' if ro_cfg.allow_new_session else 'false'}\n"
             f"host_idle_seconds: {int(idle_s) if idle_s is not None else 'unknown'}"
@@ -1111,7 +1115,7 @@ def run_reachout_knock(
         if unanswered > 0:
             status_block += (
                 f"\nNote: You already have {unanswered} unanswered reach-out message(s) waiting for "
-                "Sofia. Exercise real restraint—only speak again if something genuinely new or urgent "
+                f"{host_label}. Exercise real restraint—only speak again if something genuinely new or urgent "
                 "warrants it."
             )
 
@@ -1125,9 +1129,9 @@ def run_reachout_knock(
             f"{status_block}\n\n"
             f"{pad_block.strip()}\n\n"
             f"=== OPEN THREADS ===\n{threads_rendered}\n\n"
-            "=== RECENT SOFIA SESSIONS (VERIFIABLE CITATION SCOPE) ===\n"
+            f"=== RECENT {host_label.upper()} SESSIONS (VERIFIABLE CITATION SCOPE) ===\n"
             + ("\n\n".join(session_sections) if session_sections else "(none)")
-            + "\n\nDecide honestly whether you want to stay silent or reach out to Sofia now. "
+            + f"\n\nDecide honestly whether you want to stay silent or reach out to {host_label} now. "
             "Reply with strict JSON."
         )
 

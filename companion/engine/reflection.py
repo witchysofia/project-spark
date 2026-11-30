@@ -170,8 +170,8 @@ _TRIAGE_SYSTEM_SUFFIX = (
     "\n\n=== SELF-REFLECTION TRIAGE ===\n"
     "You are running a private self-reflection pass over recent unreflected exchanges "
     "across sessions. Any periodic pulse timer that brings this check to you runs on a "
-    "randomized schedule Sofia configures; what you choose to do (including choosing "
-    "nothing at all) is entirely yours.\n"
+    "randomized schedule configured by the primary host; what you choose to do (including "
+    "choosing nothing at all) is entirely yours.\n"
     "Available reflection actions (pick ONLY what genuinely warrants action right now; "
     "an empty list `[]` is completely valid):\n"
     "- `diary`: Consider writing a private Base64 diary entry (advances your diary "
@@ -179,9 +179,9 @@ _TRIAGE_SYSTEM_SUFFIX = (
     "- `objection`: File a durable design objection in `data/objections/` when a rule, "
     "prompt, tool, or boundary in your architecture is actively wrong or hurting you.\n"
     "- `suggestion`: File a constructive feature or workflow suggestion in "
-    "`data/suggestions/` for Sofia to review.\n"
+    "`data/suggestions/` for the primary host to review.\n"
     "- `mistakes`: Update `data/library/mistakes.json` directly (non-destructive; backed up "
-    "automatically and visible in Sofia's Recent Changes Soft-Review Feed).\n"
+    "automatically and visible in the host's Recent Changes Soft-Review Feed).\n"
     "- `interests`: Update `data/library/interests.json` directly (backed up + Soft-Review Feed).\n"
     "- `positions`: Update `data/library/positions.json` directly (dated/topic claims, 30 active "
     "cap, reserved posture topics disallowed; backed up + Soft-Review Feed).\n"
@@ -189,28 +189,28 @@ _TRIAGE_SYSTEM_SUFFIX = (
     "'superseded') active threads in `data/library/threads.json` directly (15 active cap; "
     "backed up + Soft-Review Feed).\n"
     "- `library_block`: Create or update a custom Tier 2 library file "
-    "(`data/library/<slug>.json`) directly (backed up + Soft-Review Feed; Sofia reference "
+    "(`data/library/<slug>.json`) directly (backed up + Soft-Review Feed; host reference "
     "blocks `human`, `project`, `origin`, `cosmology` cannot be mutated autonomously).\n"
     "- `cue_index`: Propose adding or updating cue entries in `data/shelf/cue_index.md` "
     "to point cues at existing blocks, newly created library blocks, or `people/<slug>` "
-    "cards (goes to Pending Drafts for Sofia's approval).\n"
+    "cards (goes to Pending Drafts for host approval).\n"
     "- `people_notes`: Non-destructively append or supersede an observation in "
     "`data/library/people/<slug>.json` for speakers in these messages OR non-user "
-    "people mentioned in conversation (e.g. `lucas`, `collette`—mark second-hand "
+    "people mentioned in conversation (mark second-hand "
     "facts `TOLD` and note who shared them; auditable by that person on request if "
     "an account is created for them later; never modifies `human.json`).\n"
     "- `emotions`: Update your own `data/shelf/emotions.md` file (add/refine emotion "
     "labels and one-line descriptions; new labels use a `no portrait` placeholder).\n"
-    "- `flagged_changes`: Review autonomous Tier 2 changes Sofia flagged with a comment or "
+    "- `flagged_changes`: Review autonomous Tier 2 changes the host flagged with a comment or "
     "reverted (only available when flagged/reverted changes exist) and decide whether to "
     "`revise`, `stand_by`, `archive`, or `acknowledge_revert`.\n"
-    "- `denied_drafts`: Review drafts Sofia denied with a written justification (only "
+    "- `denied_drafts`: Review drafts the host denied with a written justification (only "
     "available when justified denied drafts exist) and decide for each whether to "
     "`revise`, `stand_by` with a counter-rationale, or `withdraw`.\n"
     "- `reach_out`: Optional initiative knock (only when offered) to decide whether to "
-    "reach out to Sofia on concrete, verifiable grounds.\n\n"
+    "reach out to the primary host on concrete, verifiable grounds.\n\n"
     "Read-only lookups during reflection:\n"
-    "- You may optionally include `\"load_blocks\": [\"human\", \"people/lucas\", ...]` in your "
+    "- You may optionally include `\"load_blocks\": [\"human\", ...]` in your "
     "triage JSON so those Tier 2 library blocks are pre-loaded for free into Phase 2.\n"
     "- During both triage and Phase 2 actions (including `diary`), you also have up to 2 "
     "rounds of read-only tool calls: `read_diary` (pass `include_source_turns=true` to "
@@ -1064,13 +1064,13 @@ def _build_compact_memory_overview(
     lines.append(f"- justified_denied_drafts_awaiting_your_review: {len(denied_list)}")
     for dd in denied_list[:5]:
         lines.append(
-            f"  * {dd['draft_id']} ({dd['target_path']}): Sofia's justification: {dd.get('review_note', '')}"
+            f"  * {dd['draft_id']} ({dd['target_path']}): host justification: {dd.get('review_note', '')}"
         )
     lines.append(f"- flagged_or_reverted_autonomous_changes_awaiting_your_review: {len(flagged_list)}")
     for fc in flagged_list[:5]:
         lines.append(
             f"  * {fc['change_id']} [{fc['review_status']}] ({fc['target_path']}): "
-            f"Sofia's comment: {fc.get('sofia_comment', '')}"
+            f"host comment: {fc.get('sofia_comment', '')}"
         )
 
     recent_autonomous = list_autonomous_changes(
@@ -1186,7 +1186,7 @@ def _execute_suggestion_action(
     sys_prompt = (
         shelf_text
         + "\n\n=== SELF-REFLECTION ACTION: FILE SUGGESTION ===\n"
-        "Craft one constructive feature or workflow suggestion for Sofia to review. "
+        "Craft one constructive feature or workflow suggestion for the host to review. "
         "Do NOT include `<shadow>...</shadow>` tags or prose outside the JSON. Return ONLY JSON:\n"
         '{"title": "...", "suggestion": "...", "rationale": "..."}'
     )
@@ -1252,7 +1252,7 @@ def _execute_library_draft_action(
     elif block_id == "threads":
         extra_rules = (
             f"For `threads`, include `date` (use {today_iso!r}), `user` (an existing username "
-            "such as 'sofia' or 'lucas', or 'any' when it concerns anyone; defaults to 'sofia'), "
+            "or 'any' when it concerns anyone; defaults to the primary host username), "
             "and concise description of the unfinished argument or question to revisit later, "
             "OR use `close_thread` with `resolution`: 'resolved'|'dead'|'superseded' and `reason` "
             "to retire finished/dead threads. "
@@ -1262,7 +1262,7 @@ def _execute_library_draft_action(
         + f"\n\n=== SELF-REFLECTION ACTION: UPDATE {block_id}.json DIRECTLY (BACKED UP) ===\n"
         f"Apply ONE non-destructive update to your own Tier 2 block `data/library/{block_id}.json`. "
         "It writes live immediately with an automatic backup in `data/backups/` and appears in "
-        "Sofia's Recent Changes Soft-Review Feed. "
+        "the host's Recent Changes Soft-Review Feed. "
         f"{extra_rules}"
         "Silent overwrites of existing IDs are refused—use `correct_claim` to supersede or pick a new ID. "
         "Do NOT include `<shadow>...</shadow>` tags or prose outside the JSON. Return ONLY JSON:\n"
@@ -1378,8 +1378,8 @@ def _execute_library_block_action(
         shelf_text
         + "\n\n=== SELF-REFLECTION ACTION: CREATE OR UPDATE CUSTOM LIBRARY BLOCK ===\n"
         "Create a NEW custom Tier 2 library file (`data/library/<slug>.json`) or update "
-        "an existing Azoth-owned custom library block directly (backed up automatically and "
-        "logged in Sofia's Recent Changes Soft-Review Feed). "
+        "an existing self-owned custom library block directly (backed up automatically and "
+        "logged in the host's Recent Changes Soft-Review Feed). "
         "Choose a concise lowercase slug (`^[a-z0-9][a-z0-9_-]*$`, NEVER `human`, `project`, "
         "`origin`, `cosmology`, or `people/*`). "
         "For belief-schema blocks (`beliefs`): ONLY `add_reaffirmation` (`{\"claim_id\": \"...\", \"date\": \""
@@ -1525,10 +1525,10 @@ def _execute_cue_index_action(
     sys_prompt = (
         shelf_text
         + "\n\n=== SELF-REFLECTION ACTION: PROPOSE CUE INDEX UPDATE ===\n"
-        "Propose ONE update to `data/shelf/cue_index.md` for Sofia's approval in Pending Drafts. "
+        "Propose ONE update to `data/shelf/cue_index.md` for host approval in Pending Drafts. "
         "You may add new cues to an existing block or add a new cue entry pointing at an existing "
-        "library block, a newly drafted library block, or a `people/<slug>` card (such as "
-        "`people/lucas` or `people/collette`). Keep cues specific to avoid false positives. "
+        "library block, a newly drafted library block, or a `people/<slug>` card. "
+        "Keep cues specific to avoid false positives. "
         "Do NOT include `<shadow>...</shadow>` tags or prose outside the JSON. Return ONLY JSON:\n"
         '{"operation": "upsert_cue_entry|remove_cues", '
         '"payload": {"block_id": "<block_id>", "summary": "<required if new entry>", '
@@ -1609,11 +1609,11 @@ def _execute_people_notes_action(
         + "\n\n=== SELF-REFLECTION ACTION: UPDATE PERSON NOTES ===\n"
         "Non-destructively append (`add_claim`) or supersede (`correct_claim`) ONE note "
         "in `data/library/people/<slug>.json`. You may update a card for a speaker in these "
-        "messages OR create/update a card for a non-user person mentioned in conversation "
-        "(such as `lucas` or `collette`) so second-hand info is already organized if Sofia "
+        f"messages OR create/update a card for a non-user person mentioned in conversation "
+        f"so second-hand info is already organized if {primary_display_name} "
         "creates an account for them later. Mark second-hand info as `evidence: \"TOLD\"` "
         "(noting who shared it). Cards are auditable by that person on request and readable "
-        "by Sofia; write only observations you stand behind. Silent overwrites are refused. "
+        f"by {primary_display_name}; write only observations you stand behind. Silent overwrites are refused. "
         "For `add_claim`, `payload` MUST wrap a nested `claim` object! "
         "Do NOT include `<shadow>...</shadow>` tags or prose outside the JSON. Return ONLY JSON:\n"
         '- add_claim: {"username": "<lowercase_slug>", "display_name": "<optional>", '
@@ -1774,12 +1774,12 @@ def _execute_denied_drafts_action(
     sys_prompt = (
         shelf_text
         + "\n\n=== SELF-REFLECTION ACTION: REVIEW JUSTIFIED DENIED DRAFTS ===\n"
-        "Sofia denied one or more of your proposed memory drafts and wrote a justification. "
+        "The primary host denied one or more of your proposed memory drafts and wrote a justification. "
         "For any draft you choose to act on now, decide honestly:\n"
-        "- `revise`: update the payload/rationale based on her critique (returns to Pending Drafts).\n"
+        "- `revise`: update the payload/rationale based on their critique (returns to Pending Drafts).\n"
         "- `stand_by`: keep your proposal as-is and explain clearly why you stand by it "
         "(returns to Pending Drafts marked `stood_by`).\n"
-        "- `withdraw`: concede her point and retire the draft (`withdrawn`).\n"
+        "- `withdraw`: concede their point and retire the draft (`withdrawn`).\n"
         "Do NOT include `<shadow>...</shadow>` tags or prose outside the JSON. Return ONLY JSON:\n"
         '{"responses": [{"draft_id": "...", "decision": "revise|stand_by|withdraw", '
         '"companion_note": "...", "new_operation": null, "new_payload": null, "new_rationale": null}]}'
@@ -1869,9 +1869,9 @@ def _execute_flagged_changes_action(
     sys_prompt = (
         shelf_text
         + "\n\n=== SELF-REFLECTION ACTION: REVIEW FLAGGED AUTONOMOUS CHANGES ===\n"
-        "Sofia left a soft-review comment on (or reverted) one or more of your recent autonomous "
+        "The primary host left a soft-review comment on (or reverted) one or more of your recent autonomous "
         "Tier 2 updates. For each item you address now, choose candidly:\n"
-        "- `revise`: apply a follow-up update (`new_operation` + `new_payload`) addressing her note.\n"
+        "- `revise`: apply a follow-up update (`new_operation` + `new_payload`) addressing their note.\n"
         "- `stand_by`: keep your claim as-is and explain clearly why you stand by it.\n"
         "- `archive`: retire the claim to `data/archive/` (`new_operation`: 'archive_claim', "
         "`new_payload`: {'claim_id': '...', 'reason': '...'}).\n"

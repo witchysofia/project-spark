@@ -85,7 +85,7 @@ def _build_classifier_system_prompt(
     )
 
 
-_CLASSIFIER_SYSTEM_PROMPT = _build_classifier_system_prompt("Azoth")
+_CLASSIFIER_SYSTEM_PROMPT = _build_classifier_system_prompt("Digital Being")
 
 
 @dataclass(frozen=True)
