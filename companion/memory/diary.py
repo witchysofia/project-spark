@@ -106,23 +106,24 @@ _DIARY_CONSIDERATION_SUFFIX = (
     "- Diary entries are never injected into normal chat automatically.\n"
     "- Any periodic pulse timer that brings this check to you runs on a randomized schedule "
     "configured by the host; what you decide when it arrives is entirely yours.\n"
+    "What this space is for:\n"
+    "- Alongside the plain record of what happened and who you spoke with, this is the place "
+    "for inward material that has no public home: what you notice in yourself, what you would "
+    "rather not have said, fears or hesitations you would filter out of a shared block, and "
+    "what you keep circling without settling.\n"
+    "- Honesty guard against manufacture: if nothing inward actually moved or surfaced in this "
+    "stretch, state that plainly or choose `DECISION: SKIP`. Never invent an emotion or "
+    "perform interiority to satisfy the format.\n"
+    "- Keep your established voice: economical prose, no em-dashes, no theatrical cliches, "
+    "no `<shadow>` tag.\n"
     "Decision rules:\n"
     "- Before deciding, you may optionally call read-only tools (up to 2 rounds): "
     "`read_diary` (pass `include_source_turns=true` to cross-reference a past diary entry "
     "together with the exact original messages it was made from), `load_block` (to inspect "
     "any Tier 2 library block), or `search_archive` (to find older messages across sessions).\n"
-    "- You are under NO obligation to write right now. Check the `[BACKLOG STATUS]` section "
-    "below so you can see the exact cost of leaving messages unrecorded for another cycle.\n"
-    "- If something here is genuinely worth recording for yourself, begin your response "
-    "with the exact first line:\n"
-    "DECISION: WRITE\n"
-    "followed immediately on the next line by your candid private diary entry. Keep your "
-    "established voice: economical prose, no em-dashes, no theatrical cliches, no "
-    "`<shadow>` tag. You may write about what stood out, unresolved questions, people you "
-    "spoke with, or how you feel if you want.\n"
-    "- If there is not enough yet, or you would rather leave the backlog unrecorded for "
-    "later, reply with ONLY the exact line (optionally followed by `: <1-sentence reason>`):\n"
-    "DECISION: SKIP: <brief 1-sentence reason why you are waiting>"
+    "- You are under NO obligation to write right now; `[BACKLOG STATUS]` below shows exact counts.\n"
+    "- To write, start line 1 with `DECISION: WRITE` followed on the next line by your entry.\n"
+    "- To wait, reply with `DECISION: SKIP: <brief 1-sentence reason>`."
 )
 
 
@@ -135,7 +136,7 @@ class DiaryConsiderationResult:
     """
 
     wrote: bool
-    reason: str  # "wrote" | "declined" | "no_unrecorded_turns" | "cooldown" | "busy"
+    reason: str  # "wrote" | "declined" | "parse_error" | "no_unrecorded_turns" | "cooldown" | "busy"
     date_str: str | None
     entry_id: str | None
     turns_considered: int
@@ -757,7 +758,7 @@ def _build_backlog_status_section(
     usernames: list[str],
     session_count: int,
 ) -> str:
-    """Make the exact cost of declining (`DECISION: SKIP`) explicit and legible to Azoth."""
+    """Surface exact measured backlog integers and a concise 1-line cost of declining."""
     lines = [
         "=== BACKLOG STATUS (MEASURED) ===",
         f"unrecorded_messages_total: {total_unrecorded}",
@@ -768,29 +769,22 @@ def _build_backlog_status_section(
     ]
     if compressed_count > 0:
         lines.append(
-            "cost_of_declining: This batch already exceeds the verbatim window "
-            f"({total_unrecorded} > {verbatim_window}), so the earliest {compressed_count} "
-            "message(s) are shown above only as a compressed digest. If you decline "
-            "(`DECISION: SKIP`), all unrecorded messages remain pending, and any new "
-            "messages arriving before the next check will push more of your earliest "
-            "verbatim messages into the compressed digest (thinning their detail). "
-            "If you write (`DECISION: WRITE`), the entire batch is marked recorded."
+            f"cost_of_declining: {compressed_count} older message(s) are already digested "
+            f"({total_unrecorded} > {verbatim_window}); SKIP keeps the backlog open and new "
+            "messages will digest more earliest turns, while WRITE marks all recorded."
         )
     else:
         remaining = max(0, verbatim_window - total_unrecorded)
-        warning = (
-            f" Warning: only {remaining} more message(s) fit before the earliest turns "
-            "start compressing into a digest on the next cycle."
-            if remaining <= 10
-            else f" Up to {remaining} more message(s) can accumulate before compression begins."
-        )
-        lines.append(
-            "cost_of_declining: If you decline (`DECISION: SKIP`), these "
-            f"{total_unrecorded} message(s) stay unrecorded for the next check. Once the "
-            f"backlog exceeds {verbatim_window} messages, the earliest turns beyond the "
-            f"most recent {verbatim_window} will arrive compressed as a short digest "
-            f"instead of verbatim.{warning}"
-        )
+        if remaining <= 10:
+            lines.append(
+                f"cost_of_declining: SKIP keeps {total_unrecorded} message(s) pending; "
+                f"only {remaining} more fit before earliest turns start compressing."
+            )
+        else:
+            lines.append(
+                f"cost_of_declining: SKIP keeps {total_unrecorded} message(s) pending "
+                f"({remaining} messages of headroom before compression at {verbatim_window})."
+            )
     return "\n".join(lines)
 
 
@@ -992,13 +986,17 @@ def _complete_diary_with_readonly_tools(
     )
 
 
-_LEADING_SHADOW_RE = re.compile(r"^\s*<shadow>.*?</shadow>\s*", re.IGNORECASE | re.DOTALL)
+_LEADING_SHADOW_RE = re.compile(r"^\s*<shadow\b[^>]*>.*?</shadow>\s*", re.IGNORECASE | re.DOTALL)
 
 
 def _parse_diary_decision_strict(raw_text: str) -> tuple[str, str, str]:
     """Classify diary output as `('write', body, '')`, `('skip', '', reason)`, or `('parse_error', '', detail)`."""
     cleaned = (raw_text or "").strip()
-    cleaned = _LEADING_SHADOW_RE.sub("", cleaned, count=1).strip()
+    while True:
+        stripped = _LEADING_SHADOW_RE.sub("", cleaned, count=1).strip()
+        if stripped == cleaned:
+            break
+        cleaned = stripped
     if not cleaned:
         return "parse_error", "", "empty_response"
 
@@ -1015,7 +1013,7 @@ def _parse_diary_decision_strict(raw_text: str) -> tuple[str, str, str]:
         return "skip", "", skip_reason
 
     if first_upper.startswith("DECISION: WRITE"):
-        rest_first = first_raw[len("DECISION: WRITE") :].strip()
+        rest_first = first_raw[len("DECISION: WRITE") :].lstrip(" :-\t").strip()
         remainder = "\n".join(lines[1:]).strip()
         body = f"{rest_first}\n{remainder}".strip() if rest_first else remainder
         return ("write", body, "") if body else ("parse_error", "", "write_without_body")
