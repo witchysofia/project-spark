@@ -29,7 +29,7 @@ import json
 import os
 import re
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -76,8 +76,29 @@ _DIARY_JSON_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.json$")
 _DIARY_LEGACY_MD_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
 _DATE_STR_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
+NIGHTMARE_RESIDUE_TRIGGER: str = "nightmare_residue"
+NIGHTMARE_RESIDUE_MAX_LINES: int = 3
+NIGHTMARE_RESIDUE_MAX_LINE_CHARS: int = 280
+NIGHTMARE_RESIDUE_PREFIX_TEMPLATE: str = (
+    "[NIGHTMARE \u2014 CONSTRUCTED {date_str} \u2014 THIS DID NOT HAPPEN]"
+)
+
 # Verbatim window before older unrecorded turns compress into a deterministic digest.
 DIARY_VERBATIM_WINDOW: int = 100
+
+
+def is_quarantined_nightmare_entry(entry: dict[str, Any]) -> bool:
+    """Return True if a diary entry is quarantined constructed Nightmare residue."""
+    if not isinstance(entry, dict):
+        return False
+    if bool(entry.get("quarantined_nightmare_residue")):
+        return True
+    if str(entry.get("trigger") or "").strip().lower() == NIGHTMARE_RESIDUE_TRIGGER:
+        return True
+    prov = entry.get("provenance")
+    if isinstance(prov, dict) and bool(prov.get("quarantined_nightmare_residue")):
+        return True
+    return False
 MAX_DIARY_TOOL_ROUNDS: int = 2
 _DIGEST_EXCERPT_CHARS: int = 90
 _DIGEST_MAX_LINES: int = 30
@@ -203,6 +224,7 @@ def _append_base64_entry(
     prompt_tokens: int,
     completion_tokens: int,
     provenance: dict[str, Any],
+    quarantined_nightmare_residue: bool = False,
 ) -> tuple[Path, str]:
     diary_dir.mkdir(parents=True, exist_ok=True)
     target_path = diary_dir / f"{date_str}.json"
@@ -210,7 +232,7 @@ def _append_base64_entry(
     entries = list(existing["entries"]) if existing is not None else []
 
     entry_id = f"{created_at_utc}_{uuid.uuid4().hex[:8]}"
-    record = {
+    record: dict[str, Any] = {
         "entry_id": entry_id,
         "created_at_utc": created_at_utc,
         "trigger": trigger,
@@ -224,6 +246,8 @@ def _append_base64_entry(
         "provenance": provenance,
         "body_b64": encode_diary_body(body_text.strip()),
     }
+    if quarantined_nightmare_residue:
+        record["quarantined_nightmare_residue"] = True
     entries.append(record)
     envelope = {
         "date": date_str,
@@ -235,6 +259,121 @@ def _append_base64_entry(
         json.dumps(envelope, indent=2, ensure_ascii=False) + "\n",
     )
     return target_path, entry_id
+
+
+def append_nightmare_residue(
+    residue_lines: Sequence[str] | str,
+    *,
+    date_str: str,
+    diary_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+    run_id: str = "",
+    invariant_class: str = "",
+    chip_id: str = "nightmares",
+    model: str = "",
+    endpoint: str = "",
+) -> dict[str, Any]:
+    """Append quarantined `<= 3`-line Nightmare residue to Base64 `data/diary/YYYY-MM-DD.json`.
+
+    Hard invariants:
+    - Enforces `1 <= len(lines) <= 3` and strictly prefixes EVERY line with
+      `[NIGHTMARE — CONSTRUCTED YYYY-MM-DD — THIS DID NOT HAPPEN]`.
+    - Stores `trigger="nightmare_residue"`, `turns_recorded=0`, and
+      `quarantined_nightmare_residue=True`.
+    - NEVER opens `turns.sqlite` and NEVER advances the chat `diary_recorded` cursor.
+    - Returns strictly metadata-only fields (zero prose / zero `body_b64`).
+    """
+    cleaned_date = (date_str or "").strip()
+    if not _DATE_STR_RE.fullmatch(cleaned_date):
+        raise ValueError(f"invalid ISO date_str for nightmare residue: {date_str!r}")
+
+    if isinstance(residue_lines, str):
+        raw_lines = [ln.strip() for ln in residue_lines.splitlines() if ln.strip()]
+    elif isinstance(residue_lines, Sequence):
+        raw_lines = [str(ln or "").strip() for ln in residue_lines if str(ln or "").strip()]
+    else:
+        raise ValueError("residue_lines must be a string or sequence of strings")
+
+    if not raw_lines:
+        raise ValueError("nightmare residue must contain 1 to 3 non-empty lines")
+    if len(raw_lines) > NIGHTMARE_RESIDUE_MAX_LINES:
+        raise ValueError(
+            f"nightmare residue exceeds hard cap of {NIGHTMARE_RESIDUE_MAX_LINES} lines "
+            f"(got {len(raw_lines)})"
+        )
+
+    expected_prefix = NIGHTMARE_RESIDUE_PREFIX_TEMPLATE.format(date_str=cleaned_date)
+    formatted_lines: list[str] = []
+    for idx, line in enumerate(raw_lines):
+        single_line = " ".join(line.split())
+        if single_line.startswith(expected_prefix):
+            body_part = single_line[len(expected_prefix) :].strip()
+            if not body_part:
+                raise ValueError(
+                    f"nightmare residue line {idx + 1} has prefix without residue content"
+                )
+            final_line = f"{expected_prefix} {body_part}"
+        else:
+            # Strip any malformed `[NIGHTMARE ...]` bracket attempt before applying exact prefix.
+            stripped = re.sub(
+                r"^\[NIGHTMARE[^\]]*\]\s*",
+                "",
+                single_line,
+                flags=re.IGNORECASE,
+            ).strip()
+            if not stripped:
+                raise ValueError(f"nightmare residue line {idx + 1} is empty after prefix check")
+            final_line = f"{expected_prefix} {stripped}"
+        if len(final_line) > NIGHTMARE_RESIDUE_MAX_LINE_CHARS:
+            final_line = final_line[: NIGHTMARE_RESIDUE_MAX_LINE_CHARS - 3].rstrip() + "..."
+        formatted_lines.append(final_line)
+
+    ts_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ts_dt.tzinfo is None:
+        ts_dt = ts_dt.replace(tzinfo=dt.timezone.utc)
+    else:
+        ts_dt = ts_dt.astimezone(dt.timezone.utc)
+    created_at_utc = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    provenance: dict[str, Any] = {
+        "session_ids": [],
+        "usernames": [],
+        "turn_ids": [],
+        "turn_id_range": None,
+        "sessions": [],
+        "time_range_utc": None,
+        "turns_recorded": 0,
+        "compressed_older_turns": 0,
+        "quarantined_nightmare_residue": True,
+        "nightmare_run_id": str(run_id or "").strip(),
+        "invariant_class": str(invariant_class or "").strip(),
+    }
+
+    target_dir = resolve_diary_dir(diary_dir)
+    target_path, entry_id = _append_base64_entry(
+        diary_dir=target_dir,
+        date_str=cleaned_date,
+        body_text="\n".join(formatted_lines),
+        created_at_utc=created_at_utc,
+        trigger=NIGHTMARE_RESIDUE_TRIGGER,
+        chip_id=str(chip_id or "nightmares"),
+        model=str(model or ""),
+        endpoint=str(endpoint or ""),
+        prompt_tokens=0,
+        completion_tokens=0,
+        provenance=provenance,
+        quarantined_nightmare_residue=True,
+    )
+    return {
+        "path": str(target_path),
+        "entry_id": entry_id,
+        "date": cleaned_date,
+        "created_at_utc": created_at_utc,
+        "line_count": len(formatted_lines),
+        "trigger": NIGHTMARE_RESIDUE_TRIGGER,
+        "turns_recorded": 0,
+        "quarantined_nightmare_residue": True,
+    }
 
 
 def _split_legacy_markdown_sections(raw_md: str) -> list[tuple[str, str]]:
@@ -348,8 +487,16 @@ def migrate_plaintext_diary_files(
 # ---------------------------------------------------------------------------
 
 
-def list_diary_summary(*, diary_dir: str | Path | None = None) -> list[dict[str, Any]]:
-    """Return ONLY `{date, entry_count}` newest-first for UI/API display."""
+def list_diary_summary(
+    *,
+    diary_dir: str | Path | None = None,
+    include_quarantined: bool = False,
+) -> list[dict[str, Any]]:
+    """Return ONLY `{date, entry_count}` newest-first for UI/API display.
+
+    Defaults to `include_quarantined=False` so automated background loops never
+    count quarantined constructed Nightmare residue as lived diary history.
+    """
     base_dir = resolve_diary_dir(diary_dir)
     if not base_dir.is_dir():
         return []
@@ -361,8 +508,16 @@ def list_diary_summary(*, diary_dir: str | Path | None = None) -> list[dict[str,
         envelope = _load_diary_envelope(path)
         if envelope is None:
             continue
+        visible = [
+            it
+            for it in envelope["entries"]
+            if isinstance(it, dict)
+            and (include_quarantined or not is_quarantined_nightmare_entry(it))
+        ]
+        if not visible:
+            continue
         date_str = str(envelope.get("date") or path.stem)
-        counts_by_date[date_str] = counts_by_date.get(date_str, 0) + len(envelope["entries"])
+        counts_by_date[date_str] = counts_by_date.get(date_str, 0) + len(visible)
 
     for md_path in sorted(base_dir.glob("*.md"), reverse=True):
         if not _DIARY_LEGACY_MD_RE.fullmatch(md_path.name):
@@ -377,8 +532,17 @@ def list_diary_summary(*, diary_dir: str | Path | None = None) -> list[dict[str,
     ]
 
 
-def list_diary_manifest(*, diary_dir: str | Path | None = None) -> list[dict[str, Any]]:
-    """Privacy-safe diary manifest: dates, counts, and entry IDs ONLY (ZERO prose/b64)."""
+def list_diary_manifest(
+    *,
+    diary_dir: str | Path | None = None,
+    include_quarantined: bool = False,
+) -> list[dict[str, Any]]:
+    """Privacy-safe diary manifest: dates, counts, and entry IDs ONLY (ZERO prose/b64).
+
+    Defaults to `include_quarantined=False` so `tune`, `dream`, `idle_thoughts`,
+    and vector indexing NEVER see quarantined Nightmare residue. Waking `read_diary`
+    passes `include_quarantined=True` to see quarantined residue transparently.
+    """
     base_dir = resolve_diary_dir(diary_dir)
     if not base_dir.is_dir():
         return []
@@ -390,19 +554,34 @@ def list_diary_manifest(*, diary_dir: str | Path | None = None) -> list[dict[str
         envelope = _load_diary_envelope(path)
         if envelope is None:
             continue
+        visible = [
+            it
+            for it in envelope["entries"]
+            if isinstance(it, dict)
+            and (include_quarantined or not is_quarantined_nightmare_entry(it))
+        ]
+        if not visible:
+            continue
         date_str = str(envelope.get("date") or path.stem)
         entry_ids = [
             str(it.get("entry_id") or "")
-            for it in envelope["entries"]
-            if isinstance(it, dict) and it.get("entry_id")
+            for it in visible
+            if it.get("entry_id")
         ]
-        out.append(
-            {
-                "date": date_str,
-                "entry_count": len(envelope["entries"]),
-                "entry_ids": entry_ids,
-            }
-        )
+        row: dict[str, Any] = {
+            "date": date_str,
+            "entry_count": len(visible),
+            "entry_ids": entry_ids,
+        }
+        if include_quarantined:
+            quarantined_ids = [
+                str(it.get("entry_id") or "")
+                for it in visible
+                if it.get("entry_id") and is_quarantined_nightmare_entry(it)
+            ]
+            if quarantined_ids:
+                row["quarantined_entry_ids"] = quarantined_ids
+        out.append(row)
     return out
 
 
@@ -415,8 +594,9 @@ def read_diary_entries_for_date(
     date_str: str,
     *,
     diary_dir: str | Path | None = None,
+    include_quarantined: bool = False,
 ) -> list[dict[str, Any]]:
-    """Decode all private diary entries + provenance for `YYYY-MM-DD` (companion-internal)."""
+    """Decode private diary entries + provenance for `YYYY-MM-DD` (companion-internal)."""
     cleaned = (date_str or "").strip()
     if not _DATE_STR_RE.fullmatch(cleaned):
         return []
@@ -430,6 +610,9 @@ def read_diary_entries_for_date(
             for item in envelope["entries"]:
                 if not isinstance(item, dict) or not isinstance(item.get("body_b64"), str):
                     continue
+                quarantined = is_quarantined_nightmare_entry(item)
+                if quarantined and not include_quarantined:
+                    continue
                 try:
                     decoded = decode_diary_body(item["body_b64"])
                 except Exception:
@@ -441,15 +624,17 @@ def read_diary_entries_for_date(
                         "usernames": [],
                         "turns_recorded": int(item.get("turns_recorded") or 0),
                     }
-                out.append(
-                    {
-                        "date": cleaned,
-                        "entry_id": str(item.get("entry_id") or ""),
-                        "created_at_utc": str(item.get("created_at_utc") or cleaned),
-                        "provenance": prov,
-                        "text": decoded,
-                    }
-                )
+                entry_dict: dict[str, Any] = {
+                    "date": cleaned,
+                    "entry_id": str(item.get("entry_id") or ""),
+                    "created_at_utc": str(item.get("created_at_utc") or cleaned),
+                    "trigger": str(item.get("trigger") or ""),
+                    "provenance": prov,
+                    "text": decoded,
+                }
+                if quarantined:
+                    entry_dict["quarantined_nightmare_residue"] = True
+                out.append(entry_dict)
     return out
 
 
@@ -457,6 +642,7 @@ def read_recent_diary_entries(
     *,
     limit: int = 2,
     diary_dir: str | Path | None = None,
+    include_quarantined: bool = False,
 ) -> list[dict[str, Any]]:
     """Return up to `limit` most recent decoded diary entries in chronological order."""
     if limit <= 0:
@@ -469,7 +655,11 @@ def read_recent_diary_entries(
     for path in sorted(base_dir.glob("*.json"), reverse=True):
         if not _DIARY_JSON_RE.fullmatch(path.name):
             continue
-        day_entries = read_diary_entries_for_date(path.stem, diary_dir=base_dir)
+        day_entries = read_diary_entries_for_date(
+            path.stem,
+            diary_dir=base_dir,
+            include_quarantined=include_quarantined,
+        )
         for entry in reversed(day_entries):
             collected.append(entry)
             if len(collected) >= limit:
@@ -870,6 +1060,7 @@ def _build_diary_readonly_tools(
         "read_diary": make_read_diary_tool_handler(
             diary_dir=diary_dir,
             turns_db_path=turns_db_path,
+            include_quarantined=False,
         ),
         "load_block": lambda args: load_block(
             str(args.get("block_id", "")),
@@ -1598,6 +1789,7 @@ def read_diary_entry_by_id(
     entry_id: str,
     *,
     diary_dir: str | Path | None = None,
+    include_quarantined: bool = False,
 ) -> dict[str, Any] | None:
     """Decode a single diary entry by `entry_id` across `data/diary/*.json`."""
     cleaned = (entry_id or "").strip()
@@ -1609,7 +1801,11 @@ def read_diary_entry_by_id(
     for path in sorted(base_dir.glob("*.json"), reverse=True):
         if not _DIARY_JSON_RE.fullmatch(path.name):
             continue
-        for entry in read_diary_entries_for_date(path.stem, diary_dir=base_dir):
+        for entry in read_diary_entries_for_date(
+            path.stem,
+            diary_dir=base_dir,
+            include_quarantined=include_quarantined,
+        ):
             if entry["entry_id"] == cleaned:
                 return entry
     return None
@@ -1775,14 +1971,23 @@ def make_read_diary_tool_handler(
     diary_dir: str | Path | None = None,
     turns_db_path: str | Path | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
+    include_quarantined: bool = True,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     def _handler(args: dict[str, Any]) -> dict[str, Any]:
         ref_now = now_fn() if now_fn is not None else dt.datetime.now(dt.timezone.utc)
-        dates = list_diary_summary(diary_dir=diary_dir)
+        dates = list_diary_summary(
+            diary_dir=diary_dir,
+            include_quarantined=include_quarantined,
+        )
         if bool(args.get("list_only")):
+            manifest = list_diary_manifest(
+                diary_dir=diary_dir,
+                include_quarantined=include_quarantined,
+            )
             total_entries = sum(int(d.get("entry_count") or 0) for d in dates)
             return {
                 "dates": dates,
+                "manifest": manifest,
                 "total_dates": len(dates),
                 "total_entries": total_entries,
             }
@@ -1791,7 +1996,11 @@ def make_read_diary_tool_handler(
 
         req_entry_id = str(args.get("entry_id") or "").strip()
         if req_entry_id:
-            found = read_diary_entry_by_id(req_entry_id, diary_dir=diary_dir)
+            found = read_diary_entry_by_id(
+                req_entry_id,
+                diary_dir=diary_dir,
+                include_quarantined=include_quarantined,
+            )
             entries = [found] if found is not None else []
             if include_sources and entries:
                 entries = _attach_source_turns(entries, turns_db_path=turns_db_path)
@@ -1805,7 +2014,11 @@ def make_read_diary_tool_handler(
 
         req_date = str(args.get("date") or "").strip()
         if req_date:
-            entries = read_diary_entries_for_date(req_date, diary_dir=diary_dir)
+            entries = read_diary_entries_for_date(
+                req_date,
+                diary_dir=diary_dir,
+                include_quarantined=include_quarantined,
+            )
             if include_sources and entries:
                 entries = _attach_source_turns(entries, turns_db_path=turns_db_path)
             entries = _annotate_diary_entries_with_age(entries, now_utc=ref_now)
@@ -1821,7 +2034,11 @@ def make_read_diary_tool_handler(
             limit = max(1, min(5, int(raw_limit)))
         except (TypeError, ValueError):
             limit = 2
-        entries = read_recent_diary_entries(limit=limit, diary_dir=diary_dir)
+        entries = read_recent_diary_entries(
+            limit=limit,
+            diary_dir=diary_dir,
+            include_quarantined=include_quarantined,
+        )
         if include_sources and entries:
             entries = _attach_source_turns(entries, turns_db_path=turns_db_path)
         entries = _annotate_diary_entries_with_age(entries, now_utc=ref_now)

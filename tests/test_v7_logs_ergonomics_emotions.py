@@ -515,7 +515,7 @@ class TestToolCallErgonomics:
 
         # Empty diary list_only -> genuine NO-OP
         empty_raw = handler({"list_only": True})
-        assert empty_raw == {"dates": [], "total_dates": 0, "total_entries": 0}
+        assert empty_raw == {"dates": [], "manifest": [], "total_dates": 0, "total_entries": 0}
         empty_ann = annotate_tool_result("read_diary", {"list_only": True}, empty_raw)
         assert empty_ann["outcome_state"] == "RAN BUT FOUND NOTHING / NO-OP"
         assert "0 diary dates" in empty_ann["result_line"]
