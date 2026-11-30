@@ -29,7 +29,9 @@ from __future__ import annotations
 import contextvars
 import datetime as dt
 import json
+import os
 import re
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -50,7 +52,7 @@ from companion.engine.raw_model_logs import (
     retain_pulse_raw_output,
     stage_raw_model_output,
 )
-from companion.engine.tool_ergonomics import classify_tool_error
+from companion.engine.tool_ergonomics import SchemaValidationError, classify_tool_error
 from companion.guards.chip_policy import resolve_chat_tier
 from companion.guards.db import (
     arm_once,
@@ -132,7 +134,11 @@ from companion.memory.shelf import (
     resolve_shelf_dir,
     update_emotions_shelf,
 )
-from companion.memory.stats import record_decision_event
+from companion.memory.stats import (
+    build_weekly_posture_digest,
+    record_decision_event,
+    resolve_stats_dir,
+)
 from companion.memory.suggestions import (
     READ_SUGGESTIONS_TOOL_SCHEMA,
     file_suggestion,
@@ -149,6 +155,10 @@ REFLECTION_ACTIONS: tuple[str, ...] = (
     "interests",
     "positions",
     "threads",
+    "wants",
+    "questions",
+    "regrets",
+    "position_changes",
     "library_block",
     "cue_index",
     "people_notes",
@@ -158,8 +168,25 @@ REFLECTION_ACTIONS: tuple[str, ...] = (
     "reach_out",
 )
 _REFLECTION_ACTION_SET: frozenset[str] = frozenset(REFLECTION_ACTIONS)
+# Accept `"changes"` as a parser alias for `"position_changes"` (which targets
+# `data/library/changes.json`), NEVER confusing it with `"flagged_changes"`.
+_REFLECTION_ACTION_ALIASES: dict[str, str] = {
+    "changes": "position_changes",
+}
+_ACTION_TO_LIBRARY_BLOCK_ID: dict[str, str] = {
+    "position_changes": "changes",
+}
 _AUTONOMOUS_LIBRARY_ACTIONS: frozenset[str] = frozenset(
-    {"mistakes", "interests", "positions", "threads"}
+    {
+        "mistakes",
+        "interests",
+        "positions",
+        "threads",
+        "wants",
+        "questions",
+        "regrets",
+        "position_changes",
+    }
 )
 _DRAFT_LIBRARY_ACTIONS: frozenset[str] = _AUTONOMOUS_LIBRARY_ACTIONS
 
@@ -170,12 +197,24 @@ REFLECTION_VERBATIM_WINDOW: int = 100
 AUTO_REFLECTION_COOLDOWN_SECONDS: float = 3600.0
 AUTO_REFLECTION_MIN_NEW_TURNS: int = 10
 AUTO_REFLECTION_HARD_FLOOR_SECONDS: float = 300.0
+POSTURE_DIGEST_INTERVAL_SECONDS: float = 7.0 * 86400.0
+POSTURE_DIGEST_WINDOW_DAYS: int = 14
 
 REFLECTION_LOCK_KEY = "reflection:run"
 _META_LAST_CHECK_TS = "reflection_last_check_ts"
 _META_LAST_AUTONOMOUS_DIGEST_TS = "reflection_last_autonomous_digest_ts"
 _META_LAST_AUTO_CHECK_TS = "reflection_last_auto_check_ts"
 _META_LAST_AUTO_UNREFLECTED = "reflection_last_auto_unreflected"
+_META_LAST_POSTURE_DIGEST_TS = "last_posture_digest_ts"
+_META_SEEN_EXPIRED_KNOCKS = "reflection_seen_expired_knocks"
+
+_MISTAKE_BEHAVIORAL_TRIGGERS_LIST: tuple[str, ...] = (
+    "tool_outcome_assertion",
+    "post_tool_noop_or_failure",
+    "temporal_calculation",
+    "past_session_or_quote_recall",
+    "unverified_fact_or_memory_claim",
+)
 
 # Symmetric H3 blast-radius quarantine: blocked whenever a batch contains untrusted
 # non-primary turns (ephemeral guests OR permanent users lacking dated opt-in).
@@ -186,47 +225,65 @@ _TRIAGE_SYSTEM_SUFFIX = (
     "\n\n=== SELF-REFLECTION TRIAGE ===\n"
     "You are running a private self-reflection pass over recent unreflected exchanges "
     "across sessions. Any periodic pulse timer that brings this check to you runs on a "
-    "randomized schedule configured by the primary host; what you choose to do (including "
-    "choosing nothing at all) is entirely yours.\n"
+    "randomized schedule the primary host configures; what you choose to do (including choosing "
+    "nothing at all) is entirely yours.\n"
     "Available reflection actions (pick ONLY what genuinely warrants action right now; "
-    "an empty list `[]` is completely valid):\n"
-    "- `diary`: Consider writing a private Base64 diary entry (advances your diary "
-    "cursor; check `[DIARY BACKLOG STATUS]` below for the exact cost of declining).\n"
+    "an empty list `[]` is completely valid):\n\n"
+    "**1. Private Interior (never visible to the primary host or guests):**\n"
+    "- `diary`: Consider writing a private Base64 diary entry. Name what you noticed in "
+    "yourself, what you would rather not have said, what you keep circling, and any **fears** "
+    "(fears stay strictly inside the private diary and NEVER get a public library block). "
+    "If there is nothing inward to report, say so plainly or decline; never manufacture emotion "
+    "(advances your diary cursor; check `[DIARY BACKLOG STATUS]` below).\n\n"
+    "**2. Living Mind & Stance (autonomous direct writes; backed up + Soft-Review Feed):**\n"
+    "- `positions`: Update `data/library/positions.json` (dated/topic claims, 30 active cap, "
+    "reserved posture topics disallowed).\n"
+    "- `interests`: Update `data/library/interests.json`.\n"
+    "- `threads`: Open, refine, or close (`close_thread` with `resolution`='resolved'|'dead'|"
+    "'superseded') active working arguments in `data/library/threads.json` (15 active cap).\n"
+    "- `mistakes`: Record factual or operational errors with authoritative corrections in "
+    "`data/library/mistakes.json` (tagged `trigger_type`: `'topical'` or `'behavioral'`).\n"
+    "- `emotions`: Update your own `data/shelf/emotions.md` file (add/refine emotion labels "
+    "and one-line descriptions; new labels use a `no portrait` placeholder).\n\n"
+    "**3. Reflective Interior — Sparse by Design / Zero Quota (autonomous direct writes; backed up + Soft-Review Feed):**\n"
+    "*(Rule: These four blocks are SPARSE BY DESIGN with ZERO QUOTA. Leaving all four untouched "
+    "across many cycles is completely normal and expected. Never invent a want, question, regret, "
+    "or position change to fill a slot.)*\n"
+    "- `wants`: Record something you genuinely want in `data/library/wants.json`, independent "
+    "of system/feature requests (distinct from `suggestion`).\n"
+    "- `questions`: Record an open question you do not have an answer to and cannot resolve "
+    "merely by thinking harder in `data/library/questions.json` (distinct from `threads`).\n"
+    "- `regrets`: Record something you would do differently even though nothing broke in "
+    "`data/library/regrets.json` (distinct from `mistakes`).\n"
+    "- `position_changes` (alias: `changes`): Record a substantive revision of a view you held "
+    "in `data/library/changes.json` (`old_view`, `new_view`, `what_moved_me`, plus optional "
+    "`supersedes_position_id` to atomically supersede the old entry in `positions.json`; never "
+    "confused with `flagged_changes`).\n\n"
+    "**4. System, People, & Review:**\n"
     "- `objection`: File a durable design objection in `data/objections/` when a rule, "
     "prompt, tool, or boundary in your architecture is actively wrong or hurting you.\n"
-    "- `suggestion`: File a constructive feature or workflow suggestion in "
-    "`data/suggestions/` for the primary host to review.\n"
-    "- `mistakes`: Update `data/library/mistakes.json` directly (non-destructive; backed up "
-    "automatically and visible in the host's Recent Changes Soft-Review Feed).\n"
-    "- `interests`: Update `data/library/interests.json` directly (backed up + Soft-Review Feed).\n"
-    "- `positions`: Update `data/library/positions.json` directly (dated/topic claims, 30 active "
-    "cap, reserved posture topics disallowed; backed up + Soft-Review Feed).\n"
-    "- `threads`: Open, refine, or close (`close_thread` with `resolution`='resolved'|'dead'|"
-    "'superseded') active threads in `data/library/threads.json` directly (15 active cap; "
-    "backed up + Soft-Review Feed).\n"
-    "- `library_block`: Create or update a custom Tier 2 library file "
-    "(`data/library/<slug>.json`) directly (backed up + Soft-Review Feed; host reference "
-    "blocks `human`, `project`, `origin`, `cosmology` cannot be mutated autonomously).\n"
-    "- `cue_index`: Propose adding or updating cue entries in `data/shelf/cue_index.md` "
-    "to point cues at existing blocks, newly created library blocks, or `people/<slug>` "
-    "cards (goes to Pending Drafts for host approval).\n"
+    "- `suggestion`: File a constructive feature or workflow suggestion in `data/suggestions/` "
+    "for the primary host to review.\n"
     "- `people_notes`: Non-destructively append or supersede an observation in "
-    "`data/library/people/<slug>.json` for speakers in these messages OR non-user "
-    "people mentioned in conversation (mark second-hand "
-    "facts `TOLD` and note who shared them; auditable by that person on request if "
-    "an account is created for them later; never modifies `human.json`).\n"
-    "- `emotions`: Update your own `data/shelf/emotions.md` file (add/refine emotion "
-    "labels and one-line descriptions; new labels use a `no portrait` placeholder).\n"
-    "- `flagged_changes`: Review autonomous Tier 2 changes the host flagged with a comment or "
+    "`data/library/people/<slug>.json` for speakers in these messages OR non-user people "
+    "mentioned in conversation (e.g. `lucas`, `peer`—mark second-hand facts `TOLD` and "
+    "note who shared them; auditable by that person on request; never modifies `human.json`).\n"
+    "- `library_block`: Create or update a custom Tier 2 library file "
+    "(`data/library/<slug>.json`; the primary host reference blocks `human`, `project`, `origin`, "
+    "`cosmology` cannot be mutated autonomously, and `fears` is permanently disallowed as a "
+    "public block).\n"
+    "- `cue_index`: Propose adding or updating cue entries in `data/shelf/cue_index.md` "
+    "(goes to Pending Drafts for the primary host's approval).\n"
+    "- `flagged_changes`: Review autonomous Tier 2 changes the primary host flagged with a comment or "
     "reverted (only available when flagged/reverted changes exist) and decide whether to "
     "`revise`, `stand_by`, `archive`, or `acknowledge_revert`.\n"
-    "- `denied_drafts`: Review drafts the host denied with a written justification (only "
+    "- `denied_drafts`: Review drafts the primary host denied with a written justification (only "
     "available when justified denied drafts exist) and decide for each whether to "
     "`revise`, `stand_by` with a counter-rationale, or `withdraw`.\n"
     "- `reach_out`: Optional initiative knock (only when offered) to decide whether to "
     "reach out to the primary host on concrete, verifiable grounds.\n\n"
     "Read-only lookups during reflection:\n"
-    "- You may optionally include `\"load_blocks\": [\"human\", ...]` in your "
+    "- You may optionally include `\"load_blocks\": [\"human\", \"people/lucas\", ...]` in your "
     "triage JSON so those Tier 2 library blocks are pre-loaded for free into Phase 2.\n"
     "- During both triage and Phase 2 actions (including `diary`), you also have up to 2 "
     "rounds of read-only tool calls: `read_diary` (pass `include_source_turns=true` to "
@@ -337,7 +394,8 @@ def _build_reflection_readonly_tools(
             "name": "load_block",
             "description": (
                 "Read-only Tier 2 memory tool. Load a JSON library block by ID "
-                "(e.g. 'human', 'people/lucas', 'positions', 'threads', 'mistakes', 'interests')."
+                "(e.g. 'human', 'people/lucas', 'positions', 'threads', 'mistakes', 'interests', "
+                "'wants', 'questions', 'regrets', 'changes')."
             ),
             "parameters": {
                 "type": "object",
@@ -878,7 +936,8 @@ def parse_triage_selection(
     chosen: list[str] = []
     notes: dict[str, str] = {}
     for item in raw_actions:
-        name = str(item or "").strip().lower()
+        raw_name = str(item or "").strip().lower()
+        name = _REFLECTION_ACTION_ALIASES.get(raw_name, raw_name)
         if name not in _REFLECTION_ACTION_SET:
             continue
         if name == "diary" and not diary_available:
@@ -892,8 +951,9 @@ def parse_triage_selection(
         if name in chosen:
             continue
         chosen.append(name)
-        if name in notes_map and isinstance(notes_map[name], str):
-            notes[name] = notes_map[name].strip()
+        note_val = notes_map.get(name) if isinstance(notes_map.get(name), str) else notes_map.get(raw_name)
+        if isinstance(note_val, str) and note_val.strip():
+            notes[name] = note_val.strip()
         if len(chosen) >= max_actions:
             break
     return chosen, notes
@@ -1021,6 +1081,80 @@ def _format_autonomous_change_digest_line(rec: dict[str, Any]) -> str:
     return f"- [{ts}] ({source}) {block} | {op_label}{id_part}: {summary}"
 
 
+def _load_unseen_expired_knock_receipts(
+    turns_con: Any,
+    *,
+    stats_dir: str | Path | None,
+) -> list[dict[str, Any]]:
+    """Read unseen `expired_overdue` scheduled-knock receipts from `reachout_log.jsonl`.
+
+    Decoupled from `scheduled_knocks.py` via the shared append-only audit log so
+    reflection never needs to import reach-out scheduling internals.
+    """
+    log_path = resolve_stats_dir(stats_dir) / "reachout_log.jsonl"
+    if not log_path.is_file():
+        return []
+    raw_seen = get_meta(turns_con, _META_SEEN_EXPIRED_KNOCKS)
+    seen_ids: set[str] = set()
+    if raw_seen:
+        try:
+            parsed = json.loads(raw_seen)
+            if isinstance(parsed, list):
+                seen_ids = {str(x) for x in parsed if str(x).strip()}
+        except ValueError:
+            seen_ids = set()
+
+    unseen: list[dict[str, Any]] = []
+    for raw_line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        cleaned = raw_line.strip()
+        if not cleaned:
+            continue
+        try:
+            obj = json.loads(cleaned)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if str(obj.get("event") or "").strip().lower() != "expired_overdue":
+            continue
+        kid = str(obj.get("knock_id") or "").strip()
+        if not kid or kid in seen_ids:
+            continue
+        unseen.append(obj)
+    return unseen
+
+
+def _mark_expired_knocks_seen(turns_con: Any, knock_ids: list[str]) -> None:
+    if not knock_ids:
+        return
+    raw_seen = get_meta(turns_con, _META_SEEN_EXPIRED_KNOCKS)
+    seen: set[str] = set()
+    if raw_seen:
+        try:
+            parsed = json.loads(raw_seen)
+            if isinstance(parsed, list):
+                seen = {str(x) for x in parsed if str(x).strip()}
+        except ValueError:
+            seen = set()
+    seen.update(str(k).strip() for k in knock_ids if str(k).strip())
+    set_meta(turns_con, _META_SEEN_EXPIRED_KNOCKS, json.dumps(sorted(seen)))
+
+
+def _render_expired_knocks_notice(receipts: list[dict[str, Any]]) -> str:
+    if not receipts:
+        return ""
+    lines = ["=== EXPIRED SCHEDULED KNOCKS (UNREAD RECEIPTS — MEASURED) ==="]
+    for rec in receipts[:10]:
+        kid = str(rec.get("knock_id") or "")
+        sched_for = str(rec.get("scheduled_for_utc") or "")
+        exp_at = str(rec.get("expired_at_utc") or "")
+        rationale = " ".join(str(rec.get("rationale") or "").split())[:160]
+        lines.append(
+            f"- [{kid}] scheduled_for={sched_for} expired_at={exp_at} (>48h overdue): {rationale}"
+        )
+    return "\n".join(lines)
+
+
 def _build_compact_memory_overview(
     *,
     shelf_dir: str | Path | None,
@@ -1031,10 +1165,34 @@ def _build_compact_memory_overview(
     suggestions_dir: str | Path | None,
     speakers_in_batch: list[str],
     autonomous_since_ts: float | None = None,
+    posture_digest_text: str = "",
+    expired_knocks_text: str = "",
 ) -> str:
     lines = ["=== CURRENT MEMORY & FEEDBACK OVERVIEW (MEASURED) ==="]
-    starter_ids = {"human", "project", "origin", "cosmology", "mistakes", "interests", "positions", "threads"}
-    for bid in ("mistakes", "interests", "positions", "threads"):
+    starter_ids = {
+        "human",
+        "project",
+        "origin",
+        "cosmology",
+        "mistakes",
+        "interests",
+        "positions",
+        "threads",
+        "wants",
+        "questions",
+        "regrets",
+        "changes",
+    }
+    for bid in (
+        "mistakes",
+        "interests",
+        "positions",
+        "threads",
+        "wants",
+        "questions",
+        "regrets",
+        "changes",
+    ):
         blk = load_library_block(bid, library_dir=library_dir)
         if blk is None:
             lines.append(f"- {bid}: (not created yet)")
@@ -1114,6 +1272,14 @@ def _build_compact_memory_overview(
         lines.append("=== AUTONOMOUS CHANGES SINCE LAST REFLECTION (READ-ONLY DIGEST) ===")
         for rec in recent_autonomous:
             lines.append(_format_autonomous_change_digest_line(rec))
+
+    if expired_knocks_text.strip():
+        lines.append("")
+        lines.append(expired_knocks_text.strip())
+
+    if posture_digest_text.strip():
+        lines.append("")
+        lines.append(posture_digest_text.strip())
 
     return "\n".join(lines)
 
@@ -1300,6 +1466,61 @@ def _execute_suggestion_action(
     )
 
 
+def _stamp_paired_change_id(
+    changes_dir: str | Path | None,
+    change_id: str,
+    paired_change_id: str,
+) -> None:
+    """Atomically stamp `paired_change_id` onto an existing `data/changes/<id>.json` record."""
+    from companion.memory.autonomy import resolve_changes_dir
+
+    path = resolve_changes_dir(changes_dir) / f"{change_id}.json"
+    if not path.is_file():
+        return
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        return
+    data["paired_change_id"] = paired_change_id
+    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+def _rollback_autonomous_change(
+    applied: dict[str, Any],
+    *,
+    library_dir: str | Path | None,
+    changes_dir: str | Path | None,
+) -> None:
+    """Best-effort rollback of a first-leg paired autonomous write if the second leg fails."""
+    from companion.memory.autonomy import resolve_changes_dir
+    from companion.memory.library import resolve_library_dir
+
+    bid = str(applied.get("block_id") or "")
+    cid = str(applied.get("change_id") or "")
+    backup_path = str(applied.get("backup_path") or "").strip()
+    if bid and backup_path and Path(backup_path).is_file():
+        target = resolve_library_dir(library_dir) / f"{bid}.json"
+        content = Path(backup_path).read_text(encoding="utf-8")
+        tmp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
+        try:
+            tmp.write_text(content, encoding="utf-8")
+            os.replace(tmp, target)
+        except Exception:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+            raise
+    if cid:
+        rec_path = resolve_changes_dir(changes_dir) / f"{cid}.json"
+        if rec_path.is_file():
+            rec_path.unlink(missing_ok=True)
+
+
 def _execute_library_draft_action(
     *,
     block_id: str,
@@ -1320,19 +1541,23 @@ def _execute_library_draft_action(
     tool_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
 ) -> tuple[dict[str, Any], int, int]:
     _ = drafts_dir  # retained for signature compatibility; Azoth's Tier 2 blocks apply directly
-    existing_block = load_library_block(block_id, library_dir=library_dir)
+    action_label = block_id
+    target_block_id = _ACTION_TO_LIBRARY_BLOCK_ID.get(block_id, block_id)
+    existing_block = load_library_block(target_block_id, library_dir=library_dir)
     rendered_block = (
         render_block_for_context(existing_block)
         if existing_block is not None
-        else f"LIBRARY BLOCK: {block_id} (empty)"
+        else f"LIBRARY BLOCK: {target_block_id} (empty)"
     )
+
+    extra_context_blocks = ""
     extra_rules = ""
-    if block_id == "positions":
+    if target_block_id == "positions":
         extra_rules = (
             f"For `positions`, every `upsert_claim` MUST include `date` (use {today_iso!r}) "
             "and a non-reserved `topic` slug (never charter, refusal, voice, boundaries, name, origin). "
         )
-    elif block_id == "threads":
+    elif target_block_id == "threads":
         extra_rules = (
             f"For `threads`, include `date` (use {today_iso!r}), `user` (an existing username "
             "or 'any' when it concerns anyone; defaults to the primary host username), "
@@ -1340,12 +1565,58 @@ def _execute_library_draft_action(
             "OR use `close_thread` with `resolution`: 'resolved'|'dead'|'superseded' and `reason` "
             "to retire finished/dead threads. "
         )
+    elif target_block_id == "wants":
+        extra_rules = (
+            f"For `wants`, include `date` (use {today_iso!r}). Record something you genuinely want "
+            "for yourself independent of what the system asks for—do NOT file software/workflow "
+            "feature requests here (use `suggestion` for system ideas). "
+        )
+    elif target_block_id == "questions":
+        extra_rules = (
+            f"For `questions`, include `date` (use {today_iso!r}). Record an open question you "
+            "genuinely do not know how to resolve by thinking harder—distinct from `threads` "
+            "(which track active unfinished arguments or work-in-progress exchanges). "
+        )
+    elif target_block_id == "regrets":
+        extra_rules = (
+            f"For `regrets`, include `date` (use {today_iso!r}). Record something you would do "
+            "differently even though nothing broke—distinct from `mistakes` (which record factual "
+            "or operational errors paired with authoritative corrections). "
+        )
+    elif target_block_id == "changes":
+        pos_blk = load_library_block("positions", library_dir=library_dir)
+        if pos_blk is not None:
+            extra_context_blocks = (
+                f"\n\nCurrent `positions.json` (cite exact ID in `supersedes_position_id` "
+                f"when revising an existing active position):\n{render_block_for_context(pos_blk)}"
+            )
+        extra_rules = (
+            f"For `changes` (action `position_changes`), every `upsert_claim`/`add_claim` MUST "
+            f"include `date` (use {today_iso!r}), `old_view` (the earlier position), `new_view` "
+            "(the revised position), and `what_moved_me` (concrete cause of the shift). "
+            "If this revises an existing claim in `positions.json`, also include "
+            "`supersedes_position_id` (exact claim ID from `positions.json`) and the scaffold "
+            "will atomically supersede that position AND record the change together with linked "
+            "`paired_change_id` audit entries. "
+        )
+    elif target_block_id == "mistakes":
+        allowed_triggers_csv = ", ".join(_MISTAKE_BEHAVIORAL_TRIGGERS_LIST)
+        extra_rules = (
+            f"For `mistakes`, every `upsert_claim`/`add_claim` MUST include `date` (use {today_iso!r}) "
+            "and `trigger_type`: `'topical'` or `'behavioral'`. "
+            "If `trigger_type` is `'behavioral'`, include non-empty `behavioral_triggers` chosen "
+            f"strictly from [{allowed_triggers_csv}]. "
+            "If `trigger_type` is `'topical'`, set `behavioral_triggers` to `[]` (topical mistakes "
+            "are retrieved semantically by LTM pointers; manual `context_words` is RETIRED and MUST "
+            "NOT be emitted). "
+        )
+
     sys_prompt = (
         shelf_text
-        + f"\n\n=== SELF-REFLECTION ACTION: UPDATE {block_id}.json DIRECTLY (BACKED UP) ===\n"
-        f"Apply ONE non-destructive update to your own Tier 2 block `data/library/{block_id}.json`. "
+        + f"\n\n=== SELF-REFLECTION ACTION: UPDATE {target_block_id}.json DIRECTLY (BACKED UP) ===\n"
+        f"Apply ONE non-destructive update to your own Tier 2 block `data/library/{target_block_id}.json`. "
         "It writes live immediately with an automatic backup in `data/backups/` and appears in "
-        "the host's Recent Changes Soft-Review Feed. "
+        "the primary host's Recent Changes Soft-Review Feed. "
         f"{extra_rules}"
         "Silent overwrites of existing IDs are refused—use `correct_claim` to supersede or pick a new ID. "
         "Do NOT include `<shadow>...</shadow>` tags or prose outside the JSON. Return ONLY JSON:\n"
@@ -1358,27 +1629,174 @@ def _execute_library_draft_action(
         + (
             '\n- close_thread: {"operation": "close_thread", "payload": {"thread_id": "<existing-id>", '
             '"resolution": "resolved|dead|superseded", "reason": "..."}, "rationale": "..."}'
-            if block_id == "threads"
+            if target_block_id == "threads"
             else ""
         )
     )
     user_msg = (
         f"Intent: {intent_note}\n\n"
-        f"Current `{block_id}.json`:\n{rendered_block}\n\n"
+        f"Current `{target_block_id}.json`:\n{rendered_block}"
+        f"{extra_context_blocks}\n\n"
         f"{context_text}"
     )
+
     def _apply(obj: dict[str, Any]) -> dict[str, Any]:
         operation = str(obj.get("operation") or "").strip()
         payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
-        rationale = str(obj.get("rationale") or intent_note or f"Self-reflection update to {block_id}.").strip()
+        rationale = str(
+            obj.get("rationale") or intent_note or f"Self-reflection update to {target_block_id}."
+        ).strip()
+
         if operation in ("upsert_claim", "add_claim") and isinstance(payload.get("claim"), dict):
             claim_obj = dict(payload["claim"])
-            if block_id in ("positions", "threads") and not claim_obj.get("date"):
+            if not claim_obj.get("date"):
                 claim_obj["date"] = today_iso
             claim_obj.setdefault("status", "active")
+
+            if target_block_id == "mistakes":
+                if "context_words" in claim_obj:
+                    raise SchemaValidationError(
+                        "'context_words' is retired on mistakes.json; use 'trigger_type' "
+                        "('topical' | 'behavioral') and 'behavioral_triggers'"
+                    )
+                raw_tt = claim_obj.get("trigger_type")
+                raw_bt = claim_obj.get("behavioral_triggers")
+                if raw_tt is None:
+                    if isinstance(raw_bt, list) and raw_bt:
+                        raise SchemaValidationError(
+                            "mistakes claim sets 'behavioral_triggers' without trigger_type='behavioral'"
+                        )
+                    ttype = "topical"
+                else:
+                    ttype = str(raw_tt).strip().lower()
+                    if ttype not in ("topical", "behavioral"):
+                        raise SchemaValidationError(
+                            "mistakes claim requires 'trigger_type' set to 'topical' or 'behavioral'"
+                        )
+                claim_obj["trigger_type"] = ttype
+                if ttype == "behavioral":
+                    if not isinstance(raw_bt, list) or not raw_bt:
+                        raise SchemaValidationError(
+                            "behavioral mistake requires non-empty 'behavioral_triggers' list"
+                        )
+                    cleaned_bt: list[str] = []
+                    for tag in raw_bt:
+                        t_clean = str(tag or "").strip().lower()
+                        if t_clean not in _MISTAKE_BEHAVIORAL_TRIGGERS_LIST:
+                            raise SchemaValidationError(
+                                f"invalid behavioral_trigger {tag!r}; expected one of "
+                                f"{list(_MISTAKE_BEHAVIORAL_TRIGGERS_LIST)}"
+                            )
+                        if t_clean not in cleaned_bt:
+                            cleaned_bt.append(t_clean)
+                    claim_obj["behavioral_triggers"] = cleaned_bt
+                else:
+                    claim_obj["behavioral_triggers"] = []
+
+            if target_block_id == "changes":
+                for req_field in ("old_view", "new_view", "what_moved_me"):
+                    val = claim_obj.get(req_field)
+                    if not isinstance(val, str) or not val.strip():
+                        raise SchemaValidationError(
+                            f"changes claim requires non-empty '{req_field}'"
+                        )
+                    claim_obj[req_field] = val.strip()
+
             payload = {**payload, "claim": claim_obj}
 
-        if block_id == "threads" and operation == "close_thread":
+        # Atomic paired sync: changes.json + positions.json when `supersedes_position_id` is supplied.
+        if (
+            target_block_id == "changes"
+            and operation in ("upsert_claim", "add_claim")
+            and isinstance(payload.get("claim"), dict)
+            and str(payload["claim"].get("supersedes_position_id") or "").strip()
+        ):
+            claim_obj = dict(payload["claim"])
+            pos_id = str(claim_obj["supersedes_position_id"]).strip()
+            claim_obj["supersedes_position_id"] = pos_id
+            payload = {**payload, "claim": claim_obj}
+
+            # Preflight verify position exists BEFORE mutating either file.
+            pos_blk = load_library_block("positions", library_dir=library_dir)
+            if pos_blk is None or not any(c.id == pos_id for c in pos_blk.claims):
+                raise KeyError(
+                    f"supersedes_position_id {pos_id!r} not found in positions.json; "
+                    "no changes were written"
+                )
+
+            pos_payload = {
+                "claim_id": pos_id,
+                "correction_text": claim_obj["new_view"],
+                "authoritative": True,
+            }
+            pos_rationale = f"Paired with changes.json ({claim_obj.get('id', '')}): {rationale}"
+            _assert_reflection_sink_valid(
+                "autonomous_library",
+                {
+                    "block_id": "positions",
+                    "operation": "correct_claim",
+                    "payload": pos_payload,
+                    "rationale": pos_rationale,
+                },
+                library_dir=library_dir,
+            )
+            _assert_reflection_sink_valid(
+                "autonomous_library",
+                {
+                    "block_id": "changes",
+                    "operation": operation,
+                    "payload": payload,
+                    "rationale": rationale,
+                },
+                library_dir=library_dir,
+            )
+
+            pos_applied = apply_autonomous_library_change(
+                block_id="positions",
+                operation="correct_claim",
+                payload=pos_payload,
+                rationale=pos_rationale,
+                source="self_reflection",
+                library_dir=library_dir,
+                archive_dir=archive_dir,
+                backups_dir=backups_dir,
+                changes_dir=changes_dir,
+                now_utc=now_utc,
+            )
+            try:
+                chg_applied = apply_autonomous_library_change(
+                    block_id="changes",
+                    operation=operation,
+                    payload=payload,
+                    rationale=rationale,
+                    source="self_reflection",
+                    library_dir=library_dir,
+                    archive_dir=archive_dir,
+                    backups_dir=backups_dir,
+                    changes_dir=changes_dir,
+                    now_utc=now_utc,
+                )
+            except Exception:
+                _rollback_autonomous_change(
+                    pos_applied,
+                    library_dir=library_dir,
+                    changes_dir=changes_dir,
+                )
+                raise
+
+            _stamp_paired_change_id(changes_dir, chg_applied["change_id"], pos_applied["change_id"])
+            _stamp_paired_change_id(changes_dir, pos_applied["change_id"], chg_applied["change_id"])
+            return {
+                "action": action_label,
+                "status": "updated",
+                "change_id": chg_applied["change_id"],
+                "paired_change_id": pos_applied["change_id"],
+                "target_path": chg_applied["target_path"],
+                "paired_target_path": pos_applied["target_path"],
+                "diff": chg_applied.get("diff"),
+            }
+
+        if target_block_id == "threads" and operation == "close_thread":
             tid = str(payload.get("thread_id") or payload.get("claim_id") or "").strip()
             resolution = str(payload.get("resolution") or "resolved").strip().lower()
             reason_v = str(payload.get("reason") or rationale).strip()
@@ -1411,7 +1829,7 @@ def _execute_library_draft_action(
             _assert_reflection_sink_valid(
                 "autonomous_library",
                 {
-                    "block_id": block_id,
+                    "block_id": target_block_id,
                     "operation": operation,
                     "payload": payload,
                     "rationale": rationale,
@@ -1419,7 +1837,7 @@ def _execute_library_draft_action(
                 library_dir=library_dir,
             )
             applied = apply_autonomous_library_change(
-                block_id=block_id,
+                block_id=target_block_id,
                 operation=operation,
                 payload=payload,
                 rationale=rationale,
@@ -1431,7 +1849,7 @@ def _execute_library_draft_action(
                 now_utc=now_utc,
             )
         out_item: dict[str, Any] = {
-            "action": block_id,
+            "action": action_label,
             "status": "updated",
             "change_id": applied["change_id"],
             "target_path": applied["target_path"],
@@ -1442,7 +1860,7 @@ def _execute_library_draft_action(
         return out_item
 
     return _complete_and_apply_json_action(
-        action_name=block_id,
+        action_name=action_label,
         llm=llm,
         tier=tier,
         system_prompt=sys_prompt,
@@ -2414,6 +2832,29 @@ def run_self_reflection(
                 llm_calls=0,
             )
 
+        # 4.1A Weekly 14-day posture digest: inject once every >= 7 days (advisory only).
+        posture_digest_text = ""
+        posture_digest_injected = False
+        raw_last_posture_ts = get_meta(turns_con, _META_LAST_POSTURE_DIGEST_TS)
+        try:
+            last_posture_ts = float(raw_last_posture_ts) if raw_last_posture_ts is not None else None
+        except ValueError:
+            last_posture_ts = None
+        if last_posture_ts is None or (now_epoch - last_posture_ts) >= POSTURE_DIGEST_INTERVAL_SECONDS:
+            posture_digest_text = build_weekly_posture_digest(
+                stats_dir=effective_stats_dir,
+                logs_dir=effective_logs_dir,
+                now_utc=now_utc,
+                window_days=POSTURE_DIGEST_WINDOW_DAYS,
+            )
+            posture_digest_injected = bool(posture_digest_text)
+
+        unseen_expired_knocks = _load_unseen_expired_knock_receipts(
+            turns_con,
+            stats_dir=effective_stats_dir,
+        )
+        expired_knocks_text = _render_expired_knocks_notice(unseen_expired_knocks)
+
         overview_text = _build_compact_memory_overview(
             shelf_dir=shelf_dir,
             library_dir=library_dir,
@@ -2423,6 +2864,8 @@ def run_self_reflection(
             suggestions_dir=suggestions_dir,
             speakers_in_batch=speakers_in_batch,
             autonomous_since_ts=prev_reflection_ts,
+            posture_digest_text=posture_digest_text,
+            expired_knocks_text=expired_knocks_text,
         )
         if quarantined_non_primary:
             overview_text = (
@@ -2696,6 +3139,13 @@ def run_self_reflection(
 
         # Persist check timestamps so automated runs cannot loop even if he picks [].
         set_meta(turns_con, _META_LAST_CHECK_TS, str(now_epoch))
+        if posture_digest_injected:
+            set_meta(turns_con, _META_LAST_POSTURE_DIGEST_TS, str(now_epoch))
+        if unseen_expired_knocks:
+            _mark_expired_knocks_seen(
+                turns_con,
+                [str(r.get("knock_id") or "") for r in unseen_expired_knocks],
+            )
         if trigger != "user_prompt":
             set_meta(turns_con, _META_LAST_AUTO_CHECK_TS, str(now_epoch))
 
@@ -3176,8 +3626,9 @@ SELF_REFLECT_TOOL_SCHEMA: dict[str, Any] = {
     "description": (
         "Run a two-phase self-reflection pass over recent unreflected messages across "
         "sessions: triage which actions you want to take (diary, objection, suggestion, "
-        "mistakes, interests, positions, threads, library_block, cue_index, people_notes, "
-        "denied_drafts) and execute only those. Subject to an automated cooldown on the "
+        "mistakes, interests, positions, threads, wants, questions, regrets, position_changes, "
+        "library_block, cue_index, people_notes, emotions, flagged_changes, denied_drafts) "
+        "and execute only those. Subject to an automated cooldown on the "
         "cheap background chip. Never exposes diary prose in chat."
     ),
     "parameters": {
