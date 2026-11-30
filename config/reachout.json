@@ -9,6 +9,8 @@
   "pause_when_host_idle_after": "3h",
   "allow_new_session": true,
   "allow_external_notify": false,
+  "external_reading_enabled": false,
+  "external_min_cooldown": "24h",
   "chip": "cheap",
   "scheduled_knocks_enabled": true,
   "max_pending_scheduled_knocks": 3,

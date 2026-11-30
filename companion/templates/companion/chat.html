@@ -333,6 +333,14 @@
                   {{ turn.speaker|default:companion_name }}
                   {% if turn.initiative %}
                   <span class="initiative-badge" title="{{ turn.initiative.grounds_summary }}">Initiative</span>
+                    {% if turn.initiative.external_domain %}
+                    <span class="initiative-badge initiative-domain-badge" title="External source domain">{{ turn.initiative.external_domain }}</span>
+                    {% endif %}
+                    {% if not turn.initiative.external_human_reviewed %}
+                      {% if turn.initiative.external_origin == "permanence_unattended" or turn.initiative.external_origin == "unattended_permanence" %}
+                      <span class="initiative-badge is-unattended-unreviewed" title="Discovered during an unattended Permanence cycle and not yet human-reviewed">found unattended &middot; unreviewed</span>
+                      {% endif %}
+                    {% endif %}
                   {% endif %}
                 </span>
                 <span class="msg-meta">
@@ -350,6 +358,8 @@
                 <div style="margin-bottom: 4px;">
                   {% if cite.kind == "turn" %}
                   <code>{{ cite.speaker }} @ <time class="local-time" datetime="{{ cite.timestamp_utc }}" title="{{ cite.timestamp_utc }}">{{ cite.timestamp_utc }}</time></code> (session {{ cite.session_id|slice:":8" }}): "{{ cite.excerpt }}"
+                  {% elif cite.kind == "reading" %}
+                  <code>reading:{{ cite.claim_id }}</code> (<a href="{{ cite.source_url }}" target="_blank" rel="noopener noreferrer">{{ cite.domain|default:cite.source_url }}</a>{% if not cite.human_reviewed %}{% if cite.origin == "permanence_unattended" or cite.origin == "unattended_permanence" %} &middot; found unattended &middot; unreviewed{% endif %}{% endif %}): "{{ cite.excerpt }}"
                   {% else %}
                   <code>thread:{{ cite.thread_id }}</code>: "{{ cite.excerpt }}"
                   {% endif %}
@@ -357,6 +367,23 @@
                 {% endfor %}
               </div>
             </details>
+            {% endif %}
+            {% if turn.initiative and turn.initiative.external_source_url %}
+            <blockquote class="external-source-quote" style="margin: 6px 0 8px 0; padding: 8px 10px; border-left: 3px solid var(--accent-muted, #8a6d4b); background: rgba(255,255,255,0.03); font-size: 0.84rem;">
+              <div class="external-source-quote-header" style="font-size: 0.75rem; color: var(--text-muted); margin-bottom: 4px;">
+                <strong>External Source:</strong>
+                <a href="{{ turn.initiative.external_source_url }}" target="_blank" rel="noopener noreferrer">{{ turn.initiative.external_domain|default:turn.initiative.external_source_url }}</a>
+                {% if turn.initiative.external_source_title %} &mdash; {{ turn.initiative.external_source_title }}{% endif %}
+                {% if not turn.initiative.external_human_reviewed %}
+                  {% if turn.initiative.external_origin == "permanence_unattended" or turn.initiative.external_origin == "unattended_permanence" %}
+                  <span class="badge is-warn">found unattended &middot; unreviewed</span>
+                  {% endif %}
+                {% endif %}
+              </div>
+              {% if turn.initiative.external_source_excerpt %}
+              <div class="external-source-quote-excerpt">{{ turn.initiative.external_source_excerpt }}</div>
+              {% endif %}
+            </blockquote>
             {% endif %}
             <div class="msg-body">{{ turn.content|linebreaksbr }}</div>
             {% include "companion/partials/_emotion_details.html" with emotion=turn.emotion emotion_display=turn.emotion_display emotion_reasoning=turn.emotion_reasoning emotion_source=turn.emotion_source %}

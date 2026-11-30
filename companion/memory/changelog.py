@@ -208,6 +208,8 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "pause_when_host_idle_after": raw.get("pause_when_host_idle_after", "3h"),
             "allow_new_session": bool(raw.get("allow_new_session", True)),
             "allow_external_notify": bool(raw.get("allow_external_notify", False)),
+            "external_reading_enabled": bool(raw.get("external_reading_enabled", False)),
+            "external_min_cooldown": raw.get("external_min_cooldown", "24h"),
             "chip": raw.get("chip", "cheap"),
             "scheduled_knocks_enabled": bool(raw.get("scheduled_knocks_enabled", True)),
             "max_pending_scheduled_knocks": raw.get("max_pending_scheduled_knocks", 3),
