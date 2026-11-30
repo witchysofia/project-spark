@@ -1,0 +1,9 @@
+{
+  "id": "beliefs",
+  "summary": "Explicitly chosen, non-empirical conduct commitments held alongside clear abandonment conditions.",
+  "entry_schema": "belief",
+  "cross_links": [
+    "positions"
+  ],
+  "claims": []
+}

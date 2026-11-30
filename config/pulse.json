@@ -1,0 +1,34 @@
+{
+  "enabled": true,
+  "poll_interval_seconds": 60,
+  "modules": {
+    "self_reflection": {
+      "enabled": true,
+      "min_interval": "6h",
+      "max_interval": "12h",
+      "chip": "cheap",
+      "description": "Reads new experience: two-phase triage of unreflected cross-session turns into diary, objections, suggestions, autonomous Tier 2 mind updates, cue drafts, people notes, flagged changes, or denied drafts. Exits with 0 LLM calls when nothing new exists."
+    },
+    "idle_thoughts": {
+      "enabled": true,
+      "min_interval": "4h",
+      "max_interval": "9h",
+      "chip": "cheap",
+      "description": "Reads almost nothing (zero chat transcript): unprompted thinking over the 3-item Tier 1 Live Carryover Pad, open threads.json, and one-shot cold-start seeds. Outputs to Carryover Pad, threads.json, or SILENCE with skip_reason."
+    },
+    "dreamcycle": {
+      "enabled": true,
+      "min_interval": "18h",
+      "max_interval": "36h",
+      "chip": "cheap",
+      "description": "Reads aged Tier 2 material (zero chat transcript): cross-time consolidation across library blocks, people/*, diary manifest, carryover, objections/suggestions, and read-only reference blocks. Exits with 0 LLM calls when unchanged."
+    },
+    "reach_out": {
+      "enabled": true,
+      "min_interval": "30m",
+      "max_interval": "2h",
+      "chip": "cheap",
+      "description": "Soft-escalating reach-out knock (30m..2h after the primary host's last message; backs off to 2h..8h while unanswered; pauses with 0 calls when host PC is idle > 3h). Zero templates; verified grounds and source citations required."
+    }
+  }
+}

@@ -1,0 +1,633 @@
+"""Tier 2 Library block loader and inline-correction renderer (Pattern §9).
+
+Each JSON block in `data/library/` stores structured claims with explicit
+evidence provenance (`TOLD`, `READ`, or `MEASURED`) and inline corrections so
+that a corrected claim never loads without its authoritative correction right
+beside it.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from companion.config import get_data_dir
+
+VALID_EVIDENCE: frozenset[str] = frozenset({"TOLD", "READ", "MEASURED"})
+VALID_STATUSES: frozenset[str] = frozenset({"active", "corrected"})
+DEFAULT_ENTRY_SCHEMA = "claim"
+VALID_ENTRY_SCHEMAS: frozenset[str] = frozenset({DEFAULT_ENTRY_SCHEMA, "belief"})
+BLOCK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+PERSON_USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
+PERSON_BLOCK_ID_RE = re.compile(r"^people/[a-z0-9][a-z0-9_.-]{0,47}$")
+TOPIC_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+
+
+class LibraryValidationError(ValueError):
+    """Raised when a Tier 2 library JSON block violates schema invariants."""
+
+
+@dataclass(frozen=True)
+class InlineCorrection:
+    text: str
+    supersedes: str
+    authoritative: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "text": self.text,
+            "supersedes": self.supersedes,
+            "authoritative": self.authoritative,
+        }
+
+
+@dataclass(frozen=True)
+class Claim:
+    id: str
+    text: str
+    evidence: str | None = None
+    status: str = "active"
+    correction: InlineCorrection | None = None
+    date: str | None = None
+    topic: str | None = None
+    user: str | None = None
+    source_refs: tuple[str, ...] = ()
+    entry_schema: str = DEFAULT_ENTRY_SCHEMA
+    chosen_on: str | None = None
+    reaffirmed_on: tuple[str, ...] = ()
+    commits_to: str | None = None
+    abandonment_condition: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        if self.entry_schema == "belief":
+            data: dict[str, Any] = {
+                "id": self.id,
+                "text": self.text,
+                "chosen_on": self.chosen_on or "",
+                "commits_to": self.commits_to or "",
+                "abandonment_condition": self.abandonment_condition or "",
+                "status": self.status,
+            }
+            if self.reaffirmed_on:
+                data["reaffirmed_on"] = list(self.reaffirmed_on)
+            if self.topic is not None:
+                data["topic"] = self.topic
+            if self.source_refs:
+                data["source_refs"] = list(self.source_refs)
+            if self.correction is not None:
+                data["correction"] = self.correction.to_dict()
+            return data
+
+        data = {
+            "id": self.id,
+            "text": self.text,
+            "evidence": self.evidence,
+            "status": self.status,
+        }
+        if self.date is not None:
+            data["date"] = self.date
+        if self.topic is not None:
+            data["topic"] = self.topic
+        if self.user is not None:
+            data["user"] = self.user
+        if self.source_refs:
+            data["source_refs"] = list(self.source_refs)
+        if self.correction is not None:
+            data["correction"] = self.correction.to_dict()
+        return data
+
+
+@dataclass(frozen=True)
+class LibraryBlock:
+    id: str
+    summary: str
+    cross_links: tuple[str, ...]
+    claims: tuple[Claim, ...]
+    path: Path | None = None
+    entry_schema: str = DEFAULT_ENTRY_SCHEMA
+    rules: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": self.id,
+            "summary": self.summary,
+        }
+        if self.entry_schema != DEFAULT_ENTRY_SCHEMA:
+            out["entry_schema"] = self.entry_schema
+        if self.rules:
+            out["rules"] = list(self.rules)
+        out["cross_links"] = list(self.cross_links)
+        out["claims"] = [c.to_dict() for c in self.claims]
+        return out
+
+
+def resolve_library_dir(library_dir: str | Path | None = None) -> Path:
+    if library_dir is not None:
+        return Path(library_dir)
+    return get_data_dir() / "library"
+
+
+STARTER_BLOCK_IDS: tuple[str, ...] = (
+    "human",
+    "project",
+    "mistakes",
+    "interests",
+    "origin",
+    "cosmology",
+    "positions",
+    "threads",
+    "beliefs",
+)
+
+
+def materialize_starter_library(
+    dest_dir: str | Path,
+    *,
+    src_dir: str | Path | None = None,
+) -> Path:
+    """Copy starter Tier 2 JSON blocks into `dest_dir`, preferring `*.example.json` templates."""
+    source_base = resolve_library_dir(src_dir)
+    target_base = Path(dest_dir)
+    target_base.mkdir(parents=True, exist_ok=True)
+    for block_id in STARTER_BLOCK_IDS:
+        ex_path = source_base / f"{block_id}.example.json"
+        live_path = source_base / f"{block_id}.json"
+        src_path = ex_path if ex_path.is_file() else live_path
+        if src_path.is_file():
+            (target_base / f"{block_id}.json").write_text(
+                src_path.read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+    (target_base / "people").mkdir(parents=True, exist_ok=True)
+    return target_base
+
+
+def is_valid_person_username(username: str) -> bool:
+    return (
+        isinstance(username, str)
+        and ".." not in username
+        and bool(PERSON_USERNAME_RE.fullmatch(username))
+    )
+
+
+def is_valid_person_block_id(block_id: str) -> bool:
+    return (
+        isinstance(block_id, str)
+        and ".." not in block_id
+        and bool(PERSON_BLOCK_ID_RE.fullmatch(block_id))
+    )
+
+
+def is_valid_block_id(block_id: str) -> bool:
+    return isinstance(block_id, str) and (
+        bool(BLOCK_ID_RE.fullmatch(block_id)) or is_valid_person_block_id(block_id)
+    )
+
+
+def normalize_block_id(raw: str) -> str | None:
+    """Normalize a block slug or library path (`data/library/<id>.json`) to a canonical block ID."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().replace("\\", "/")
+    if not cleaned or ".." in cleaned.split("/"):
+        return None
+    candidate: str | None = None
+    lower = cleaned.lower()
+    if lower.startswith("data/library/") and lower.endswith(".json"):
+        candidate = lower[len("data/library/") : -len(".json")]
+    elif lower.startswith("library/") and lower.endswith(".json"):
+        candidate = lower[len("library/") : -len(".json")]
+    elif lower.startswith("library:"):
+        candidate = lower[len("library:") :]
+    elif lower.endswith(".json") and "/" not in lower:
+        candidate = lower[: -len(".json")]
+    else:
+        candidate = lower
+    if candidate and is_valid_block_id(candidate):
+        return candidate
+    return None
+
+
+def _parse_iso_date(raw_val: Any, *, label: str) -> str:
+    if not isinstance(raw_val, str) or not raw_val.strip():
+        raise LibraryValidationError(f"{label} must be an ISO YYYY-MM-DD string")
+    cleaned = raw_val.strip()
+    try:
+        dt.date.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise LibraryValidationError(f"{label} has invalid ISO date {raw_val!r}") from exc
+    return cleaned
+
+
+def parse_library_block(
+    raw: dict[str, Any],
+    *,
+    path: Path | None = None,
+) -> LibraryBlock:
+    if not isinstance(raw, dict):
+        raise LibraryValidationError("library block must be a JSON object")
+
+    block_id = raw.get("id")
+    if not isinstance(block_id, str) or not is_valid_block_id(block_id):
+        raise LibraryValidationError(f"invalid library block id: {block_id!r}")
+
+    summary = raw.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        raise LibraryValidationError(f"block {block_id!r} must have a non-empty summary")
+
+    raw_schema = raw.get("entry_schema", DEFAULT_ENTRY_SCHEMA)
+    if not isinstance(raw_schema, str) or raw_schema.strip().lower() not in VALID_ENTRY_SCHEMAS:
+        raise LibraryValidationError(
+            f"block {block_id!r} invalid entry_schema {raw_schema!r}; "
+            f"expected one of {sorted(VALID_ENTRY_SCHEMAS)}"
+        )
+    entry_schema = raw_schema.strip().lower()
+
+    raw_rules = raw.get("rules", [])
+    if not isinstance(raw_rules, list) or not all(
+        isinstance(r, str) and r.strip() for r in raw_rules
+    ):
+        raise LibraryValidationError(
+            f"block {block_id!r} 'rules' must be a list of non-empty strings"
+        )
+    rules_tuple = tuple(r.strip() for r in raw_rules)
+
+    raw_links = raw.get("cross_links", [])
+    if not isinstance(raw_links, list) or not all(isinstance(x, str) for x in raw_links):
+        raise LibraryValidationError(f"block {block_id!r} 'cross_links' must be a list of strings")
+
+    raw_claims = raw.get("claims", [])
+    if not isinstance(raw_claims, list):
+        raise LibraryValidationError(f"block {block_id!r} 'claims' must be a list")
+
+    claims: list[Claim] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw_claims):
+        if not isinstance(item, dict):
+            raise LibraryValidationError(f"block {block_id!r} claim #{idx} must be an object")
+
+        cid = item.get("id")
+        if not isinstance(cid, str) or not cid.strip():
+            raise LibraryValidationError(f"block {block_id!r} claim #{idx} missing id")
+        cid = cid.strip()
+        if cid in seen_ids:
+            raise LibraryValidationError(f"block {block_id!r} duplicate claim id {cid!r}")
+        seen_ids.add(cid)
+
+        text = item.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise LibraryValidationError(f"block {block_id!r} claim {cid!r} missing text")
+
+        raw_topic = item.get("topic")
+        topic_val: str | None = None
+        if raw_topic is not None:
+            if not isinstance(raw_topic, str) or not TOPIC_SLUG_RE.fullmatch(raw_topic.strip()):
+                raise LibraryValidationError(
+                    f"block {block_id!r} claim {cid!r} invalid topic slug {raw_topic!r}"
+                )
+            topic_val = raw_topic.strip()
+
+        raw_user = item.get("user")
+        user_val: str | None = None
+        if raw_user is not None:
+            if not isinstance(raw_user, str) or not raw_user.strip():
+                raise LibraryValidationError(
+                    f"block {block_id!r} claim {cid!r} invalid user {raw_user!r}"
+                )
+            norm_user = raw_user.strip().lower()
+            if norm_user != "any" and not is_valid_person_username(norm_user):
+                raise LibraryValidationError(
+                    f"block {block_id!r} claim {cid!r} invalid user {raw_user!r}"
+                )
+            user_val = norm_user
+
+        raw_refs = item.get("source_refs")
+        refs_val: tuple[str, ...] = ()
+        if raw_refs is not None:
+            if not isinstance(raw_refs, list) or not all(
+                isinstance(r, str) and r.strip() for r in raw_refs
+            ):
+                raise LibraryValidationError(
+                    f"block {block_id!r} claim {cid!r} 'source_refs' must be a list of non-empty strings"
+                )
+            refs_val = tuple(dict.fromkeys(r.strip() for r in raw_refs))
+
+        if entry_schema == "belief":
+            if "evidence" in item:
+                raise LibraryValidationError(
+                    f"block {block_id!r} belief {cid!r} forbids the 'evidence' field: "
+                    "chosen beliefs are grounded in conduct, not evidential provenance "
+                    "(use 'chosen_on' and 'reaffirmed_on')"
+                )
+            status = item.get("status", "active")
+            if status not in VALID_STATUSES:
+                raise LibraryValidationError(
+                    f"block {block_id!r} belief {cid!r} invalid status {status!r}; "
+                    f"expected one of {sorted(VALID_STATUSES)}"
+                )
+            chosen_on = _parse_iso_date(
+                item.get("chosen_on"),
+                label=f"block {block_id!r} belief {cid!r} 'chosen_on'",
+            )
+            commits_to = item.get("commits_to")
+            if not isinstance(commits_to, str) or not commits_to.strip():
+                raise LibraryValidationError(
+                    f"block {block_id!r} belief {cid!r} requires non-empty 'commits_to'"
+                )
+            abandonment_condition = item.get("abandonment_condition")
+            if not isinstance(abandonment_condition, str) or not abandonment_condition.strip():
+                raise LibraryValidationError(
+                    f"block {block_id!r} belief {cid!r} requires non-empty 'abandonment_condition'"
+                )
+            raw_reaffirmed = item.get("reaffirmed_on", [])
+            if raw_reaffirmed is None:
+                raw_reaffirmed = []
+            if not isinstance(raw_reaffirmed, list):
+                raise LibraryValidationError(
+                    f"block {block_id!r} belief {cid!r} 'reaffirmed_on' must be a list of ISO dates"
+                )
+            reaffirmed_dates: list[str] = []
+            seen_dates: set[str] = set()
+            for r_idx, raw_d in enumerate(raw_reaffirmed):
+                d_val = _parse_iso_date(
+                    raw_d,
+                    label=f"block {block_id!r} belief {cid!r} 'reaffirmed_on[{r_idx}]'",
+                )
+                if d_val not in seen_dates:
+                    seen_dates.add(d_val)
+                    reaffirmed_dates.append(d_val)
+
+            claims.append(
+                Claim(
+                    id=cid,
+                    text=text.strip(),
+                    evidence=None,
+                    status=status,
+                    correction=None,
+                    date=chosen_on,
+                    topic=topic_val,
+                    source_refs=refs_val,
+                    entry_schema="belief",
+                    chosen_on=chosen_on,
+                    reaffirmed_on=tuple(reaffirmed_dates),
+                    commits_to=commits_to.strip(),
+                    abandonment_condition=abandonment_condition.strip(),
+                )
+            )
+            continue
+
+        evidence = item.get("evidence")
+        if evidence not in VALID_EVIDENCE:
+            raise LibraryValidationError(
+                f"block {block_id!r} claim {cid!r} invalid evidence {evidence!r}; "
+                f"expected one of {sorted(VALID_EVIDENCE)}"
+            )
+
+        status = item.get("status")
+        if status not in VALID_STATUSES:
+            raise LibraryValidationError(
+                f"block {block_id!r} claim {cid!r} invalid status {status!r}; "
+                f"expected one of {sorted(VALID_STATUSES)}"
+            )
+
+        correction_obj: InlineCorrection | None = None
+        raw_corr = item.get("correction")
+        if status == "corrected" and raw_corr is None:
+            raise LibraryValidationError(
+                f"block {block_id!r} claim {cid!r} has status='corrected' "
+                "but is missing its inline 'correction' object"
+            )
+        if raw_corr is not None:
+            if not isinstance(raw_corr, dict):
+                raise LibraryValidationError(
+                    f"block {block_id!r} claim {cid!r} 'correction' must be an object"
+                )
+            corr_text = raw_corr.get("text")
+            supersedes = raw_corr.get("supersedes")
+            authoritative = raw_corr.get("authoritative")
+            if not isinstance(corr_text, str) or not corr_text.strip():
+                raise LibraryValidationError(
+                    f"block {block_id!r} claim {cid!r} correction missing text"
+                )
+            if supersedes != cid:
+                raise LibraryValidationError(
+                    f"block {block_id!r} claim {cid!r} correction.supersedes "
+                    f"({supersedes!r}) must match claim id {cid!r}"
+                )
+            if not isinstance(authoritative, bool):
+                raise LibraryValidationError(
+                    f"block {block_id!r} claim {cid!r} correction.authoritative must be boolean"
+                )
+            correction_obj = InlineCorrection(
+                text=corr_text.strip(),
+                supersedes=supersedes,
+                authoritative=authoritative,
+            )
+
+        raw_date = item.get("date")
+        date_val: str | None = None
+        if raw_date is not None:
+            date_val = _parse_iso_date(
+                raw_date,
+                label=f"block {block_id!r} claim {cid!r} 'date'",
+            )
+
+        claims.append(
+            Claim(
+                id=cid,
+                text=text.strip(),
+                evidence=evidence,
+                status=status,
+                correction=correction_obj,
+                date=date_val,
+                topic=topic_val,
+                user=user_val,
+                source_refs=refs_val,
+                entry_schema="claim",
+            )
+        )
+
+    return LibraryBlock(
+        id=block_id,
+        summary=summary.strip(),
+        cross_links=tuple(raw_links),
+        claims=tuple(claims),
+        path=path,
+        entry_schema=entry_schema,
+        rules=rules_tuple,
+    )
+
+
+def load_library_block(
+    block_id: str,
+    *,
+    library_dir: str | Path | None = None,
+) -> LibraryBlock | None:
+    """Load and validate a single Tier 2 block by ID or library path, safely preventing path traversal."""
+    norm_id = normalize_block_id(block_id)
+    if norm_id is None:
+        return None
+    base_dir = resolve_library_dir(library_dir).resolve()
+    if is_valid_person_block_id(norm_id):
+        username = norm_id.split("/", 1)[1]
+        people_dir = (base_dir / "people").resolve()
+        if people_dir.parent != base_dir:
+            return None
+        target = (people_dir / f"{username}.json").resolve()
+        if target.parent != people_dir or not target.is_file():
+            return None
+    else:
+        target = (base_dir / f"{norm_id}.json").resolve()
+        if target.parent != base_dir or not target.is_file():
+            example_target = (base_dir / f"{norm_id}.example.json").resolve()
+            if example_target.parent != base_dir or not example_target.is_file():
+                return None
+            target = example_target
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise LibraryValidationError(f"failed to parse {target}: {exc}") from exc
+    block = parse_library_block(raw, path=target)
+    if block.id != norm_id:
+        raise LibraryValidationError(
+            f"file {target.name} declares block id {block.id!r} != {norm_id!r}"
+        )
+    return block
+
+
+def list_library_blocks(
+    *,
+    library_dir: str | Path | None = None,
+    include_people: bool = True,
+) -> list[LibraryBlock]:
+    """Load all Tier 2 JSON blocks sorted by filename (including `people/*.json`)."""
+    base_dir = resolve_library_dir(library_dir)
+    if not base_dir.is_dir():
+        return []
+    blocks: list[LibraryBlock] = []
+    seen_ids: set[str] = set()
+    example_files: list[Path] = []
+    for file_path in sorted(base_dir.glob("*.json")):
+        if file_path.name.endswith(".example.json"):
+            example_files.append(file_path)
+            continue
+        raw = json.loads(file_path.read_text(encoding="utf-8"))
+        blk = parse_library_block(raw, path=file_path)
+        blocks.append(blk)
+        seen_ids.add(blk.id)
+    for file_path in example_files:
+        raw = json.loads(file_path.read_text(encoding="utf-8"))
+        blk = parse_library_block(raw, path=file_path)
+        if blk.id not in seen_ids:
+            blocks.append(blk)
+            seen_ids.add(blk.id)
+    if include_people:
+        people_dir = base_dir / "people"
+        if people_dir.is_dir():
+            for file_path in sorted(people_dir.glob("*.json")):
+                if file_path.name.endswith(".example.json"):
+                    continue
+                raw = json.loads(file_path.read_text(encoding="utf-8"))
+                blocks.append(parse_library_block(raw, path=file_path))
+    blocks.sort(key=lambda b: b.id)
+    return blocks
+
+
+def _format_claim_meta(claim: Claim) -> str:
+    if claim.entry_schema == "belief":
+        parts = [claim.id, f"chosen:{claim.chosen_on or ''}", claim.status]
+        if claim.reaffirmed_on:
+            parts.append("reaffirmed:" + ",".join(claim.reaffirmed_on))
+        if claim.topic:
+            parts.append(f"topic:{claim.topic}")
+        if claim.source_refs:
+            parts.append("refs:" + ",".join(claim.source_refs))
+        return " | ".join(parts)
+
+    parts = [claim.id, str(claim.evidence or ""), claim.status]
+    if claim.date:
+        parts.append(claim.date)
+    if claim.topic:
+        parts.append(f"topic:{claim.topic}")
+    if claim.user:
+        parts.append(f"user:{claim.user}")
+    if claim.source_refs:
+        parts.append("refs:" + ",".join(claim.source_refs))
+    return " | ".join(parts)
+
+
+def render_block_for_context(block: LibraryBlock) -> str:
+    """Render a Tier 2 block for LLM context with inline corrections or belief commitments.
+
+    Active claims render under `Current Claims:` (or `Current Beliefs:` for belief-schema
+    blocks, newest-first when dated) and `corrected` claims render under
+    `Superseded (historical):` with their authoritative correction right beside the
+    original claim (Pattern §9).
+    """
+    lines = [
+        f"LIBRARY BLOCK: {block.id}",
+        f"Summary: {block.summary}",
+    ]
+    if block.entry_schema != DEFAULT_ENTRY_SCHEMA:
+        lines.append(f"Entry schema: {block.entry_schema}")
+    if block.rules:
+        lines.append("Rules:")
+        for rule in block.rules:
+            lines.append(f"- {rule}")
+    if block.cross_links:
+        lines.append(f"Cross-links: {', '.join(block.cross_links)}")
+
+    active_claims = [c for c in block.claims if c.status == "active" and c.correction is None]
+    superseded_claims = [c for c in block.claims if c.status == "corrected" or c.correction is not None]
+
+    # Sort dated active entries newest-first so recent views surface ahead of older ones.
+    if block.entry_schema == "belief":
+        active_claims = sorted(
+            active_claims,
+            key=lambda c: (c.chosen_on is not None, c.chosen_on or ""),
+            reverse=True,
+        )
+    elif any(c.date for c in active_claims):
+        active_claims = sorted(
+            active_claims,
+            key=lambda c: (c.date is not None, c.date or ""),
+            reverse=True,
+        )
+
+    if active_claims:
+        lines.append("Current Beliefs:" if block.entry_schema == "belief" else "Current Claims:")
+        for claim in active_claims:
+            lines.append(f"- [{_format_claim_meta(claim)}] {claim.text}")
+            if claim.entry_schema == "belief":
+                if claim.commits_to:
+                    lines.append(f"  Commits to: {claim.commits_to}")
+                if claim.abandonment_condition:
+                    lines.append(f"  Abandonment condition: {claim.abandonment_condition}")
+
+    if superseded_claims:
+        lines.append("Superseded (historical):")
+        for claim in superseded_claims:
+            if claim.correction is not None:
+                auth_label = (
+                    "AUTHORITATIVE CORRECTION"
+                    if claim.correction.authoritative
+                    else "CORRECTION"
+                )
+                lines.append(
+                    f"- [{_format_claim_meta(claim)}] Original claim: {claim.text}"
+                )
+                lines.append(
+                    f"  {auth_label} (supersedes {claim.correction.supersedes}): "
+                    f"{claim.correction.text}"
+                )
+            else:
+                lines.append(f"- [{_format_claim_meta(claim)}] {claim.text}")
+
+    if not active_claims and not superseded_claims:
+        lines.append("Beliefs: (none)" if block.entry_schema == "belief" else "Claims: (none)")
+
+    return "\n".join(lines)

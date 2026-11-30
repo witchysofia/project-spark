@@ -1,0 +1,64 @@
+{% load companion_tags %}
+<article class="msg msg-user" id="turn-{{ user_turn.turn_id }}">
+  <header class="msg-header">
+    <span class="msg-author">{{ speaker_display_name }}</span>
+    {% if user_turn.created_at_utc %}
+    <span class="msg-meta"><time class="local-time" datetime="{{ user_turn.created_at_utc }}" title="{{ user_turn.created_at_utc }}">{{ user_turn.created_at_utc }}</time></span>
+    {% endif %}
+  </header>
+  {% if user_turn.attachments %}
+  <div class="msg-attachments">
+    {% for att in user_turn.attachments %}
+    <a
+      class="msg-attachment-link"
+      href="{% url 'companion:turn_attachment' user_turn.session_id att.id %}"
+      target="_blank"
+      rel="noopener"
+      title="{{ att.filename }}"
+    >
+      <img
+        class="msg-attachment-img"
+        src="{% url 'companion:turn_attachment' user_turn.session_id att.id %}"
+        alt="{{ att.filename }}"
+      >
+    </a>
+    {% endfor %}
+  </div>
+  {% endif %}
+  {% if user_turn.content %}<div class="msg-body">{{ user_turn.content|linebreaksbr }}</div>{% endif %}
+</article>
+
+<article
+  class="msg msg-assistant msg-streaming"
+  id="turn-{{ assistant_turn.turn_id }}"
+  hx-ext="sse"
+  sse-connect="{% url 'companion:turn_stream' assistant_turn.turn_id %}{% if output_mode == 'deep' %}?mode=deep{% endif %}"
+  sse-close="done"
+>
+  <header class="msg-header msg-header-with-portrait">
+    <div class="msg-mini-portrait">
+      {% include "companion/partials/_turn_mini_portrait.html" with portrait_state="neutral" %}
+    </div>
+    <div class="msg-header-info">
+      <span class="msg-author">{{ companion_name }}</span>
+      <span class="msg-meta" sse-swap="done" hx-swap="innerHTML">{{ assistant_turn.chip_id }}{% if output_mode == 'deep' %} &middot; deep{% endif %} | thinking...</span>
+    </div>
+  </header>
+  <div class="msg-shadow-slot" sse-swap="shadow" hx-swap="innerHTML"></div>
+  <div
+    class="msg-portrait-sink"
+    sse-swap="portrait"
+    hx-target="#portrait-stage"
+    hx-swap="innerHTML"
+    aria-hidden="true"
+  ></div>
+  {% if native_thinking_debug %}
+  <div class="msg-thinking-sink" sse-swap="thought" hx-swap="none" aria-hidden="true" hidden></div>
+  {% endif %}
+  <div class="msg-body" sse-swap="token" hx-swap="beforeend"></div>
+  <div class="msg-emotion-slot" sse-swap="emotion" hx-swap="innerHTML"></div>
+</article>
+
+<div id="portrait-stage" hx-swap-oob="innerHTML">
+  {% include "companion/partials/_portrait_stage.html" with portrait_state="thinking" %}
+</div>

@@ -1,0 +1,60 @@
+<div class="drawer-header">
+  <h2>Model Thinking</h2>
+  <div style="display: flex; gap: 6px;">
+    <button
+      type="button"
+      class="btn btn-small"
+      hx-get="{% url 'companion:drawer_thinking' %}"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+    >Refresh</button>
+    <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
+  </div>
+</div>
+
+<p style="margin: 0; font-size: 0.8rem; color: var(--text-muted);">
+  Read-only, unsaved native reasoning trace held in server memory only (cleared on restart; never written to disk or history).
+</p>
+
+<div id="thinking-live-list" data-drawer-url="{% url 'companion:drawer_thinking' %}" style="display: flex; flex-direction: column; gap: 10px;">
+{% if entries %}
+  {% for entry in entries %}
+  <div class="card" data-thinking-turn="{{ entry.turn_id }}" data-thinking-status="{{ entry.status }}">
+    <div class="card-title" style="display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+      <span>
+        {{ entry.chip_id }} &middot; {{ entry.model }}{% if entry.turn_mode == "deep" %} &middot; deep{% endif %}
+      </span>
+      <span style="display: inline-flex; gap: 6px; align-items: center;">
+        {% if entry.is_summary %}
+        <span class="badge" data-thinking-summary-badge title="Provider returns synthesized thought summaries rather than raw internal reasoning tokens">summary</span>
+        {% endif %}
+        <span class="badge {% if entry.status == 'streaming' %}has-items{% endif %}" data-thinking-status-badge>
+          {% if entry.status == "streaming" %}streaming...{% else %}{{ entry.total_chars }} chars{% endif %}
+        </span>
+      </span>
+    </div>
+    <div style="font-family: var(--font-mono); font-size: 0.72rem; color: var(--text-muted);">
+      {% if entry.started_at_utc %}<time class="local-time" datetime="{{ entry.started_at_utc }}" title="{{ entry.started_at_utc }}">{{ entry.started_at_utc }}</time> &middot; {% endif %}session {{ entry.session_id|slice:":8" }}
+    </div>
+    <div data-thinking-rounds style="display: flex; flex-direction: column; gap: 6px;">
+      {% for r in entry.rounds %}
+      <div data-thinking-round-wrap="{{ r.round_index }}">
+        {% if entry.rounds|length > 1 or r.round_index > 0 %}
+        <div style="font-family: var(--font-mono); font-size: 0.7rem; color: var(--text-muted); margin-bottom: 2px;">Round {{ r.round_number }}</div>
+        {% endif %}
+        <pre class="pre-block" data-thinking-round="{{ r.round_index }}" style="max-height: 320px; overflow-y: auto; white-space: pre-wrap;">{{ r.text }}</pre>
+      </div>
+      {% empty %}
+      <div data-thinking-placeholder style="font-size: 0.8rem; font-style: italic; color: var(--text-muted);">
+        {% if entry.status == "streaming" %}Waiting for model reasoning tokens...{% else %}(no native thinking tokens emitted){% endif %}
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+  {% endfor %}
+{% else %}
+<p style="color: var(--text-muted); font-size: 0.85rem; margin: 0;">
+  No in-memory model thinking captured yet in this server run. Send a message on a thinking-capable model (DeepSeek, Gemini, or Gemma 4) to inspect its reasoning here.
+</p>
+{% endif %}
+</div>

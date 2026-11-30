@@ -1,0 +1,1102 @@
+"""Unprompted `idle_thoughts` engine (reads almost nothing, strictly zero chat transcript).
+
+Four-Column Discriminator:
+1. **Trigger:** Open direction material exists (`active_threads > 0` or
+   `carryover_items > 0`).
+2. **Inputs:** Strictly ZERO chat transcript (never queries `turns.sqlite` for chat
+   history). Reads ONLY the Tier 1 Live Carryover Pad (`data/carryover.json`,
+   capped at 3), active `threads.json` (`capped at 15`), the runtime clock, and
+   up to 2 rounds of read-only tools (`read_diary` with `include_source_turns=true`,
+   `load_block`, `search_archive`, `web_search`).
+3. **Permitted Outputs (three destinations by how formed the thought is):**
+   - **Half-formed** -> `carryover` (`data/carryover.json`, Tier 1 live pad capped
+     at 3 items; shows in next primary turn unconditionally; any item pushed off or
+     dropped writes a permanent archived receipt with `evicted_text` and
+     `evict_reason` to `data/archive/carryover_archive.json`).
+   - **Direction-shaped** -> `thread` (proposes an open thread update to
+     `data/library/threads.json`, optionally graduating/evicting a carryover thought
+     with a receipt).
+   - **Not at all** -> `SILENCE: <skip_reason>` (first-class logged result with
+     `llm_calls` count in `data/stats/decision_log.jsonl`; nothing touches the shelf).
+4. **When Input Is Empty:** Exits in Python before generation (`0` LLM calls).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from companion.config import ModelsConfig, load_companion_config, load_models_config
+from companion.engine.clock import RETRIEVED_RECORDS_CLOCK_CLAUSE, build_clock_block
+from companion.engine.raw_model_logs import (
+    check_stored_text_integrity,
+    log_apply_failure_with_raw,
+    log_pulse_warning_with_raw,
+    make_tick_id,
+    retain_pulse_raw_output,
+    stage_raw_model_output,
+)
+from companion.engine.reflection import _extract_json_object
+from companion.engine.tool_ergonomics import classify_tool_error
+from companion.guards.chip_policy import resolve_chat_tier
+from companion.guards.db import (
+    arm_once,
+    finish,
+    get_last_completed_turn_ts,
+    get_meta,
+    has_active_lock_prefix,
+    open_locks_db,
+    open_turns_db,
+    set_meta,
+)
+from companion.guards.dedupe import action_key, claim_once
+from companion.llm.client import CompletionResult, LLMClient, is_abnormal_finish_reason
+from companion.logging_store import log_companion_event
+from companion.memory.autonomy import apply_autonomous_library_change
+from companion.memory.carryover import (
+    CarryoverLengthError,
+    MAX_CARRYOVER_ITEMS,
+    MAX_CARRYOVER_TEXT_CHARS,
+    add_carryover_thought,
+    archive_rejected_carryover_thought,
+    drop_carryover_thought,
+    load_carryover_items,
+    render_carryover_pad_for_prompt,
+    touch_carryover_thought,
+)
+from companion.memory.diary import (
+    READ_DIARY_TOOL_SCHEMA,
+    list_diary_manifest,
+    make_read_diary_tool_handler,
+)
+from companion.memory.library import load_library_block, render_block_for_context
+from companion.memory.promotion import MAX_ACTIVE_THREADS
+from companion.memory.router import load_block, search_archive
+from companion.memory.shelf import load_shelf
+from companion.memory.stats import record_decision_event
+from companion.memory.threads import close_thread, derive_thread_id, open_thread, touch_thread
+from companion.tools.web_search import (
+    WEB_SEARCH_TOOL_SCHEMA,
+    load_web_search_config,
+    make_web_search_tool_handler,
+)
+
+IDLE_THOUGHTS_LOCK_KEY = "idle_thoughts:run"
+_META_IDLE_LAST_TS = "idle_thoughts_last_ts"
+_META_IDLE_LAST_EMPTY_SIG = "idle_thoughts_last_empty_sig"
+MAX_IDLE_TOOL_ROUNDS = 2
+
+
+@dataclass(frozen=True)
+class IdleThoughtsResult:
+    ran: bool
+    reason: str  # "carryover" | "thread" | "silence" | "nothing_open" | "busy"
+    destination: str  # "carryover" | "thread" | "silence" | "none"
+    skip_reason: str
+    detail: dict[str, Any]
+    llm_calls: int
+    chip_id: str
+    model: str
+    endpoint: str
+    prompt_tokens: int
+    completion_tokens: int
+
+
+_IDLE_THOUGHTS_SYSTEM_SUFFIX = (
+    "\n\n=== IDLE THOUGHTS (UNPROMPTED THINKING — NO CHAT TRANSCRIPT) ===\n"
+    "This is an unprompted `idle_thoughts` pass on a quiet beat. Notice that NO conversation "
+    "transcript is present: you are not answering anyone and you are not triaging new messages.\n"
+    "Your job is direction: turn an open question over without forcing a conclusion, notice a "
+    "thread that has gone quiet, or hold a half-formed thought on your Carryover Pad.\n\n"
+    "You have up to 2 rounds of read-only tools (`read_diary` with `include_source_turns=true`, "
+    "`load_block`, `search_archive`, `web_search`) if curiosity leads you to look something up.\n\n"
+    "Choose ONE of three destinations based on how formed the thought is:\n"
+    "1. **Half-formed (`\"decision\": \"carryover\"`)** -> goes directly to your Tier 1 Live "
+    f"Carryover Pad (capped at {MAX_CARRYOVER_ITEMS} items; appears unconditionally in your "
+    "next conversation turn). Operations:\n"
+    "   - `add`: add a new half-formed thought (`text`, <= "
+    f"{MAX_CARRYOVER_TEXT_CHARS} chars—over-length notes are rejected rather than clipped, "
+    "optional `source_thread_id`). "
+    f"EVICTION RULE: If the pad already has {MAX_CARRYOVER_ITEMS}/{MAX_CARRYOVER_ITEMS} items, "
+    "you MUST pass `evict_id` and `evict_reason` so the displaced thought is archived with "
+    "a receipt to `data/archive/carryover_archive.json` (searchable via `search_archive`).\n"
+    f"   - `touch`: refine an existing pad item in place (`thought_id`, `text` <= "
+    f"{MAX_CARRYOVER_TEXT_CHARS} chars, optional `evict_reason`).\n"
+    "   - `drop`: retire a finished pad item to `carryover_archive.json` (`thought_id`, `evict_reason`).\n"
+    "2. **Direction-shaped (`\"decision\": \"thread\"`)** -> updates `data/library/threads.json` "
+    f"directly (capped at {MAX_ACTIVE_THREADS} active threads; backed up automatically and "
+    "visible in Sofia's Recent Changes feed) via `operation`: `open_thread|touch_thread|"
+    "close_thread|upsert_claim|correct_claim|archive_claim`, `payload`: {...}, `rationale`: \"...\". "
+    "If graduating an item off the Carryover Pad, include `evict_carryover_id` and `evict_reason`.\n"
+    "3. **Not at all (`\"decision\": \"silence\"`)** -> first-class result when nothing genuinely "
+    "pulls at your attention right now. Nothing touches the shelf; only your 1-sentence "
+    "`skip_reason` is logged.\n\n"
+    "Respond ONLY with a single valid JSON object (no `<shadow>` tags, no prose outside JSON):\n"
+    '- Carryover: {"decision": "carryover", "operation": "add|touch|drop", "text": "...", '
+    '"thought_id": "...", "evict_id": "...", "evict_reason": "...", "source_thread_id": ""}\n'
+    '- Thread: {"decision": "thread", "operation": "open_thread|touch_thread|close_thread|upsert_claim|correct_claim|archive_claim", '
+    '"payload": {...}, "rationale": "...", "evict_carryover_id": "", "evict_reason": ""}\n'
+    '- Silence: {"decision": "silence", "skip_reason": "brief 1-sentence reason why silence is the honest choice right now"}'
+)
+
+
+def _compute_idle_cold_start_seed(
+    *,
+    library_dir: str | Path | None,
+    diary_dir: str | Path | None,
+) -> tuple[str, str]:
+    """Compute a one-shot change signature & compact seed over interests, positions, and diary dates.
+
+    Strictly ZERO chat transcript and ZERO diary prose!
+    """
+    hasher = hashlib.sha256()
+    seed_lines: list[str] = []
+    has_any = False
+
+    for bid in ("interests", "positions"):
+        blk = load_library_block(bid, library_dir=library_dir)
+        if blk is not None and blk.claims:
+            has_any = True
+            active_claims = [c for c in blk.claims if c.status == "active"]
+            seed_lines.append(f"=== SEED: {bid}.json ({len(active_claims)} active) ===")
+            for c in active_claims[:8]:
+                line = f"- [{c.id}] {c.text[:180]}"
+                seed_lines.append(line)
+                hasher.update(f"{bid}:{c.id}:{c.text}".encode("utf-8"))
+
+    manifest = list_diary_manifest(diary_dir=diary_dir)
+    if manifest:
+        has_any = True
+        seed_lines.append("=== SEED: PRIVATE DIARY DATES (USE `read_diary` IF CURIOUS) ===")
+        for row in manifest[:10]:
+            ids_str = ", ".join(row.get("entry_ids") or [])
+            line = f"- {row['date']}: {row['entry_count']} entry(s) [{ids_str}]"
+            seed_lines.append(line)
+            hasher.update(line.encode("utf-8"))
+
+    if not has_any:
+        return "", ""
+    return hasher.hexdigest(), "\n".join(seed_lines)
+
+
+def _run_idle_completion(
+    *,
+    llm: LLMClient,
+    tier: Any,
+    system_prompt: str,
+    user_content: str,
+    turns_db_path: str | Path | None,
+    library_dir: str | Path | None,
+    archive_dir: str | Path | None,
+    diary_dir: str | Path | None,
+    web_search_cfg_path: str | Path | None = None,
+    now_fn: Callable[[], dt.datetime] | None = None,
+) -> tuple[CompletionResult, int]:
+    schemas: list[dict[str, Any]] = [
+        READ_DIARY_TOOL_SCHEMA,
+        {
+            "name": "load_block",
+            "description": "Read-only Tier 2 memory tool.",
+            "parameters": {
+                "type": "object",
+                "properties": {"block_id": {"type": "string"}},
+                "required": ["block_id"],
+            },
+        },
+        {
+            "name": "search_archive",
+            "description": "Read-only Tier 3 archive search across past turns and archive files.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    ]
+    handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+        "read_diary": make_read_diary_tool_handler(
+            diary_dir=diary_dir,
+            turns_db_path=turns_db_path,
+            now_fn=now_fn,
+        ),
+        "load_block": lambda args: load_block(
+            str(args.get("block_id", "")),
+            library_dir=library_dir,
+        ),
+        "search_archive": lambda args: search_archive(
+            str(args.get("query", "")),
+            turns_db_path=turns_db_path,
+            archive_dir=archive_dir,
+            now_utc=now_fn() if now_fn is not None else None,
+        ),
+    }
+    try:
+        ws_cfg = load_web_search_config(web_search_cfg_path)
+        if ws_cfg.enabled:
+            schemas.append(WEB_SEARCH_TOOL_SCHEMA)
+            handlers["web_search"] = make_web_search_tool_handler(cfg=ws_cfg)
+    except Exception:
+        pass
+
+    messages: list[dict[str, Any]] = [{"role": "user", "content": user_content}]
+    seen_tools: dict[tuple[str, str], bool] = {}
+    total_pt = 0
+    total_ct = 0
+    llm_calls = 0
+    last_res: CompletionResult | None = None
+
+    for round_idx in range(MAX_IDLE_TOOL_ROUNDS + 1):
+        allow_tools = round_idx < MAX_IDLE_TOOL_ROUNDS
+        res = llm.complete(
+            tier,
+            system_prompt=system_prompt,
+            messages=messages,
+            tools=schemas if allow_tools else None,
+        )
+        llm_calls += 1
+        total_pt += res.prompt_tokens
+        total_ct += res.completion_tokens
+        last_res = res
+
+        if not res.tool_calls or not allow_tools:
+            break
+
+        messages.append(
+            {
+                "role": "assistant",
+                "content": res.content or "",
+                "tool_calls": [
+                    {
+                        "id": tc.id,
+                        "name": tc.name,
+                        "arguments": tc.arguments,
+                        **(
+                            {"thought_signature": tc.thought_signature}
+                            if tc.thought_signature
+                            else {}
+                        ),
+                    }
+                    for tc in res.tool_calls
+                ],
+            }
+        )
+        for tc in res.tool_calls:
+            canonical = json.dumps(tc.arguments, sort_keys=True, separators=(",", ":"))
+            key = action_key(tc.name, "", canonical)
+            if not claim_once(seen_tools, key, scope="idle_thoughts"):
+                tool_out: dict[str, Any] = {
+                    "status": "not_replayed",
+                    "tool": tc.name,
+                    "detail": f"identical tool call {tc.name!r} was already executed",
+                }
+            else:
+                handler = handlers.get(tc.name)
+                tool_out = (
+                    handler(tc.arguments)
+                    if handler is not None
+                    else {"status": "error", "error": f"unknown tool {tc.name!r}"}
+                )
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "name": tc.name,
+                    "content": json.dumps(tool_out, ensure_ascii=False),
+                }
+            )
+
+    assert last_res is not None
+    return (
+        CompletionResult(
+            content=last_res.content,
+            tool_calls=last_res.tool_calls,
+            chip_id=last_res.chip_id,
+            model=last_res.model,
+            endpoint=last_res.endpoint,
+            prompt_tokens=total_pt,
+            completion_tokens=total_ct,
+            finish_reason=last_res.finish_reason,
+        ),
+        llm_calls,
+    )
+
+
+def run_idle_thoughts(
+    *,
+    trigger: str = "pulse",  # "user_prompt" | "self_tool" | "pulse"
+    chip_override: str | None = None,
+    explicit_user_tier: str | None = None,
+    allow_premium_background: bool = False,
+    force: bool = False,
+    client: LLMClient | None = None,
+    models_cfg: ModelsConfig | None = None,
+    turns_db_path: str | Path | None = None,
+    locks_db_path: str | Path | None = None,
+    shelf_dir: str | Path | None = None,
+    library_dir: str | Path | None = None,
+    drafts_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    backups_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
+    diary_dir: str | Path | None = None,
+    carryover_path: str | Path | None = None,
+    stats_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    companion_cfg_path: str | Path | None = None,
+    now_fn: Callable[[], dt.datetime] | None = None,
+) -> IdleThoughtsResult:
+    """Execute an unprompted `idle_thoughts` pass with strictly zero chat transcript."""
+    _ = drafts_dir  # retained in signature for strict caller compatibility
+    cfg = models_cfg if models_cfg is not None else load_models_config()
+    if explicit_user_tier is not None:
+        tier = cfg.get_tier(resolve_chat_tier(explicit_user_tier))
+    else:
+        tier = cfg.get_background_tier(
+            "self_reflection",
+            chip_override=chip_override,
+            allow_premium=allow_premium_background,
+        )
+
+    clock_fn = now_fn if now_fn is not None else (lambda: dt.datetime.now(dt.timezone.utc))
+    now_utc = clock_fn()
+    now_epoch = now_utc.timestamp()
+    today_iso = now_utc.date().isoformat()
+
+    base_data_dir = Path(turns_db_path).parent if turns_db_path is not None else None
+    effective_carryover = (
+        Path(carryover_path)
+        if carryover_path is not None
+        else (base_data_dir / "carryover.json" if base_data_dir is not None else None)
+    )
+    effective_archive_dir = (
+        Path(archive_dir)
+        if archive_dir is not None
+        else (base_data_dir / "archive" if base_data_dir is not None else None)
+    )
+    effective_backups_dir = (
+        Path(backups_dir)
+        if backups_dir is not None
+        else (base_data_dir / "backups" if base_data_dir is not None else None)
+    )
+    effective_changes_dir = (
+        Path(changes_dir)
+        if changes_dir is not None
+        else (base_data_dir / "changes" if base_data_dir is not None else None)
+    )
+    effective_diary_dir = (
+        Path(diary_dir)
+        if diary_dir is not None
+        else (base_data_dir / "diary" if base_data_dir is not None else None)
+    )
+    effective_stats_dir = (
+        Path(stats_dir)
+        if stats_dir is not None
+        else (base_data_dir / "stats" if base_data_dir is not None else None)
+    )
+    effective_logs_dir = (
+        Path(logs_dir)
+        if logs_dir is not None
+        else (base_data_dir / "logs" if base_data_dir is not None else None)
+    )
+
+    locks_con = open_locks_db(locks_db_path)
+    lock_acquired = False
+    turns_con = open_turns_db(turns_db_path)
+    try:
+        if trigger == "pulse" and (
+            has_active_lock_prefix(locks_con, "session:", now=now_epoch)
+            or has_active_lock_prefix(locks_con, "diary:", now=now_epoch)
+            or has_active_lock_prefix(locks_con, "reflection:", now=now_epoch)
+        ):
+            return IdleThoughtsResult(
+                ran=False,
+                reason="busy",
+                destination="none",
+                skip_reason="",
+                detail={},
+                llm_calls=0,
+                chip_id=tier.chip_id,
+                model=tier.model,
+                endpoint=tier.endpoint,
+                prompt_tokens=0,
+                completion_tokens=0,
+            )
+
+        if not arm_once(locks_con, IDLE_THOUGHTS_LOCK_KEY, now=now_epoch, stale_after_s=300.0):
+            return IdleThoughtsResult(
+                ran=False,
+                reason="busy",
+                destination="none",
+                skip_reason="",
+                detail={},
+                llm_calls=0,
+                chip_id=tier.chip_id,
+                model=tier.model,
+                endpoint=tier.endpoint,
+                prompt_tokens=0,
+                completion_tokens=0,
+            )
+        lock_acquired = True
+
+        # Zero-call preflight: check open threads, carryover pad, and one-shot cold-start seed.
+        carryover_items = load_carryover_items(effective_carryover)
+        threads_blk = load_library_block("threads", library_dir=library_dir)
+        active_threads = (
+            [c for c in threads_blk.claims if c.status == "active"]
+            if threads_blk is not None
+            else []
+        )
+
+        cold_start_mode = False
+        cold_seed_sig = ""
+        cold_seed_text = ""
+        if not carryover_items and not active_threads:
+            cold_seed_sig, cold_seed_text = _compute_idle_cold_start_seed(
+                library_dir=library_dir,
+                diary_dir=effective_diary_dir,
+            )
+            prior_empty_sig = get_meta(turns_con, _META_IDLE_LAST_EMPTY_SIG)
+            if not cold_seed_sig or (not force and prior_empty_sig == cold_seed_sig):
+                empty_why = (
+                    "preflight: 0 open threads, 0 carryover items, and unchanged cold-start seed"
+                    if cold_seed_sig
+                    else "preflight: 0 open threads and 0 carryover pad items"
+                )
+                record_decision_event(
+                    kind="idle_thoughts",
+                    trigger=trigger,
+                    chip_id=tier.chip_id,
+                    model=tier.model,
+                    offered_actions=[],
+                    chosen_actions=[],
+                    reason="skipped_empty",
+                    skip_reason=empty_why,
+                    llm_calls=0,
+                    turns_considered=0,
+                    stats_dir=effective_stats_dir,
+                    now_utc=now_utc,
+                )
+                return IdleThoughtsResult(
+                    ran=False,
+                    reason="nothing_open",
+                    destination="none",
+                    skip_reason=empty_why,
+                    detail={},
+                    llm_calls=0,
+                    chip_id=tier.chip_id,
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                )
+            cold_start_mode = True
+
+        companion_cfg = load_companion_config(companion_cfg_path)
+        shelf = load_shelf(shelf_dir=shelf_dir, companion_cfg_path=companion_cfg_path)
+        last_overall_ts = get_last_completed_turn_ts(turns_con, session_id=None, role="assistant")
+        clock_block = build_clock_block(
+            now_utc,
+            companion_cfg.timezone,
+            last_session_ts=None,
+            last_overall_ts=last_overall_ts,
+        )
+        pad_block = render_carryover_pad_for_prompt(
+            effective_carryover,
+            include_when_empty=True,
+        )
+        threads_rendered = (
+            render_block_for_context(threads_blk)
+            if threads_blk is not None
+            else "LIBRARY BLOCK: threads (empty)"
+        )
+
+        # Notice: STRICTLY ZERO chat transcript in system_prompt or user_msg!
+        sys_prompt = (
+            shelf.rendered_text
+            + clock_block
+            + _IDLE_THOUGHTS_SYSTEM_SUFFIX
+            + RETRIEVED_RECORDS_CLOCK_CLAUSE
+        )
+        seed_section = (
+            f"\n\n{cold_seed_text}\n"
+            "(Cold-start quiet beat: your Carryover Pad and Open Threads are currently empty. "
+            "You may inspect a diary entry or library block via read-only tools if curious, "
+            "jot a half-formed note on the Carryover Pad, open a thread, or choose `silence`.)"
+            if cold_start_mode and cold_seed_text
+            else ""
+        )
+        user_msg = (
+            f"{pad_block.strip()}\n\n"
+            f"=== OPEN THREADS (active: {len(active_threads)}/{MAX_ACTIVE_THREADS}) ===\n"
+            f"{threads_rendered}{seed_section}\n\n"
+            "Turn over any open thread, carryover thought, or seed above (or choose `silence` with "
+            "`skip_reason` if nothing warrants a note right now). Reply with strict JSON."
+        )
+
+        llm = client if client is not None else LLMClient()
+        res, llm_calls = _run_idle_completion(
+            llm=llm,
+            tier=tier,
+            system_prompt=sys_prompt,
+            user_content=user_msg,
+            turns_db_path=turns_db_path,
+            library_dir=library_dir,
+            archive_dir=effective_archive_dir,
+            diary_dir=effective_diary_dir,
+            now_fn=clock_fn,
+        )
+
+        set_meta(turns_con, _META_IDLE_LAST_TS, str(now_epoch))
+
+        tick_prefix = "pulse_idle_thoughts" if trigger == "pulse" else "idle_thoughts"
+        tick_id = make_tick_id(tick_prefix, now_utc=now_utc)
+        staged_path = stage_raw_model_output(
+            tick_id,
+            raw_output=res.content or "",
+            source="idle_thoughts",
+            chip_id=res.chip_id,
+            model=res.model,
+            meta={"trigger": trigger, "finish_reason": res.finish_reason},
+            logs_dir=effective_logs_dir,
+            now_utc=now_utc,
+        )
+
+        def _retain_idle_raw(
+            *,
+            destination_label: str,
+            text_fields: dict[str, str],
+        ) -> tuple[Path, list[str]]:
+            warnings: list[str] = []
+            if is_abnormal_finish_reason(current_res.finish_reason):
+                warnings.append(
+                    f"abnormal finish_reason={current_res.finish_reason!r}"
+                )
+            warnings.extend(check_stored_text_integrity(text_fields))
+            raw_meta = {
+                "trigger": trigger,
+                "destination": destination_label,
+                "llm_calls": llm_calls,
+                "prompt_tokens": current_res.prompt_tokens,
+                "completion_tokens": current_res.completion_tokens,
+            }
+            if warnings:
+                retained = log_pulse_warning_with_raw(
+                    staged_path=staged_path,
+                    tick_id=tick_id,
+                    category="idle_thoughts",
+                    message=f"Idle thoughts ({trigger}) -> {destination_label} completed with diagnostic warning(s)",
+                    warnings=warnings,
+                    raw_output=current_content,
+                    source="idle_thoughts",
+                    chip_id=current_res.chip_id,
+                    model=current_res.model,
+                    finish_reason=current_res.finish_reason,
+                    meta=raw_meta,
+                    logs_dir=effective_logs_dir,
+                    now_utc=now_utc,
+                )
+            else:
+                retained = retain_pulse_raw_output(
+                    staged_path,
+                    tick_id=tick_id,
+                    status="ok",
+                    raw_output=current_content,
+                    source="idle_thoughts",
+                    chip_id=current_res.chip_id,
+                    model=current_res.model,
+                    finish_reason=current_res.finish_reason,
+                    meta=raw_meta,
+                    logs_dir=effective_logs_dir,
+                    now_utc=now_utc,
+                )
+            return retained, warnings
+
+        # Apply with at most 1 validation retry (passing verbatim error back); 0 retries on semantic refusal.
+        current_res = res
+        current_content = res.content or ""
+        retry_used = False
+        last_parsed_obj: dict[str, Any] | None = None
+        while True:
+            try:
+                obj = _extract_json_object(current_content)
+                last_parsed_obj = obj
+                if obj is None:
+                    raise ValueError(
+                        f"idle_thoughts output could not be parsed as JSON (preview: {current_content[:160]!r})"
+                    )
+
+                decision = str(obj.get("decision") or "").strip().lower()
+                if decision == "silence":
+                    if cold_start_mode and cold_seed_sig:
+                        set_meta(turns_con, _META_IDLE_LAST_EMPTY_SIG, cold_seed_sig)
+                    skip_reason = (
+                        str(obj.get("skip_reason") or "").strip()
+                        or "No open thread needed unprompted development right now."
+                    )
+                    retained_path, diag_warnings = _retain_idle_raw(
+                        destination_label="silence",
+                        text_fields={"skip_reason": skip_reason},
+                    )
+                    record_decision_event(
+                        kind="idle_thoughts",
+                        trigger=trigger,
+                        chip_id=current_res.chip_id,
+                        model=current_res.model,
+                        offered_actions=["carryover", "thread"],
+                        chosen_actions=[],
+                        reason="silence",
+                        skip_reason=skip_reason,
+                        llm_calls=llm_calls,
+                        turns_considered=0,
+                        stats_dir=effective_stats_dir,
+                        now_utc=now_utc,
+                    )
+                    log_companion_event(
+                        category="idle_thoughts",
+                        level="info",
+                        message=f"Idle thoughts ({trigger}) chose SILENCE ({llm_calls} call(s)): {skip_reason}",
+                        detail={
+                            "trigger": trigger,
+                            "llm_calls": llm_calls,
+                            "skip_reason": skip_reason,
+                            "tick_id": tick_id,
+                            "finish_reason": current_res.finish_reason,
+                            "raw_log_path": str(retained_path),
+                            **({"warnings": diag_warnings} if diag_warnings else {}),
+                        },
+                        logs_dir=effective_logs_dir,
+                        now_utc=now_utc,
+                    )
+                    return IdleThoughtsResult(
+                        ran=True,
+                        reason="silence",
+                        destination="silence",
+                        skip_reason=skip_reason,
+                        detail={
+                            "decision": "silence",
+                            "skip_reason": skip_reason,
+                            "tick_id": tick_id,
+                            "raw_log_path": str(retained_path),
+                            **({"warnings": diag_warnings} if diag_warnings else {}),
+                        },
+                        llm_calls=llm_calls,
+                        chip_id=current_res.chip_id,
+                        model=current_res.model,
+                        endpoint=current_res.endpoint,
+                        prompt_tokens=current_res.prompt_tokens,
+                        completion_tokens=current_res.completion_tokens,
+                    )
+
+                if decision == "carryover":
+                    op = str(obj.get("operation") or "add").strip().lower()
+                    if op == "add":
+                        out = add_carryover_thought(
+                            str(obj.get("text") or ""),
+                            thought_id=str(obj.get("thought_id") or "").strip() or None,
+                            source_thread_id=str(obj.get("source_thread_id") or ""),
+                            evict_id=str(obj.get("evict_id") or "").strip() or None,
+                            evict_reason=str(obj.get("evict_reason") or ""),
+                            carryover_path=effective_carryover,
+                            archive_dir=effective_archive_dir,
+                            now_utc=now_utc,
+                        )
+                    elif op == "touch":
+                        out = touch_carryover_thought(
+                            str(obj.get("thought_id") or ""),
+                            str(obj.get("text") or ""),
+                            reason=str(obj.get("evict_reason") or "refined on carryover pad"),
+                            carryover_path=effective_carryover,
+                            archive_dir=effective_archive_dir,
+                            now_utc=now_utc,
+                        )
+                    elif op == "drop":
+                        out = drop_carryover_thought(
+                            str(obj.get("thought_id") or ""),
+                            evict_reason=str(obj.get("evict_reason") or ""),
+                            carryover_path=effective_carryover,
+                            archive_dir=effective_archive_dir,
+                            now_utc=now_utc,
+                        )
+                    else:
+                        raise ValueError(
+                            f"unsupported carryover operation {op!r}; expected 'add', 'touch', or 'drop'"
+                        )
+
+                    retained_path, diag_warnings = _retain_idle_raw(
+                        destination_label=f"carryover:{op}",
+                        text_fields=(
+                            {"carryover.text": str(out.get("text") or "")}
+                            if op in ("add", "touch")
+                            else {}
+                        ),
+                    )
+                    out_with_diag = {
+                        **out,
+                        "tick_id": tick_id,
+                        "raw_log_path": str(retained_path),
+                        **({"warnings": diag_warnings} if diag_warnings else {}),
+                    }
+                    record_decision_event(
+                        kind="idle_thoughts",
+                        trigger=trigger,
+                        chip_id=current_res.chip_id,
+                        model=current_res.model,
+                        offered_actions=["carryover", "thread"],
+                        chosen_actions=["carryover"],
+                        reason="carryover",
+                        skip_reason="",
+                        llm_calls=llm_calls,
+                        turns_considered=0,
+                        stats_dir=effective_stats_dir,
+                        now_utc=now_utc,
+                    )
+                    log_companion_event(
+                        category="idle_thoughts",
+                        level="info",
+                        message=f"Idle thoughts ({trigger}) updated Carryover Pad ({op})",
+                        detail={
+                            "trigger": trigger,
+                            "llm_calls": llm_calls,
+                            "outcome": out,
+                            "tick_id": tick_id,
+                            "finish_reason": current_res.finish_reason,
+                            "raw_log_path": str(retained_path),
+                            **({"warnings": diag_warnings} if diag_warnings else {}),
+                        },
+                        logs_dir=effective_logs_dir,
+                        now_utc=now_utc,
+                    )
+                    return IdleThoughtsResult(
+                        ran=True,
+                        reason="carryover",
+                        destination="carryover",
+                        skip_reason="",
+                        detail=out_with_diag,
+                        llm_calls=llm_calls,
+                        chip_id=current_res.chip_id,
+                        model=current_res.model,
+                        endpoint=current_res.endpoint,
+                        prompt_tokens=current_res.prompt_tokens,
+                        completion_tokens=current_res.completion_tokens,
+                    )
+
+                if decision == "thread":
+                    op = str(obj.get("operation") or "upsert_claim").strip()
+                    payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+                    rationale = str(obj.get("rationale") or "Direction-shaped idle thought written to threads.json.").strip()
+
+                    if op == "open_thread":
+                        raw_tid = str(payload.get("thread_id") or payload.get("id") or "").strip()
+                        thread_text = str(payload.get("text") or "").strip()
+                        if not raw_tid and thread_text:
+                            raw_tid = derive_thread_id(thread_text)
+                        applied = open_thread(
+                            thread_id=raw_tid,
+                            text=thread_text,
+                            user=payload.get("user"),
+                            evidence=str(payload.get("evidence") or "MEASURED"),
+                            date=str(payload.get("date") or today_iso),
+                            source_refs=payload.get("source_refs") or (),
+                            rationale=rationale,
+                            source="idle_thoughts",
+                            library_dir=library_dir,
+                            archive_dir=effective_archive_dir,
+                            backups_dir=effective_backups_dir,
+                            changes_dir=effective_changes_dir,
+                            now_utc=now_utc,
+                        )
+                    elif op == "touch_thread":
+                        applied = touch_thread(
+                            thread_id=str(payload.get("thread_id") or payload.get("id") or ""),
+                            text=str(payload.get("text") or ""),
+                            user=payload.get("user"),
+                            evidence=str(payload.get("evidence")) if payload.get("evidence") else None,
+                            date=str(payload.get("date") or today_iso),
+                            rationale=rationale,
+                            source="idle_thoughts",
+                            library_dir=library_dir,
+                            archive_dir=effective_archive_dir,
+                            backups_dir=effective_backups_dir,
+                            changes_dir=effective_changes_dir,
+                            now_utc=now_utc,
+                        )
+                    elif op == "close_thread":
+                        applied = close_thread(
+                            thread_id=str(payload.get("thread_id") or payload.get("claim_id") or ""),
+                            resolution=str(payload.get("resolution") or "resolved"),
+                            reason=str(payload.get("reason") or rationale),
+                            source="idle_thoughts",
+                            library_dir=library_dir,
+                            archive_dir=effective_archive_dir,
+                            backups_dir=effective_backups_dir,
+                            changes_dir=effective_changes_dir,
+                            now_utc=now_utc,
+                        )
+                    else:
+                        if op in ("upsert_claim", "add_claim") and isinstance(payload.get("claim"), dict):
+                            claim_obj = dict(payload["claim"])
+                            claim_obj.setdefault("date", today_iso)
+                            claim_obj.setdefault("status", "active")
+                            if not str(claim_obj.get("id") or "").strip() and str(claim_obj.get("text") or "").strip():
+                                claim_obj["id"] = derive_thread_id(str(claim_obj["text"]))
+                            payload = {**payload, "claim": claim_obj}
+                        applied = apply_autonomous_library_change(
+                            block_id="threads",
+                            operation=op,
+                            payload=payload,
+                            rationale=rationale,
+                            source="idle_thoughts",
+                            library_dir=library_dir,
+                            archive_dir=effective_archive_dir,
+                            backups_dir=effective_backups_dir,
+                            changes_dir=effective_changes_dir,
+                            now_utc=now_utc,
+                        )
+
+                    detail_out: dict[str, Any] = {
+                        "status": "updated",
+                        "change_id": applied["change_id"],
+                        "target_path": applied["target_path"],
+                        "operation": op,
+                    }
+                    if applied.get("evicted_text"):
+                        detail_out["evicted_text"] = applied["evicted_text"]
+                    evict_cid = str(obj.get("evict_carryover_id") or "").strip()
+                    if evict_cid:
+                        ev_res = drop_carryover_thought(
+                            evict_cid,
+                            evict_reason=str(obj.get("evict_reason") or "graduated to threads.json").strip(),
+                            carryover_path=effective_carryover,
+                            archive_dir=effective_archive_dir,
+                            now_utc=now_utc,
+                        )
+                        detail_out["evicted"] = ev_res["evicted"]
+
+                    stored_thread_text = ""
+                    if op in ("open_thread", "touch_thread"):
+                        stored_thread_text = str(payload.get("text") or "").strip()
+                    elif isinstance(payload.get("claim"), dict):
+                        stored_thread_text = str(payload["claim"].get("text") or "").strip()
+                    retained_path, diag_warnings = _retain_idle_raw(
+                        destination_label=f"thread:{op}",
+                        text_fields=(
+                            {"thread.text": stored_thread_text}
+                            if stored_thread_text
+                            else {}
+                        ),
+                    )
+                    detail_out["tick_id"] = tick_id
+                    detail_out["raw_log_path"] = str(retained_path)
+                    if diag_warnings:
+                        detail_out["warnings"] = diag_warnings
+                    record_decision_event(
+                        kind="idle_thoughts",
+                        trigger=trigger,
+                        chip_id=current_res.chip_id,
+                        model=current_res.model,
+                        offered_actions=["carryover", "thread"],
+                        chosen_actions=["thread"],
+                        reason="thread",
+                        skip_reason="",
+                        llm_calls=llm_calls,
+                        turns_considered=0,
+                        stats_dir=effective_stats_dir,
+                        now_utc=now_utc,
+                    )
+                    log_companion_event(
+                        category="idle_thoughts",
+                        level="info",
+                        message=f"Idle thoughts ({trigger}) updated threads.json autonomously ({applied['change_id']})",
+                        detail={
+                            "trigger": trigger,
+                            "llm_calls": llm_calls,
+                            "outcome": detail_out,
+                            "tick_id": tick_id,
+                            "finish_reason": current_res.finish_reason,
+                            "raw_log_path": str(retained_path),
+                            **({"warnings": diag_warnings} if diag_warnings else {}),
+                        },
+                        logs_dir=effective_logs_dir,
+                        now_utc=now_utc,
+                    )
+                    return IdleThoughtsResult(
+                        ran=True,
+                        reason="thread",
+                        destination="thread",
+                        skip_reason="",
+                        detail=detail_out,
+                        llm_calls=llm_calls,
+                        chip_id=current_res.chip_id,
+                        model=current_res.model,
+                        endpoint=current_res.endpoint,
+                        prompt_tokens=current_res.prompt_tokens,
+                        completion_tokens=current_res.completion_tokens,
+                    )
+
+                raise ValueError(
+                    f"invalid idle_thoughts decision {decision!r}; expected 'carryover', 'thread', or 'silence'"
+                )
+            except (PermissionError, ValueError, KeyError) as exc:
+                err_str = str(exc)
+                err_kind = (
+                    "validation"
+                    if ("could not be parsed as json" in err_str.lower() or "invalid idle_thoughts decision" in err_str.lower())
+                    else classify_tool_error(exc, tool_name="idle_thoughts")
+                )
+                if err_kind == "validation" and not retry_used:
+                    retry_used = True
+                    if isinstance(exc, CarryoverLengthError):
+                        retry_user_prompt = (
+                            f"Schema validation failed with exact error:\n{err_str}\n\n"
+                            f"Carryover length limit: Tier 1 carryover notes must be <= {exc.max_chars} characters. "
+                            f"Your draft was {exc.actual_chars} characters (over by {exc.overrun_chars} characters). "
+                            f"Compress it in your own words by at least {exc.overrun_chars} characters so it ends cleanly "
+                            f"within {exc.max_chars} characters. If this second attempt still fails validation, the draft "
+                            "will be evicted directly to data/archive/carryover_archive.json instead of storing a fragment.\n\n"
+                            "You have 1 retry. Fix the payload and reply ONLY with a single valid JSON object."
+                        )
+                    else:
+                        retry_user_prompt = (
+                            f"Schema validation failed with exact error:\n{err_str}\n\n"
+                            "You have 1 retry. Fix the payload and reply ONLY with a single valid JSON object."
+                        )
+                    try:
+                        retry_res = llm.complete(
+                            tier,
+                            system_prompt=sys_prompt,
+                            messages=[
+                                {"role": "user", "content": user_msg},
+                                {"role": "assistant", "content": current_content},
+                                {"role": "user", "content": retry_user_prompt},
+                            ],
+                        )
+                        llm_calls += 1
+                        current_res = CompletionResult(
+                            content=retry_res.content,
+                            tool_calls=retry_res.tool_calls,
+                            chip_id=retry_res.chip_id,
+                            model=retry_res.model,
+                            endpoint=retry_res.endpoint,
+                            prompt_tokens=current_res.prompt_tokens + retry_res.prompt_tokens,
+                            completion_tokens=current_res.completion_tokens + retry_res.completion_tokens,
+                            finish_reason=retry_res.finish_reason,
+                        )
+                        current_content = retry_res.content or ""
+                        staged_path = stage_raw_model_output(
+                            tick_id,
+                            raw_output=current_content,
+                            source="idle_thoughts",
+                            chip_id=current_res.chip_id,
+                            model=current_res.model,
+                            meta={
+                                "trigger": trigger,
+                                "finish_reason": current_res.finish_reason,
+                                "first_raw_output": res.content or "",
+                                "first_finish_reason": res.finish_reason,
+                                "first_error": err_str,
+                            },
+                            logs_dir=effective_logs_dir,
+                            now_utc=now_utc,
+                        )
+                        continue
+                    except Exception:
+                        pass
+
+                archived_receipt: dict[str, Any] | None = None
+                rejected_draft_text = ""
+                rejected_tid = ""
+                rejected_src = ""
+                if isinstance(exc, CarryoverLengthError):
+                    rejected_draft_text = exc.draft_text
+                    if isinstance(last_parsed_obj, dict):
+                        rejected_tid = str(last_parsed_obj.get("thought_id") or "").strip()
+                        rejected_src = str(last_parsed_obj.get("source_thread_id") or "").strip()
+                elif (
+                    retry_used
+                    and isinstance(last_parsed_obj, dict)
+                    and str(last_parsed_obj.get("decision") or "").strip().lower() == "carryover"
+                ):
+                    rejected_draft_text = str(last_parsed_obj.get("text") or "").strip()
+                    rejected_tid = str(last_parsed_obj.get("thought_id") or "").strip()
+                    rejected_src = str(last_parsed_obj.get("source_thread_id") or "").strip()
+
+                if rejected_draft_text:
+                    try:
+                        archived_receipt = archive_rejected_carryover_thought(
+                            rejected_draft_text,
+                            thought_id=rejected_tid,
+                            source_thread_id=rejected_src,
+                            evict_reason="validation_failed_after_retry",
+                            archive_dir=effective_archive_dir,
+                            now_utc=now_utc,
+                        )
+                    except Exception:
+                        archived_receipt = None
+
+                fail_meta: dict[str, Any] = {"trigger": trigger, "error_kind": err_kind}
+                if archived_receipt is not None:
+                    fail_meta["archived_receipt"] = {
+                        "evicted_id": archived_receipt["evicted_id"],
+                        "evict_reason": archived_receipt["evict_reason"],
+                    }
+                retained_path = log_apply_failure_with_raw(
+                    staged_path=staged_path,
+                    tick_id=tick_id,
+                    category="idle_thoughts",
+                    message=f"Idle thoughts ({trigger}) apply failed ({err_kind}): {err_str}",
+                    error=err_str,
+                    raw_output=current_content,
+                    source="idle_thoughts",
+                    chip_id=current_res.chip_id,
+                    model=current_res.model,
+                    finish_reason=current_res.finish_reason,
+                    meta=fail_meta,
+                    logs_dir=effective_logs_dir,
+                    now_utc=now_utc,
+                )
+                record_decision_event(
+                    kind="idle_thoughts",
+                    trigger=trigger,
+                    chip_id=current_res.chip_id,
+                    model=current_res.model,
+                    offered_actions=["carryover", "thread"],
+                    chosen_actions=[],
+                    reason="error",
+                    skip_reason=err_str,
+                    llm_calls=llm_calls,
+                    turns_considered=0,
+                    stats_dir=effective_stats_dir,
+                    now_utc=now_utc,
+                )
+                err_detail: dict[str, Any] = {
+                    "error": err_str,
+                    "error_kind": err_kind,
+                    "tick_id": tick_id,
+                    "raw_log_path": str(retained_path),
+                    "finish_reason": current_res.finish_reason,
+                }
+                if archived_receipt is not None:
+                    err_detail["archived_receipt"] = archived_receipt
+                return IdleThoughtsResult(
+                    ran=True,
+                    reason="error",
+                    destination="none",
+                    skip_reason=err_str,
+                    detail=err_detail,
+                    llm_calls=llm_calls,
+                    chip_id=current_res.chip_id,
+                    model=current_res.model,
+                    endpoint=current_res.endpoint,
+                    prompt_tokens=current_res.prompt_tokens,
+                    completion_tokens=current_res.completion_tokens,
+                )
+    finally:
+        if lock_acquired:
+            finish(locks_con, IDLE_THOUGHTS_LOCK_KEY)
+        locks_con.close()
+        turns_con.close()

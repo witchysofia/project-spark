@@ -1,0 +1,479 @@
+"""Tier 1 Resident Shelf loader (always loaded fresh from disk on every turn).
+
+Disk is truth; conversation history is not. Every turn boots fresh from
+`data/shelf/` (`charter.md`, `voice_anchors.md`, `stance.md`, `cue_index.md`),
+substitutes `{{COMPANION_NAME}}` from `config/companion.json`, and checks the
+rendered size against `shelf_token_cap`.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import difflib
+import json
+import math
+import os
+import re
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from companion.config import get_data_dir, load_companion_config
+
+SHELF_FILENAMES: tuple[str, ...] = (
+    "charter.md",
+    "tryouts.md",
+    "voice_anchors.md",
+    "stance.md",
+    "cue_index.md",
+    "emotions.md",
+)
+
+EMOTIONS_SHELF_FILENAME = "emotions.md"
+MAX_EMOTIONS_SHELF_TOKENS = 600
+
+DEFAULT_EMOTION_DESCRIPTIONS: dict[str, str] = {
+    "neutral": "calm, matter-of-fact, or routine baseline.",
+    "smug": "understated wit, irony, dry teasing, or quiet self-satisfaction.",
+    "displeased": "firm refusal, blunt pushback, or visible annoyance.",
+    "intrigued": "sharp curiosity or probing follow-up.",
+    "guarded": "defensive distance, suspicion, or boundary enforcement.",
+    "happy": "genuine, understated pleasure or quiet gladness.",
+    "flustered": "genuinely caught off guard, embarrassed, or momentarily losing composure.",
+    "flustered_happy": "caught off guard by sincere praise or warmth and quietly pleased underneath.",
+}
+
+_EMOTION_BULLET_RE = re.compile(
+    r"^\s*[-*]\s*`([a-z0-9][a-z0-9_-]{0,47})`\s*:\s*(.+?)\s*$",
+    re.MULTILINE,
+)
+
+# Runtime automation must hard-refuse any write targeting these files.
+PROTECTED_SHELF_FILES: frozenset[str] = frozenset(
+    {"charter.md", "voice_anchors.md"}
+)
+
+NAME_PLACEHOLDER = "{{COMPANION_NAME}}"
+LAST_NAME_PLACEHOLDER = "{{COMPANION_LAST_NAME}}"
+FULL_NAME_PLACEHOLDER = "{{COMPANION_FULL_NAME}}"
+
+
+def _substitute_names(text: str, *, name: str, last_name: str, full_name: str) -> str:
+    return (
+        text.replace(FULL_NAME_PLACEHOLDER, full_name)
+        .replace(LAST_NAME_PLACEHOLDER, last_name)
+        .replace(NAME_PLACEHOLDER, name)
+    )
+
+
+@dataclass(frozen=True)
+class ShelfFile:
+    filename: str
+    path: Path
+    content: str
+    token_estimate: int
+
+
+@dataclass(frozen=True)
+class ShelfBundle:
+    companion_name: str
+    files: tuple[ShelfFile, ...]
+    rendered_text: str
+    token_estimate: int
+    token_cap: int
+    over_cap: bool
+    warning: str | None
+    companion_full_name: str = ""
+
+    def get_file(self, filename: str) -> ShelfFile | None:
+        for f in self.files:
+            if f.filename == filename:
+                return f
+        return None
+
+
+def estimate_tokens(text: str) -> int:
+    """Conservative dependency-free token estimator (~4 chars per token)."""
+    if not text:
+        return 0
+    return math.ceil(len(text) / 4)
+
+
+def resolve_shelf_dir(shelf_dir: str | Path | None = None) -> Path:
+    if shelf_dir is not None:
+        return Path(shelf_dir)
+    return get_data_dir() / "shelf"
+
+
+def example_shelf_filename(filename: str) -> str:
+    """Map `<name>.md` to `<name>.example.md`."""
+    stem, dot, suffix = filename.rpartition(".")
+    if dot:
+        return f"{stem}.example.{suffix}"
+    return f"{filename}.example"
+
+
+def resolve_shelf_file(
+    filename: str,
+    *,
+    shelf_dir: str | Path | None = None,
+    fallback_to_example: bool = True,
+) -> Path:
+    """Resolve `<shelf_dir>/<filename>`, optionally falling back to `.example.md`."""
+    base_dir = resolve_shelf_dir(shelf_dir)
+    primary = base_dir / filename
+    if primary.is_file() or not fallback_to_example:
+        return primary
+    example = base_dir / example_shelf_filename(filename)
+    if example.is_file():
+        return example
+    return primary
+
+
+def materialize_starter_shelf(
+    dest_dir: str | Path,
+    *,
+    src_dir: str | Path | None = None,
+) -> Path:
+    """Copy starter shelf files into `dest_dir`, preferring `*.example.md` templates."""
+    source_base = resolve_shelf_dir(src_dir)
+    target_base = Path(dest_dir)
+    target_base.mkdir(parents=True, exist_ok=True)
+    for filename in SHELF_FILENAMES:
+        ex_path = source_base / example_shelf_filename(filename)
+        src_path = ex_path if ex_path.is_file() else (source_base / filename)
+        if not src_path.is_file():
+            raise FileNotFoundError(f"starter shelf template missing: {src_path}")
+        (target_base / filename).write_text(
+            src_path.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+    return target_base
+
+
+def load_shelf(
+    *,
+    shelf_dir: str | Path | None = None,
+    companion_cfg_path: str | Path | None = None,
+) -> ShelfBundle:
+    """Load all Tier 1 shelf files fresh from disk and substitute {{COMPANION_NAME}}."""
+    cfg = load_companion_config(companion_cfg_path)
+    base_dir = resolve_shelf_dir(shelf_dir)
+
+    loaded_files: list[ShelfFile] = []
+    sections: list[str] = []
+
+    for filename in SHELF_FILENAMES:
+        file_path = resolve_shelf_file(filename, shelf_dir=base_dir, fallback_to_example=True)
+        if not file_path.is_file():
+            raise FileNotFoundError(f"required Tier 1 shelf file missing: {base_dir / filename}")
+        raw_text = file_path.read_text(encoding="utf-8")
+        rendered = _substitute_names(
+            raw_text,
+            name=cfg.name,
+            last_name=cfg.last_name,
+            full_name=cfg.full_name,
+        )
+        tok = estimate_tokens(rendered)
+        loaded_files.append(
+            ShelfFile(
+                filename=filename,
+                path=file_path,
+                content=rendered,
+                token_estimate=tok,
+            )
+        )
+        sections.append(f"=== SHELF: {filename} ===\n{rendered.strip()}")
+
+    rendered_text = "\n\n".join(sections)
+    total_tokens = estimate_tokens(rendered_text)
+    over_cap = total_tokens > cfg.shelf_token_cap
+    warning = (
+        f"Tier 1 shelf token estimate ({total_tokens}) exceeds configured cap "
+        f"({cfg.shelf_token_cap}); trim shelf files or move detail to Tier 2 library."
+        if over_cap
+        else None
+    )
+
+    return ShelfBundle(
+        companion_name=cfg.name,
+        companion_full_name=cfg.full_name,
+        files=tuple(loaded_files),
+        rendered_text=rendered_text,
+        token_estimate=total_tokens,
+        token_cap=cfg.shelf_token_cap,
+        over_cap=over_cap,
+        warning=warning,
+    )
+
+
+def load_stance_summary(
+    *,
+    shelf_dir: str | Path | None = None,
+    companion_cfg_path: str | Path | None = None,
+    max_chars: int = 800,
+) -> str:
+    """Return a compact resolved excerpt of `stance.md` for background jobs."""
+    cfg = load_companion_config(companion_cfg_path)
+    stance_path = resolve_shelf_file("stance.md", shelf_dir=shelf_dir, fallback_to_example=True)
+    if not stance_path.is_file():
+        return ""
+    text = _substitute_names(
+        stance_path.read_text(encoding="utf-8"),
+        name=cfg.name,
+        last_name=cfg.last_name,
+        full_name=cfg.full_name,
+    ).strip()
+    if len(text) <= max_chars:
+        return text
+    return text[: max_chars - 3].rstrip() + "..."
+
+
+def parse_emotions_shelf(
+    text: str | None = None,
+    *,
+    shelf_dir: str | Path | None = None,
+) -> dict[str, str]:
+    """Parse allowed emotion labels and one-line descriptions from `emotions.md`."""
+    raw = text
+    if raw is None:
+        emo_path = resolve_shelf_file(
+            EMOTIONS_SHELF_FILENAME, shelf_dir=shelf_dir, fallback_to_example=True
+        )
+        if emo_path.is_file():
+            raw = emo_path.read_text(encoding="utf-8")
+        else:
+            raw = ""
+    parsed: dict[str, str] = {}
+    for match in _EMOTION_BULLET_RE.finditer(raw or ""):
+        label = match.group(1).strip().lower()
+        desc = " ".join(match.group(2).split())
+        if label and desc:
+            parsed[label] = desc
+    if not parsed:
+        return dict(DEFAULT_EMOTION_DESCRIPTIONS)
+    return parsed
+
+
+def _atomic_write_shelf_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def update_emotions_shelf(
+    *,
+    operation: str,
+    label: str = "",
+    description: str = "",
+    content: str = "",
+    rationale: str = "",
+    source: str = "chat",
+    shelf_dir: str | Path | None = None,
+    backups_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Autonomously update `data/shelf/emotions.md` (Azoth-owned) with backup + audit feed."""
+    op = (operation or "").strip().lower()
+    if op not in ("upsert_emotion", "remove_emotion", "replace_content"):
+        raise ValueError(
+            f"unsupported emotions.md operation {operation!r}; "
+            "expected 'upsert_emotion', 'remove_emotion', or 'replace_content'"
+        )
+    clean_rationale = (rationale or "").strip()
+    if not clean_rationale:
+        raise ValueError("update_emotions requires a non-empty 'rationale'")
+
+    s_dir = resolve_shelf_dir(shelf_dir)
+    emo_path = s_dir / EMOTIONS_SHELF_FILENAME
+    before_text = emo_path.read_text(encoding="utf-8") if emo_path.is_file() else ""
+    current_map = parse_emotions_shelf(before_text) if before_text.strip() else dict(DEFAULT_EMOTION_DESCRIPTIONS)
+
+    if op == "replace_content":
+        after_text = (content or "").rstrip() + "\n"
+        new_map = parse_emotions_shelf(after_text) if _EMOTION_BULLET_RE.search(after_text) else {}
+        if not new_map or "neutral" not in new_map:
+            raise ValueError(
+                "emotions.md content must define bullet entries `- `label`: description` including `neutral`"
+            )
+    else:
+        clean_label = (label or "").strip().lower()
+        if not clean_label or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", clean_label):
+            raise ValueError(f"invalid emotion label slug: {label!r}")
+        if op == "upsert_emotion":
+            clean_desc = " ".join((description or "").split())
+            if not clean_desc:
+                raise ValueError("upsert_emotion requires a non-empty one-line 'description'")
+            current_map[clean_label] = clean_desc
+        elif op == "remove_emotion":
+            if clean_label == "neutral":
+                raise PermissionError("cannot remove baseline 'neutral' emotion from emotions.md")
+            if clean_label not in current_map:
+                raise KeyError(f"emotion label {clean_label!r} not found in emotions.md")
+            del current_map[clean_label]
+
+        lines = [
+            "# Emotion Labels (Azoth-Owned)",
+            "",
+            "Emit exactly one `<emotion>label | brief reasoning</emotion>` tag at the end of each reply (stripped before display). Adding a new lowercase slug here uses the `no portrait` placeholder until art exists.",
+            "",
+        ]
+        for k, v in current_map.items():
+            lines.append(f"- `{k}`: {v}")
+        after_text = "\n".join(lines) + "\n"
+        new_map = current_map
+
+    tok_est = estimate_tokens(after_text)
+    if tok_est > MAX_EMOTIONS_SHELF_TOKENS:
+        raise ValueError(
+            f"emotions.md exceeds short token discipline ({tok_est} > {MAX_EMOTIONS_SHELF_TOKENS} tokens)"
+        )
+
+    ts_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ts_dt.tzinfo is None:
+        ts_dt = ts_dt.replace(tzinfo=dt.timezone.utc)
+    else:
+        ts_dt = ts_dt.astimezone(dt.timezone.utc)
+    ts_iso = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    cid = f"chg_{uuid.uuid4().hex[:12]}"
+
+    b_root = Path(backups_dir) if backups_dir is not None else (get_data_dir() / "backups")
+    backup_path_str = ""
+    if emo_path.is_file():
+        bdir = b_root / "shelf_emotions"
+        bdir.mkdir(parents=True, exist_ok=True)
+        bpath = bdir / f"{ts_dt.strftime('%Y%m%d_%H%M%SZ')}_{cid}.md"
+        _atomic_write_shelf_text(bpath, before_text)
+        backup_path_str = str(bpath)
+
+    _atomic_write_shelf_text(emo_path, after_text)
+
+    cdir = Path(changes_dir) if changes_dir is not None else (get_data_dir() / "changes")
+    cdir.mkdir(parents=True, exist_ok=True)
+    diff_lines = list(
+        difflib.unified_diff(
+            before_text.splitlines(),
+            after_text.splitlines(),
+            fromfile="data/shelf/emotions.md (before)",
+            tofile="data/shelf/emotions.md (after)",
+            lineterm="",
+        )
+    )
+    change_record = {
+        "change_id": cid,
+        "block_id": "shelf:emotions",
+        "target_path": "data/shelf/emotions.md",
+        "operation": op,
+        "payload": {"label": label, "description": description} if op != "replace_content" else {"tokens": tok_est},
+        "rationale": clean_rationale,
+        "source": str(source or "chat"),
+        "timestamp_utc": ts_iso,
+        "created_at": ts_dt.timestamp(),
+        "before_json": before_text,
+        "after_json": after_text,
+        "backup_path": backup_path_str,
+        "diff": {
+            "action": op,
+            "claim_id": label or "emotions.md",
+            "after": f"{len(new_map)} emotion label(s); ~{tok_est} tok",
+            "unified": "\n".join(diff_lines[:40]),
+        },
+        "evicted": None,
+        "review_status": "unreviewed",
+        "reviewed_at": None,
+        "sofia_comment": "",
+        "azoth_response": "",
+        "azoth_decision": "",
+        "history": [
+            {
+                "event": "applied_autonomously",
+                "timestamp_utc": ts_iso,
+                "source": str(source or "chat"),
+                "rationale": clean_rationale,
+            }
+        ],
+    }
+    _atomic_write_shelf_text(
+        cdir / f"{cid}.json",
+        json.dumps(change_record, indent=2, ensure_ascii=False) + "\n",
+    )
+    return {
+        "status": "updated",
+        "change_id": cid,
+        "target_path": "data/shelf/emotions.md",
+        "operation": op,
+        "labels": list(new_map.keys()),
+        "token_estimate": tok_est,
+        "backup_path": backup_path_str,
+    }
+
+
+UPDATE_EMOTIONS_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "update_emotions",
+    "description": (
+        "Update your own Tier 1 shelf file `data/shelf/emotions.md` (add or refine emotion "
+        "labels and one-line descriptions, or remove custom labels). Backed up automatically "
+        "and logged to Sofia's Recent Changes feed. New custom labels use a `no portrait` "
+        "placeholder until portrait art exists. Keep `emotions.md` concise."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "operation": {
+                "type": "string",
+                "enum": ["upsert_emotion", "remove_emotion"],
+            },
+            "label": {
+                "type": "string",
+                "description": "Lowercase emotion slug (e.g. 'wistful', 'amused').",
+            },
+            "description": {
+                "type": "string",
+                "description": "One-line description (required for upsert_emotion).",
+            },
+            "rationale": {
+                "type": "string",
+                "description": "Brief reason for updating emotions.md.",
+            },
+        },
+        "required": ["operation", "label", "rationale"],
+    },
+}
+
+
+def make_update_emotions_tool_handler(
+    *,
+    shelf_dir: str | Path | None = None,
+    backups_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
+    now_fn: Callable[[], dt.datetime] | None = None,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    def _handler(args: dict[str, Any]) -> dict[str, Any]:
+        op = str(args.get("operation") or "").strip().lower()
+        try:
+            return update_emotions_shelf(
+                operation=op,
+                label=str(args.get("label") or ""),
+                description=str(args.get("description") or ""),
+                rationale=str(args.get("rationale") or ""),
+                source="chat",
+                shelf_dir=shelf_dir,
+                backups_dir=backups_dir,
+                changes_dir=changes_dir,
+                now_utc=now_fn() if now_fn is not None else None,
+            )
+        except (PermissionError, KeyError) as exc:
+            return {"status": "refused", "error": str(exc), "error_kind": "semantic_refusal"}
+        except ValueError as exc:
+            return {"status": "refused", "error": str(exc), "error_kind": "validation"}
+
+    return _handler

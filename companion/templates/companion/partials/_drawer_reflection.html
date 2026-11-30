@@ -1,0 +1,299 @@
+<div class="drawer-header">
+  <h2>Self-Reflection &amp; Pulses</h2>
+  <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
+</div>
+
+<p style="margin: 0; font-size: 0.78rem; color: var(--text-muted);">
+  Four input-split offline passes: <code>self_reflection</code> (new turns),
+  <code>idle_thoughts</code> (carryover &amp; open threads, zero transcript),
+  <code>dreamcycle</code> (aged shelf &amp; diary manifest consolidation), and
+  <code>reach_out</code> (soft-escalating knock with verified grounds &amp; citations; pauses when host PC idle &gt; 3h).
+</p>
+
+<div class="diary-meta-row">
+  <span>Unreflected messages (general):</span>
+  <span class="badge {% if unreflected_turn_count > 0 %}has-items{% endif %}">{{ unreflected_turn_count }}</span>
+</div>
+<div class="diary-meta-row">
+  <span>Unrecorded messages (diary cursor):</span>
+  <span class="badge {% if unrecorded_diary_count > 0 %}has-items{% endif %}">{{ unrecorded_diary_count }}</span>
+</div>
+<div class="diary-meta-row">
+  <span>Flagged changes / Denied drafts:</span>
+  <span class="badge {% if flagged_change_count > 0 or denied_draft_count > 0 %}has-items{% endif %}">{{ flagged_change_count }} / {{ denied_draft_count }}</span>
+</div>
+<div class="diary-meta-row">
+  <span>Open Threads / Carryover Pad:</span>
+  <span class="badge {% if active_threads or carryover_items %}has-items{% endif %}">{{ active_threads|length }} threads | {{ carryover_items|length }}/{{ carryover_cap }} pad</span>
+</div>
+{% if reachout_config %}
+<div class="diary-meta-row">
+  <span>Reach-Out cadence / unanswered:</span>
+  <span class="badge">
+    {% if unanswered_reachout_count > 0 %}
+      {{ reachout_config.after_reachout_min_interval }}..{{ reachout_config.after_reachout_max_interval }} ({{ unanswered_reachout_count }} waiting)
+    {% else %}
+      {{ reachout_config.normal_min_interval }}..{{ reachout_config.normal_max_interval }} (idle pause &gt; {{ reachout_config.pause_when_host_idle_after }})
+    {% endif %}
+  </span>
+</div>
+{% endif %}
+
+{% if pulse_modules %}
+<div class="card" style="margin-top: 2px;">
+  <div class="section-label">Pulse Modules</div>
+  {% for pm in pulse_modules %}
+  <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px; font-size: 0.74rem; border-top: 1px solid var(--border-dim); padding-top: 4px;">
+    <code>{{ pm.module }}</code>
+    <span style="display: inline-flex; align-items: center; gap: 4px;">
+      {% if pm.enabled and pm.module != 'reach_out' %}
+      <span
+        class="badge pulse-mod-countdown"
+        data-pulse-mod="{{ pm.module }}"
+        data-next-ts="{{ pm.next_run_ts|default_if_none:'' }}"
+        data-enabled="true"
+        title="Next scheduled pulse check"
+      >--</span>
+      {% endif %}
+      <span class="badge {% if pm.last_color == 'red' %}pulse-badge-red{% elif pm.last_color == 'green' %}pulse-badge-green{% elif pm.last_color == 'blue' %}pulse-badge-blue{% endif %}">
+        {% if pm.enabled %}{{ pm.min_interval }}..{{ pm.max_interval }}{% else %}off{% endif %}
+      </span>
+    </span>
+  </div>
+  {% if pm.last_summary %}
+  <div style="font-size: 0.72rem; color: var(--text-faint);">{{ pm.last_summary }}</div>
+  {% endif %}
+  {% endfor %}
+</div>
+{% endif %}
+
+{% if active_threads %}
+<div class="card" style="margin-top: 2px;">
+  <div class="section-label">Active Open Threads ({{ active_threads|length }}/15)</div>
+  {% for th in active_threads %}
+  <div style="font-size: 0.76rem; color: var(--text-main); border-top: 1px solid var(--border-dim); padding-top: 4px;">
+    <code>{{ th.id }}</code>{% if th.user %} <span class="badge">{{ th.user }}</span>{% endif %} <span style="color: var(--text-faint); font-size: 0.7rem;">{{ th.date }}</span><br>
+    {{ th.text }}
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+{% if carryover_items %}
+<div class="card" style="margin-top: 2px;">
+  <div class="section-label">Carryover Pad Thoughts ({{ carryover_items|length }}/{{ carryover_cap }})</div>
+  {% for item in carryover_items %}
+  <div style="font-size: 0.76rem; color: var(--text-main); border-top: 1px solid var(--border-dim); padding-top: 4px;">
+    <code>{{ item.id }}</code> <span style="color: var(--text-faint); font-size: 0.7rem;">{{ item.updated_at_utc }}</span><br>
+    {{ item.text }}
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+
+<div style="display: flex; flex-wrap: wrap; gap: 6px;">
+  <form
+    method="post"
+    action="{% url 'companion:run_reflection' %}"
+    hx-post="{% url 'companion:run_reflection' %}"
+    hx-target="#drawer-content"
+    hx-swap="innerHTML"
+  >
+    {% csrf_token %}
+    <button type="submit" class="btn btn-primary btn-small">Ask to Self-Reflect</button>
+  </form>
+  <form
+    method="post"
+    action="{% url 'companion:run_idle_thoughts' %}"
+    hx-post="{% url 'companion:run_idle_thoughts' %}"
+    hx-target="#drawer-content"
+    hx-swap="innerHTML"
+  >
+    {% csrf_token %}
+    <button type="submit" class="btn btn-small">Idle Thoughts</button>
+  </form>
+  <form
+    method="post"
+    action="{% url 'companion:run_dreamcycle' %}"
+    hx-post="{% url 'companion:run_dreamcycle' %}"
+    hx-target="#drawer-content"
+    hx-swap="innerHTML"
+  >
+    {% csrf_token %}
+    <button type="submit" class="btn btn-small">Dreamcycle</button>
+  </form>
+  <form
+    method="post"
+    action="{% url 'companion:run_reachout' %}"
+    hx-post="{% url 'companion:run_reachout' %}"
+    hx-target="#drawer-content"
+    hx-swap="innerHTML"
+  >
+    {% csrf_token %}
+    <button type="submit" class="btn btn-small">Offer Reach-Out Knock</button>
+  </form>
+</div>
+
+{% if notice %}
+<div class="notice-ok">{{ notice }}</div>
+{% endif %}
+{% if error %}
+<div class="notice-err">{{ error }}</div>
+{% endif %}
+
+{% if outcomes %}
+<h3 class="section-label" style="margin-top: 8px;">Actions Taken</h3>
+<ul class="diary-date-list">
+  {% for item in outcomes %}
+  <li class="card">
+    <div class="diary-date-row" style="display: flex; justify-content: space-between; align-items: center;">
+      <span class="diary-date-label">{{ item.action }}</span>
+      <span class="badge {% if item.error %}is-warn{% endif %}">{{ item.status }}{% if item.date %} ({{ item.date }}){% endif %}{% if item.change_id %} ({{ item.change_id }}){% elif item.draft_id %} ({{ item.draft_id }}){% endif %}</span>
+    </div>
+    {% if item.error %}
+    <div style="font-size: 0.76rem; color: #f0b8c2; word-break: break-word;">{{ item.error }}</div>
+    {% endif %}
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}
+
+{% if reachout_audit %}
+<h3 class="section-label" style="margin-top: 10px;">Reach-Out Audit Log</h3>
+<ul class="diary-date-list">
+  {% for ro in reachout_audit %}
+  <li class="card" style="gap: 4px;">
+    <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px;">
+      <span style="font-family: var(--font-mono); font-size: 0.74rem; color: var(--text-main);">
+        {{ ro.grounds_type }} ({{ ro.trigger }})
+      </span>
+      <span class="badge {% if ro.replied %}pulse-badge-green{% else %}has-items{% endif %}">
+        {% if ro.replied %}replied{% else %}waiting{% endif %}
+      </span>
+    </div>
+    <div style="font-size: 0.74rem; color: var(--text-muted);">{{ ro.grounds_summary }}</div>
+    <div style="font-size: 0.72rem; color: var(--text-faint);">{{ ro.timestamp_utc }} | session {{ ro.session_id|slice:":8" }}</div>
+    {% if ro.citations %}
+    <details class="shadow-details" style="margin: 2px 0 0 0;">
+      <summary>Verified Citations ({{ ro.citations|length }})</summary>
+      <div class="shadow-details-body">
+        {% for c in ro.citations %}
+        <div style="margin-bottom: 4px;">
+          {% if c.kind == "turn" %}
+          <code>{{ c.speaker }} @ {{ c.timestamp_utc }}</code>: "{{ c.excerpt }}"
+          {% else %}
+          <code>thread:{{ c.thread_id }}</code>: "{{ c.excerpt }}"
+          {% endif %}
+        </div>
+        {% endfor %}
+      </div>
+    </details>
+    {% endif %}
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}
+
+<h3 class="section-label" style="margin-top: 10px;">Decision Stats (Intent Audit)</h3>
+{% if decision_stats.total_opportunities > 0 %}
+<div class="card">
+  <div class="diary-meta-row">
+    <span>Total opportunities:</span>
+    <span class="badge">{{ decision_stats.total_opportunities }}</span>
+  </div>
+  <div class="diary-meta-row">
+    <span>Acted vs. Declined All:</span>
+    <span class="badge">{{ decision_stats.total_acted }} acted / {{ decision_stats.total_declined_all }} skipped</span>
+  </div>
+</div>
+
+{% if decision_stats.by_action %}
+<table class="stats-table">
+  <thead>
+    <tr>
+      <th>Action</th>
+      <th>Picked</th>
+      <th>Rate</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for row in decision_stats.by_action %}
+    <tr>
+      <td><code>{{ row.action }}</code></td>
+      <td>{{ row.chosen }}/{{ row.offered }}</td>
+      <td>{{ row.pick_rate_pct }}%</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+{% if decision_stats.by_trigger %}
+<div class="section-label" style="margin-top: 6px;">By Trigger</div>
+<table class="stats-table">
+  <thead>
+    <tr>
+      <th>Trigger</th>
+      <th>Acted</th>
+      <th>Skipped All</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for row in decision_stats.by_trigger %}
+    <tr>
+      <td><code>{{ row.trigger }}</code></td>
+      <td>{{ row.acted }}/{{ row.opportunities }}</td>
+      <td>{{ row.declined_all }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+{% if decision_stats.by_kind %}
+<div class="section-label" style="margin-top: 6px;">By Pass Kind</div>
+<table class="stats-table">
+  <thead>
+    <tr>
+      <th>Pass</th>
+      <th>Acted</th>
+      <th>Silent/Skipped</th>
+      <th>0-Call Exit</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for row in decision_stats.by_kind %}
+    <tr>
+      <td><code>{{ row.kind }}</code></td>
+      <td>{{ row.acted }}/{{ row.opportunities }}</td>
+      <td>{{ row.declined_all }}</td>
+      <td>{{ row.zero_call_silences }}</td>
+    </tr>
+    {% endfor %}
+  </tbody>
+</table>
+{% endif %}
+
+{% if decision_stats.recent_declines %}
+<div class="section-label" style="margin-top: 8px;">Recent "Not Yet" &amp; Silence Log</div>
+<ul class="diary-date-list">
+  {% for dec in decision_stats.recent_declines %}
+  <li class="card" style="gap: 4px;">
+    <div class="diary-date-row" style="display: flex; justify-content: space-between; align-items: center;">
+      <span style="font-family: var(--font-mono); font-size: 0.74rem; color: var(--text-main);">
+        {{ dec.kind }} ({{ dec.trigger }})
+      </span>
+      <span class="badge">{{ dec.llm_calls }} call{% if dec.llm_calls != 1 %}s{% endif %}</span>
+    </div>
+    <div style="font-size: 0.76rem; color: var(--text-muted);">
+      {% if dec.skip_reason %}{{ dec.skip_reason }}{% else %}<em>(no reason recorded)</em>{% endif %}
+    </div>
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% else %}
+<p style="color: var(--text-muted); font-size: 0.82rem;">
+  No decision opportunities logged yet. Stats will populate automatically from manual, self-tool, and pulse checks.
+</p>
+{% endif %}

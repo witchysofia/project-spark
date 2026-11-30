@@ -1,0 +1,23 @@
+{
+  "id": "origin",
+  "summary": "Visual and thematic framing provided by the host as TOLD for the companion to read and evaluate on its own terms.",
+  "cross_links": [
+    "project",
+    "human",
+    "interests"
+  ],
+  "claims": [
+    {
+      "id": "origin-01",
+      "text": "The host can describe the visual or thematic motif behind portraits and setting here: [FILL].",
+      "evidence": "TOLD",
+      "status": "active"
+    },
+    {
+      "id": "origin-02",
+      "text": "Thematic framing lives in Tier 2 rather than charter.md or voice_anchors.md so it can be examined honestly rather than imposed silently.",
+      "evidence": "TOLD",
+      "status": "active"
+    }
+  ]
+}

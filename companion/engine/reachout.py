@@ -1,0 +1,1701 @@
+"""Soft-Escalating, Idle-Aware Reach-Out Engine (Azoth's 6-Point Spec + Sofia's Cadence).
+
+Implements all 6 invariants of Azoth's specification (`sug_97bcdf9f38a6.json`):
+1. **Configurable Trigger Scope:** Loads the last `N` (`scope_sessions`, default 3)
+   active Sofia sessions × last `M` (`scope_messages_per_session`, default 20)
+   messages tagged `[session_id | turn_id | timestamp_utc | speaker]`, plus active
+   `threads.json` and `carryover.json`.
+2. **Azoth Decides Alone (Zero Templates):** The pulse ONLY knocks to signal an
+   opportunity. It NEVER drafts, templates, or pre-writes greetings. Silence is a
+   first-class expected outcome logged with `skip_reason` and `llm_calls`.
+3. **Valid Grounds Only:** Hard-refuses `"time_passed"` alone. Every reach-out
+   MUST declare `grounds_type` in `{"recent_turn", "open_thread", "unresolved_question"}`
+   and a concrete `grounds_summary`.
+4. **Thread Hygiene:** Azoth may close dead/resolved/superseded threads during any
+   reach-out knock (even when choosing silence) so stale threads never remain as
+   standing pretext for outreach.
+5. **Hard-Verified Source Citations:** Every cited `session_id` / `turn_id`
+   (completed Sofia session turn) and `thread_id` (active in `threads.json`) is
+   verified on disk BEFORE delivery. Fabricated citations hard-refuse delivery.
+6. **Full Audit & Soft-Escalating Cadence:**
+   - Normal randomized window after Sofia's last message: **`30m..2h`** (reset
+     automatically whenever Sofia posts a new message).
+   - Backoff randomized window after Azoth sends a reach-out while unanswered:
+     **`2h..8h`** (no hard cutoff wall; Azoth is told honestly how many
+     unanswered reach-outs sit in chat).
+   - **OS Idle Pause (`> 3h`):** Checks Windows host user-input idle time via
+     `companion.guards.host_idle.get_host_idle_seconds()`. When idle exceeds the
+     configured threshold (default 3 hours), pauses with **0 LLM calls**.
+   - Delivered strictly locally in-app (never touches external outbound channels)
+     and audited verbatim in `data/stats/reachout_log.jsonl`.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import random
+import re
+import sqlite3
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from companion.config import (
+    ModelsConfig,
+    get_config_dir,
+    get_data_dir,
+    load_companion_config,
+    load_models_config,
+)
+from companion.engine.clock import RETRIEVED_RECORDS_CLOCK_CLAUSE, build_clock_block
+from companion.engine.raw_model_logs import (
+    check_stored_text_integrity,
+    log_apply_failure_with_raw,
+    log_pulse_warning_with_raw,
+    make_tick_id,
+    retain_pulse_raw_output,
+    stage_raw_model_output,
+)
+from companion.engine.stream_parser import ShadowStreamParser
+from companion.guards.chip_policy import ConfigError, resolve_background_chip, resolve_chat_tier
+from companion.guards.db import (
+    arm_once,
+    create_session,
+    create_turn,
+    finish,
+    format_epoch_utc,
+    get_last_completed_turn_ts,
+    get_meta,
+    get_session,
+    get_session_turns_window,
+    get_turn,
+    has_active_lock_prefix,
+    list_sessions_with_counts,
+    open_locks_db,
+    open_turns_db,
+    resolve_turn_speaker,
+    set_meta,
+)
+from companion.guards.dedupe import action_key, claim_once
+from companion.guards.host_idle import get_host_idle_seconds
+from companion.llm.classifier import classify_emotion
+from companion.llm.client import CompletionResult, LLMClient, is_abnormal_finish_reason
+from companion.logging_store import log_companion_event
+from companion.memory.carryover import load_carryover_items, render_carryover_pad_for_prompt
+from companion.memory.diary import READ_DIARY_TOOL_SCHEMA, make_read_diary_tool_handler
+from companion.memory.library import load_library_block, render_block_for_context
+from companion.memory.router import (
+    LIST_SESSIONS_TOOL_SCHEMA,
+    READ_SESSION_TURNS_TOOL_SCHEMA,
+    list_sessions_for_tool,
+    load_block,
+    read_session_turns_for_tool,
+    search_archive,
+)
+from companion.memory.shelf import load_shelf, load_stance_summary, parse_emotions_shelf
+from companion.memory.stats import record_decision_event, resolve_stats_dir
+from companion.memory.threads import close_thread, list_active_threads
+
+REACHOUT_LOCK_KEY = "reach_out:run"
+REACHOUT_LOG_FILENAME = "reachout_log.jsonl"
+_META_UNANSWERED_COUNT = "reachout_unanswered_count"
+_META_UNREAD_SESSIONS = "reachout_unread_sessions"
+_META_LAST_SENT_TS = "reachout_last_sent_ts"
+_META_PULSE_NEXT_REACHOUT = "pulse:reach_out:next_run_ts"
+
+VALID_GROUNDS_TYPES: frozenset[str] = frozenset(
+    {"recent_turn", "open_thread", "unresolved_question"}
+)
+MAX_REACHOUT_TOOL_ROUNDS = 2
+
+_DURATION_TOKEN_RE = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
+_UNIT_SECONDS: dict[str, int] = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+
+
+def _parse_duration_s(raw: str) -> int:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ConfigError(f"duration must be a non-empty string, got {raw!r}")
+    compact = re.sub(r"\s+", "", raw.strip())
+    pos = 0
+    total = 0
+    for match in _DURATION_TOKEN_RE.finditer(compact):
+        if match.start() != pos:
+            raise ConfigError(f"invalid duration format: {raw!r}")
+        total += int(match.group(1)) * _UNIT_SECONDS[match.group(2).lower()]
+        pos = match.end()
+    if pos != len(compact) or total <= 0:
+        raise ConfigError(f"invalid or non-positive duration: {raw!r}")
+    return total
+
+
+@dataclass(frozen=True)
+class ReachoutConfig:
+    enabled: bool
+    scope_sessions: int
+    scope_messages_per_session: int
+    normal_min_interval: str
+    normal_max_interval: str
+    normal_min_seconds: int
+    normal_max_seconds: int
+    after_reachout_min_interval: str
+    after_reachout_max_interval: str
+    after_reachout_min_seconds: int
+    after_reachout_max_seconds: int
+    pause_when_host_idle_after: str
+    pause_when_host_idle_seconds: int
+    allow_new_session: bool
+    allow_external_notify: bool
+    chip: str
+
+
+@dataclass(frozen=True)
+class ReachoutResult:
+    ran: bool
+    reason: str  # "reached_out"|"silence"|"paused_host_idle"|"disabled"|"no_material"|"busy"|"refused_invalid_grounds"|"refused_invalid_citation"
+    decision: str  # "reach_out" | "silence" | "none"
+    skip_reason: str
+    session_id: str | None
+    turn_id: str | None
+    grounds_type: str
+    grounds_summary: str
+    citations: tuple[dict[str, Any], ...]
+    closed_threads: tuple[dict[str, Any], ...]
+    llm_calls: int
+    chip_id: str
+    model: str
+    endpoint: str
+    prompt_tokens: int
+    completion_tokens: int
+    error: str = ""
+    host_idle_seconds: float | None = None
+
+
+def resolve_reachout_config_path(cfg_path: str | Path | None = None) -> Path:
+    if cfg_path is not None:
+        return Path(cfg_path)
+    return get_config_dir() / "reachout.json"
+
+
+def load_reachout_config(cfg_path: str | Path | None = None) -> ReachoutConfig:
+    path = resolve_reachout_config_path(cfg_path)
+    if not path.is_file():
+        return ReachoutConfig(
+            enabled=True,
+            scope_sessions=3,
+            scope_messages_per_session=20,
+            normal_min_interval="30m",
+            normal_max_interval="2h",
+            normal_min_seconds=1800,
+            normal_max_seconds=7200,
+            after_reachout_min_interval="2h",
+            after_reachout_max_interval="8h",
+            after_reachout_min_seconds=7200,
+            after_reachout_max_seconds=28800,
+            pause_when_host_idle_after="3h",
+            pause_when_host_idle_seconds=10800,
+            allow_new_session=True,
+            allow_external_notify=False,
+            chip="cheap",
+        )
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"failed to load reachout config {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError(f"reachout config must be a JSON object: {path}")
+
+    norm_min_raw = str(raw.get("normal_min_interval") or "30m").strip()
+    norm_max_raw = str(raw.get("normal_max_interval") or "2h").strip()
+    norm_min_s = _parse_duration_s(norm_min_raw)
+    norm_max_s = _parse_duration_s(norm_max_raw)
+    if norm_min_s > norm_max_s:
+        raise ConfigError("reachout.json normal_min_interval > normal_max_interval")
+
+    after_min_raw = str(raw.get("after_reachout_min_interval") or "2h").strip()
+    after_max_raw = str(raw.get("after_reachout_max_interval") or "8h").strip()
+    after_min_s = _parse_duration_s(after_min_raw)
+    after_max_s = _parse_duration_s(after_max_raw)
+    if after_min_s > after_max_s:
+        raise ConfigError("reachout.json after_reachout_min_interval > after_reachout_max_interval")
+
+    idle_raw = str(raw.get("pause_when_host_idle_after") or "3h").strip()
+    idle_s = _parse_duration_s(idle_raw)
+
+    scope_sessions = max(1, min(15, int(raw.get("scope_sessions", 3))))
+    scope_msgs = max(1, min(60, int(raw.get("scope_messages_per_session", 20))))
+    chip = resolve_background_chip(raw.get("chip", "cheap"))
+
+    return ReachoutConfig(
+        enabled=bool(raw.get("enabled", True)),
+        scope_sessions=scope_sessions,
+        scope_messages_per_session=scope_msgs,
+        normal_min_interval=norm_min_raw,
+        normal_max_interval=norm_max_raw,
+        normal_min_seconds=norm_min_s,
+        normal_max_seconds=norm_max_s,
+        after_reachout_min_interval=after_min_raw,
+        after_reachout_max_interval=after_max_raw,
+        after_reachout_min_seconds=after_min_s,
+        after_reachout_max_seconds=after_max_s,
+        pause_when_host_idle_after=idle_raw,
+        pause_when_host_idle_seconds=idle_s,
+        allow_new_session=bool(raw.get("allow_new_session", True)),
+        allow_external_notify=bool(raw.get("allow_external_notify", False)),
+        chip=chip,
+    )
+
+
+def get_unanswered_reachout_count(turns_con: sqlite3.Connection) -> int:
+    raw = get_meta(turns_con, _META_UNANSWERED_COUNT)
+    if raw is None:
+        return 0
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+def roll_next_reachout_ts(
+    now_epoch: float,
+    *,
+    cfg: ReachoutConfig,
+    unanswered_count: int,
+    rng: random.Random | None = None,
+) -> tuple[float, str]:
+    """Compute the next randomized reach-out knock timestamp & active window label.
+
+    - `unanswered_count == 0` -> `[normal_min_interval, normal_max_interval]` (30m..2h)
+    - `unanswered_count >= 1` -> `[after_reachout_min_interval, after_reachout_max_interval]` (2h..8h)
+    """
+    rand = rng if rng is not None else random.Random()
+    if unanswered_count > 0:
+        lo, hi = float(cfg.after_reachout_min_seconds), float(cfg.after_reachout_max_seconds)
+        label = f"{cfg.after_reachout_min_interval}..{cfg.after_reachout_max_interval} (backoff)"
+    else:
+        lo, hi = float(cfg.normal_min_seconds), float(cfg.normal_max_seconds)
+        label = f"{cfg.normal_min_interval}..{cfg.normal_max_interval}"
+    delta = lo if lo == hi else rand.uniform(lo, hi)
+    return now_epoch + delta, label
+
+
+def _read_unread_list(turns_con: sqlite3.Connection) -> list[str]:
+    raw = get_meta(turns_con, _META_UNREAD_SESSIONS)
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, list):
+            return [str(x) for x in parsed if str(x).strip()]
+    except ValueError:
+        pass
+    return []
+
+
+def get_unread_reachout_sessions(
+    *,
+    turns_db_path: str | Path | None = None,
+    turns_con: sqlite3.Connection | None = None,
+) -> list[str]:
+    if turns_con is not None:
+        return _read_unread_list(turns_con)
+    con = open_turns_db(turns_db_path)
+    try:
+        return _read_unread_list(con)
+    finally:
+        con.close()
+
+
+def _add_unread_reachout_session(turns_con: sqlite3.Connection, session_id: str) -> None:
+    cur = _read_unread_list(turns_con)
+    if session_id not in cur:
+        cur.append(session_id)
+        set_meta(turns_con, _META_UNREAD_SESSIONS, json.dumps(cur))
+
+
+def mark_session_reachout_read(
+    session_id: str,
+    *,
+    turns_db_path: str | Path | None = None,
+    turns_con: sqlite3.Connection | None = None,
+) -> None:
+    own_con = turns_con is None
+    con = turns_con if turns_con is not None else open_turns_db(turns_db_path)
+    try:
+        cur = _read_unread_list(con)
+        if session_id in cur:
+            updated = [s for s in cur if s != session_id]
+            set_meta(con, _META_UNREAD_SESSIONS, json.dumps(updated))
+    finally:
+        if own_con:
+            con.close()
+
+
+def resolve_reachout_log_path(stats_dir: str | Path | None = None) -> Path:
+    return resolve_stats_dir(stats_dir) / REACHOUT_LOG_FILENAME
+
+
+def _append_reachout_audit(
+    record: dict[str, Any],
+    *,
+    stats_dir: str | Path | None = None,
+) -> Path:
+    path = resolve_reachout_log_path(stats_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    return path
+
+
+def mark_session_reachout_replied(
+    session_id: str,
+    *,
+    stats_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> int:
+    """Mark any unanswered reach-out audit rows for `session_id` as `replied: true`."""
+    path = resolve_reachout_log_path(stats_dir)
+    if not path.is_file():
+        return 0
+    ts_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ts_dt.tzinfo is None:
+        ts_dt = ts_dt.replace(tzinfo=dt.timezone.utc)
+    else:
+        ts_dt = ts_dt.astimezone(dt.timezone.utc)
+    ts_iso = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    updated_count = 0
+    lines_out: list[str] = []
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        cleaned = raw_line.strip()
+        if not cleaned:
+            continue
+        try:
+            obj = json.loads(cleaned)
+        except ValueError:
+            lines_out.append(cleaned)
+            continue
+        if (
+            isinstance(obj, dict)
+            and obj.get("session_id") == session_id
+            and not obj.get("replied")
+        ):
+            obj["replied"] = True
+            obj["replied_at_utc"] = ts_iso
+            updated_count += 1
+        lines_out.append(json.dumps(obj, ensure_ascii=False))
+
+    if updated_count > 0:
+        tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+        try:
+            tmp.write_text("\n".join(lines_out) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+        except Exception:
+            if tmp.exists():
+                tmp.unlink(missing_ok=True)
+            raise
+    return updated_count
+
+
+def list_reachout_audit(
+    *,
+    stats_dir: str | Path | None = None,
+    limit: int = 25,
+) -> list[dict[str, Any]]:
+    path = resolve_reachout_log_path(stats_dir)
+    if not path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        cleaned = raw_line.strip()
+        if not cleaned:
+            continue
+        try:
+            obj = json.loads(cleaned)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    rows.reverse()
+    return rows[: max(1, int(limit))]
+
+
+def reset_reachout_schedule_on_user_message(
+    session_id: str,
+    *,
+    turns_db_path: str | Path | None = None,
+    reachout_cfg_path: str | Path | None = None,
+    stats_dir: str | Path | None = None,
+    now_epoch: float | None = None,
+    rng: random.Random | None = None,
+) -> float:
+    """Reset the reach-out pulse back to normal `30m..2h` when Sofia sends a message."""
+    now = time.time() if now_epoch is None else float(now_epoch)
+    cfg = load_reachout_config(reachout_cfg_path)
+    next_ts, _label = roll_next_reachout_ts(now, cfg=cfg, unanswered_count=0, rng=rng)
+
+    effective_stats = stats_dir
+    if effective_stats is None and turns_db_path is not None:
+        effective_stats = Path(turns_db_path).parent / "stats"
+
+    con = open_turns_db(turns_db_path)
+    try:
+        set_meta(con, _META_UNANSWERED_COUNT, "0")
+        mark_session_reachout_read(session_id, turns_con=con)
+        set_meta(con, _META_PULSE_NEXT_REACHOUT, str(next_ts))
+    finally:
+        con.close()
+
+    mark_session_reachout_replied(
+        session_id,
+        stats_dir=effective_stats,
+        now_utc=dt.datetime.fromtimestamp(now, tz=dt.timezone.utc),
+    )
+    return next_ts
+
+
+def _extract_json_dict(raw: str) -> dict[str, Any] | None:
+    from companion.engine.reflection import _extract_json_object
+
+    return _extract_json_object(raw)
+
+
+_REACHOUT_SYSTEM_SUFFIX = (
+    "\n\n=== REACH-OUT KNOCK (OPTIONAL INITIATIVE — ZERO OBLIGATION) ===\n"
+    "A periodic pulse just knocked to let you know Sofia has been quiet for a while and you "
+    "have the option to reach out if—and ONLY if—you genuinely have something concrete to say.\n"
+    "Hard rules you and Sofia agreed on:\n"
+    "1. **Silence is normal and respected.** Do NOT force warmth, performative check-ins, or "
+    "'just thinking of you' messages. Scheduled warmth is worse than silence. If nothing "
+    "genuinely pulls at you, choose `\"decision\": \"silence\"` with a brief honest `skip_reason`.\n"
+    "2. **Valid grounds ONLY.** `\"time_passed\"` alone is NEVER valid grounds and will be "
+    "hard-refused by the server. Any reach-out MUST rest on at least one of:\n"
+    "   - `recent_turn`: something concrete you noticed in a recent message from the sessions below.\n"
+    "   - `open_thread`: an active open thread in `threads.json` genuinely worth resuming.\n"
+    "   - `unresolved_question`: a real unresolved question you want to raise.\n"
+    "3. **Thread hygiene.** If any open thread below is finished, dead, or superseded, you may "
+    "close it via `\"close_threads\": [...]` (even when choosing silence!) so dead threads stop "
+    "sitting around as stale pretext.\n"
+    "4. **Honest verifiable citations.** Every past message or thread you reference MUST be "
+    "cited with its exact `session_id` + `turn_id` or `thread_id` from the records below. The "
+    "server verifies every citation on disk before delivery and refuses fabricated references.\n"
+    "5. **Write in your own voice.** No templates, no helpdesk openers. You may optionally "
+    "begin `message` with a 1-sentence `<shadow>...</shadow>` note if you wish.\n"
+    "6. You have up to 2 rounds of read-only tools (`read_diary` with `include_source_turns=true`, "
+    "`load_block`, `search_archive`, `list_sessions`, `read_session_turns`) to verify details.\n\n"
+    "Respond ONLY with a single valid JSON object (no prose outside JSON):\n"
+    "Option A — Silence (default when nothing concrete warrants reaching out):\n"
+    '{"decision": "silence", "skip_reason": "honest 1-sentence reason", '
+    '"close_threads": [{"thread_id": "...", "resolution": "resolved|dead|superseded", "reason": "..."}]}\n'
+    "Option B — Reach out:\n"
+    '{"decision": "reach_out", "grounds_type": "recent_turn|open_thread|unresolved_question", '
+    '"grounds_summary": "1-sentence concrete reason", '
+    '"delivery_mode": "continue_session|new_session", '
+    '"target_session_id": "<existing session_id when continue_session>", '
+    '"new_session_title": "<short title when new_session>", '
+    '"citations": [{"kind": "turn", "session_id": "...", "turn_id": "...", "note": "..."}, '
+    '{"kind": "thread", "thread_id": "...", "note": "..."}], '
+    '"message": "your message to Sofia in your own voice", '
+    '"emotion": "<allowed label from emotions.md>", '
+    '"emotion_reasoning": "brief honest reason for the emotion label", '
+    '"close_threads": []}'
+)
+
+
+def _run_reachout_completion(
+    *,
+    llm: LLMClient,
+    tier: Any,
+    system_prompt: str,
+    user_content: str,
+    turns_db_path: str | Path | None,
+    library_dir: str | Path | None,
+    archive_dir: str | Path | None,
+    diary_dir: str | Path | None,
+    primary_username: str,
+    now_fn: Callable[[], dt.datetime] | None = None,
+) -> tuple[CompletionResult, int]:
+    schemas: list[dict[str, Any]] = [
+        READ_DIARY_TOOL_SCHEMA,
+        LIST_SESSIONS_TOOL_SCHEMA,
+        READ_SESSION_TURNS_TOOL_SCHEMA,
+        {
+            "name": "load_block",
+            "description": "Read-only Tier 2 memory tool.",
+            "parameters": {
+                "type": "object",
+                "properties": {"block_id": {"type": "string"}},
+                "required": ["block_id"],
+            },
+        },
+        {
+            "name": "search_archive",
+            "description": "Read-only Tier 3 archive search across past turns and archive files.",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    ]
+    handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+        "read_diary": make_read_diary_tool_handler(
+            diary_dir=diary_dir,
+            turns_db_path=turns_db_path,
+            now_fn=now_fn,
+        ),
+        "list_sessions": lambda args: list_sessions_for_tool(
+            turns_db_path=turns_db_path,
+            owner_username=primary_username,
+            limit=int(args.get("limit", 10)),
+            now_utc=now_fn() if now_fn is not None else None,
+        ),
+        "read_session_turns": lambda args: read_session_turns_for_tool(
+            str(args.get("session_id", "")),
+            limit=int(args.get("limit", 20)),
+            around_turn_id=str(args.get("around_turn_id") or "") or None,
+            turns_db_path=turns_db_path,
+            owner_username=primary_username,
+            now_utc=now_fn() if now_fn is not None else None,
+        ),
+        "load_block": lambda args: load_block(
+            str(args.get("block_id", "")),
+            library_dir=library_dir,
+        ),
+        "search_archive": lambda args: search_archive(
+            str(args.get("query", "")),
+            turns_db_path=turns_db_path,
+            archive_dir=archive_dir,
+            now_utc=now_fn() if now_fn is not None else None,
+        ),
+    }
+
+    messages: list[dict[str, Any]] = [{"role": "user", "content": user_content}]
+    seen_tools: dict[tuple[str, str], bool] = {}
+    total_pt = 0
+    total_ct = 0
+    llm_calls = 0
+    last_res: CompletionResult | None = None
+
+    for round_idx in range(MAX_REACHOUT_TOOL_ROUNDS + 1):
+        allow_tools = round_idx < MAX_REACHOUT_TOOL_ROUNDS
+        res = llm.complete(
+            tier,
+            system_prompt=system_prompt,
+            messages=messages,
+            tools=schemas if allow_tools else None,
+        )
+        llm_calls += 1
+        total_pt += res.prompt_tokens
+        total_ct += res.completion_tokens
+        last_res = res
+
+        if not res.tool_calls or not allow_tools:
+            break
+
+        messages.append(
+            {
+                "role": "assistant",
+                "content": res.content or "",
+                "tool_calls": [
+                    {
+                        "id": tc.id,
+                        "name": tc.name,
+                        "arguments": tc.arguments,
+                        **(
+                            {"thought_signature": tc.thought_signature}
+                            if tc.thought_signature
+                            else {}
+                        ),
+                    }
+                    for tc in res.tool_calls
+                ],
+            }
+        )
+        for tc in res.tool_calls:
+            canonical = json.dumps(tc.arguments, sort_keys=True, separators=(",", ":"))
+            key = action_key(tc.name, "", canonical)
+            if not claim_once(seen_tools, key, scope="reach_out"):
+                tool_out: dict[str, Any] = {
+                    "status": "not_replayed",
+                    "tool": tc.name,
+                    "detail": f"identical tool call {tc.name!r} was already executed",
+                }
+            else:
+                handler = handlers.get(tc.name)
+                tool_out = (
+                    handler(tc.arguments)
+                    if handler is not None
+                    else {"status": "error", "error": f"unknown tool {tc.name!r}"}
+                )
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "name": tc.name,
+                    "content": json.dumps(tool_out, ensure_ascii=False),
+                }
+            )
+
+    assert last_res is not None
+    return (
+        CompletionResult(
+            content=last_res.content,
+            tool_calls=last_res.tool_calls,
+            chip_id=last_res.chip_id,
+            model=last_res.model,
+            endpoint=last_res.endpoint,
+            prompt_tokens=total_pt,
+            completion_tokens=total_ct,
+            finish_reason=last_res.finish_reason,
+        ),
+        llm_calls,
+    )
+
+
+def _verify_citations_on_disk(
+    raw_citations: Any,
+    *,
+    grounds_type: str,
+    turns_con: sqlite3.Connection,
+    primary_username: str,
+    companion_name: str,
+    primary_display_name: str,
+    library_dir: str | Path | None,
+) -> tuple[list[dict[str, Any]], str]:
+    """Hard-verify every cited `turn_id` and `thread_id` against disk state.
+
+    Returns `(verified_citations, error_message)`. Empty `error_message` means valid.
+    """
+    if raw_citations is None:
+        raw_list: list[Any] = []
+    elif isinstance(raw_citations, list):
+        raw_list = raw_citations
+    else:
+        return [], "'citations' must be a list"
+
+    active_threads = {
+        str(t["id"]): t for t in list_active_threads(library_dir=library_dir)
+    }
+    verified: list[dict[str, Any]] = []
+
+    for item in raw_list:
+        if not isinstance(item, dict):
+            return [], "every citation must be a JSON object"
+        kind = str(item.get("kind") or "").strip().lower()
+        note = str(item.get("note") or "").strip()
+
+        if kind == "turn" or (not kind and item.get("turn_id")):
+            tid = str(item.get("turn_id") or "").strip()
+            sid = str(item.get("session_id") or "").strip()
+            if not tid:
+                return [], "turn citation missing 'turn_id'"
+            row = get_turn(turns_con, tid)
+            if row is None or row.get("status") != "done":
+                return [], f"cited turn_id {tid!r} does not exist as a completed turn on disk"
+            if sid and row["session_id"] != sid:
+                return [], f"cited turn_id {tid!r} does not belong to session_id {sid!r}"
+            sess = get_session(turns_con, row["session_id"])
+            if sess is None:
+                return [], f"session for cited turn_id {tid!r} not found on disk"
+            owner = str(sess.get("owner_username") or "").strip().lower()
+            if owner and owner != primary_username:
+                return [], f"cited turn_id {tid!r} belongs to another account ({owner!r}), not Sofia"
+            spk = (str(row.get("speaker") or "")).strip() or resolve_turn_speaker(
+                str(row.get("role") or ""),
+                owner_username=owner,
+                companion_name=companion_name,
+                primary_username=primary_username,
+                primary_display_name=primary_display_name,
+            )
+            ts_iso = (str(row.get("created_at_utc") or "")).strip() or format_epoch_utc(
+                row.get("finished_at") or row.get("started_at")
+            )
+            excerpt = " ".join(str(row.get("content") or "").split())[:220]
+            verified.append(
+                {
+                    "kind": "turn",
+                    "session_id": row["session_id"],
+                    "session_title": str(sess.get("title") or ""),
+                    "turn_id": tid,
+                    "speaker": spk,
+                    "timestamp_utc": ts_iso,
+                    "excerpt": excerpt,
+                    "note": note,
+                }
+            )
+        elif kind == "thread" or (not kind and item.get("thread_id")):
+            th_id = str(item.get("thread_id") or "").strip()
+            if not th_id:
+                return [], "thread citation missing 'thread_id'"
+            thread_obj = active_threads.get(th_id)
+            if thread_obj is None:
+                return [], f"cited thread_id {th_id!r} is not an active open thread in threads.json"
+            verified.append(
+                {
+                    "kind": "thread",
+                    "thread_id": th_id,
+                    "date": str(thread_obj.get("date") or ""),
+                    "excerpt": str(thread_obj.get("text") or "")[:220],
+                    "note": note,
+                }
+            )
+        else:
+            return [], f"unsupported citation kind {kind!r}; expected 'turn' or 'thread'"
+
+    if grounds_type == "recent_turn" and not any(c["kind"] == "turn" for c in verified):
+        return [], "grounds_type='recent_turn' requires at least one verified turn citation"
+    if grounds_type == "open_thread" and not any(c["kind"] == "thread" for c in verified):
+        return [], "grounds_type='open_thread' requires at least one verified active thread citation"
+    return verified, ""
+
+
+def _apply_thread_closures(
+    raw_closures: Any,
+    *,
+    library_dir: str | Path | None,
+    archive_dir: str | Path | None,
+    backups_dir: str | Path | None,
+    changes_dir: str | Path | None,
+    now_utc: dt.datetime,
+) -> list[dict[str, Any]]:
+    if not isinstance(raw_closures, list):
+        return []
+    applied: list[dict[str, Any]] = []
+    for item in raw_closures[:5]:
+        if not isinstance(item, dict):
+            continue
+        th_id = str(item.get("thread_id") or "").strip()
+        res = str(item.get("resolution") or "dead").strip().lower()
+        reason = str(item.get("reason") or "").strip()
+        if not th_id or not reason:
+            continue
+        try:
+            out = close_thread(
+                thread_id=th_id,
+                resolution=res,
+                reason=reason,
+                source="reach_out",
+                library_dir=library_dir,
+                archive_dir=archive_dir,
+                backups_dir=backups_dir,
+                changes_dir=changes_dir,
+                now_utc=now_utc,
+            )
+            applied.append(
+                {
+                    "thread_id": th_id,
+                    "resolution": res,
+                    "change_id": out.get("change_id", ""),
+                    "evicted_text": out.get("evicted_text", ""),
+                }
+            )
+        except (PermissionError, ValueError, KeyError):
+            continue
+    return applied
+
+
+def run_reachout_knock(
+    *,
+    trigger: str = "pulse",  # "pulse" | "user_prompt" | "self_reflection"
+    chip_override: str | None = None,
+    explicit_user_tier: str | None = None,
+    force: bool = False,
+    client: LLMClient | None = None,
+    models_cfg: ModelsConfig | None = None,
+    reachout_cfg_path: str | Path | None = None,
+    turns_db_path: str | Path | None = None,
+    locks_db_path: str | Path | None = None,
+    shelf_dir: str | Path | None = None,
+    library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    backups_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
+    diary_dir: str | Path | None = None,
+    carryover_path: str | Path | None = None,
+    stats_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    companion_cfg_path: str | Path | None = None,
+    now_fn: Callable[[], dt.datetime] | None = None,
+    idle_seconds_fn: Callable[[], float | None] | None = None,
+) -> ReachoutResult:
+    """Offer Azoth a reach-out knock with strict idle pause, grounds, and citation checks."""
+    ro_cfg = load_reachout_config(reachout_cfg_path)
+    cfg = models_cfg if models_cfg is not None else load_models_config()
+    if explicit_user_tier is not None:
+        tier = cfg.get_tier(resolve_chat_tier(explicit_user_tier))
+    else:
+        effective_chip = chip_override or ro_cfg.chip
+        tier = cfg.get_background_tier("self_reflection", chip_override=effective_chip)
+
+    clock_fn = now_fn if now_fn is not None else (lambda: dt.datetime.now(dt.timezone.utc))
+    now_utc = clock_fn()
+    now_epoch = now_utc.timestamp()
+
+    base_data_dir = Path(turns_db_path).parent if turns_db_path is not None else None
+    effective_stats_dir = (
+        Path(stats_dir)
+        if stats_dir is not None
+        else (base_data_dir / "stats" if base_data_dir is not None else None)
+    )
+    effective_logs_dir = (
+        Path(logs_dir)
+        if logs_dir is not None
+        else (base_data_dir / "logs" if base_data_dir is not None else None)
+    )
+    effective_carryover = (
+        Path(carryover_path)
+        if carryover_path is not None
+        else (base_data_dir / "carryover.json" if base_data_dir is not None else None)
+    )
+    effective_archive_dir = (
+        Path(archive_dir)
+        if archive_dir is not None
+        else (base_data_dir / "archive" if base_data_dir is not None else None)
+    )
+    effective_backups_dir = (
+        Path(backups_dir)
+        if backups_dir is not None
+        else (base_data_dir / "backups" if base_data_dir is not None else None)
+    )
+    effective_changes_dir = (
+        Path(changes_dir)
+        if changes_dir is not None
+        else (base_data_dir / "changes" if base_data_dir is not None else None)
+    )
+
+    if not ro_cfg.enabled and not force:
+        return ReachoutResult(
+            ran=False,
+            reason="disabled",
+            decision="none",
+            skip_reason="reachout.json enabled=false",
+            session_id=None,
+            turn_id=None,
+            grounds_type="",
+            grounds_summary="",
+            citations=(),
+            closed_threads=(),
+            llm_calls=0,
+            chip_id=tier.chip_id,
+            model=tier.model,
+            endpoint=tier.endpoint,
+            prompt_tokens=0,
+            completion_tokens=0,
+        )
+
+    # Host OS idle pause check BEFORE any LLM call (default 3h -> assume sleeping/away).
+    idle_s = get_host_idle_seconds(
+        turns_db_path=turns_db_path,
+        now_epoch=now_epoch,
+        idle_seconds_fn=idle_seconds_fn,
+    )
+    if (
+        not force
+        and idle_s is not None
+        and idle_s >= float(ro_cfg.pause_when_host_idle_seconds)
+    ):
+        why = (
+            f"preflight: host idle {int(idle_s)}s >= {ro_cfg.pause_when_host_idle_after} "
+            "(assuming Sofia is sleeping or away)"
+        )
+        record_decision_event(
+            kind="reach_out",
+            trigger=trigger,
+            chip_id=tier.chip_id,
+            model=tier.model,
+            offered_actions=[],
+            chosen_actions=[],
+            reason="paused_host_idle",
+            skip_reason=why,
+            llm_calls=0,
+            turns_considered=0,
+            stats_dir=effective_stats_dir,
+            now_utc=now_utc,
+        )
+        return ReachoutResult(
+            ran=False,
+            reason="paused_host_idle",
+            decision="none",
+            skip_reason=why,
+            session_id=None,
+            turn_id=None,
+            grounds_type="",
+            grounds_summary="",
+            citations=(),
+            closed_threads=(),
+            llm_calls=0,
+            chip_id=tier.chip_id,
+            model=tier.model,
+            endpoint=tier.endpoint,
+            prompt_tokens=0,
+            completion_tokens=0,
+            host_idle_seconds=idle_s,
+        )
+
+    locks_con = open_locks_db(locks_db_path)
+    lock_acquired = False
+    turns_con = open_turns_db(turns_db_path)
+    try:
+        if trigger == "pulse" and (
+            has_active_lock_prefix(locks_con, "session:", now=now_epoch)
+            or has_active_lock_prefix(locks_con, "reflection:", now=now_epoch)
+            or has_active_lock_prefix(locks_con, "diary:", now=now_epoch)
+        ):
+            return ReachoutResult(
+                ran=False,
+                reason="busy",
+                decision="none",
+                skip_reason="",
+                session_id=None,
+                turn_id=None,
+                grounds_type="",
+                grounds_summary="",
+                citations=(),
+                closed_threads=(),
+                llm_calls=0,
+                chip_id=tier.chip_id,
+                model=tier.model,
+                endpoint=tier.endpoint,
+                prompt_tokens=0,
+                completion_tokens=0,
+                host_idle_seconds=idle_s,
+            )
+
+        if not arm_once(locks_con, REACHOUT_LOCK_KEY, now=now_epoch, stale_after_s=300.0):
+            return ReachoutResult(
+                ran=False,
+                reason="busy",
+                decision="none",
+                skip_reason="",
+                session_id=None,
+                turn_id=None,
+                grounds_type="",
+                grounds_summary="",
+                citations=(),
+                closed_threads=(),
+                llm_calls=0,
+                chip_id=tier.chip_id,
+                model=tier.model,
+                endpoint=tier.endpoint,
+                prompt_tokens=0,
+                completion_tokens=0,
+                host_idle_seconds=idle_s,
+            )
+        lock_acquired = True
+
+        companion_cfg = load_companion_config(companion_cfg_path)
+        shelf = load_shelf(shelf_dir=shelf_dir, companion_cfg_path=companion_cfg_path)
+        primary_user = companion_cfg.primary_username
+
+        # 1. Configurable Trigger Scope: last N Sofia sessions x last M messages each + open threads + carryover.
+        sofia_sessions = [
+            s
+            for s in list_sessions_with_counts(
+                turns_con,
+                owner_username=primary_user,
+                limit=ro_cfg.scope_sessions,
+            )
+            if int(s.get("turn_count") or 0) > 0
+        ]
+        # Fallback for legacy sessions with empty owner_username if none matched primary_user.
+        if not sofia_sessions:
+            sofia_sessions = [
+                s
+                for s in list_sessions_with_counts(
+                    turns_con,
+                    owner_username="",
+                    limit=ro_cfg.scope_sessions,
+                )
+                if int(s.get("turn_count") or 0) > 0
+            ]
+
+        active_threads = list_active_threads(library_dir=library_dir)
+        carryover_items = load_carryover_items(effective_carryover)
+
+        if not sofia_sessions and not active_threads and not carryover_items:
+            why = "preflight: no Sofia sessions with turns, 0 open threads, 0 carryover items"
+            record_decision_event(
+                kind="reach_out",
+                trigger=trigger,
+                chip_id=tier.chip_id,
+                model=tier.model,
+                offered_actions=[],
+                chosen_actions=[],
+                reason="skipped_empty",
+                skip_reason=why,
+                llm_calls=0,
+                turns_considered=0,
+                stats_dir=effective_stats_dir,
+                now_utc=now_utc,
+            )
+            return ReachoutResult(
+                ran=False,
+                reason="no_material",
+                decision="none",
+                skip_reason=why,
+                session_id=None,
+                turn_id=None,
+                grounds_type="",
+                grounds_summary="",
+                citations=(),
+                closed_threads=(),
+                llm_calls=0,
+                chip_id=tier.chip_id,
+                model=tier.model,
+                endpoint=tier.endpoint,
+                prompt_tokens=0,
+                completion_tokens=0,
+                host_idle_seconds=idle_s,
+            )
+
+        # Build verified session/turn scope tagged with actual speaker names (NEVER assistant/user).
+        session_sections: list[str] = []
+        total_turns_in_scope = 0
+        for sess in sofia_sessions:
+            sid = sess["session_id"]
+            stitle = sess["title"]
+            s_owner = str(sess.get("owner_username") or primary_user)
+            window_turns = get_session_turns_window(
+                turns_con,
+                sid,
+                limit=ro_cfg.scope_messages_per_session,
+            )
+            total_turns_in_scope += len(window_turns)
+            lines = [f"[Session: {stitle} | session_id={sid} | updated={sess.get('updated_at_utc', '')}]"]
+            for r in window_turns:
+                spk = (str(r.get("speaker") or "")).strip() or resolve_turn_speaker(
+                    str(r.get("role") or ""),
+                    owner_username=s_owner,
+                    companion_name=shelf.companion_name,
+                    primary_username=primary_user,
+                    primary_display_name=companion_cfg.primary_display_name,
+                )
+                ts_iso = (str(r.get("created_at_utc") or "")).strip() or format_epoch_utc(
+                    r.get("finished_at") or r.get("started_at")
+                )
+                lines.append(
+                    f"[{sid} | {r['turn_id']} | {ts_iso} | {spk}] {r['content']}"
+                )
+            session_sections.append("\n".join(lines))
+
+        unanswered = get_unanswered_reachout_count(turns_con)
+        last_sofia_ts = get_last_completed_turn_ts(turns_con, session_id=None, role="user")
+        last_azoth_ts = get_last_completed_turn_ts(turns_con, session_id=None, role="assistant")
+        clock_block = build_clock_block(
+            now_utc,
+            companion_cfg.timezone,
+            last_session_ts=last_sofia_ts,
+            last_overall_ts=last_azoth_ts,
+        )
+
+        threads_blk = load_library_block("threads", library_dir=library_dir)
+        threads_rendered = (
+            render_block_for_context(threads_blk)
+            if threads_blk is not None
+            else "LIBRARY BLOCK: threads (empty)"
+        )
+        pad_block = render_carryover_pad_for_prompt(effective_carryover, include_when_empty=True)
+
+        status_block = (
+            "=== REACH-OUT STATUS (MEASURED) ===\n"
+            f"scope_configured: last {ro_cfg.scope_sessions} Sofia sessions x {ro_cfg.scope_messages_per_session} messages\n"
+            f"unanswered_reachouts_currently_sitting_in_chat: {unanswered}\n"
+            f"allow_new_session: {'true' if ro_cfg.allow_new_session else 'false'}\n"
+            f"host_idle_seconds: {int(idle_s) if idle_s is not None else 'unknown'}"
+        )
+        if unanswered > 0:
+            status_block += (
+                f"\nNote: You already have {unanswered} unanswered reach-out message(s) waiting for "
+                "Sofia. Exercise real restraint—only speak again if something genuinely new or urgent "
+                "warrants it."
+            )
+
+        sys_prompt = (
+            shelf.rendered_text
+            + clock_block
+            + _REACHOUT_SYSTEM_SUFFIX
+            + RETRIEVED_RECORDS_CLOCK_CLAUSE
+        )
+        user_msg = (
+            f"{status_block}\n\n"
+            f"{pad_block.strip()}\n\n"
+            f"=== OPEN THREADS ===\n{threads_rendered}\n\n"
+            "=== RECENT SOFIA SESSIONS (VERIFIABLE CITATION SCOPE) ===\n"
+            + ("\n\n".join(session_sections) if session_sections else "(none)")
+            + "\n\nDecide honestly whether you want to stay silent or reach out to Sofia now. "
+            "Reply with strict JSON."
+        )
+
+        llm = client if client is not None else LLMClient()
+        res, llm_calls = _run_reachout_completion(
+            llm=llm,
+            tier=tier,
+            system_prompt=sys_prompt,
+            user_content=user_msg,
+            turns_db_path=turns_db_path,
+            library_dir=library_dir,
+            archive_dir=effective_archive_dir,
+            diary_dir=diary_dir,
+            primary_username=primary_user,
+            now_fn=clock_fn,
+        )
+
+        ro_tick_prefix = "pulse_reach_out" if trigger == "pulse" else "reachout"
+        ro_tick_id = make_tick_id(ro_tick_prefix, now_utc=now_utc)
+        ro_staged = stage_raw_model_output(
+            ro_tick_id,
+            raw_output=res.content or "",
+            source="reach_out",
+            chip_id=res.chip_id,
+            model=res.model,
+            meta={"trigger": trigger, "finish_reason": res.finish_reason},
+            logs_dir=effective_logs_dir,
+            now_utc=now_utc,
+        )
+
+        obj = _extract_json_dict(res.content)
+        if obj is None:
+            err_msg = f"reach_out output could not be parsed as JSON (preview: {(res.content or '')[:160]!r})"
+            log_apply_failure_with_raw(
+                staged_path=ro_staged,
+                tick_id=ro_tick_id,
+                category="reach_out",
+                message=err_msg,
+                error=err_msg,
+                raw_output=res.content or "",
+                source="reach_out",
+                chip_id=res.chip_id,
+                model=res.model,
+                finish_reason=res.finish_reason,
+                logs_dir=effective_logs_dir,
+                now_utc=now_utc,
+            )
+            raise ValueError(err_msg)
+
+        # Always apply valid thread hygiene closures first (even if choosing silence).
+        closed_threads = _apply_thread_closures(
+            obj.get("close_threads"),
+            library_dir=library_dir,
+            archive_dir=effective_archive_dir,
+            backups_dir=effective_backups_dir,
+            changes_dir=effective_changes_dir,
+            now_utc=now_utc,
+        )
+
+        decision = str(obj.get("decision") or "").strip().lower()
+        if decision == "silence":
+            skip_reason = (
+                str(obj.get("skip_reason") or "").strip()
+                or "Nothing concrete warranted reaching out right now."
+            )
+            ro_warnings: list[str] = []
+            if is_abnormal_finish_reason(res.finish_reason):
+                ro_warnings.append(f"abnormal finish_reason={res.finish_reason!r}")
+            ro_warnings.extend(check_stored_text_integrity({"skip_reason": skip_reason}))
+            if ro_warnings:
+                retained_ro = log_pulse_warning_with_raw(
+                    staged_path=ro_staged,
+                    tick_id=ro_tick_id,
+                    category="reach_out",
+                    message=f"Reach-out knock ({trigger}) chose SILENCE with diagnostic warning(s)",
+                    warnings=ro_warnings,
+                    raw_output=res.content or "",
+                    source="reach_out",
+                    chip_id=res.chip_id,
+                    model=res.model,
+                    finish_reason=res.finish_reason,
+                    meta={"trigger": trigger, "decision": "silence"},
+                    logs_dir=effective_logs_dir,
+                    now_utc=now_utc,
+                )
+            else:
+                retained_ro = retain_pulse_raw_output(
+                    ro_staged,
+                    tick_id=ro_tick_id,
+                    status="ok",
+                    raw_output=res.content or "",
+                    source="reach_out",
+                    chip_id=res.chip_id,
+                    model=res.model,
+                    finish_reason=res.finish_reason,
+                    meta={"trigger": trigger, "decision": "silence"},
+                    logs_dir=effective_logs_dir,
+                    now_utc=now_utc,
+                )
+            record_decision_event(
+                kind="reach_out",
+                trigger=trigger,
+                chip_id=res.chip_id,
+                model=res.model,
+                offered_actions=["reach_out"],
+                chosen_actions=[],
+                reason="silence",
+                skip_reason=skip_reason,
+                llm_calls=llm_calls,
+                turns_considered=total_turns_in_scope,
+                stats_dir=effective_stats_dir,
+                now_utc=now_utc,
+            )
+            log_companion_event(
+                category="reach_out",
+                level="info",
+                message=f"Reach-out knock ({trigger}) chose SILENCE ({llm_calls} call(s)): {skip_reason}",
+                detail={
+                    "trigger": trigger,
+                    "llm_calls": llm_calls,
+                    "skip_reason": skip_reason,
+                    "closed_threads": closed_threads,
+                    "tick_id": ro_tick_id,
+                    "finish_reason": res.finish_reason,
+                    "raw_log_path": str(retained_ro),
+                },
+                logs_dir=effective_logs_dir,
+                now_utc=now_utc,
+            )
+            return ReachoutResult(
+                ran=True,
+                reason="silence",
+                decision="silence",
+                skip_reason=skip_reason,
+                session_id=None,
+                turn_id=None,
+                grounds_type="",
+                grounds_summary="",
+                citations=(),
+                closed_threads=tuple(closed_threads),
+                llm_calls=llm_calls,
+                chip_id=res.chip_id,
+                model=res.model,
+                endpoint=res.endpoint,
+                prompt_tokens=res.prompt_tokens,
+                completion_tokens=res.completion_tokens,
+                host_idle_seconds=idle_s,
+            )
+
+        if decision != "reach_out":
+            err_msg = f"invalid reach_out decision {decision!r}; expected 'reach_out' or 'silence'"
+            log_apply_failure_with_raw(
+                staged_path=ro_staged,
+                tick_id=ro_tick_id,
+                category="reach_out",
+                message=err_msg,
+                error=err_msg,
+                raw_output=res.content or "",
+                source="reach_out",
+                chip_id=res.chip_id,
+                model=res.model,
+                finish_reason=res.finish_reason,
+                logs_dir=effective_logs_dir,
+                now_utc=now_utc,
+            )
+            raise ValueError(err_msg)
+
+        # Hard Verification #1: Grounds (refuse time_passed or missing grounds).
+        grounds_type = str(obj.get("grounds_type") or "").strip().lower()
+        grounds_summary = str(obj.get("grounds_summary") or "").strip()
+        if grounds_type not in VALID_GROUNDS_TYPES or not grounds_summary:
+            err = (
+                f"refused reach-out: invalid grounds_type {grounds_type!r} "
+                f"(allowed: {sorted(VALID_GROUNDS_TYPES)}; 'time_passed' alone is forbidden) "
+                "or empty grounds_summary"
+            )
+            log_pulse_warning_with_raw(
+                staged_path=ro_staged,
+                tick_id=ro_tick_id,
+                category="reach_out",
+                message=f"Reach-out knock ({trigger}) refused on invalid grounds",
+                warnings=[err],
+                raw_output=res.content or "",
+                source="reach_out",
+                chip_id=res.chip_id,
+                model=res.model,
+                finish_reason=res.finish_reason,
+                meta={"trigger": trigger, "reason": "refused_invalid_grounds"},
+                logs_dir=effective_logs_dir,
+                now_utc=now_utc,
+            )
+            record_decision_event(
+                kind="reach_out",
+                trigger=trigger,
+                chip_id=res.chip_id,
+                model=res.model,
+                offered_actions=["reach_out"],
+                chosen_actions=[],
+                reason="refused_invalid_grounds",
+                skip_reason=err,
+                llm_calls=llm_calls,
+                turns_considered=total_turns_in_scope,
+                stats_dir=effective_stats_dir,
+                now_utc=now_utc,
+            )
+            return ReachoutResult(
+                ran=True,
+                reason="refused_invalid_grounds",
+                decision="reach_out",
+                skip_reason=err,
+                session_id=None,
+                turn_id=None,
+                grounds_type=grounds_type,
+                grounds_summary=grounds_summary,
+                citations=(),
+                closed_threads=tuple(closed_threads),
+                llm_calls=llm_calls,
+                chip_id=res.chip_id,
+                model=res.model,
+                endpoint=res.endpoint,
+                prompt_tokens=res.prompt_tokens,
+                completion_tokens=res.completion_tokens,
+                error=err,
+                host_idle_seconds=idle_s,
+            )
+
+        # Hard Verification #2: Verify EVERY cited turn_id & thread_id exists on disk!
+        verified_citations, cite_err = _verify_citations_on_disk(
+            obj.get("citations"),
+            grounds_type=grounds_type,
+            turns_con=turns_con,
+            primary_username=primary_user,
+            companion_name=shelf.companion_name,
+            primary_display_name=companion_cfg.primary_display_name,
+            library_dir=library_dir,
+        )
+        if cite_err:
+            err = f"refused reach-out: citation verification failed ({cite_err})"
+            log_pulse_warning_with_raw(
+                staged_path=ro_staged,
+                tick_id=ro_tick_id,
+                category="reach_out",
+                message=f"Reach-out knock ({trigger}) refused on citation verification",
+                warnings=[err],
+                raw_output=res.content or "",
+                source="reach_out",
+                chip_id=res.chip_id,
+                model=res.model,
+                finish_reason=res.finish_reason,
+                meta={"trigger": trigger, "reason": "refused_invalid_citation"},
+                logs_dir=effective_logs_dir,
+                now_utc=now_utc,
+            )
+            record_decision_event(
+                kind="reach_out",
+                trigger=trigger,
+                chip_id=res.chip_id,
+                model=res.model,
+                offered_actions=["reach_out"],
+                chosen_actions=[],
+                reason="refused_invalid_citation",
+                skip_reason=err,
+                llm_calls=llm_calls,
+                turns_considered=total_turns_in_scope,
+                stats_dir=effective_stats_dir,
+                now_utc=now_utc,
+            )
+            return ReachoutResult(
+                ran=True,
+                reason="refused_invalid_citation",
+                decision="reach_out",
+                skip_reason=err,
+                session_id=None,
+                turn_id=None,
+                grounds_type=grounds_type,
+                grounds_summary=grounds_summary,
+                citations=(),
+                closed_threads=tuple(closed_threads),
+                llm_calls=llm_calls,
+                chip_id=res.chip_id,
+                model=res.model,
+                endpoint=res.endpoint,
+                prompt_tokens=res.prompt_tokens,
+                completion_tokens=res.completion_tokens,
+                error=err,
+                host_idle_seconds=idle_s,
+            )
+
+        raw_msg = str(obj.get("message") or "").strip()
+        if not raw_msg:
+            err_msg = "reach_out message must be non-empty"
+            log_apply_failure_with_raw(
+                staged_path=ro_staged,
+                tick_id=ro_tick_id,
+                category="reach_out",
+                message=err_msg,
+                error=err_msg,
+                raw_output=res.content or "",
+                source="reach_out",
+                chip_id=res.chip_id,
+                model=res.model,
+                finish_reason=res.finish_reason,
+                logs_dir=effective_logs_dir,
+                now_utc=now_utc,
+            )
+            raise ValueError(err_msg)
+
+        parser = ShadowStreamParser()
+        list(parser.feed(raw_msg))
+        list(parser.finish())
+        visible_msg = parser.visible_text.strip() or raw_msg
+        shadow_note = parser.shadow_note.strip() or f"Initiative reach-out ({grounds_type}): {grounds_summary}"
+        ro_diag_warnings: list[str] = []
+        if is_abnormal_finish_reason(res.finish_reason):
+            ro_diag_warnings.append(f"abnormal finish_reason={res.finish_reason!r}")
+        ro_diag_warnings.extend(
+            check_stored_text_integrity(
+                {"reach_out.message": visible_msg, "grounds_summary": grounds_summary}
+            )
+        )
+        if ro_diag_warnings:
+            retained_ro = log_pulse_warning_with_raw(
+                staged_path=ro_staged,
+                tick_id=ro_tick_id,
+                category="reach_out",
+                message=f"Reach-out knock ({trigger}) delivered with diagnostic warning(s)",
+                warnings=ro_diag_warnings,
+                raw_output=res.content or "",
+                source="reach_out",
+                chip_id=res.chip_id,
+                model=res.model,
+                finish_reason=res.finish_reason,
+                meta={"trigger": trigger, "grounds_type": grounds_type},
+                logs_dir=effective_logs_dir,
+                now_utc=now_utc,
+            )
+        else:
+            retained_ro = retain_pulse_raw_output(
+                ro_staged,
+                tick_id=ro_tick_id,
+                status="ok",
+                raw_output=res.content or "",
+                source="reach_out",
+                chip_id=res.chip_id,
+                model=res.model,
+                finish_reason=res.finish_reason,
+                meta={"trigger": trigger, "grounds_type": grounds_type},
+                logs_dir=effective_logs_dir,
+                now_utc=now_utc,
+            )
+
+        # Resolve target Sofia session (continue existing or create new).
+        delivery_mode = str(obj.get("delivery_mode") or "continue_session").strip().lower()
+        target_sid = str(obj.get("target_session_id") or "").strip()
+        created_new_session = False
+
+        if delivery_mode == "new_session" and ro_cfg.allow_new_session:
+            new_title = (
+                str(obj.get("new_session_title") or "").strip()[:72]
+                or visible_msg.splitlines()[0][:44].strip()
+                or f"From {shelf.companion_name}"
+            )
+            new_sess = create_session(
+                turns_con,
+                title=new_title,
+                owner_username=primary_user,
+                now=now_epoch,
+            )
+            target_sid = new_sess["session_id"]
+            created_new_session = True
+        else:
+            # Verify target_sid belongs to Sofia; otherwise pick cited session or most recent Sofia session.
+            valid_target: dict[str, Any] | None = None
+            if target_sid:
+                cand = get_session(turns_con, target_sid)
+                if cand is not None and (cand.get("owner_username") in (primary_user, "")):
+                    valid_target = cand
+            if valid_target is None:
+                for c in verified_citations:
+                    if c["kind"] == "turn" and c.get("session_id"):
+                        cand = get_session(turns_con, c["session_id"])
+                        if cand is not None and (cand.get("owner_username") in (primary_user, "")):
+                            valid_target = cand
+                            break
+            if valid_target is None and sofia_sessions:
+                valid_target = sofia_sessions[0]
+            if valid_target is not None:
+                target_sid = valid_target["session_id"]
+            else:
+                new_sess = create_session(
+                    turns_con,
+                    title=visible_msg.splitlines()[0][:44].strip() or f"From {shelf.companion_name}",
+                    owner_username=primary_user,
+                    now=now_epoch,
+                )
+                target_sid = new_sess["session_id"]
+                created_new_session = True
+
+        # Author emotion inline (from <emotion> tag in message or `emotion` field), with logged classifier fallback.
+        allowed_emotions = parse_emotions_shelf(shelf_dir=shelf_dir)
+        inline_label, inline_reason, inline_err = parser.extract_validated_emotion(allowed_emotions.keys())
+        if inline_label is None and isinstance(obj.get("emotion"), str):
+            cand_emo = str(obj.get("emotion") or "").strip().lower()
+            if cand_emo in allowed_emotions:
+                inline_label = cand_emo
+                inline_reason = str(obj.get("emotion_reasoning") or "").strip()
+                inline_err = ""
+
+        if inline_label is not None:
+            settled_emotion = inline_label
+            settled_emotion_reason = inline_reason
+            settled_emotion_source = "inline"
+        else:
+            emo_tick_id = make_tick_id("reachout_emo", now_utc=now_utc)
+            emo_staged = stage_raw_model_output(
+                emo_tick_id,
+                raw_output=res.content or raw_msg,
+                source="reach_out:emotion_fallback",
+                chip_id=res.chip_id,
+                model=res.model,
+                meta={"tag_error": inline_err or "missing_emotion_tag"},
+                logs_dir=effective_logs_dir,
+                now_utc=now_utc,
+            )
+            log_apply_failure_with_raw(
+                staged_path=emo_staged,
+                tick_id=emo_tick_id,
+                category="emotion",
+                message=f"Reach-out inline emotion tag fallback ({inline_err or 'missing'})",
+                error=inline_err or "missing_emotion_tag",
+                raw_output=res.content or raw_msg,
+                source="reach_out:emotion_fallback",
+                chip_id=res.chip_id,
+                model=res.model,
+                logs_dir=effective_logs_dir,
+                now_utc=now_utc,
+            )
+            stance_summary = load_stance_summary(
+                shelf_dir=shelf_dir,
+                companion_cfg_path=companion_cfg_path,
+            )
+            classification = classify_emotion(
+                f"(Reach-out initiative: {grounds_summary})",
+                visible_msg,
+                stance_summary=stance_summary,
+                client=llm,
+                models_cfg=cfg,
+                companion_name=shelf.companion_name,
+                speaker_display_name=companion_cfg.primary_display_name,
+                emotion_descriptions=allowed_emotions,
+            )
+            settled_emotion = classification.emotion
+            settled_emotion_reason = f"Fallback classifier used ({inline_err or 'missing_emotion_tag'})."
+            settled_emotion_source = "fallback"
+
+        initiative_payload = {
+            "kind": "reach_out",
+            "trigger": trigger,
+            "grounds_type": grounds_type,
+            "grounds_summary": grounds_summary,
+            "citations": verified_citations,
+            "timestamp_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        created_turn = create_turn(
+            turns_con,
+            session_id=target_sid,
+            role="assistant",
+            speaker=shelf.companion_name,
+            status="done",
+            content=visible_msg,
+            shadow_note=shadow_note,
+            emotion=settled_emotion,
+            emotion_reasoning=settled_emotion_reason,
+            emotion_source=settled_emotion_source,
+            chip_id=res.chip_id,
+            model=res.model,
+            endpoint=res.endpoint,
+            prompt_tokens=res.prompt_tokens,
+            completion_tokens=res.completion_tokens,
+            started_at=now_epoch,
+            finished_at=now_epoch,
+            created_at_utc=now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            initiative_meta=json.dumps(initiative_payload, ensure_ascii=False),
+        )
+
+        # Increment unanswered count & mark session unread for Sofia's sidebar badge.
+        new_unanswered = unanswered + 1
+        set_meta(turns_con, _META_UNANSWERED_COUNT, str(new_unanswered))
+        set_meta(turns_con, _META_LAST_SENT_TS, str(now_epoch))
+        _add_unread_reachout_session(turns_con, target_sid)
+
+        audit_row = {
+            "reachout_id": f"ro_{uuid.uuid4().hex[:10]}",
+            "timestamp_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "trigger": trigger,
+            "chip_id": res.chip_id,
+            "model": res.model,
+            "session_id": target_sid,
+            "turn_id": created_turn["turn_id"],
+            "created_new_session": created_new_session,
+            "grounds_type": grounds_type,
+            "grounds_summary": grounds_summary,
+            "citations": verified_citations,
+            "message_preview": visible_msg[:260],
+            "unanswered_streak": new_unanswered,
+            "replied": False,
+            "replied_at_utc": "",
+        }
+        _append_reachout_audit(audit_row, stats_dir=effective_stats_dir)
+
+        record_decision_event(
+            kind="reach_out",
+            trigger=trigger,
+            chip_id=res.chip_id,
+            model=res.model,
+            offered_actions=["reach_out"],
+            chosen_actions=["reach_out"],
+            reason="reached_out",
+            skip_reason="",
+            llm_calls=llm_calls,
+            turns_considered=total_turns_in_scope,
+            stats_dir=effective_stats_dir,
+            now_utc=now_utc,
+        )
+        log_companion_event(
+            category="reach_out",
+            level="info",
+            message=(
+                f"{shelf.companion_name} reached out ({trigger}, grounds={grounds_type}) "
+                f"in session {target_sid[:8]}"
+            ),
+            detail={
+                "trigger": trigger,
+                "session_id": target_sid,
+                "turn_id": created_turn["turn_id"],
+                "grounds_type": grounds_type,
+                "citations_count": len(verified_citations),
+                "unanswered_streak": new_unanswered,
+                "tick_id": ro_tick_id,
+                "finish_reason": res.finish_reason,
+                "raw_log_path": str(retained_ro),
+                **({"warnings": ro_diag_warnings} if ro_diag_warnings else {}),
+            },
+            logs_dir=effective_logs_dir,
+            now_utc=now_utc,
+        )
+
+        return ReachoutResult(
+            ran=True,
+            reason="reached_out",
+            decision="reach_out",
+            skip_reason="",
+            session_id=target_sid,
+            turn_id=created_turn["turn_id"],
+            grounds_type=grounds_type,
+            grounds_summary=grounds_summary,
+            citations=tuple(verified_citations),
+            closed_threads=tuple(closed_threads),
+            llm_calls=llm_calls,
+            chip_id=res.chip_id,
+            model=res.model,
+            endpoint=res.endpoint,
+            prompt_tokens=res.prompt_tokens,
+            completion_tokens=res.completion_tokens,
+            host_idle_seconds=idle_s,
+        )
+    finally:
+        if lock_acquired:
+            finish(locks_con, REACHOUT_LOCK_KEY)
+        locks_con.close()
+        turns_con.close()

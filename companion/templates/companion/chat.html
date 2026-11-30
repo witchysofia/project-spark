@@ -1,0 +1,420 @@
+{% extends "companion/base.html" %}
+{% load companion_tags %}
+
+{% block content %}
+<div class="app-shell" id="app-shell">
+  <aside class="sidebar">
+    <header class="brand-header">
+      <div class="brand-header-top">
+        <h1 class="brand-title">{{ companion_name }}</h1>
+        <button
+          type="button"
+          id="sidebar-close-btn"
+          class="btn btn-small sidebar-close-btn"
+          aria-label="Hide sidebar"
+          title="Hide sidebar"
+        >&times;</button>
+      </div>
+      <p class="brand-sub">Persistent Disk Scaffold</p>
+      {% if outbound_is_enabled %}
+      <div class="status-pill is-open" id="outbound-status" data-outbound="enabled">
+        OUTBOUND: ENABLED
+      </div>
+      {% else %}
+      <div class="status-pill is-closed" id="outbound-status" data-outbound="disabled">
+        OUTBOUND: OFF (FAIL-CLOSED)
+      </div>
+      {% endif %}
+    </header>
+
+    <section class="sidebar-section portrait-dock">
+      <div id="portrait-stage">
+        {% include "companion/partials/_portrait_stage.html" %}
+      </div>
+    </section>
+
+    <section class="sidebar-section">
+      <form method="post" action="{% url 'companion:new_session' %}">
+        {% csrf_token %}
+        <button type="submit" class="btn btn-primary" style="width: 100%;">
+          + New Session
+        </button>
+      </form>
+    </section>
+
+    <section class="sidebar-section">
+      <h2 class="section-label">Sessions</h2>
+      <ul class="session-list">
+        {% for sess in sessions %}
+        <li class="session-row" data-session-id="{{ sess.session_id }}">
+          <a
+            href="{% url 'companion:session_detail' sess.session_id %}"
+            class="session-link {% if sess.session_id == active_session.session_id %}is-active{% endif %} {% if sess.session_id in unread_reachout_sessions %}is-unread-reachout{% endif %}"
+            title="{{ sess.title }}"
+          >
+            <span class="session-title-text">{{ sess.title }}</span>
+            <span class="session-unread-pill" {% if sess.session_id not in unread_reachout_sessions %}hidden{% endif %}>new</span>
+          </a>
+          <form
+            method="post"
+            action="{% url 'companion:delete_session' sess.session_id %}"
+            class="session-delete-form"
+            onsubmit="return confirm('Delete this session and all its turns?');"
+          >
+            {% csrf_token %}
+            <button
+              type="submit"
+              class="session-delete-btn"
+              title="Delete session"
+              aria-label="Delete session {{ sess.title }}"
+            >&times;</button>
+          </form>
+        </li>
+        {% endfor %}
+      </ul>
+    </section>
+
+    <section class="sidebar-section">
+      <label class="section-label" for="tier-select">Model (Per-Turn)</label>
+      <select id="tier-select" class="tier-select" name="tier_picker">
+        {% for group in tier_groups %}
+        <optgroup label="{{ group.label }}">
+          {% for opt in group.models %}
+          <option
+            value="{{ opt.value }}"
+            data-supports-vision="{% if opt.supports_vision %}true{% else %}false{% endif %}"
+            data-max-tokens="{{ opt.max_tokens }}"
+            {% if opt.value == selected_tier %}selected{% endif %}
+          >
+            {{ opt.model }}
+          </option>
+          {% endfor %}
+        </optgroup>
+        {% endfor %}
+      </select>
+      <div id="tier-vision-hint" class="tier-vision-hint" aria-live="polite"></div>
+
+      <label class="section-label mode-label" for="mode-toggle">Turn Mode</label>
+      <div
+        id="mode-toggle"
+        class="mode-toggle"
+        role="group"
+        aria-label="Turn mode"
+        data-chat-tool-rounds="{{ chat_tool_rounds|default:4 }}"
+        data-deep-tool-rounds="{{ deep_tool_rounds|default:8 }}"
+      >
+        <button
+          type="button"
+          class="mode-btn{% if selected_mode != 'deep' %} is-active{% endif %}"
+          data-mode="chat"
+          aria-pressed="{% if selected_mode != 'deep' %}true{% else %}false{% endif %}"
+        >Chat</button>
+        <button
+          type="button"
+          class="mode-btn{% if selected_mode == 'deep' %} is-active{% endif %}"
+          data-mode="deep"
+          aria-pressed="{% if selected_mode == 'deep' %}true{% else %}false{% endif %}"
+        >Deep (2&times;)</button>
+      </div>
+      <div id="mode-hint" class="mode-hint" aria-live="polite"></div>
+    </section>
+
+    <section class="sidebar-section">
+      <h2 class="section-label">{% if is_primary_user %}Inspectors{% else %}Your Card{% endif %}</h2>
+      <div
+        class="drawer-tabs"
+        id="drawer-tabs"
+        data-menu-status-url="{% url 'companion:menu_status' %}"
+        data-menu-status-stream-url="{% url 'companion:menu_status_stream' %}"
+        data-server-now-ts="{{ server_now_ts }}"
+        {% if pulse_info and pulse_info.next_run_ts %}data-pulse-next-ts="{{ pulse_info.next_run_ts }}"{% endif %}
+        {% if pulse_info and pulse_info.enabled %}data-pulse-enabled="true"{% else %}data-pulse-enabled="false"{% endif %}
+      >
+        <button
+          type="button"
+          class="btn drawer-tab-btn"
+          data-menu-tab="my_card"
+          hx-get="{% url 'companion:drawer_my_card' %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+        >
+          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>My Notes Card</span>
+          <span class="badge" data-menu-badge="my_card">audit</span>
+        </button>
+
+        {% if is_primary_user %}
+        <button
+          type="button"
+          class="btn drawer-tab-btn"
+          data-menu-tab="drafts"
+          hx-get="{% url 'companion:drawer_drafts' %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+        >
+          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>Pending Drafts</span>
+          <span class="badge {% if pending_draft_count > 0 or unreviewed_change_count > 0 %}has-items{% endif %}" data-menu-badge="drafts">
+            {{ pending_draft_count|add:unreviewed_change_count }}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          class="btn drawer-tab-btn"
+          data-menu-tab="objections"
+          hx-get="{% url 'companion:drawer_objections' %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+        >
+          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>Design Objections</span>
+          <span class="badge {% if open_objection_count > 0 %}has-items{% endif %}" data-menu-badge="objections">
+            {{ open_objection_count }}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          class="btn drawer-tab-btn"
+          data-menu-tab="suggestions"
+          hx-get="{% url 'companion:drawer_suggestions' %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+        >
+          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>Suggestions</span>
+          <span class="badge {% if open_suggestion_count > 0 %}has-items{% endif %}" data-menu-badge="suggestions">
+            {{ open_suggestion_count }}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          class="btn drawer-tab-btn"
+          data-menu-tab="reflection"
+          hx-get="{% url 'companion:drawer_reflection' %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+        >
+          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>Self-Reflection</span>
+          <span class="badge" id="pulse-countdown-badge" data-menu-badge="reflection">pulse</span>
+        </button>
+
+        <button
+          type="button"
+          class="btn drawer-tab-btn"
+          data-menu-tab="diary"
+          hx-get="{% url 'companion:drawer_diary' %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+        >
+          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>Private Diary</span>
+          <span class="badge" data-menu-badge="diary">private</span>
+        </button>
+
+        <button
+          type="button"
+          class="btn drawer-tab-btn"
+          data-menu-tab="shelf"
+          hx-get="{% url 'companion:drawer_shelf' %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+        >
+          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>Shelf Inspector</span>
+          <span class="badge {% if shelf_over_cap %}is-warn{% endif %}" data-menu-badge="shelf">
+            ~{{ shelf_token_estimate }}/{{ shelf_token_cap }}
+          </span>
+        </button>
+
+        {% if native_thinking_debug %}
+        <button
+          type="button"
+          class="btn drawer-tab-btn"
+          data-menu-tab="thinking"
+          hx-get="{% url 'companion:drawer_thinking' %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+        >
+          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>Model Thinking</span>
+          <span class="badge {% if thinking_streaming or thinking_count > 0 %}has-items{% endif %}" data-menu-badge="thinking">
+            {% if thinking_streaming %}live{% else %}{{ thinking_count|default:0 }}{% endif %}
+          </span>
+        </button>
+        {% endif %}
+        {% endif %}
+      </div>
+    </section>
+
+    <section class="sidebar-section account-footer">
+      <div class="account-meta">
+        <span class="section-label">Signed In</span>
+        <span class="account-name">{{ speaker_display_name }} (@{{ speaker_username }})</span>
+      </div>
+      <div class="account-actions">
+        {% if is_primary_user %}
+        <button type="button" id="reachout-notify-toggle" class="btn btn-small" title="Toggle desktop alerts when {{ companion_name }} reaches out">Alerts: Off</button>
+        <a href="/admin/" class="btn btn-small" target="_blank" rel="noopener">Admin</a>
+        {% endif %}
+        <form method="post" action="{% url 'companion:logout' %}" style="margin: 0;">
+          {% csrf_token %}
+          <button type="submit" class="btn btn-small">Sign Out</button>
+        </form>
+      </div>
+    </section>
+  </aside>
+  <div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div>
+
+  <main class="main-stage">
+    <section class="chat-column">
+      <header class="chat-topbar">
+        <button
+          type="button"
+          id="sidebar-toggle-btn"
+          class="btn btn-small sidebar-toggle-btn"
+          aria-expanded="true"
+          title="Toggle sidebar"
+        ><span class="sidebar-toggle-icon" aria-hidden="true">&#9776;</span><span class="sidebar-toggle-label">Sidebar</span></button>
+        <div class="chat-topbar-title" title="{{ active_session.title }}">{{ active_session.title }}</div>
+        <div class="chat-topbar-companion">{{ companion_name }}</div>
+      </header>
+      <div id="chat-stream" class="chat-stream">
+        {% if not turns %}
+        <p class="chat-empty" id="chat-empty-placeholder">
+          The house is quiet. Say something to begin the evening.
+        </p>
+        {% endif %}
+
+        {% for turn in turns %}
+          {% if turn.role == "user" %}
+          <article class="msg msg-user" id="turn-{{ turn.turn_id }}">
+            <header class="msg-header">
+              <span class="msg-author">{{ turn.speaker|default:speaker_display_name }}</span>
+              {% if turn.created_at_utc %}
+              <span class="msg-meta"><time class="local-time" datetime="{{ turn.created_at_utc }}" title="{{ turn.created_at_utc }}">{{ turn.created_at_utc }}</time></span>
+              {% endif %}
+            </header>
+            {% if turn.attachments %}
+            <div class="msg-attachments">
+              {% for att in turn.attachments %}
+              <a
+                class="msg-attachment-link"
+                href="{% url 'companion:turn_attachment' active_session.session_id att.id %}"
+                target="_blank"
+                rel="noopener"
+                title="{{ att.filename }}"
+              >
+                <img
+                  class="msg-attachment-img"
+                  src="{% url 'companion:turn_attachment' active_session.session_id att.id %}"
+                  alt="{{ att.filename }}"
+                  loading="lazy"
+                >
+              </a>
+              {% endfor %}
+            </div>
+            {% endif %}
+            {% if turn.content %}<div class="msg-body">{{ turn.content|linebreaksbr }}</div>{% endif %}
+          </article>
+          {% elif turn.role == "assistant" and turn.status == "error" %}
+          <article class="msg msg-error" id="turn-{{ turn.turn_id }}" role="alert">
+            <header class="msg-header">
+              <span class="msg-author">System Error</span>
+              <span class="msg-meta">
+                {% if turn.created_at_utc %}<time class="local-time" datetime="{{ turn.created_at_utc }}" title="{{ turn.created_at_utc }}">{{ turn.created_at_utc }}</time> | {% endif %}{% if turn.chip_id %}{{ turn.chip_id }}{% endif %}{% if turn.model %} | {{ turn.model }}{% endif %} | excluded from history &amp; diary
+              </span>
+            </header>
+            <div class="msg-body">{{ turn.content|linebreaksbr }}</div>
+          </article>
+          {% elif turn.role == "assistant" %}
+          <article class="msg msg-assistant {% if turn.initiative %}msg-initiative{% endif %}" id="turn-{{ turn.turn_id }}">
+            <header class="msg-header msg-header-with-portrait">
+              <div class="msg-mini-portrait">
+                {% include "companion/partials/_turn_mini_portrait.html" with portrait_state=turn.emotion|default:'neutral' %}
+              </div>
+              <div class="msg-header-info">
+                <span class="msg-author">
+                  {{ turn.speaker|default:companion_name }}
+                  {% if turn.initiative %}
+                  <span class="initiative-badge" title="{{ turn.initiative.grounds_summary }}">Initiative</span>
+                  {% endif %}
+                </span>
+                <span class="msg-meta">
+                  {% if turn.created_at_utc %}<time class="local-time" datetime="{{ turn.created_at_utc }}" title="{{ turn.created_at_utc }}">{{ turn.created_at_utc }}</time> | {% endif %}{% if turn.chip_id %}{{ turn.chip_id }}{% endif %}{% if turn.model %} | {{ turn.model }}{% endif %}{% if turn.emotion_display %} | {{ turn.emotion_display }}{% elif turn.emotion %} | {{ turn.emotion }}{% endif %}
+                </span>
+              </div>
+            </header>
+            {% include "companion/partials/_shadow_details.html" with shadow_note=turn.shadow_note chip_id=turn.chip_id model=turn.model endpoint=turn.endpoint %}
+            {% if turn.initiative and turn.initiative.citations %}
+            <details class="shadow-details citations-details">
+              <summary>Cited Sources ({{ turn.initiative.grounds_type }} &middot; {{ turn.initiative.citations|length }})</summary>
+              <div class="shadow-details-body">
+                <div style="margin-bottom: 4px;"><strong>Grounds:</strong> {{ turn.initiative.grounds_summary }}</div>
+                {% for cite in turn.initiative.citations %}
+                <div style="margin-bottom: 4px;">
+                  {% if cite.kind == "turn" %}
+                  <code>{{ cite.speaker }} @ <time class="local-time" datetime="{{ cite.timestamp_utc }}" title="{{ cite.timestamp_utc }}">{{ cite.timestamp_utc }}</time></code> (session {{ cite.session_id|slice:":8" }}): "{{ cite.excerpt }}"
+                  {% else %}
+                  <code>thread:{{ cite.thread_id }}</code>: "{{ cite.excerpt }}"
+                  {% endif %}
+                </div>
+                {% endfor %}
+              </div>
+            </details>
+            {% endif %}
+            <div class="msg-body">{{ turn.content|linebreaksbr }}</div>
+            {% include "companion/partials/_emotion_details.html" with emotion=turn.emotion emotion_display=turn.emotion_display emotion_reasoning=turn.emotion_reasoning emotion_source=turn.emotion_source %}
+          </article>
+          {% endif %}
+        {% endfor %}
+      </div>
+
+      <form
+        id="composer-form"
+        class="composer-form"
+        method="post"
+        enctype="multipart/form-data"
+        hx-encoding="multipart/form-data"
+        action="{% url 'companion:post_message' active_session.session_id %}"
+        hx-post="{% url 'companion:post_message' active_session.session_id %}"
+        hx-target="#chat-stream"
+        hx-swap="beforeend"
+        hx-on::after-request="if(event.detail.successful){ this.reset(); if(window.clearComposerAttachments){ window.clearComposerAttachments(); } document.getElementById('composer-tier').value = document.getElementById('tier-select').value; if(window.syncComposerMode){ window.syncComposerMode(); } }"
+      >
+        {% csrf_token %}
+        <input type="hidden" id="composer-tier" name="tier" value="{{ selected_tier }}">
+        <input type="hidden" id="composer-mode" name="mode" value="{{ selected_mode|default:'chat' }}">
+        <div id="composer-attachments" class="composer-attachments" hidden></div>
+        <div id="composer-attachment-error" class="composer-attachment-error" role="alert" hidden></div>
+        <div class="composer-row">
+          <input
+            type="file"
+            id="chat-image-input"
+            name="images"
+            accept="image/png,image/jpeg,image/gif,image/webp"
+            multiple
+            hidden
+          >
+          <button
+            type="button"
+            id="attach-image-btn"
+            class="btn btn-attach"
+            title="Attach image (PNG, JPEG, GIF, WebP) or paste with Ctrl+V"
+            aria-label="Attach image"
+          >+ Image</button>
+          <textarea
+            id="chat-input"
+            name="message"
+            class="composer-input"
+            placeholder="Speak plainly... (or paste an image with Ctrl+V)"
+            rows="2"
+            autofocus
+          ></textarea>
+          <button type="submit" id="composer-send-btn" class="btn btn-primary">Send</button>
+        </div>
+      </form>
+    </section>
+
+    <aside id="drawer-panel" class="drawer-panel" aria-label="Inspector drawer">
+      <div class="drawer-inner" id="drawer-content"></div>
+    </aside>
+  </main>
+</div>
+<div id="modal-root" aria-live="polite"></div>
+{% endblock %}

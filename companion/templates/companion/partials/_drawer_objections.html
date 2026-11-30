@@ -1,0 +1,71 @@
+<div class="drawer-header">
+  <h2>Design Objections</h2>
+  <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
+</div>
+
+<p style="margin: 0; font-size: 0.8rem; color: var(--text-muted);">
+  Durable objections filed by the digital being against rules, prompts, or mechanics in
+  <code>data/objections/</code>. Objections stay open until you record a written response
+  (which he can read back via <code>read_design_objections</code>).
+</p>
+
+{% if notice %}
+<div class="notice-ok">{{ notice }}</div>
+{% endif %}
+{% if error %}
+<div class="notice-err">{{ error }}</div>
+{% endif %}
+
+{% if open_objections %}
+  {% for obj in open_objections %}
+  <div class="card">
+    <div class="card-title">{{ obj.target }} ({{ obj.created_at_utc }})</div>
+    <div style="font-size: 0.85rem;">{{ obj.objection }}</div>
+    {% if obj.proposed_change %}
+    <div style="font-size: 0.8rem; color: var(--text-muted);">
+      <strong>Proposed change:</strong> {{ obj.proposed_change }}
+    </div>
+    {% endif %}
+    <form
+      method="post"
+      action="{% url 'companion:respond_objection' obj.objection_id %}"
+      hx-post="{% url 'companion:respond_objection' obj.objection_id %}"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+      style="display: flex; flex-direction: column; gap: 6px; margin-top: 6px;"
+    >
+      {% csrf_token %}
+      <textarea
+        name="response_text"
+        class="composer-input"
+        rows="2"
+        placeholder="Write your response so he can read it back..."
+        required
+      ></textarea>
+      <div class="card-actions">
+        <button type="submit" name="status" value="acknowledged" class="btn btn-small">
+          Acknowledge
+        </button>
+        <button type="submit" name="status" value="resolved" class="btn btn-primary btn-small">
+          Resolve
+        </button>
+      </div>
+    </form>
+  </div>
+  {% endfor %}
+{% else %}
+<p style="color: var(--text-muted); font-size: 0.85rem;">
+  No open design objections.
+</p>
+{% endif %}
+
+{% if responded_objections %}
+<h3 class="section-label" style="margin-top: 10px;">Responded</h3>
+  {% for obj in responded_objections %}
+  <div class="card">
+    <div class="card-title">{{ obj.target }} [{{ obj.status }}]</div>
+    <div style="font-size: 0.82rem; color: var(--text-muted);">{{ obj.objection }}</div>
+    <div style="font-size: 0.82rem;"><strong>Your response:</strong> {{ obj.sofia_response }}</div>
+  </div>
+  {% endfor %}
+{% endif %}

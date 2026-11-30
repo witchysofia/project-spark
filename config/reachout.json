@@ -1,0 +1,13 @@
+{
+  "enabled": true,
+  "scope_sessions": 3,
+  "scope_messages_per_session": 20,
+  "normal_min_interval": "30m",
+  "normal_max_interval": "2h",
+  "after_reachout_min_interval": "2h",
+  "after_reachout_max_interval": "8h",
+  "pause_when_host_idle_after": "3h",
+  "allow_new_session": true,
+  "allow_external_notify": false,
+  "chip": "cheap"
+}

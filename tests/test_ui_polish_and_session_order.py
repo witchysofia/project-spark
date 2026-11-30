@@ -1,0 +1,352 @@
+"""Tests for UI polish (sticky portrait, collapsible sidebar, per-turn mini-portraits,
+dynamic local-time markup) and session ordering by most recent last turn."""
+
+from __future__ import annotations
+
+import shutil
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.contrib.sessions.models import Session
+from django.test import Client, override_settings
+
+from companion import views as companion_views
+from companion.config import ModelTierConfig
+from companion.guards.db import (
+    create_session,
+    create_turn,
+    list_session_turns,
+    list_sessions,
+    list_sessions_with_counts,
+    open_turns_db,
+    update_session_title,
+)
+from companion.llm.client import CompletionResult, LLMClient, StreamChunk
+
+
+class _StubStreamLLMClient(LLMClient):
+    """Minimal strict LLM double for SSE turn streaming tests."""
+
+    def __init__(self, stream_rounds: list[list[StreamChunk]]) -> None:
+        super().__init__()
+        self._stream_rounds = list(stream_rounds)
+
+    def stream_chat(
+        self,
+        tier: ModelTierConfig,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        tool_choice: str | None = None,
+    ) -> Iterator[StreamChunk]:
+        yield from self._stream_rounds.pop(0)
+
+    def complete(
+        self,
+        tier: ModelTierConfig,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        tool_choice: str | None = None,
+    ) -> CompletionResult:
+        return CompletionResult(
+            content="neutral",
+            tool_calls=(),
+            chip_id=tier.chip_id,
+            model=tier.model,
+            endpoint=tier.endpoint,
+            prompt_tokens=10,
+            completion_tokens=1,
+        )
+
+
+def _parse_sse_frames(raw_sse: str) -> list[tuple[str, str]]:
+    frames: list[tuple[str, str]] = []
+    for block in raw_sse.strip().split("\n\n"):
+        if not block.strip():
+            continue
+        event_name = ""
+        data_lines: list[str] = []
+        for line in block.splitlines():
+            if line.startswith("event:"):
+                event_name = line[len("event:") :].strip()
+            elif line.startswith("data:"):
+                data_lines.append(line[len("data:") :].lstrip(" "))
+        frames.append((event_name, "\n".join(data_lines)))
+    return frames
+
+
+@pytest.fixture
+def isolated_ui_env(tmp_path: Path) -> Iterator[dict[str, Any]]:
+    """Fully isolated data directory (never touching live data/)."""
+    data_dir = tmp_path / "data"
+    shutil.copytree(Path(settings.COMPANION_DATA_DIR) / "shelf", data_dir / "shelf")
+    shutil.copytree(
+        Path(settings.COMPANION_DATA_DIR) / "library",
+        data_dir / "library",
+        ignore=shutil.ignore_patterns("people"),
+    )
+    for sub in ("db", "drafts", "diary", "eras", "archive", "changes", "stats", "logs", "backups", "shelf_proposals"):
+        (data_dir / sub).mkdir(parents=True, exist_ok=True)
+    (data_dir / "library" / "people").mkdir(parents=True, exist_ok=True)
+
+    User = get_user_model()
+    Session.objects.all().delete()
+    User.objects.all().delete()
+    sofia = User.objects.create_superuser(
+        username="sofia",
+        email="",
+        password="sofia-test-password",
+        first_name="Sofia",
+    )
+    with override_settings(COMPANION_DATA_DIR=data_dir):
+        yield {"data_dir": data_dir, "sofia": sofia}
+    Session.objects.all().delete()
+    User.objects.all().delete()
+
+
+def _login_sofia() -> Client:
+    client = Client()
+    assert client.login(username="sofia", password="sofia-test-password") is True
+    return client
+
+
+class TestSessionOrderingByLastTurn:
+    def test_sessions_order_by_most_recent_completed_turn_ignoring_title_renames(
+        self, tmp_path: Path
+    ) -> None:
+        con = open_turns_db(tmp_path / "turns.sqlite")
+        try:
+            s1 = create_session(con, title="First", owner_username="sofia", now=100.0)
+            s2 = create_session(con, title="Second", owner_username="sofia", now=200.0)
+            s3 = create_session(con, title="Empty", owner_username="sofia", now=300.0)
+
+            create_turn(
+                con,
+                session_id=s1["session_id"],
+                role="user",
+                status="done",
+                content="Later message in s1",
+                started_at=500.0,
+            )
+            create_turn(
+                con,
+                session_id=s1["session_id"],
+                role="assistant",
+                status="done",
+                content="Reply in s1",
+                started_at=501.0,
+                finished_at=505.0,
+            )
+            create_turn(
+                con,
+                session_id=s2["session_id"],
+                role="user",
+                status="done",
+                content="Earlier message in s2",
+                started_at=400.0,
+            )
+
+            # Renaming s2 later must NOT jump it above s1's more recent last turn.
+            update_session_title(con, s2["session_id"], "Second Renamed", now=900.0)
+
+            # An error turn in s3 at t=950 must NOT jump s3 above real turns either.
+            create_turn(
+                con,
+                session_id=s3["session_id"],
+                role="assistant",
+                status="error",
+                content="[Turn failed]",
+                started_at=950.0,
+                finished_at=951.0,
+            )
+
+            ordered = [s["session_id"] for s in list_sessions(con, owner_username="sofia")]
+            assert ordered == [s1["session_id"], s2["session_id"], s3["session_id"]]
+
+            with_counts = list_sessions_with_counts(con, owner_username="sofia")
+            assert [s["session_id"] for s in with_counts] == [
+                s1["session_id"],
+                s2["session_id"],
+                s3["session_id"],
+            ]
+            assert with_counts[0]["last_turn_at_utc"] != ""
+            assert with_counts[2]["last_turn_at_utc"] == ""
+
+            # A newly created empty session rises to the top until another session gets a newer turn.
+            s4 = create_session(con, title="Brand New", owner_username="sofia", now=1000.0)
+            ordered2 = [s["session_id"] for s in list_sessions(con, owner_username="sofia")]
+            assert ordered2 == [s4["session_id"], s1["session_id"], s2["session_id"], s3["session_id"]]
+
+            # Sending a new turn in s2 brings s2 to the very top.
+            create_turn(
+                con,
+                session_id=s2["session_id"],
+                role="user",
+                status="done",
+                content="Back to s2",
+                started_at=1100.0,
+            )
+            ordered3 = [s["session_id"] for s in list_sessions(con, owner_username="sofia")]
+            assert ordered3 == [s2["session_id"], s4["session_id"], s1["session_id"], s3["session_id"]]
+        finally:
+            con.close()
+
+
+class TestChatUiPolishAndLocalTime:
+    def test_chat_page_renders_collapsible_sidebar_mini_portraits_and_local_time_tags(
+        self, isolated_ui_env: dict[str, Any]
+    ) -> None:
+        con = open_turns_db()
+        try:
+            sess = create_session(con, title="Night Watch", owner_username="sofia")
+            create_turn(
+                con,
+                session_id=sess["session_id"],
+                role="user",
+                status="done",
+                content="How are you tonight?",
+                created_at_utc="2026-11-25T17:13:51Z",
+                started_at=1795626831.0,
+            )
+            create_turn(
+                con,
+                session_id=sess["session_id"],
+                role="assistant",
+                status="done",
+                content="Still sharp.",
+                emotion="smug",
+                chip_id="cheap",
+                model="deepseek-flash",
+                created_at_utc="2026-11-25T17:14:05Z",
+                started_at=1795626845.0,
+                finished_at=1795626847.0,
+            )
+        finally:
+            con.close()
+
+        client = _login_sofia()
+        resp = client.get(f"/sessions/{sess['session_id']}/")
+        assert resp.status_code == 200
+        body = resp.content.decode("utf-8")
+
+        # Toggleable sidebar controls + mobile backdrop + topbar
+        assert 'id="app-shell"' in body
+        assert '<aside class="sidebar">' in body
+        assert 'id="sidebar-toggle-btn"' in body
+        assert 'id="sidebar-close-btn"' in body
+        assert 'id="sidebar-backdrop"' in body
+        assert 'class="chat-topbar"' in body
+
+        # Per-turn mini-portrait sits in its own header row (leaving shadow/body full-width)
+        assert 'class="msg-header msg-header-with-portrait"' in body
+        assert 'class="msg-mini-portrait"' in body
+        assert 'class="msg-mini-portrait-frame"' in body
+        assert 'data-portrait-state="smug"' in body
+        assert "/static/portraits/smug.png" in body
+        assert "Persistent Digital Being" in body
+        assert "Persistent Companion" not in body
+
+        # Dynamic browser-local timestamps keep canonical UTC ISO in `datetime` attribute
+        assert '<time class="local-time" datetime="2026-11-25T17:13:51Z"' in body
+        assert '<time class="local-time" datetime="2026-11-25T17:14:05Z"' in body
+        assert "formatLocalTimestamps" in body
+        assert "syncMiniPortraitFromStageHtml" in body
+
+        # Zero external CDN URLs
+        assert "https://" not in body
+        assert "http://" not in body
+
+        # Shelf drawer uses "Active Being" wording
+        shelf_resp = client.get("/drawers/shelf/")
+        assert shelf_resp.status_code == 200
+        shelf_html = shelf_resp.content.decode("utf-8")
+        assert "Active Being:" in shelf_html
+        assert "Active Companion:" not in shelf_html
+
+    def test_pending_turn_mini_portrait_starts_neutral_and_sse_done_emits_local_time(
+        self, isolated_ui_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_llm = _StubStreamLLMClient(
+            stream_rounds=[
+                [
+                    StreamChunk("text", "<shadow>Check cadence.</shadow>\nGood evening.\n<emotion>happy | calm greeting</emotion>"),
+                    StreamChunk(
+                        "done",
+                        model="deepseek-flash",
+                        endpoint="https://api.deepseek.com/chat/completions",
+                        prompt_tokens=100,
+                        completion_tokens=15,
+                    ),
+                ]
+            ]
+        )
+        monkeypatch.setattr(companion_views, "get_llm_client", lambda: fake_llm)
+
+        con = open_turns_db()
+        try:
+            sess = create_session(con, title="Live Stream", owner_username="sofia")
+        finally:
+            con.close()
+
+        client = _login_sofia()
+        post_resp = client.post(
+            f"/sessions/{sess['session_id']}/messages/",
+            {"message": "Hello Azoth", "tier": "cheap"},
+        )
+        assert post_resp.status_code == 200
+        post_html = post_resp.content.decode("utf-8")
+
+        # Pending assistant bubble starts its mini-portrait at neutral (sidebar OOB starts thinking)
+        assert 'class="msg-mini-portrait"' in post_html
+        mini_chunk = post_html.split('class="msg-mini-portrait"', 1)[1].split("</div>", 2)[0]
+        assert 'data-portrait-state="neutral"' in mini_chunk
+        assert '<time class="local-time" datetime="' in post_html
+
+        con = open_turns_db()
+        try:
+            turns = list_session_turns(con, sess["session_id"])
+            assistant_turn = turns[1]
+        finally:
+            con.close()
+
+        sse_resp = client.get(f"/turns/{assistant_turn['turn_id']}/stream/")
+        assert sse_resp.status_code == 200
+        raw_sse = b"".join(sse_resp.streaming_content).decode("utf-8")
+        frames = _parse_sse_frames(raw_sse)
+
+        portrait_frames = [data for name, data in frames if name == "portrait"]
+        assert any('data-portrait-state="talking"' in p for p in portrait_frames)
+        assert any('data-portrait-state="happy"' in p for p in portrait_frames)
+
+        done_frames = [data for name, data in frames if name == "done"]
+        assert len(done_frames) == 1
+        assert '<time class="local-time" datetime="' in done_frames[0]
+        assert "happy" in done_frames[0]
+
+    def test_css_enforces_sticky_portrait_square_aspect_ratio_and_mobile_layout(self) -> None:
+        css_path = Path(settings.COMPANION_STATIC_DIR) / "css" / "app.css"
+        css = css_path.read_text(encoding="utf-8")
+        assert ".portrait-dock" in css
+        assert "position: sticky;" in css
+        assert "aspect-ratio: 1 / 1;" in css
+        assert ".msg-mini-portrait-frame" in css
+        assert ".msg-header.msg-header-with-portrait" in css
+        assert "align-items: flex-start;" in css
+        assert "text-align: right;" in css
+        assert "object-fit: none;" in css
+        assert "top: -56px;" in css
+        assert ".msg-mini-portrait-frame.is-placeholder" in css
+        assert ".app-shell.is-sidebar-collapsed" in css
+        assert "@media (max-width: 860px)" in css
+        assert "height: 100dvh;" in css

@@ -1,0 +1,17 @@
+<details class="shadow-details">
+  <summary>
+    shadow note{% if chip_id %} &middot; {{ chip_id }}{% endif %}{% if model %} &middot; {{ model }}{% endif %}
+  </summary>
+  <div class="shadow-details-body">
+    {% if shadow_note %}
+    <p style="margin: 0 0 4px;">{{ shadow_note }}</p>
+    {% else %}
+    <p style="margin: 0 0 4px; font-style: italic;">(no shadow note recorded)</p>
+    {% endif %}
+    {% if endpoint %}
+    <div style="font-family: var(--font-mono); font-size: 0.7rem; opacity: 0.75;">
+      endpoint: {{ endpoint }}
+    </div>
+    {% endif %}
+  </div>
+</details>

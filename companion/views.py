@@ -1,0 +1,1786 @@
+"""Django + HTMX 2 + SSE views for the persistent vampire companion UI.
+
+Security & Privacy Boundaries:
+- Every companion view requires Django session authentication (`@login_required`).
+- Sessions are strictly owned by `owner_username == request.user.username`;
+  other users' sessions and turns return 404.
+- Guests (`not speaker.is_primary`) are strictly isolated:
+  - Cannot access Pending Drafts, Private Diary, or Shelf Inspector drawers (403).
+  - Cannot select or submit `premium` or local model tiers (`cheap` only).
+  - Their turns cannot load `human.json`, other users' `people/*`, or search
+    Sofia's sessions/archive.
+- Endpoint-enforced diary privacy: `drawer_diary_view` and `write_diary_view`
+  NEVER load, decode, or pass `body_b64` or entry prose—only dates, entry
+  counts, unrecorded turn count, and privacy-safe outcome notices.
+"""
+
+from __future__ import annotations
+
+import html
+import json
+import time
+from collections.abc import Iterator
+from typing import Any
+
+from django.contrib.auth.decorators import login_required
+from django.contrib.auth.views import LoginView, LogoutView
+from django.http import (
+    FileResponse,
+    Http404,
+    HttpRequest,
+    HttpResponse,
+    HttpResponseBadRequest,
+    HttpResponseForbidden,
+    JsonResponse,
+    StreamingHttpResponse,
+)
+from django.shortcuts import redirect, render
+from django.template.loader import render_to_string
+from django.views.decorators.http import require_GET, require_POST
+
+from companion.auth import (
+    SpeakerIdentity,
+    allowed_tiers_for_speaker,
+    require_primary_user,
+    resolve_speaker_from_user,
+)
+from companion.config import (
+    load_companion_config,
+    load_models_config,
+)
+from companion.engine.dreamcycle import run_dreamcycle
+from companion.engine.idle_thoughts import run_idle_thoughts
+from companion.engine.pulse import get_pulse_status
+from companion.engine.reachout import (
+    get_unanswered_reachout_count,
+    get_unread_reachout_sessions,
+    list_reachout_audit,
+    load_reachout_config,
+    mark_session_reachout_read,
+    reset_reachout_schedule_on_user_message,
+    run_reachout_knock,
+)
+from companion.engine.reflection import run_self_reflection
+from companion.engine.sse import format_sse_event
+from companion.engine.thinking_buffer import (
+    append_thinking_chunk,
+    finish_thinking_turn,
+    is_native_thinking_debug_enabled,
+    list_thinking_entries,
+    start_thinking_turn,
+    thinking_status_summary,
+)
+from companion.engine.turn_loop import (
+    MAX_TOOL_ROUNDS,
+    SessionLockedError,
+    resolve_turn_mode,
+    run_turn,
+)
+from companion.guards.chip_policy import ConfigError, resolve_chat_tier
+from companion.guards.db import (
+    complete_turn,
+    count_unrecorded_turns,
+    count_unreflected_turns,
+    create_session,
+    create_turn,
+    delete_session,
+    get_last_settled_emotion,
+    get_session,
+    get_turn,
+    list_session_turns,
+    list_sessions,
+    open_turns_db,
+    update_session_title,
+)
+from companion.guards.host_idle import get_host_idle_seconds, record_primary_web_activity
+from companion.guards.killswitch import outbound_enabled
+from companion.llm.client import LLMClient
+from companion.logging_store import log_companion_event
+from companion.memory.emotion_telemetry import format_emotion_display
+from companion.memory.attachments import (
+    AttachmentValidationError,
+    MAX_ATTACHMENTS_PER_TURN,
+    delete_attachment_files,
+    delete_session_attachments,
+    parse_attachments_json,
+    resolve_attachment_file,
+    save_image_attachment,
+)
+from companion.memory.autonomy import (
+    acknowledge_change,
+    flag_change_for_revision,
+    list_autonomous_changes,
+    preview_change_diff,
+    revert_change_to_backup,
+)
+from companion.memory.carryover import MAX_CARRYOVER_ITEMS, load_carryover_items
+from companion.memory.diary import consider_diary_entry, list_diary_summary
+from companion.memory.objections import list_design_objections, respond_to_objection
+from companion.memory.people import CARD_VISIBILITY_NOTICE, read_person_card
+from companion.memory.promotion import (
+    PROPOSE_MEMORY_UPDATE_TOOL_SCHEMA,
+    get_draft,
+    list_drafts,
+    list_drafts_grouped_by_target,
+    make_propose_memory_tool_handler,
+    preview_draft_diff,
+    promote_draft,
+    reject_draft,
+)
+from companion.memory.shelf import load_shelf
+from companion.memory.shelf_proposals import (
+    PROPOSABLE_SHELF_FILES,
+    apply_shelf_proposal,
+    create_shelf_proposal,
+    list_shelf_proposals,
+    withdraw_shelf_proposal,
+)
+from companion.memory.stats import summarize_decision_stats
+from companion.memory.suggestions import list_suggestions, respond_to_suggestion
+from companion.memory.threads import list_active_threads
+
+
+class CompanionLoginView(LoginView):
+    template_name = "companion/login.html"
+    redirect_authenticated_user = True
+
+    def get_context_data(self, **kwargs: Any) -> dict[str, Any]:
+        ctx = super().get_context_data(**kwargs)
+        companion_cfg = load_companion_config()
+        ctx["companion_name"] = companion_cfg.name
+        return ctx
+
+
+class CompanionLogoutView(LogoutView):
+    http_method_names = ["post"]
+
+
+def get_llm_client() -> LLMClient:
+    """Factory hook for constructing the LLMClient (easily overridden in tests)."""
+    return LLMClient()
+
+
+def _get_self_reflection_pulse_info() -> dict[str, Any] | None:
+    try:
+        for row in get_pulse_status():
+            if row["module"] == "self_reflection":
+                return row
+    except Exception:
+        return None
+    return None
+
+
+def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
+    """Privacy-safe live sidebar counts, change signatures, and pulse schedule status."""
+    now_ts = time.time()
+    my_card = read_person_card(speaker.username)
+    my_card_sig = ""
+    if my_card is not None:
+        claims = my_card.get("claims") or []
+        my_card_sig = f"{len(claims)}:" + ",".join(
+            f"{c.get('id', '')}:{c.get('status', '')}" for c in claims
+        )
+
+    payload: dict[str, Any] = {
+        "server_now_ts": now_ts,
+        "is_primary": speaker.is_primary,
+        "my_card_sig": my_card_sig,
+    }
+    if not speaker.is_primary:
+        return payload
+
+    shelf = load_shelf()
+    pending_drafts = list_drafts(status="pending")
+    denied_drafts = list_drafts(status="denied_justified")
+    unreviewed_changes = list_autonomous_changes(review_status="unreviewed")
+    flagged_changes = list_autonomous_changes(review_status="flagged_for_revision")
+    open_objections = list_design_objections(status="open")
+    open_suggestions = list_suggestions(status="open")
+    diary_dates = list_diary_summary()
+    all_proposals = list_shelf_proposals()
+    active_proposals = [
+        p for p in all_proposals if p.get("status") not in ("applied", "withdrawn")
+    ]
+    unread_reachouts = get_unread_reachout_sessions()
+    pulse_rows = []
+    try:
+        pulse_rows = get_pulse_status()
+    except Exception:
+        pulse_rows = []
+    pulse_by_mod = {row["module"]: row for row in pulse_rows}
+    pulse_info = pulse_by_mod.get("self_reflection")
+    thinking_debug = is_native_thinking_debug_enabled()
+    thinking_meta = (
+        thinking_status_summary()
+        if thinking_debug
+        else {"count": 0, "streaming": False, "sig": ""}
+    )
+
+    changes_sig = "|".join(
+        sorted(
+            f"{c.get('change_id', '')}:{c.get('review_status', '')}"
+            for c in (unreviewed_changes + flagged_changes)
+        )
+    )
+    drafts_sig = "|".join(
+        sorted(
+            f"{d.get('draft_id', '')}:r{d.get('revision', 1)}:{d.get('resubmission_kind', '')}"
+            for d in pending_drafts
+        )
+    )
+    if changes_sig:
+        drafts_sig = f"{drafts_sig}||chg:{changes_sig}" if drafts_sig else f"chg:{changes_sig}"
+    objections_sig = "|".join(
+        sorted(str(o.get("objection_id") or "") for o in open_objections)
+    )
+    suggestions_sig = "|".join(
+        sorted(str(s.get("suggestion_id") or "") for s in open_suggestions)
+    )
+    diary_sig = "|".join(
+        f"{row.get('date', '')}:{row.get('entry_count', 0)}" for row in diary_dates
+    )
+    shelf_proposals_sig = "|".join(
+        sorted(
+            f"{p.get('proposal_id', '')}:{p.get('status', '')}"
+            for p in active_proposals
+        )
+    )
+    shelf_sig = (
+        f"{shelf.token_estimate}:"
+        + "|".join(f"{f.filename}:{len(f.content)}" for f in shelf.files)
+        + (f"||prop:{shelf_proposals_sig}" if shelf_proposals_sig else "")
+    )
+
+    payload.update(
+        {
+            "pending_draft_count": len(pending_drafts),
+            "denied_draft_count": len(denied_drafts),
+            "unreviewed_change_count": len(unreviewed_changes),
+            "flagged_change_count": len(flagged_changes),
+            "open_objection_count": len(open_objections),
+            "open_suggestion_count": len(open_suggestions),
+            "pending_shelf_proposals_count": len(active_proposals),
+            "unread_reachout_sessions": unread_reachouts,
+            "unread_reachout_count": len(unread_reachouts),
+            "shelf_token_estimate": shelf.token_estimate,
+            "shelf_token_cap": shelf.token_cap,
+            "shelf_over_cap": shelf.over_cap,
+            "drafts_sig": drafts_sig,
+            "changes_sig": changes_sig,
+            "objections_sig": objections_sig,
+            "suggestions_sig": suggestions_sig,
+            "diary_sig": diary_sig,
+            "shelf_sig": shelf_sig,
+            "shelf_proposals_sig": shelf_proposals_sig,
+            "thinking_count": thinking_meta["count"],
+            "thinking_streaming": thinking_meta["streaming"],
+            "thinking_sig": thinking_meta["sig"],
+            "pulse_modules": pulse_by_mod,
+            "pulse": {
+                "enabled": bool(pulse_info.get("enabled")) if pulse_info else False,
+                "min_interval": pulse_info.get("min_interval", "") if pulse_info else "",
+                "max_interval": pulse_info.get("max_interval", "") if pulse_info else "",
+                "chip": pulse_info.get("chip", "") if pulse_info else "",
+                "next_run_ts": pulse_info.get("next_run_ts") if pulse_info else None,
+                "last_run_ts": pulse_info.get("last_run_ts") if pulse_info else None,
+                "last_event_ts": pulse_info.get("last_event_ts") if pulse_info else None,
+                "last_action_count": pulse_info.get("last_action_count") if pulse_info else None,
+                "last_color": pulse_info.get("last_color", "") if pulse_info else "",
+                "last_summary": pulse_info.get("last_summary", "") if pulse_info else "",
+            },
+        }
+    )
+    return payload
+
+
+@login_required
+@require_GET
+def menu_status_view(request: HttpRequest) -> HttpResponse:
+    speaker = resolve_speaker_from_user(request.user)
+    return JsonResponse(_build_menu_status_payload(speaker))
+
+
+def _menu_status_change_key(payload: dict[str, Any]) -> str:
+    """Canonical comparison key for menu_status excluding ticking `server_now_ts`."""
+    comparable = {k: v for k, v in payload.items() if k != "server_now_ts"}
+    return json.dumps(comparable, sort_keys=True, ensure_ascii=False)
+
+
+@login_required
+@require_GET
+def menu_status_stream_view(request: HttpRequest) -> StreamingHttpResponse:
+    """Server-Sent Events stream pushing menu status updates only when state changes."""
+    speaker = resolve_speaker_from_user(request.user)
+    once = request.GET.get("once") == "1"
+
+    def _event_stream():
+        last_key = ""
+        idle_ticks = 0
+        try:
+            initial = _build_menu_status_payload(speaker)
+            last_key = _menu_status_change_key(initial)
+            yield f"event: menu_status\ndata: {json.dumps(initial, ensure_ascii=False)}\n\n"
+            if once:
+                return
+            while True:
+                time.sleep(3.0)
+                current = _build_menu_status_payload(speaker)
+                cur_key = _menu_status_change_key(current)
+                if cur_key != last_key:
+                    last_key = cur_key
+                    idle_ticks = 0
+                    yield f"event: menu_status\ndata: {json.dumps(current, ensure_ascii=False)}\n\n"
+                else:
+                    idle_ticks += 1
+                    if idle_ticks >= 8:
+                        idle_ticks = 0
+                        yield ": keepalive\n\n"
+        except GeneratorExit:
+            return
+
+    resp = StreamingHttpResponse(_event_stream(), content_type="text/event-stream")
+    resp["Cache-Control"] = "no-cache"
+    resp["X-Accel-Buffering"] = "no"
+    return resp
+
+
+def _base_sidebar_context(
+    *,
+    speaker: SpeakerIdentity,
+    active_session: dict[str, Any],
+    sessions: list[dict[str, Any]],
+    selected_tier: str,
+    portrait_state: str,
+) -> dict[str, Any]:
+    companion_cfg = load_companion_config()
+    models_cfg = load_models_config()
+    allowed_tiers = allowed_tiers_for_speaker(speaker, models_cfg)
+    tier_groups = [
+        {
+            "tier_id": tier_id,
+            "label": tier_id,
+            "models": [
+                {
+                    "value": tier_id,
+                    "model": models_cfg.tiers[tier_id].model,
+                    "provider": models_cfg.tiers[tier_id].provider,
+                    "supports_vision": models_cfg.tiers[tier_id].supports_vision,
+                    "max_tokens": models_cfg.tiers[tier_id].max_tokens,
+                }
+            ],
+        }
+        for tier_id in allowed_tiers
+    ]
+
+    context: dict[str, Any] = {
+        "companion_name": companion_cfg.name,
+        "portrait_scale": companion_cfg.portrait_scale,
+        "portrait_state": portrait_state,
+        "speaker": speaker,
+        "speaker_username": speaker.username,
+        "speaker_display_name": speaker.display_name,
+        "is_primary_user": speaker.is_primary,
+        "active_session": active_session,
+        "sessions": sessions,
+        "selected_tier": selected_tier,
+        "selected_mode": "chat",
+        "chat_tool_rounds": MAX_TOOL_ROUNDS,
+        "deep_tool_rounds": MAX_TOOL_ROUNDS * 2,
+        "tiers": allowed_tiers,
+        "tier_groups": tier_groups,
+        "outbound_is_enabled": outbound_enabled(),
+        "pending_draft_count": 0,
+        "unreviewed_change_count": 0,
+        "open_objection_count": 0,
+        "open_suggestion_count": 0,
+        "pending_shelf_proposals_count": 0,
+        "unread_reachout_sessions": set(),
+        "shelf_token_estimate": 0,
+        "shelf_token_cap": companion_cfg.shelf_token_cap,
+        "shelf_over_cap": False,
+        "native_thinking_debug": False,
+        "thinking_count": 0,
+        "thinking_streaming": False,
+        "pulse_info": None,
+        "server_now_ts": time.time(),
+    }
+    if speaker.is_primary:
+        shelf = load_shelf()
+        pending_drafts = list_drafts(status="pending")
+        unreviewed_changes = list_autonomous_changes(review_status="unreviewed")
+        open_objections = list_design_objections(status="open")
+        open_suggestions = list_suggestions(status="open")
+        active_proposals = [
+            p
+            for p in list_shelf_proposals()
+            if p.get("status") not in ("applied", "withdrawn")
+        ]
+        thinking_debug = is_native_thinking_debug_enabled()
+        thinking_meta = (
+            thinking_status_summary()
+            if thinking_debug
+            else {"count": 0, "streaming": False, "sig": ""}
+        )
+        context["pending_draft_count"] = len(pending_drafts)
+        context["unreviewed_change_count"] = len(unreviewed_changes)
+        context["open_objection_count"] = len(open_objections)
+        context["open_suggestion_count"] = len(open_suggestions)
+        context["pending_shelf_proposals_count"] = len(active_proposals)
+        context["unread_reachout_sessions"] = set(get_unread_reachout_sessions())
+        context["shelf_token_estimate"] = shelf.token_estimate
+        context["shelf_token_cap"] = shelf.token_cap
+        context["shelf_over_cap"] = shelf.over_cap
+        context["native_thinking_debug"] = thinking_debug
+        context["thinking_count"] = thinking_meta["count"]
+        context["thinking_streaming"] = thinking_meta["streaming"]
+        context["pulse_info"] = _get_self_reflection_pulse_info()
+    return context
+
+
+def _render_portrait_partial(state: str, *, companion_name: str, portrait_scale: int) -> str:
+    return render_to_string(
+        "companion/partials/_portrait_stage.html",
+        {
+            "portrait_state": state,
+            "companion_name": companion_name,
+            "portrait_scale": portrait_scale,
+        },
+    )
+
+
+def _render_shadow_partial(
+    *,
+    shadow_note: str,
+    chip_id: str,
+    model: str,
+    endpoint: str = "",
+) -> str:
+    return render_to_string(
+        "companion/partials/_shadow_details.html",
+        {
+            "shadow_note": shadow_note,
+            "chip_id": chip_id,
+            "model": model,
+            "endpoint": endpoint,
+        },
+    )
+
+
+def _render_emotion_partial(
+    *,
+    emotion: str,
+    emotion_reasoning: str = "",
+    emotion_source: str = "",
+    opened_emotion: str = "",
+) -> str:
+    emotion_display = format_emotion_display(
+        emotion,
+        opened_emotion=opened_emotion,
+        emotion_source=emotion_source,
+    )
+    return render_to_string(
+        "companion/partials/_emotion_details.html",
+        {
+            "emotion": emotion,
+            "emotion_display": emotion_display,
+            "emotion_reasoning": emotion_reasoning,
+            "emotion_source": emotion_source,
+        },
+    )
+
+
+def _render_turn_meta(
+    *,
+    chip_id: str,
+    model: str,
+    emotion: str,
+    created_at_utc: str = "",
+    opened_emotion: str = "",
+    emotion_source: str = "",
+) -> str:
+    emotion_display = (
+        format_emotion_display(
+            emotion,
+            opened_emotion=opened_emotion,
+            emotion_source=emotion_source,
+        )
+        if emotion
+        else ""
+    )
+    parts: list[str] = []
+    ts = (created_at_utc or "").strip()
+    if ts:
+        esc_ts = html.escape(ts, quote=True)
+        parts.append(
+            f'<time class="local-time" datetime="{esc_ts}" title="{esc_ts}">{esc_ts}</time>'
+        )
+    for p in (chip_id, model, emotion_display):
+        if p:
+            parts.append(html.escape(p))
+    return " | ".join(parts)
+
+
+def _format_token_chunk_html(text: str) -> str:
+    """Escape visible token text safely and preserve line breaks for HTML streaming."""
+    return html.escape(text).replace("\n", "<br>")
+
+
+def _require_owned_session(
+    con: Any,
+    session_id: str,
+    speaker: SpeakerIdentity,
+) -> dict[str, Any]:
+    sess = get_session(con, session_id)
+    if sess is None or sess.get("owner_username") != speaker.username:
+        raise Http404(f"Session not found: {session_id}")
+    return sess
+
+
+@login_required
+@require_GET
+def index_view(request: HttpRequest) -> HttpResponse:
+    speaker = resolve_speaker_from_user(request.user)
+    con = open_turns_db()
+    try:
+        sessions = list_sessions(con, owner_username=speaker.username)
+        if not sessions:
+            sess = create_session(
+                con,
+                title="Session 1",
+                owner_username=speaker.username,
+            )
+            return redirect("companion:session_detail", session_id=sess["session_id"])
+        return redirect("companion:session_detail", session_id=sessions[0]["session_id"])
+    finally:
+        con.close()
+
+
+@login_required
+@require_POST
+def new_session_view(request: HttpRequest) -> HttpResponse:
+    speaker = resolve_speaker_from_user(request.user)
+    con = open_turns_db()
+    try:
+        existing = list_sessions(con, owner_username=speaker.username)
+        title = (request.POST.get("title") or "").strip() or f"Session {len(existing) + 1}"
+        sess = create_session(
+            con,
+            title=title[:80],
+            owner_username=speaker.username,
+        )
+    finally:
+        con.close()
+    return redirect("companion:session_detail", session_id=sess["session_id"])
+
+
+@login_required
+@require_POST
+def delete_session_view(request: HttpRequest, session_id: str) -> HttpResponse:
+    speaker = resolve_speaker_from_user(request.user)
+    con = open_turns_db()
+    try:
+        _require_owned_session(con, session_id, speaker)
+        delete_session(con, session_id)
+    finally:
+        con.close()
+    delete_session_attachments(session_id)
+    return redirect("companion:index")
+
+
+@login_required
+@require_GET
+def turn_attachment_view(
+    request: HttpRequest,
+    session_id: str,
+    att_id: str,
+) -> HttpResponse:
+    """Serve an image attachment strictly scoped to the authenticated session owner."""
+    speaker = resolve_speaker_from_user(request.user)
+    con = open_turns_db()
+    try:
+        _require_owned_session(con, session_id, speaker)
+    finally:
+        con.close()
+
+    resolved = resolve_attachment_file(session_id, att_id)
+    if resolved is None:
+        raise Http404(f"Attachment not found: {att_id}")
+    path, mime_type = resolved
+    resp = FileResponse(path.open("rb"), content_type=mime_type)
+    resp["X-Content-Type-Options"] = "nosniff"
+    resp["Cache-Control"] = "private, max-age=3600"
+    return resp
+
+
+@login_required
+@require_GET
+def session_view(request: HttpRequest, session_id: str) -> HttpResponse:
+    speaker = resolve_speaker_from_user(request.user)
+    if speaker.is_primary:
+        record_primary_web_activity()
+    con = open_turns_db()
+    try:
+        active = _require_owned_session(con, session_id, speaker)
+        if speaker.is_primary:
+            mark_session_reachout_read(session_id, turns_con=con)
+        sessions = list_sessions(con, owner_username=speaker.username)
+        turns = list_session_turns(con, session_id)
+        last_emotion = get_last_settled_emotion(con, session_id, default="neutral")
+    finally:
+        con.close()
+
+    for t in turns:
+        raw_init = str(t.get("initiative_meta") or "").strip()
+        if raw_init:
+            try:
+                parsed = json.loads(raw_init)
+                t["initiative"] = parsed if isinstance(parsed, dict) else None
+            except ValueError:
+                t["initiative"] = None
+        else:
+            t["initiative"] = None
+        t["attachments"] = parse_attachments_json(t.get("attachments_json"))
+        t["emotion_display"] = (
+            format_emotion_display(
+                t.get("emotion") or "",
+                opened_emotion=t.get("opened_emotion") or "",
+                emotion_source=t.get("emotion_source") or "",
+            )
+            if t.get("emotion")
+            else ""
+        )
+
+    models_cfg = load_models_config()
+    allowed = allowed_tiers_for_speaker(speaker, models_cfg)
+    fallback_tier = (
+        models_cfg.default_chat_tier
+        if models_cfg.default_chat_tier in allowed
+        else allowed[0]
+    )
+    requested_tier = request.GET.get("tier") or fallback_tier
+    try:
+        selected_tier = resolve_chat_tier(requested_tier)
+    except ConfigError:
+        selected_tier = fallback_tier
+    if selected_tier not in allowed:
+        selected_tier = fallback_tier
+
+    context = _base_sidebar_context(
+        speaker=speaker,
+        active_session=active,
+        sessions=sessions,
+        selected_tier=selected_tier,
+        portrait_state=last_emotion,
+    )
+    context["turns"] = turns
+    return render(request, "companion/chat.html", context)
+
+
+@login_required
+@require_POST
+def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
+    speaker = resolve_speaker_from_user(request.user)
+    message = (request.POST.get("message") or "").strip()
+    uploaded_files = list(request.FILES.getlist("images"))
+    if not message and not uploaded_files:
+        return HttpResponseBadRequest("Message cannot be empty.")
+
+    models_cfg = load_models_config()
+    allowed = allowed_tiers_for_speaker(speaker, models_cfg)
+    default_tier = (
+        models_cfg.default_chat_tier
+        if models_cfg.default_chat_tier in allowed
+        else allowed[0]
+    )
+    raw_tier = request.POST.get("tier") or default_tier
+    selected_mode = resolve_turn_mode(request.POST.get("mode"))
+    try:
+        selected_tier = resolve_chat_tier(raw_tier)
+    except ConfigError as exc:
+        return HttpResponseBadRequest(str(exc))
+
+    if selected_tier not in allowed:
+        return HttpResponseForbidden(
+            f"Tier {selected_tier!r} is not permitted for this account."
+        )
+
+    tier_cfg = models_cfg.get_tier(selected_tier)
+    if uploaded_files and not tier_cfg.supports_vision:
+        return HttpResponseBadRequest(
+            f"Selected chip {selected_tier!r} ({tier_cfg.model}) does not support image attachments."
+        )
+    if len(uploaded_files) > MAX_ATTACHMENTS_PER_TURN:
+        return HttpResponseBadRequest(
+            f"At most {MAX_ATTACHMENTS_PER_TURN} images may be attached per message."
+        )
+
+    companion_cfg = load_companion_config()
+    saved_attachments: list[dict[str, Any]] = []
+    con = open_turns_db()
+    try:
+        sess = _require_owned_session(con, session_id, speaker)
+
+        if uploaded_files:
+            try:
+                for up_file in uploaded_files:
+                    raw_bytes = up_file.read()
+                    meta = save_image_attachment(
+                        session_id=session_id,
+                        filename=getattr(up_file, "name", "") or "image",
+                        raw_bytes=raw_bytes,
+                    )
+                    saved_attachments.append(meta)
+            except AttachmentValidationError as exc:
+                if saved_attachments:
+                    delete_attachment_files(
+                        session_id, [a["id"] for a in saved_attachments]
+                    )
+                return HttpResponseBadRequest(str(exc))
+
+        attachments_json_str = (
+            json.dumps(saved_attachments, ensure_ascii=False)
+            if saved_attachments
+            else ""
+        )
+
+        existing_turns = list_session_turns(con, session_id, limit=1)
+        now = time.time()
+        try:
+            user_turn = create_turn(
+                con,
+                session_id=session_id,
+                role="user",
+                speaker=speaker.display_name,
+                status="done",
+                content=message,
+                attachments_json=attachments_json_str,
+                started_at=now,
+                finished_at=now,
+            )
+            assistant_turn = create_turn(
+                con,
+                session_id=session_id,
+                role="assistant",
+                speaker=companion_cfg.name,
+                status="pending",
+                content="",
+                shadow_note="",
+                emotion="neutral",
+                chip_id=selected_tier,
+                started_at=now + 0.001,
+            )
+        except Exception:
+            if saved_attachments:
+                delete_attachment_files(
+                    session_id, [a["id"] for a in saved_attachments]
+                )
+            raise
+
+        # Give newly started default-titled sessions a readable snippet title.
+        if not existing_turns and sess["title"].startswith("Session "):
+            if message:
+                snippet = message.splitlines()[0][:44].strip()
+            elif saved_attachments:
+                snippet = f"[Image] {saved_attachments[0]['filename']}"[:44].strip()
+            else:
+                snippet = ""
+            if snippet:
+                update_session_title(con, session_id, snippet)
+    finally:
+        con.close()
+
+    user_turn["attachments"] = saved_attachments
+
+    if speaker.is_primary:
+        record_primary_web_activity(now_epoch=now)
+        try:
+            reset_reachout_schedule_on_user_message(session_id, now_epoch=now)
+        except Exception:
+            pass
+
+    return render(
+        request,
+        "companion/partials/_turn_exchange_pending.html",
+        {
+            "companion_name": companion_cfg.name,
+            "speaker_display_name": speaker.display_name,
+            "portrait_scale": companion_cfg.portrait_scale,
+            "portrait_state": "thinking",
+            "user_turn": user_turn,
+            "assistant_turn": assistant_turn,
+            "output_mode": selected_mode,
+            "native_thinking_debug": speaker.is_primary and is_native_thinking_debug_enabled(),
+        },
+    )
+
+
+@login_required
+@require_GET
+def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpResponse:
+    speaker = resolve_speaker_from_user(request.user)
+    con = open_turns_db()
+    try:
+        turn_row = get_turn(con, turn_id)
+        if turn_row is None:
+            raise Http404(f"Turn not found: {turn_id}")
+        _require_owned_session(con, turn_row["session_id"], speaker)
+    finally:
+        con.close()
+
+    companion_cfg = load_companion_config()
+    models_cfg = load_models_config()
+    allowed = allowed_tiers_for_speaker(speaker, models_cfg)
+    fallback_tier = (
+        models_cfg.default_chat_tier
+        if models_cfg.default_chat_tier in allowed
+        else allowed[0]
+    )
+    session_id = turn_row["session_id"]
+
+    def _event_stream() -> Iterator[str]:
+        # Idempotent replay if the turn is already completed or errored on disk.
+        if turn_row["status"] == "error":
+            if turn_row["content"]:
+                yield format_sse_event("token", _format_token_chunk_html(turn_row["content"]))
+            portrait_html = _render_portrait_partial(
+                "neutral",
+                companion_name=companion_cfg.name,
+                portrait_scale=companion_cfg.portrait_scale,
+            )
+            yield format_sse_event("portrait", portrait_html)
+            yield format_sse_event("done", html.escape("system error | excluded from history & diary"))
+            return
+
+        if turn_row["status"] == "done":
+            settled = turn_row["emotion"] or "neutral"
+            shadow_html = _render_shadow_partial(
+                shadow_note=turn_row["shadow_note"] or "",
+                chip_id=turn_row["chip_id"] or "",
+                model=turn_row["model"] or "",
+                endpoint=turn_row["endpoint"] or "",
+            )
+            yield format_sse_event("shadow", shadow_html)
+            if turn_row["content"]:
+                yield format_sse_event("token", _format_token_chunk_html(turn_row["content"]))
+            portrait_html = _render_portrait_partial(
+                settled,
+                companion_name=companion_cfg.name,
+                portrait_scale=companion_cfg.portrait_scale,
+            )
+            yield format_sse_event("portrait", portrait_html)
+            meta_html = _render_turn_meta(
+                chip_id=turn_row["chip_id"] or "",
+                model=turn_row["model"] or "",
+                emotion=settled,
+                created_at_utc=turn_row.get("created_at_utc") or "",
+                opened_emotion=turn_row.get("opened_emotion") or "",
+                emotion_source=turn_row.get("emotion_source") or "",
+            )
+            emotion_html = _render_emotion_partial(
+                emotion=settled,
+                emotion_reasoning=turn_row.get("emotion_reasoning") or "",
+                emotion_source=turn_row.get("emotion_source") or "",
+                opened_emotion=turn_row.get("opened_emotion") or "",
+            )
+            yield format_sse_event("emotion", emotion_html)
+            yield format_sse_event("done", meta_html)
+            return
+
+        tier_id = turn_row["chip_id"] or fallback_tier
+        try:
+            tier_id = resolve_chat_tier(tier_id)
+        except ConfigError:
+            tier_id = fallback_tier
+        if tier_id not in allowed:
+            tier_id = fallback_tier
+        tier_cfg = models_cfg.get_tier(tier_id)
+        selected_mode = resolve_turn_mode(request.GET.get("mode"))
+
+        extra_schemas = [PROPOSE_MEMORY_UPDATE_TOOL_SCHEMA] if speaker.is_primary else None
+        extra_handlers = (
+            {"propose_memory_update": make_propose_memory_tool_handler()}
+            if speaker.is_primary
+            else None
+        )
+
+        client = get_llm_client()
+        debug_flag_enabled = is_native_thinking_debug_enabled()
+        track_thinking = speaker.is_primary and debug_flag_enabled
+        if track_thinking:
+            start_thinking_turn(
+                turn_id=turn_id,
+                session_id=session_id,
+                chip_id=tier_cfg.chip_id,
+                model=tier_cfg.model,
+                turn_mode=selected_mode,
+                started_at_utc=str(turn_row.get("created_at_utc") or ""),
+                is_summary=(tier_cfg.provider == "gemini"),
+            )
+        try:
+            for ev in run_turn(
+                session_id=session_id,
+                turn_id=turn_id,
+                tier_id=tier_id,
+                turn_mode=selected_mode,
+                speaker=speaker,
+                client=client,
+                models_cfg=models_cfg,
+                extra_tool_schemas=extra_schemas,
+                extra_tool_handlers=extra_handlers,
+                include_thoughts=track_thinking,
+                native_thinking_debug=debug_flag_enabled,
+            ):
+                if ev.event == "portrait":
+                    state = ev.data["state"]
+                    if state == "thinking":
+                        continue
+                    portrait_html = _render_portrait_partial(
+                        state,
+                        companion_name=companion_cfg.name,
+                        portrait_scale=companion_cfg.portrait_scale,
+                    )
+                    yield format_sse_event("portrait", portrait_html)
+                elif ev.event == "shadow":
+                    shadow_html = _render_shadow_partial(
+                        shadow_note=ev.data.get("shadow_note", ""),
+                        chip_id=tier_cfg.chip_id,
+                        model=tier_cfg.model,
+                        endpoint=tier_cfg.endpoint,
+                    )
+                    yield format_sse_event("shadow", shadow_html)
+                elif ev.event == "thought":
+                    if track_thinking:
+                        r_idx = int(ev.data.get("round_index", 0))
+                        t_text = str(ev.data.get("text") or "")
+                        is_sum = bool(ev.data.get("is_summary", False))
+                        append_thinking_chunk(
+                            turn_id,
+                            round_index=r_idx,
+                            text=t_text,
+                            is_summary=is_sum,
+                        )
+                        yield format_sse_event(
+                            "thought",
+                            json.dumps(
+                                {
+                                    "turn_id": turn_id,
+                                    "round_index": r_idx,
+                                    "text": t_text,
+                                    "is_summary": is_sum,
+                                },
+                                ensure_ascii=False,
+                            ),
+                        )
+                elif ev.event == "token":
+                    yield format_sse_event("token", _format_token_chunk_html(ev.data["text"]))
+                elif ev.event == "done":
+                    emotion_html = _render_emotion_partial(
+                        emotion=ev.data.get("emotion", "neutral"),
+                        emotion_reasoning=ev.data.get("emotion_reasoning", ""),
+                        emotion_source=ev.data.get("emotion_source", ""),
+                        opened_emotion=ev.data.get("opened_emotion", ""),
+                    )
+                    yield format_sse_event("emotion", emotion_html)
+                    meta_html = _render_turn_meta(
+                        chip_id=ev.data.get("chip_id", ""),
+                        model=ev.data.get("model", ""),
+                        emotion=ev.data.get("emotion", "neutral"),
+                        created_at_utc=ev.data.get("created_at_utc", ""),
+                        opened_emotion=ev.data.get("opened_emotion", ""),
+                        emotion_source=ev.data.get("emotion_source", ""),
+                    )
+                    yield format_sse_event("done", meta_html)
+        except SessionLockedError as exc:
+            err_msg = f"[Session busy: {exc}]"
+            yield format_sse_event("token", _format_token_chunk_html(err_msg))
+            yield format_sse_event(
+                "portrait",
+                _render_portrait_partial(
+                    "guarded",
+                    companion_name=companion_cfg.name,
+                    portrait_scale=companion_cfg.portrait_scale,
+                ),
+            )
+            yield format_sse_event("done", html.escape("session locked"))
+        except Exception as exc:
+            err_msg = f"[Turn failed: {exc}]"
+            log_companion_event(
+                category="turn",
+                level="error",
+                message=f"Turn {turn_id} failed on {tier_cfg.chip_id} ({tier_cfg.model}): {exc}",
+                detail={
+                    "turn_id": turn_id,
+                    "session_id": session_id,
+                    "chip_id": tier_cfg.chip_id,
+                    "model": tier_cfg.model,
+                    "endpoint": tier_cfg.endpoint,
+                    "error": str(exc),
+                },
+            )
+            tcon = open_turns_db()
+            try:
+                complete_turn(
+                    tcon,
+                    turn_id,
+                    status="error",
+                    content=err_msg,
+                    shadow_note="Turn aborted due to runtime error.",
+                    emotion="neutral",
+                    chip_id=tier_cfg.chip_id,
+                    model=tier_cfg.model,
+                    endpoint=tier_cfg.endpoint,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                )
+            finally:
+                tcon.close()
+            yield format_sse_event("token", _format_token_chunk_html(err_msg))
+            yield format_sse_event(
+                "portrait",
+                _render_portrait_partial(
+                    "neutral",
+                    companion_name=companion_cfg.name,
+                    portrait_scale=companion_cfg.portrait_scale,
+                ),
+            )
+            yield format_sse_event("done", html.escape("system error | excluded from history & diary"))
+        finally:
+            if track_thinking:
+                finish_thinking_turn(turn_id)
+
+    response = StreamingHttpResponse(_event_stream(), content_type="text/event-stream")
+    response["Cache-Control"] = "no-cache"
+    response["X-Accel-Buffering"] = "no"
+    return response
+
+
+# ---------------------------------------------------------------------------
+# Primary-user-only sidebar drawers: Pending Drafts, Private Diary, Shelf
+# ---------------------------------------------------------------------------
+
+
+def _drafts_drawer_context(*, notice: str = "", error: str = "") -> dict[str, Any]:
+    all_drafts = list_drafts()
+    all_changes = list_autonomous_changes(limit=30)
+    return {
+        "grouped_pending_drafts": list_drafts_grouped_by_target(status="pending"),
+        "pending_drafts": [d for d in all_drafts if d.get("status") == "pending"],
+        "denied_drafts": [d for d in all_drafts if d.get("status") == "denied_justified"],
+        "reviewed_drafts": [
+            d
+            for d in all_drafts
+            if d.get("status") not in ("pending", "denied_justified")
+        ][:10],
+        "unreviewed_changes": [c for c in all_changes if c.get("review_status") == "unreviewed"],
+        "flagged_changes": [
+            c for c in all_changes if c.get("review_status") in ("flagged_for_revision", "reverted")
+        ],
+        "acknowledged_changes": [
+            c for c in all_changes if c.get("review_status") == "acknowledged"
+        ][:10],
+        "notice": notice,
+        "error": error,
+    }
+
+
+@login_required
+@require_primary_user
+@require_GET
+def drawer_drafts_view(request: HttpRequest) -> HttpResponse:
+    return render(
+        request,
+        "companion/partials/_drawer_drafts.html",
+        _drafts_drawer_context(),
+    )
+
+
+@login_required
+@require_primary_user
+@require_GET
+def draft_diff_modal_view(request: HttpRequest, draft_id: str) -> HttpResponse:
+    try:
+        preview = preview_draft_diff(draft_id)
+    except FileNotFoundError as exc:
+        return HttpResponseBadRequest(str(exc))
+    except (PermissionError, ValueError, KeyError) as exc:
+        draft = get_draft(draft_id)
+        if draft is not None and request.headers.get("HX-Request") == "true":
+            return render(
+                request,
+                "companion/partials/_draft_diff_modal.html",
+                {
+                    "draft": draft,
+                    "draft_id": draft_id,
+                    "target_path": str(draft.get("target_path") or ""),
+                    "block_id": str(draft.get("block_id") or ""),
+                    "diff_lines": [],
+                    "has_changes": False,
+                    "preview_error": str(exc),
+                },
+            )
+        return HttpResponseBadRequest(str(exc))
+    return render(
+        request,
+        "companion/partials/_draft_diff_modal.html",
+        preview,
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def approve_draft_view(request: HttpRequest, draft_id: str) -> HttpResponse:
+    notice = ""
+    error = ""
+    review_note = (request.POST.get("review_note") or "").strip()
+    try:
+        res = promote_draft(draft_id, review_note=review_note)
+        backup_note = " (original backed up)" if res.get("backup_path") else ""
+        notice = (
+            f"Draft {draft_id} -> {res.get('status', 'promoted')} "
+            f"({res.get('target_path', '')}){backup_note}."
+        )
+    except (FileNotFoundError, PermissionError, ValueError, KeyError, RuntimeError) as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_drafts.html",
+        _drafts_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def reject_draft_view(request: HttpRequest, draft_id: str) -> HttpResponse:
+    notice = ""
+    error = ""
+    review_note = (request.POST.get("review_note") or "").strip()
+    try:
+        res = reject_draft(
+            draft_id,
+            review_note=review_note,
+            justified=True,
+        )
+        notice = (
+            f"Draft {draft_id} -> {res.get('status', 'denied_justified')} "
+            "(sent to justified denied queue for Azoth's next self-reflection)."
+        )
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_drafts.html",
+        _drafts_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_primary_user
+@require_GET
+def change_diff_modal_view(request: HttpRequest, change_id: str) -> HttpResponse:
+    try:
+        preview = preview_change_diff(change_id)
+    except (FileNotFoundError, PermissionError, ValueError, KeyError) as exc:
+        return HttpResponseBadRequest(str(exc))
+    return render(
+        request,
+        "companion/partials/_change_diff_modal.html",
+        preview,
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def acknowledge_change_view(request: HttpRequest, change_id: str) -> HttpResponse:
+    notice = ""
+    error = ""
+    note = (request.POST.get("note") or "").strip()
+    try:
+        rec = acknowledge_change(change_id, note=note)
+        notice = f"Change {rec['change_id']} ({rec['target_path']}) acknowledged."
+    except (FileNotFoundError, ValueError) as exc:
+        error = str(exc)
+    return render(
+        request,
+        "companion/partials/_drawer_drafts.html",
+        _drafts_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def flag_change_view(request: HttpRequest, change_id: str) -> HttpResponse:
+    notice = ""
+    error = ""
+    comment = (request.POST.get("comment") or "").strip()
+    try:
+        rec = flag_change_for_revision(change_id, comment=comment)
+        notice = (
+            f"Change {rec['change_id']} ({rec['target_path']}) flagged for Azoth's next self-reflection."
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        error = str(exc)
+    return render(
+        request,
+        "companion/partials/_drawer_drafts.html",
+        _drafts_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def revert_change_view(request: HttpRequest, change_id: str) -> HttpResponse:
+    notice = ""
+    error = ""
+    reason = (request.POST.get("reason") or "").strip()
+    try:
+        rec = revert_change_to_backup(change_id, reason=reason)
+        notice = (
+            f"Change {rec['change_id']} reverted from backup ({rec['target_path']}); "
+            "reason queued for Azoth's next reflection."
+        )
+    except (FileNotFoundError, PermissionError, ValueError) as exc:
+        error = str(exc)
+    return render(
+        request,
+        "companion/partials/_drawer_drafts.html",
+        _drafts_drawer_context(notice=notice, error=error),
+    )
+
+
+def _diary_drawer_metadata_context(*, notice: str = "", error: str = "") -> dict[str, Any]:
+    """Endpoint-enforced privacy: returns ONLY dates, counts, and status strings."""
+    con = open_turns_db()
+    try:
+        unrecorded_count = count_unrecorded_turns(con)
+    finally:
+        con.close()
+    return {
+        "diary_dates": list_diary_summary(),
+        "unrecorded_turn_count": unrecorded_count,
+        "notice": notice,
+        "error": error,
+    }
+
+
+@login_required
+@require_primary_user
+@require_GET
+def drawer_diary_view(request: HttpRequest) -> HttpResponse:
+    return render(
+        request,
+        "companion/partials/_drawer_diary.html",
+        _diary_drawer_metadata_context(),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def write_diary_view(request: HttpRequest) -> HttpResponse:
+    companion_cfg = load_companion_config()
+    notice = ""
+    error = ""
+    try:
+        # Human-triggered UI button pays via `premium`, while the decision prompt
+        # and Azoth's freedom to WRITE or SKIP are 100% identical to self-tool.
+        res = consider_diary_entry(
+            trigger="user_prompt",
+            explicit_user_tier="premium",
+            client=get_llm_client(),
+        )
+        if res.wrote:
+            notice = (
+                f"{companion_cfg.name} chose to write a diary entry for {res.date_str} "
+                f"({res.turns_recorded} message(s) recorded, chip={res.chip_id}, model={res.model})."
+            )
+        elif res.reason == "declined":
+            notice = (
+                f"{companion_cfg.name} reviewed {res.turns_considered} unrecorded message(s) "
+                f"and chose to wait for now (chip={res.chip_id}, model={res.model})."
+            )
+        elif res.reason == "no_unrecorded_turns":
+            notice = "No unrecorded messages since the last diary entry."
+        elif res.reason == "busy":
+            notice = "A diary check is already in progress."
+        else:
+            notice = f"No diary entry written ({res.reason})."
+    except Exception as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_diary.html",
+        _diary_drawer_metadata_context(notice=notice, error=error),
+    )
+
+
+def _shelf_drawer_context(*, notice: str = "", error: str = "") -> dict[str, Any]:
+    shelf = load_shelf()
+    return {
+        "shelf": shelf,
+        "shelf_proposals": list_shelf_proposals()[:15],
+        "proposable_files": sorted(PROPOSABLE_SHELF_FILES),
+        "notice": notice,
+        "error": error,
+    }
+
+
+@login_required
+@require_primary_user
+@require_GET
+def drawer_shelf_view(request: HttpRequest) -> HttpResponse:
+    return render(
+        request,
+        "companion/partials/_drawer_shelf.html",
+        _shelf_drawer_context(),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def create_shelf_proposal_view(request: HttpRequest) -> HttpResponse:
+    notice = ""
+    error = ""
+    filename = (request.POST.get("filename") or "").strip()
+    proposed_content = request.POST.get("proposed_content") or ""
+    rationale = (request.POST.get("rationale") or "").strip()
+    proposed_by = (request.POST.get("proposed_by") or "Sofia (drafted together with Neon)").strip()
+    try:
+        rec = create_shelf_proposal(
+            filename=filename,
+            proposed_content=proposed_content,
+            rationale=rationale,
+            proposed_by=proposed_by,
+        )
+        notice = (
+            f"Created shelf proposal {rec['proposal_id']} for {rec['target_path']} "
+            "(Azoth will see it on his next turn before anything changes on disk)."
+        )
+    except (PermissionError, ValueError) as exc:
+        error = str(exc)
+    return render(
+        request,
+        "companion/partials/_drawer_shelf.html",
+        _shelf_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def apply_shelf_proposal_view(request: HttpRequest, proposal_id: str) -> HttpResponse:
+    notice = ""
+    error = ""
+    use_counter = str(request.POST.get("use_counter") or "").strip().lower() in ("1", "true", "yes")
+    try:
+        res = apply_shelf_proposal(proposal_id, use_counter=use_counter)
+        backup_note = " (previous version backed up in data/backups/shelf/)" if res.get("backup_path") else ""
+        notice = f"Applied proposal {proposal_id} to {res['target_path']}{backup_note}."
+    except (FileNotFoundError, PermissionError, ValueError) as exc:
+        error = str(exc)
+    return render(
+        request,
+        "companion/partials/_drawer_shelf.html",
+        _shelf_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def withdraw_shelf_proposal_view(request: HttpRequest, proposal_id: str) -> HttpResponse:
+    notice = ""
+    error = ""
+    reason = (request.POST.get("reason") or "").strip()
+    try:
+        withdraw_shelf_proposal(proposal_id, reason=reason)
+        notice = f"Withdrew shelf proposal {proposal_id}."
+    except (FileNotFoundError, ValueError) as exc:
+        error = str(exc)
+    return render(
+        request,
+        "companion/partials/_drawer_shelf.html",
+        _shelf_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_GET
+def drawer_my_card_view(request: HttpRequest) -> HttpResponse:
+    """Auditable read-only view of the currently signed-in user's own `people/<username>.json` card."""
+    speaker = resolve_speaker_from_user(request.user)
+    companion_cfg = load_companion_config()
+    card = read_person_card(speaker.username)
+    return render(
+        request,
+        "companion/partials/_drawer_my_card.html",
+        {
+            "companion_name": companion_cfg.name,
+            "speaker": speaker,
+            "card": card,
+            "visibility_notice": CARD_VISIBILITY_NOTICE.format(username=speaker.username),
+        },
+    )
+
+
+@login_required
+@require_primary_user
+@require_GET
+def drawer_objections_view(request: HttpRequest) -> HttpResponse:
+    return render(
+        request,
+        "companion/partials/_drawer_objections.html",
+        {
+            "open_objections": list_design_objections(status="open"),
+            "responded_objections": [
+                o for o in list_design_objections() if o.get("status") != "open"
+            ][:15],
+            "notice": "",
+            "error": "",
+        },
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def respond_objection_view(request: HttpRequest, objection_id: str) -> HttpResponse:
+    notice = ""
+    error = ""
+    status = (request.POST.get("status") or "acknowledged").strip()
+    response_text = (request.POST.get("response_text") or "").strip()
+    try:
+        res = respond_to_objection(
+            objection_id,
+            status=status,
+            response_text=response_text,
+        )
+        notice = f"Objection {res['objection_id']} marked {res['status']}."
+    except (FileNotFoundError, ValueError) as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_objections.html",
+        {
+            "open_objections": list_design_objections(status="open"),
+            "responded_objections": [
+                o for o in list_design_objections() if o.get("status") != "open"
+            ][:15],
+            "notice": notice,
+            "error": error,
+        },
+    )
+
+
+@login_required
+@require_primary_user
+@require_GET
+def drawer_suggestions_view(request: HttpRequest) -> HttpResponse:
+    return render(
+        request,
+        "companion/partials/_drawer_suggestions.html",
+        {
+            "open_suggestions": list_suggestions(status="open"),
+            "responded_suggestions": [
+                s for s in list_suggestions() if s.get("status") != "open"
+            ][:15],
+            "notice": "",
+            "error": "",
+        },
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def respond_suggestion_view(request: HttpRequest, suggestion_id: str) -> HttpResponse:
+    notice = ""
+    error = ""
+    status = (request.POST.get("status") or "acknowledged").strip()
+    response_text = (request.POST.get("response_text") or "").strip()
+    try:
+        res = respond_to_suggestion(
+            suggestion_id,
+            status=status,
+            response_text=response_text,
+        )
+        notice = f"Suggestion {res['suggestion_id']} marked {res['status']}."
+    except (FileNotFoundError, ValueError) as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_suggestions.html",
+        {
+            "open_suggestions": list_suggestions(status="open"),
+            "responded_suggestions": [
+                s for s in list_suggestions() if s.get("status") != "open"
+            ][:15],
+            "notice": notice,
+            "error": error,
+        },
+    )
+
+
+def _reflection_drawer_context(
+    *,
+    notice: str = "",
+    error: str = "",
+    outcomes: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    con = open_turns_db()
+    try:
+        unreflected_count = count_unreflected_turns(con)
+        unrecorded_diary_count = count_unrecorded_turns(con)
+        unanswered_reachout_count = get_unanswered_reachout_count(con)
+    finally:
+        con.close()
+
+    pulse_info = None
+    pulse_modules: list[dict[str, Any]] = []
+    try:
+        pulse_modules = get_pulse_status()
+        for row in pulse_modules:
+            if row["module"] == "self_reflection":
+                pulse_info = row
+                break
+    except Exception:
+        pulse_info = None
+        pulse_modules = []
+
+    try:
+        ro_cfg = load_reachout_config()
+    except Exception:
+        ro_cfg = None
+
+    carryover_items = load_carryover_items()
+    active_threads = list_active_threads()
+    flagged_count = len(list_autonomous_changes(awaiting_azoth_only=True))
+    idle_s = get_host_idle_seconds()
+    return {
+        "unreflected_turn_count": unreflected_count,
+        "unrecorded_diary_count": unrecorded_diary_count,
+        "denied_draft_count": len(list_drafts(status="denied_justified")),
+        "flagged_change_count": flagged_count,
+        "carryover_items": carryover_items,
+        "carryover_cap": MAX_CARRYOVER_ITEMS,
+        "active_threads": active_threads,
+        "reachout_config": ro_cfg,
+        "unanswered_reachout_count": unanswered_reachout_count,
+        "host_idle_minutes": int(idle_s // 60) if idle_s is not None else None,
+        "reachout_audit": list_reachout_audit(limit=12),
+        "pulse_info": pulse_info,
+        "pulse_modules": pulse_modules,
+        "decision_stats": summarize_decision_stats(),
+        "outcomes": outcomes or [],
+        "notice": notice,
+        "error": error,
+    }
+
+
+@login_required
+@require_primary_user
+@require_GET
+def drawer_reflection_view(request: HttpRequest) -> HttpResponse:
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        _reflection_drawer_context(),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def run_reflection_view(request: HttpRequest) -> HttpResponse:
+    companion_cfg = load_companion_config()
+    notice = ""
+    error = ""
+    outcomes: list[dict[str, Any]] = []
+    try:
+        res = run_self_reflection(
+            trigger="user_prompt",
+            explicit_user_tier="premium",
+            client=get_llm_client(),
+        )
+        outcomes = list(res.action_outcomes)
+        if res.ran and res.chosen_actions:
+            actions_str = ", ".join(res.chosen_actions)
+            notice = (
+                f"{companion_cfg.name} reviewed {res.turns_reviewed} message(s) and ran: "
+                f"{actions_str} (chip={res.chip_id}, model={res.model})."
+            )
+        elif res.reason == "declined_all":
+            why = f" Reason: {res.skip_reason}" if res.skip_reason else ""
+            notice = (
+                f"{companion_cfg.name} reviewed {res.turns_reviewed} message(s) and chose "
+                f"no actions right now (chip={res.chip_id}, model={res.model}).{why}"
+            )
+        elif res.reason == "nothing_new":
+            notice = "No new unreflected or unrecorded messages to consider."
+        elif res.reason == "busy":
+            notice = "A self-reflection run is already in progress."
+        else:
+            notice = f"Self-reflection skipped ({res.reason})."
+    except Exception as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        _reflection_drawer_context(notice=notice, error=error, outcomes=outcomes),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def run_dreamcycle_view(request: HttpRequest) -> HttpResponse:
+    companion_cfg = load_companion_config()
+    notice = ""
+    error = ""
+    outcomes: list[dict[str, Any]] = []
+    try:
+        res = run_dreamcycle(
+            trigger="user_prompt",
+            explicit_user_tier="premium",
+            force=True,
+            client=get_llm_client(),
+        )
+        outcomes = [
+            {
+                "action": f"dreamcycle:{op.get('operation', 'update')}",
+                "status": "updated" if op.get("mode") == "autonomous" else "drafted",
+                "change_id": op.get("change_id"),
+                "draft_id": op.get("draft_id"),
+            }
+            for op in res.operations_drafted
+        ]
+        if res.reason == "consolidated":
+            notice = (
+                f"{companion_cfg.name} ran Dreamcycle and applied/drafted "
+                f"{len(res.operations_drafted)} consolidation operation(s) "
+                f"({res.llm_calls} call(s), chip={res.chip_id})."
+            )
+        elif res.reason == "silence":
+            notice = (
+                f"{companion_cfg.name} ran Dreamcycle and chose SILENCE "
+                f"({res.llm_calls} call(s)): {res.skip_reason}"
+            )
+        else:
+            notice = f"Dreamcycle skipped ({res.reason}): {res.skip_reason}"
+    except Exception as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        _reflection_drawer_context(notice=notice, error=error, outcomes=outcomes),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def run_idle_thoughts_view(request: HttpRequest) -> HttpResponse:
+    companion_cfg = load_companion_config()
+    notice = ""
+    error = ""
+    outcomes: list[dict[str, Any]] = []
+    try:
+        res = run_idle_thoughts(
+            trigger="user_prompt",
+            explicit_user_tier="premium",
+            force=True,
+            client=get_llm_client(),
+        )
+        if res.reason in ("carryover", "thread"):
+            outcomes = [{"action": f"idle:{res.destination}", **res.detail}]
+            notice = (
+                f"{companion_cfg.name} ran Idle Thoughts -> {res.destination} "
+                f"({res.llm_calls} call(s), chip={res.chip_id})."
+            )
+        elif res.reason == "silence":
+            notice = (
+                f"{companion_cfg.name} ran Idle Thoughts and chose SILENCE "
+                f"({res.llm_calls} call(s)): {res.skip_reason}"
+            )
+        else:
+            notice = f"Idle Thoughts skipped ({res.reason}): {res.skip_reason}"
+    except Exception as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        _reflection_drawer_context(notice=notice, error=error, outcomes=outcomes),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def run_reachout_view(request: HttpRequest) -> HttpResponse:
+    companion_cfg = load_companion_config()
+    notice = ""
+    error = ""
+    outcomes: list[dict[str, Any]] = []
+    try:
+        res = run_reachout_knock(
+            trigger="user_prompt",
+            explicit_user_tier="premium",
+            force=True,
+            client=get_llm_client(),
+        )
+        if res.reason == "reached_out":
+            outcomes = [
+                {
+                    "action": f"reach_out:{res.grounds_type}",
+                    "status": "delivered",
+                    "draft_id": (res.session_id or "")[:8],
+                }
+            ]
+            notice = (
+                f"{companion_cfg.name} chose to reach out ({res.grounds_type}) "
+                f"in session {(res.session_id or '')[:8]} ({res.llm_calls} call(s), chip={res.chip_id})."
+            )
+        elif res.reason == "silence":
+            notice = (
+                f"{companion_cfg.name} received the reach-out knock and chose SILENCE "
+                f"({res.llm_calls} call(s)): {res.skip_reason}"
+            )
+        elif res.reason in ("refused_invalid_grounds", "refused_invalid_citation"):
+            error = res.error or f"Reach-out refused ({res.reason})."
+        else:
+            notice = f"Reach-out knock skipped ({res.reason}): {res.skip_reason}"
+    except Exception as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        _reflection_drawer_context(notice=notice, error=error, outcomes=outcomes),
+    )
+
+
+@login_required
+@require_primary_user
+@require_GET
+def drawer_thinking_view(request: HttpRequest) -> HttpResponse:
+    """Read-only inspector of ephemeral, in-memory native model thinking traces."""
+    if not is_native_thinking_debug_enabled():
+        raise Http404("Native thinking debug inspector is disabled.")
+    return render(
+        request,
+        "companion/partials/_drawer_thinking.html",
+        {"entries": list_thinking_entries()},
+    )

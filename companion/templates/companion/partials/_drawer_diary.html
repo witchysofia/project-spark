@@ -1,0 +1,49 @@
+<div class="drawer-header">
+  <h2>Private Diary</h2>
+  <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
+</div>
+
+<p style="margin: 0; font-size: 0.8rem; color: var(--text-muted);">
+  Entries are stored in Base64 in <code>data/diary/</code> and hidden from this view.
+  Only dates and entry counts are returned by the server.
+</p>
+
+<div class="diary-meta-row">
+  <span>Unrecorded messages across sessions:</span>
+  <span class="badge {% if unrecorded_turn_count > 0 %}has-items{% endif %}">{{ unrecorded_turn_count }}</span>
+</div>
+
+<form
+  method="post"
+  action="{% url 'companion:write_diary' %}"
+  hx-post="{% url 'companion:write_diary' %}"
+  hx-target="#drawer-content"
+  hx-swap="innerHTML"
+>
+  {% csrf_token %}
+  <button type="submit" class="btn btn-primary btn-small">Ask About Diary Entry (premium)</button>
+</form>
+
+{% if notice %}
+<div class="notice-ok">{{ notice }}</div>
+{% endif %}
+{% if error %}
+<div class="notice-err">{{ error }}</div>
+{% endif %}
+
+{% if diary_dates %}
+<ul class="diary-date-list">
+  {% for item in diary_dates %}
+  <li class="card diary-date-row">
+    <span class="diary-date-label">{{ item.date }}</span>
+    <span class="badge">
+      {{ item.entry_count }} {% if item.entry_count == 1 %}entry{% else %}entries{% endif %}
+    </span>
+  </li>
+  {% endfor %}
+</ul>
+{% else %}
+<p style="color: var(--text-muted); font-size: 0.85rem;">
+  No diary entries recorded yet.
+</p>
+{% endif %}

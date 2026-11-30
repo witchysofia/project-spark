@@ -1,0 +1,947 @@
+"""Optimistic Tier-2 Autonomy & Post-Hoc Soft Review Feed (`data/changes/`).
+
+Ownership Boundary:
+- **Azoth's living Tier 2 mind (autonomous direct writes):**
+  `threads`, `positions`, `interests`, `mistakes`, custom `<slug>` blocks, and
+  `people/*` cards. Azoth writes directly without blocking on pre-approval,
+  while EVERY write enforces:
+  1. Active-claim caps (`positions`: 30, `threads`: 15, `interests`: 25,
+     `mistakes`: 25, custom: 30, `people/*`: 30) and reserved position topics.
+  2. Non-destructive cursor discipline (silent overwrites refused unless
+     explicitly flagged for controlled revision/touch; updates preserve history
+     via `correct_claim` or retire with echoed `evicted_text` receipts to
+     `data/archive/<block>_archive.json`).
+  3. Automatic out-of-band backup to `data/backups/<block>/<ts>_<change_id>.json`
+     BEFORE mutating the live file atomically.
+  4. Persistent audit entry in `data/changes/<change_id>.json` for Sofia's
+     **Recent Changes / Soft Review Feed** (`unreviewed` -> `acknowledged`,
+     `flagged_for_revision` with comment queued for Azoth's next reflection,
+     or `reverted` via 1-click backup restore).
+- **Sofia-authored reference & Tier 1 routing (STRICTLY REFUSED here):**
+  `human`, `project`, `origin`, `cosmology`, and `data/shelf/*` (`charter.md`,
+  `stance.md`, `voice_anchors.md`, `cue_index.md`) remain pre-approved via
+  Pending Drafts (`promotion.py`) or Reverse Shelf Proposals (`shelf_proposals.py`).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import difflib
+import json
+import os
+import re
+import time
+import uuid
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from companion.auth import validate_thread_user
+from companion.config import get_data_dir
+from companion.memory.library import (
+    VALID_EVIDENCE,
+    is_valid_block_id,
+    is_valid_person_block_id,
+    load_library_block,
+    parse_library_block,
+    resolve_library_dir,
+)
+from companion.memory.people import MAX_ACTIVE_PERSON_CLAIMS
+from companion.memory.promotion import (
+    NON_DRAFTABLE_SHELF_FILES,
+    _validate_claim_date_and_topic,
+    _validate_iso_date_field,
+    get_block_active_cap,
+    resolve_archive_dir,
+    resolve_backups_dir,
+    resolve_target_entry_schema,
+)
+
+# Sofia-authored reference Tier 2 blocks: ALWAYS pre-approved in Pending Drafts.
+SOFIA_GATED_LIBRARY_BLOCKS: frozenset[str] = frozenset(
+    {"human", "project", "origin", "cosmology"}
+)
+
+# Core Azoth-owned Tier 2 blocks (custom <slug> and people/* are also autonomous).
+AZOTH_AUTONOMOUS_CORE_BLOCKS: frozenset[str] = frozenset(
+    {"threads", "positions", "interests", "mistakes"}
+)
+
+_CHANGE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_VALID_REVIEW_STATUSES: frozenset[str] = frozenset(
+    {"unreviewed", "acknowledged", "flagged_for_revision", "reverted"}
+)
+
+
+def resolve_changes_dir(changes_dir: str | Path | None = None) -> Path:
+    if changes_dir is not None:
+        return Path(changes_dir)
+    return get_data_dir() / "changes"
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def normalize_autonomous_block_id(target: str) -> str:
+    """Normalize a target path or block ID and enforce Tier-2 autonomy boundaries."""
+    if not isinstance(target, str) or not target.strip():
+        raise PermissionError("autonomous target must be a non-empty library block ID or path")
+
+    cleaned = target.strip().replace("\\", "/")
+    lower_cleaned = cleaned.lower()
+    basename = Path(cleaned).name.lower()
+
+    if (
+        basename in NON_DRAFTABLE_SHELF_FILES
+        or "cue_index" in lower_cleaned
+        or "shelf/" in lower_cleaned
+        or any(protected in lower_cleaned for protected in NON_DRAFTABLE_SHELF_FILES)
+    ):
+        raise PermissionError(
+            f"autonomous writes cannot target Tier 1 shelf file {target!r}; "
+            "use Pending Drafts (for cue_index.md) or Reverse Shelf Proposals"
+        )
+    if ".." in cleaned.split("/"):
+        raise PermissionError(f"path traversal refused in target: {target!r}")
+
+    block_id: str | None = None
+    if cleaned.startswith("data/library/") and cleaned.endswith(".json"):
+        block_id = cleaned[len("data/library/") : -len(".json")]
+    elif cleaned.startswith("library/") and cleaned.endswith(".json"):
+        block_id = cleaned[len("library/") : -len(".json")]
+    elif cleaned.startswith("library:"):
+        block_id = cleaned[len("library:") :]
+    elif is_valid_block_id(cleaned):
+        block_id = cleaned
+
+    if not block_id or not is_valid_block_id(block_id):
+        raise PermissionError(f"invalid Tier 2 library target for autonomous write: {target!r}")
+
+    block_id = block_id.lower()
+    if block_id in SOFIA_GATED_LIBRARY_BLOCKS:
+        raise PermissionError(
+            f"library block {block_id!r} is Sofia-authored reference truth and requires "
+            "Pending Drafts pre-approval via `propose_memory_update`"
+        )
+    return block_id
+
+
+def is_autonomous_library_block(target: str) -> bool:
+    """Return True if `target` belongs to Azoth's autonomous Tier 2 blocks."""
+    try:
+        normalize_autonomous_block_id(target)
+        return True
+    except PermissionError:
+        return False
+
+
+def _backup_key_for_block(block_id: str) -> str:
+    return block_id.replace("/", "_")
+
+
+def _archive_filename_for_block(block_id: str) -> str:
+    return f"{block_id.replace('/', '_')}_archive.json"
+
+
+def _write_backup(
+    *,
+    block_id: str,
+    change_id: str,
+    original_content: str,
+    backups_dir: str | Path | None,
+    now_utc: dt.datetime,
+) -> Path:
+    ts = now_utc.strftime("%Y%m%d_%H%M%SZ")
+    bdir = resolve_backups_dir(backups_dir) / _backup_key_for_block(block_id)
+    bdir.mkdir(parents=True, exist_ok=True)
+    backup_path = bdir / f"{ts}_{change_id}.json"
+    _atomic_write_text(backup_path, original_content)
+    return backup_path
+
+
+def _append_eviction_receipt(
+    *,
+    block_id: str,
+    claim_dict: dict[str, Any],
+    reason: str,
+    resolution: str = "",
+    archive_dir: str | Path | None,
+    now_utc: dt.datetime,
+) -> tuple[Path, dict[str, Any]]:
+    arch_dir = resolve_archive_dir(archive_dir)
+    arch_dir.mkdir(parents=True, exist_ok=True)
+    arch_path = arch_dir / _archive_filename_for_block(block_id)
+    if arch_path.is_file():
+        try:
+            existing = json.loads(arch_path.read_text(encoding="utf-8"))
+            entries = list(existing.get("entries", [])) if isinstance(existing, dict) else []
+        except (OSError, ValueError):
+            entries = []
+    else:
+        entries = []
+
+    receipt: dict[str, Any] = {
+        "archived_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "source_block": block_id,
+        "evicted_id": str(claim_dict.get("id") or ""),
+        "evicted_text": str(claim_dict.get("text") or ""),
+        "reason": reason,
+        "claim": claim_dict,
+    }
+    if resolution:
+        receipt["resolution"] = resolution
+    entries.append(receipt)
+    _atomic_write_text(
+        arch_path,
+        json.dumps({"source_block": block_id, "entries": entries}, indent=2, ensure_ascii=False)
+        + "\n",
+    )
+    return arch_path, receipt
+
+
+def _target_file_for_block(block_id: str, library_dir: Path) -> Path:
+    base = library_dir.resolve()
+    if is_valid_person_block_id(block_id):
+        uname = block_id.split("/", 1)[1]
+        people_dir = (base / "people").resolve()
+        people_dir.mkdir(parents=True, exist_ok=True)
+        target = (people_dir / f"{uname}.json").resolve()
+        if target.parent != people_dir:
+            raise PermissionError(f"path traversal refused: {block_id!r}")
+        return target
+    base.mkdir(parents=True, exist_ok=True)
+    target = (base / f"{block_id}.json").resolve()
+    if target.parent != base:
+        raise PermissionError(f"path traversal refused: {block_id!r}")
+    return target
+
+
+def build_autonomous_change_record(
+    *,
+    change_id: str,
+    block_id: str,
+    target_path: str,
+    operation: str,
+    payload: dict[str, Any],
+    rationale: str,
+    source: str,
+    before_json: str,
+    after_json: str,
+    backup_path: str | None,
+    diff: dict[str, Any],
+    evicted: dict[str, Any] | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Build the canonical 19-key Soft-Review change record written to `data/changes/`."""
+    ts_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ts_dt.tzinfo is None:
+        ts_dt = ts_dt.replace(tzinfo=dt.timezone.utc)
+    else:
+        ts_dt = ts_dt.astimezone(dt.timezone.utc)
+    ts_iso = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    clean_source = str(source or "self_reflection")
+    return {
+        "change_id": change_id,
+        "block_id": block_id,
+        "target_path": target_path,
+        "operation": operation,
+        "payload": payload,
+        "rationale": rationale,
+        "source": clean_source,
+        "timestamp_utc": ts_iso,
+        "created_at": ts_dt.timestamp(),
+        "before_json": before_json,
+        "after_json": after_json,
+        "backup_path": backup_path or None,
+        "diff": diff,
+        "evicted": evicted,
+        "review_status": "unreviewed",
+        "reviewed_at": None,
+        "sofia_comment": "",
+        "azoth_response": "",
+        "azoth_decision": "",
+        "history": [
+            {
+                "event": "applied_autonomously",
+                "timestamp_utc": ts_iso,
+                "source": clean_source,
+                "rationale": rationale,
+            }
+        ],
+    }
+
+
+def apply_autonomous_library_change(
+    *,
+    block_id: str,
+    operation: str,
+    payload: dict[str, Any],
+    rationale: str,
+    source: str = "self_reflection",
+    allow_replace: bool = False,
+    library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    backups_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
+    change_id: str | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Apply a direct, backed-up, non-destructive write to an Azoth-owned Tier 2 block.
+
+    Returns a summary dict containing `change_id`, `block_id`, `target_path`,
+    `backup_path`, `diff`, and echoed `evicted` details (when archiving/closing).
+    """
+    norm_block = normalize_autonomous_block_id(block_id)
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be a JSON object")
+    clean_rationale = (rationale or "").strip()
+    if not clean_rationale:
+        raise ValueError("rationale must be a non-empty string")
+
+    ts_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ts_dt.tzinfo is None:
+        ts_dt = ts_dt.replace(tzinfo=dt.timezone.utc)
+    else:
+        ts_dt = ts_dt.astimezone(dt.timezone.utc)
+    ts_iso = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    today_iso = ts_dt.date().isoformat()
+
+    cid = (change_id or "").strip() or f"chg_{uuid.uuid4().hex[:12]}"
+    if not _CHANGE_ID_RE.fullmatch(cid):
+        raise ValueError(f"invalid change_id: {cid!r}")
+
+    lib_dir = resolve_library_dir(library_dir)
+    target_file = _target_file_for_block(norm_block, lib_dir)
+    entry_schema = resolve_target_entry_schema(norm_block, payload, library_dir=lib_dir)
+    existing_block = load_library_block(norm_block, library_dir=lib_dir)
+
+    if existing_block is not None:
+        raw_before = existing_block.to_dict()
+        before_json = json.dumps(raw_before, indent=2, ensure_ascii=False) + "\n"
+        raw_after = json.loads(before_json)
+    else:
+        before_json = ""
+        raw_after = {
+            "id": norm_block,
+            "summary": str(payload.get("summary") or f"Library block {norm_block}."),
+            "cross_links": list(payload.get("cross_links") or []),
+            "claims": [],
+        }
+        if entry_schema != "claim":
+            raw_after["entry_schema"] = entry_schema
+
+    claims: list[dict[str, Any]] = list(raw_after["claims"])
+    cap = (
+        MAX_ACTIVE_PERSON_CLAIMS
+        if is_valid_person_block_id(norm_block)
+        else get_block_active_cap(norm_block)
+    )
+    evicted_info: dict[str, Any] | None = None
+    diff_summary: dict[str, Any] = {}
+    op = (operation or "").strip()
+
+    # Hard write governance for belief-schema blocks:
+    # Automated/autonomous passes may ONLY call `add_reaffirmation`.
+    # Rewriting `text`, `commits_to`, or `abandonment_condition` (or creating/archiving directly)
+    # is hard-blocked on autonomous writes; new beliefs must go through Pending Drafts.
+    if entry_schema == "belief":
+        if op != "add_reaffirmation":
+            raise PermissionError(
+                f"automated/autonomous write ({op!r}) is hard-blocked on belief block {norm_block!r}: "
+                "cannot create, archive, or rewrite text, commits_to, or abandonment_condition of "
+                "beliefs autonomously; use 'add_reaffirmation' for reaffirmation dates or "
+                "propose_memory_update (Pending Drafts) to draft new beliefs for human approval"
+            )
+        claim_id = str(payload.get("claim_id") or payload.get("belief_id") or "").strip()
+        if not claim_id:
+            raise ValueError("add_reaffirmation requires 'claim_id'")
+        date_val = _validate_iso_date_field(
+            payload.get("date") if payload.get("date") is not None else today_iso,
+            field_name="add_reaffirmation 'date'",
+        )
+        found = False
+        for ex in claims:
+            if ex["id"] == claim_id:
+                prior_dates = list(ex.get("reaffirmed_on") or [])
+                new_dates = list(prior_dates)
+                if date_val not in new_dates:
+                    new_dates.append(date_val)
+                ex["reaffirmed_on"] = new_dates
+                diff_summary = {
+                    "action": "reaffirmed",
+                    "claim_id": claim_id,
+                    "before": ", ".join(prior_dates) if prior_dates else None,
+                    "after": ", ".join(new_dates),
+                }
+                found = True
+                break
+        if not found:
+            raise KeyError(f"belief {claim_id!r} not found in library block {norm_block!r}")
+    elif op == "add_reaffirmation":
+        raise ValueError(
+            f"operation 'add_reaffirmation' is only supported on belief-schema blocks, not {norm_block!r}"
+        )
+    elif op in ("add_claim", "upsert_claim"):
+        claim = payload.get("claim")
+        if not isinstance(claim, dict):
+            raise ValueError(f"{op} requires a 'claim' object")
+        claim_id = str(claim.get("id") or "").strip()
+        text = str(claim.get("text") or "").strip()
+        evidence = str(claim.get("evidence") or "")
+        if not claim_id:
+            raise ValueError("claim requires a non-empty 'id'")
+        if not text:
+            raise ValueError("claim requires non-empty 'text'")
+        if evidence not in VALID_EVIDENCE:
+            raise ValueError(f"claim 'evidence' must be one of {sorted(VALID_EVIDENCE)}")
+
+        new_claim = dict(claim)
+        new_claim["id"] = claim_id
+        new_claim["text"] = text
+        new_claim["evidence"] = evidence
+        new_claim.setdefault("status", "active")
+        if not new_claim.get("date"):
+            new_claim["date"] = today_iso
+        if norm_block == "threads":
+            new_claim["user"] = validate_thread_user(new_claim.get("user"))
+        _validate_claim_date_and_topic(new_claim, block_id=norm_block)
+
+        existing_idx: int | None = None
+        for idx, ex in enumerate(claims):
+            if ex["id"] == claim_id:
+                existing_idx = idx
+                break
+
+        if existing_idx is not None:
+            if not allow_replace:
+                raise ValueError(
+                    f"claim {claim_id!r} already exists in {norm_block!r}; "
+                    "silent overwrites are refused. Use 'correct_claim' to supersede "
+                    "with inline history, 'archive_claim' to retire it, or pick a new id."
+                )
+            prior_text = claims[existing_idx].get("text", "")
+            claims[existing_idx] = new_claim
+            diff_summary = {
+                "action": "updated",
+                "claim_id": claim_id,
+                "before": prior_text,
+                "after": text,
+            }
+        else:
+            if new_claim.get("status", "active") == "active":
+                active_count = sum(1 for c in claims if c.get("status") == "active")
+                if active_count >= cap:
+                    raise ValueError(
+                        f"{norm_block}.json active claim cap ({cap}) reached; "
+                        "supersede an existing claim with 'correct_claim' or evict one "
+                        "to data/archive/ with 'archive_claim' before adding a new active claim"
+                    )
+            claims.append(new_claim)
+            diff_summary = {
+                "action": "appended",
+                "claim_id": claim_id,
+                "before": None,
+                "after": text,
+            }
+    elif op == "correct_claim":
+        claim_id = str(payload.get("claim_id") or "").strip()
+        correction_text = str(payload.get("correction_text") or "").strip()
+        if not claim_id:
+            raise ValueError("correct_claim requires 'claim_id'")
+        if not correction_text:
+            raise ValueError("correct_claim requires 'correction_text'")
+        found = False
+        for ex in claims:
+            if ex["id"] == claim_id:
+                prior_eff = (
+                    ex["correction"]["text"]
+                    if isinstance(ex.get("correction"), dict) and ex["correction"].get("text")
+                    else ex["text"]
+                )
+                ex["status"] = "corrected"
+                ex["correction"] = {
+                    "text": correction_text,
+                    "supersedes": claim_id,
+                    "authoritative": bool(payload.get("authoritative", True)),
+                }
+                diff_summary = {
+                    "action": "superseded",
+                    "claim_id": claim_id,
+                    "before": prior_eff,
+                    "after": correction_text,
+                }
+                found = True
+                break
+        if not found:
+            raise KeyError(f"claim {claim_id!r} not found in library block {norm_block!r}")
+    elif op == "archive_claim":
+        claim_id = str(payload.get("claim_id") or "").strip()
+        if not claim_id:
+            raise ValueError("archive_claim requires 'claim_id'")
+        reason = str(payload.get("reason") or clean_rationale).strip()
+        resolution = str(payload.get("resolution") or "").strip()
+        removed: dict[str, Any] | None = None
+        remaining: list[dict[str, Any]] = []
+        for ex in claims:
+            if ex["id"] == claim_id and removed is None:
+                removed = ex
+            else:
+                remaining.append(ex)
+        if removed is None:
+            raise KeyError(f"claim {claim_id!r} not found in library block {norm_block!r}")
+        arch_path, receipt = _append_eviction_receipt(
+            block_id=norm_block,
+            claim_dict=removed,
+            reason=reason,
+            resolution=resolution,
+            archive_dir=archive_dir,
+            now_utc=ts_dt,
+        )
+        evicted_info = {
+            "evicted_id": receipt["evicted_id"],
+            "evicted_text": receipt["evicted_text"],
+            "reason": reason,
+            "archived_to": arch_path.name,
+        }
+        if resolution:
+            evicted_info["resolution"] = resolution
+        diff_summary = {
+            "action": "archived",
+            "claim_id": claim_id,
+            "evicted_id": receipt["evicted_id"],
+            "evicted_text": receipt["evicted_text"],
+            "before": receipt["evicted_text"],
+            "after": None,
+            "archived_to": arch_path.name,
+        }
+        if resolution:
+            diff_summary["resolution"] = resolution
+        claims = remaining
+    else:
+        raise ValueError(
+            f"unsupported library operation {op!r}; "
+            "expected 'add_claim', 'upsert_claim', 'correct_claim', or 'archive_claim'"
+        )
+
+    raw_after["claims"] = claims
+    validated = parse_library_block(raw_after)
+    after_json = json.dumps(validated.to_dict(), indent=2, ensure_ascii=False) + "\n"
+
+    # Always save a pristine out-of-band backup BEFORE touching the live file!
+    backup_path_val: str | None = None
+    if target_file.is_file():
+        bpath = _write_backup(
+            block_id=norm_block,
+            change_id=cid,
+            original_content=target_file.read_text(encoding="utf-8"),
+            backups_dir=backups_dir,
+            now_utc=ts_dt,
+        )
+        backup_path_val = str(bpath)
+
+    _atomic_write_text(target_file, after_json)
+
+    target_path = f"data/library/{norm_block}.json"
+    change_record = build_autonomous_change_record(
+        change_id=cid,
+        block_id=norm_block,
+        target_path=target_path,
+        operation=op,
+        payload=payload,
+        rationale=clean_rationale,
+        source=str(source or "self_reflection"),
+        before_json=before_json,
+        after_json=after_json,
+        backup_path=backup_path_val,
+        diff=diff_summary,
+        evicted=evicted_info,
+        now_utc=ts_dt,
+    )
+
+    cdir = resolve_changes_dir(changes_dir)
+    cdir.mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(
+        cdir / f"{cid}.json",
+        json.dumps(change_record, indent=2, ensure_ascii=False) + "\n",
+    )
+
+    out: dict[str, Any] = {
+        "status": "updated",
+        "change_id": cid,
+        "block_id": norm_block,
+        "target_path": target_path,
+        "operation": op,
+        "claim_count": len(validated.claims),
+        "backup_path": backup_path_val,
+        "diff": diff_summary,
+    }
+    if evicted_info is not None:
+        out["evicted"] = evicted_info
+        out["evicted_id"] = evicted_info["evicted_id"]
+        out["evicted_text"] = evicted_info["evicted_text"]
+        out["archived_to"] = evicted_info["archived_to"]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Soft-Review Change Feed queries & Sofia / Azoth review actions
+# ---------------------------------------------------------------------------
+
+
+def _load_change_file(
+    change_id: str,
+    changes_dir: str | Path | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    if not _CHANGE_ID_RE.fullmatch(change_id):
+        raise ValueError(f"invalid change_id: {change_id!r}")
+    base = resolve_changes_dir(changes_dir).resolve()
+    path = (base / f"{change_id}.json").resolve()
+    if path.parent != base or not path.is_file():
+        raise FileNotFoundError(f"change record not found: {change_id!r}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"corrupt change record JSON: {path}")
+    return path, data
+
+
+def get_autonomous_change(
+    change_id: str,
+    *,
+    changes_dir: str | Path | None = None,
+) -> dict[str, Any] | None:
+    try:
+        _, data = _load_change_file(change_id, changes_dir)
+        return data
+    except (FileNotFoundError, ValueError):
+        return None
+
+
+def list_autonomous_changes(
+    *,
+    changes_dir: str | Path | None = None,
+    review_status: str | None = None,
+    block_id: str | None = None,
+    sources: Sequence[str] | None = None,
+    since_ts: float | None = None,
+    awaiting_azoth_only: bool = False,
+    limit: int | None = None,
+) -> list[dict[str, Any]]:
+    base = resolve_changes_dir(changes_dir)
+    if not base.is_dir():
+        return []
+    source_filter = {str(s).strip() for s in sources if str(s).strip()} if sources is not None else None
+    items: list[dict[str, Any]] = []
+    for path in sorted(base.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if review_status is not None and data.get("review_status") != review_status:
+            continue
+        if block_id is not None and data.get("block_id") != block_id:
+            continue
+        if source_filter is not None and str(data.get("source") or "").strip() not in source_filter:
+            continue
+        if since_ts is not None and float(data.get("created_at", 0.0)) <= float(since_ts):
+            continue
+        if awaiting_azoth_only:
+            rstat = data.get("review_status")
+            if rstat not in ("flagged_for_revision", "reverted"):
+                continue
+            if data.get("azoth_decision"):
+                continue
+        items.append(data)
+    items.sort(key=lambda d: float(d.get("created_at", 0.0)), reverse=True)
+    if limit is not None:
+        return items[: max(0, int(limit))]
+    return items
+
+
+def preview_change_diff(
+    change_id: str,
+    *,
+    changes_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Build structured unified diff lines for an autonomous Tier 2 change."""
+    _, rec = _load_change_file(change_id, changes_dir)
+    before_json = str(rec.get("before_json") or "")
+    after_json = str(rec.get("after_json") or "")
+    target_path = str(rec.get("target_path") or "")
+
+    raw_diff = list(
+        difflib.unified_diff(
+            before_json.splitlines(),
+            after_json.splitlines(),
+            fromfile=f"{target_path} (before {change_id})",
+            tofile=f"{target_path} (after {change_id})",
+            lineterm="",
+            n=3,
+        )
+    )
+    diff_lines: list[dict[str, str]] = []
+    for line in raw_diff:
+        if line.startswith("+++") or line.startswith("---"):
+            kind = "hdr"
+        elif line.startswith("@@"):
+            kind = "hunk"
+        elif line.startswith("+"):
+            kind = "add"
+        elif line.startswith("-"):
+            kind = "del"
+        else:
+            kind = "ctx"
+        diff_lines.append({"kind": kind, "text": line})
+
+    return {
+        "change": rec,
+        "change_id": change_id,
+        "target_path": target_path,
+        "block_id": rec.get("block_id", ""),
+        "before_json": before_json,
+        "after_json": after_json,
+        "diff_lines": diff_lines,
+        "has_changes": bool(diff_lines),
+    }
+
+
+def acknowledge_change(
+    change_id: str,
+    *,
+    note: str = "",
+    changes_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Sofia marks an autonomous Tier 2 change as seen / acknowledged."""
+    path, rec = _load_change_file(change_id, changes_dir)
+    ts_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rec["review_status"] = "acknowledged"
+    rec["reviewed_at"] = time.time()
+    if note.strip():
+        rec["sofia_comment"] = note.strip()
+    hist = list(rec.get("history") or [])
+    hist.append(
+        {
+            "event": "acknowledged",
+            "timestamp_utc": ts_iso,
+            "sofia_comment": note.strip(),
+        }
+    )
+    rec["history"] = hist
+    _atomic_write_text(path, json.dumps(rec, indent=2, ensure_ascii=False) + "\n")
+    return rec
+
+
+def flag_change_for_revision(
+    change_id: str,
+    *,
+    comment: str,
+    changes_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Sofia flags a live autonomous change with a soft comment for Azoth to revise later."""
+    clean_comment = (comment or "").strip()
+    if not clean_comment:
+        raise ValueError("flagging a change for revision requires a non-empty comment")
+    path, rec = _load_change_file(change_id, changes_dir)
+    ts_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rec["review_status"] = "flagged_for_revision"
+    rec["reviewed_at"] = time.time()
+    rec["sofia_comment"] = clean_comment
+    rec["azoth_decision"] = ""
+    rec["azoth_response"] = ""
+    hist = list(rec.get("history") or [])
+    hist.append(
+        {
+            "event": "flagged_for_revision",
+            "timestamp_utc": ts_iso,
+            "sofia_comment": clean_comment,
+        }
+    )
+    rec["history"] = hist
+    _atomic_write_text(path, json.dumps(rec, indent=2, ensure_ascii=False) + "\n")
+    return rec
+
+
+def revert_change_to_backup(
+    change_id: str,
+    *,
+    reason: str,
+    library_dir: str | Path | None = None,
+    backups_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """1-click restore from out-of-band backup (or remove brand-new file), queuing reason for Azoth."""
+    clean_reason = (reason or "").strip()
+    if not clean_reason:
+        raise ValueError("reverting an autonomous change requires a written reason")
+    path, rec = _load_change_file(change_id, changes_dir)
+    block_id = str(rec.get("block_id") or "")
+
+    ts_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ts_dt.tzinfo is None:
+        ts_dt = ts_dt.replace(tzinfo=dt.timezone.utc)
+    else:
+        ts_dt = ts_dt.astimezone(dt.timezone.utc)
+    ts_iso = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    backup_path_str = str(rec.get("backup_path") or "").strip()
+    before_json = str(rec.get("before_json") or "")
+
+    if block_id == "shelf:emotions":
+        from companion.memory.shelf import EMOTIONS_SHELF_FILENAME, resolve_shelf_dir
+
+        emo_file = resolve_shelf_dir() / EMOTIONS_SHELF_FILENAME
+        if emo_file.is_file():
+            bdir = resolve_backups_dir(backups_dir) / "shelf_emotions"
+            bdir.mkdir(parents=True, exist_ok=True)
+            _atomic_write_text(
+                bdir / f"{ts_dt.strftime('%Y%m%d_%H%M%SZ')}_{change_id}_pre_revert.md",
+                emo_file.read_text(encoding="utf-8"),
+            )
+        restored = (
+            Path(backup_path_str).read_text(encoding="utf-8")
+            if backup_path_str and Path(backup_path_str).is_file()
+            else before_json
+        )
+        if restored.strip():
+            _atomic_write_text(emo_file, restored)
+    else:
+        norm_block = normalize_autonomous_block_id(block_id)
+        lib_dir = resolve_library_dir(library_dir)
+        target_file = _target_file_for_block(norm_block, lib_dir)
+
+        # Save a backup of the current live state before reverting so revert is itself reversible.
+        if target_file.is_file():
+            _write_backup(
+                block_id=norm_block,
+                change_id=f"{change_id}_pre_revert",
+                original_content=target_file.read_text(encoding="utf-8"),
+                backups_dir=backups_dir,
+                now_utc=ts_dt,
+            )
+
+        if backup_path_str and Path(backup_path_str).is_file():
+            restored_content = Path(backup_path_str).read_text(encoding="utf-8")
+            # Validate restored JSON cleanly before writing live.
+            parse_library_block(json.loads(restored_content))
+            _atomic_write_text(target_file, restored_content)
+        elif before_json.strip():
+            parse_library_block(json.loads(before_json))
+            _atomic_write_text(target_file, before_json)
+        else:
+            # The change created a brand-new custom block; remove it cleanly on revert.
+            if target_file.is_file():
+                target_file.unlink()
+
+    rec["review_status"] = "reverted"
+    rec["reviewed_at"] = time.time()
+    rec["sofia_comment"] = clean_reason
+    rec["azoth_decision"] = ""
+    rec["azoth_response"] = ""
+    hist = list(rec.get("history") or [])
+    hist.append(
+        {
+            "event": "reverted_to_backup",
+            "timestamp_utc": ts_iso,
+            "sofia_comment": clean_reason,
+        }
+    )
+    rec["history"] = hist
+    _atomic_write_text(path, json.dumps(rec, indent=2, ensure_ascii=False) + "\n")
+    return rec
+
+
+def respond_to_flagged_change(
+    change_id: str,
+    *,
+    decision: str,  # "revise" | "stand_by" | "archive" | "acknowledge_revert"
+    azoth_note: str,
+    new_operation: str | None = None,
+    new_payload: dict[str, Any] | None = None,
+    library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    backups_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Let Azoth respond during `self_reflection` to Sofia's soft comment or revert reason."""
+    clean_dec = (decision or "").strip().lower()
+    if clean_dec not in ("revise", "stand_by", "archive", "acknowledge_revert"):
+        raise ValueError(
+            f"invalid decision {decision!r}; expected 'revise', 'stand_by', 'archive', or 'acknowledge_revert'"
+        )
+    clean_note = (azoth_note or "").strip()
+    if not clean_note:
+        raise ValueError("azoth_note must be non-empty")
+
+    path, rec = _load_change_file(change_id, changes_dir)
+    if rec.get("review_status") not in ("flagged_for_revision", "reverted"):
+        raise ValueError(
+            f"change {change_id!r} has review_status={rec.get('review_status')!r} and is not awaiting Azoth"
+        )
+
+    ts_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ts_dt.tzinfo is None:
+        ts_dt = ts_dt.replace(tzinfo=dt.timezone.utc)
+    else:
+        ts_dt = ts_dt.astimezone(dt.timezone.utc)
+    ts_iso = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    follow_up_change_id = ""
+    if clean_dec in ("revise", "archive"):
+        op_to_run = (new_operation or ("archive_claim" if clean_dec == "archive" else "correct_claim")).strip()
+        if not isinstance(new_payload, dict) or not new_payload:
+            raise ValueError(f"decision={clean_dec!r} requires a non-empty 'new_payload'")
+        applied = apply_autonomous_library_change(
+            block_id=str(rec["block_id"]),
+            operation=op_to_run,
+            payload=new_payload,
+            rationale=f"Revision following Sofia's comment on {change_id}: {clean_note}",
+            source="self_reflection_revision",
+            allow_replace=(op_to_run in ("add_claim", "upsert_claim")),
+            library_dir=library_dir,
+            archive_dir=archive_dir,
+            backups_dir=backups_dir,
+            changes_dir=changes_dir,
+            now_utc=ts_dt,
+        )
+        follow_up_change_id = str(applied.get("change_id") or "")
+
+    rec["azoth_decision"] = clean_dec
+    rec["azoth_response"] = clean_note
+    if follow_up_change_id:
+        rec["follow_up_change_id"] = follow_up_change_id
+    # If Azoth revised or archived, return the record to unreviewed only via the new follow-up record
+    # while marking this flagged record resolved cleanly; if he stood by, keep it visible to Sofia.
+    if clean_dec in ("revise", "archive"):
+        rec["review_status"] = "acknowledged"
+    elif clean_dec == "stand_by":
+        rec["review_status"] = "unreviewed"
+
+    hist = list(rec.get("history") or [])
+    hist.append(
+        {
+            "event": f"azoth_{clean_dec}",
+            "timestamp_utc": ts_iso,
+            "azoth_note": clean_note,
+            "follow_up_change_id": follow_up_change_id,
+        }
+    )
+    rec["history"] = hist
+    _atomic_write_text(path, json.dumps(rec, indent=2, ensure_ascii=False) + "\n")
+    return {
+        "change_id": change_id,
+        "decision": clean_dec,
+        "review_status": rec["review_status"],
+        "follow_up_change_id": follow_up_change_id,
+    }

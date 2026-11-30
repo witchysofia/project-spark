@@ -1,0 +1,588 @@
+"""Event-driven system changelog (`data/changelog.json`) + `read_changelog` tool.
+
+Generates factual, MEASURED changelog events automatically from real deploy and
+runtime events—never from after-the-fact human recollection:
+1. Git commits (`git log`) since the last synced commit SHA (redacting `.env`
+   and `data/diary/` paths).
+2. Non-secret config diffs across `config/companion.json`, `config/models.json`,
+   and `config/outbound.json` (never logging API keys or `.env` values).
+3. Recorded database/state migration events appended by migration commands.
+
+Unread events are injected once into `[SYSTEM CHANGELOG]` on Azoth's next
+primary-user turn and marked seen in `turns.sqlite -> meta["changelog_seen_ids"]`
+only after the turn completes successfully. Azoth can also query the changelog
+on demand via the `read_changelog` tool.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import uuid
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from companion.config import get_base_dir, get_config_dir, get_data_dir
+from companion.guards.db import get_meta, set_meta
+
+_META_SEEN_IDS = "changelog_seen_ids"
+_NON_SECRET_CONFIG_FILES: tuple[str, ...] = (
+    "companion.json",
+    "models.json",
+    "outbound.json",
+    "pulse.json",
+    "reachout.json",
+    "web_search.json",
+)
+_REDACTED_PATH_PREFIXES: tuple[str, ...] = (
+    ".env",
+    "data/diary/",
+    "data/attachments/",
+)
+
+
+@dataclass(frozen=True)
+class ChangelogEvent:
+    id: str
+    timestamp_utc: str
+    source: str  # "git_commit" | "config_change" | "migration"
+    title: str
+    details: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "timestamp_utc": self.timestamp_utc,
+            "source": self.source,
+            "title": self.title,
+            "details": list(self.details),
+        }
+
+
+def resolve_changelog_path(changelog_path: str | Path | None = None) -> Path:
+    if changelog_path is not None:
+        return Path(changelog_path)
+    return get_data_dir() / "changelog.json"
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp_path.write_text(
+            json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _empty_store() -> dict[str, Any]:
+    return {
+        "last_synced_sha": "",
+        "config_hashes": {},
+        "config_snapshots": {},
+        "events": [],
+    }
+
+
+def _load_store(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return _empty_store()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return _empty_store()
+    if not isinstance(raw, dict):
+        return _empty_store()
+    return {
+        "last_synced_sha": str(raw.get("last_synced_sha") or ""),
+        "config_hashes": dict(raw.get("config_hashes") or {}),
+        "config_snapshots": dict(raw.get("config_snapshots") or {}),
+        "events": list(raw.get("events") or []),
+    }
+
+
+def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, Any]:
+    """Extract strictly non-secret configuration fields for factual change diffs."""
+    if filename == "models.json":
+        tiers_summary: dict[str, Any] = {}
+        raw_tiers = raw.get("tiers")
+        if isinstance(raw_tiers, dict):
+            for tier_id, entry in sorted(raw_tiers.items()):
+                if not isinstance(entry, dict):
+                    continue
+                tiers_summary[str(tier_id)] = {
+                    "provider": entry.get("provider"),
+                    "model": entry.get("model"),
+                    "endpoint": entry.get("endpoint"),
+                    "chip_id": entry.get("chip_id", tier_id),
+                    "supports_vision": bool(entry.get("supports_vision", False)),
+                }
+        return {
+            "default_chat_tier": raw.get("default_chat_tier"),
+            "background_jobs": dict(raw.get("background_jobs") or {})
+            if isinstance(raw.get("background_jobs"), dict)
+            else {},
+            "tiers": tiers_summary,
+        }
+    if filename == "companion.json":
+        return {
+            "name": raw.get("name"),
+            "last_name": raw.get("last_name", ""),
+            "primary_username": raw.get("primary_username", "sofia"),
+            "primary_display_name": raw.get("primary_display_name", "Sofia"),
+            "timezone": raw.get("timezone", "UTC"),
+            "portrait_scale": raw.get("portrait_scale", 1),
+            "shelf_token_cap": raw.get("shelf_token_cap", 4500),
+        }
+    if filename == "outbound.json":
+        return {"enabled": bool(raw.get("enabled", False))}
+    if filename == "pulse.json":
+        mods = {}
+        raw_mods = raw.get("modules")
+        if isinstance(raw_mods, dict):
+            for mname, mcfg in sorted(raw_mods.items()):
+                if not isinstance(mcfg, dict):
+                    continue
+                mods[str(mname)] = {
+                    "enabled": bool(mcfg.get("enabled", True)),
+                    "min_interval": mcfg.get("min_interval"),
+                    "max_interval": mcfg.get("max_interval"),
+                    "chip": mcfg.get("chip", "cheap"),
+                }
+        return {
+            "enabled": bool(raw.get("enabled", False)),
+            "poll_interval_seconds": raw.get("poll_interval_seconds", 60),
+            "modules": mods,
+        }
+    if filename == "reachout.json":
+        return {
+            "enabled": bool(raw.get("enabled", False)),
+            "scope_sessions": raw.get("scope_sessions", 3),
+            "scope_messages_per_session": raw.get("scope_messages_per_session", 20),
+            "normal_min_interval": raw.get("normal_min_interval", "30m"),
+            "normal_max_interval": raw.get("normal_max_interval", "2h"),
+            "after_reachout_min_interval": raw.get("after_reachout_min_interval", "2h"),
+            "after_reachout_max_interval": raw.get("after_reachout_max_interval", "8h"),
+            "pause_when_host_idle_after": raw.get("pause_when_host_idle_after", "3h"),
+            "allow_new_session": bool(raw.get("allow_new_session", True)),
+            "allow_external_notify": bool(raw.get("allow_external_notify", False)),
+            "chip": raw.get("chip", "cheap"),
+        }
+    if filename == "web_search.json":
+        return {
+            "enabled": bool(raw.get("enabled", False)),
+            "provider": raw.get("provider", "duckduckgo_html"),
+            "max_results": raw.get("max_results", 5),
+            "max_calls_per_turn": raw.get("max_calls_per_turn", 2),
+            "fetch_enabled": bool(raw.get("fetch_enabled", True)),
+            "max_fetch_calls_per_turn": raw.get("max_fetch_calls_per_turn", 2),
+            "allow_guests": bool(raw.get("allow_guests", False)),
+        }
+    return {}
+
+
+def _diff_snapshots(old: dict[str, Any], new: dict[str, Any], prefix: str = "") -> list[str]:
+    diffs: list[str] = []
+    keys = sorted(set(old.keys()) | set(new.keys()))
+    for key in keys:
+        full_key = f"{prefix}.{key}" if prefix else key
+        old_val = old.get(key)
+        new_val = new.get(key)
+        if old_val == new_val:
+            continue
+        if isinstance(old_val, dict) and isinstance(new_val, dict):
+            diffs.extend(_diff_snapshots(old_val, new_val, prefix=full_key))
+        else:
+            diffs.append(f"{full_key}: {old_val!r} -> {new_val!r}")
+    return diffs
+
+
+def _run_git(repo_dir: Path, args: list[str]) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return proc.stdout
+
+
+def _is_redacted_path(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    return any(
+        norm == pref or norm.startswith(pref)
+        for pref in _REDACTED_PATH_PREFIXES
+    )
+
+
+def _collect_git_events(
+    repo_dir: Path,
+    *,
+    last_synced_sha: str,
+    existing_ids: set[str],
+    max_initial_commits: int = 10,
+) -> tuple[str, list[ChangelogEvent]]:
+    head_out = _run_git(repo_dir, ["rev-parse", "--short", "HEAD"])
+    if head_out is None or not head_out.strip():
+        return last_synced_sha, []
+    head_sha = head_out.strip()
+
+    if last_synced_sha:
+        if last_synced_sha == head_sha:
+            return head_sha, []
+        # Verify last_synced_sha is a valid ancestor; if not, fall back to recent commits.
+        range_spec = f"{last_synced_sha}..HEAD"
+        raw_log = _run_git(
+            repo_dir,
+            ["log", "--reverse", "--format=%x1e%h%x1f%aI%x1f%s", "--name-only", range_spec],
+        )
+        if raw_log is None:
+            raw_log = _run_git(
+                repo_dir,
+                [
+                    "log",
+                    f"-n{max_initial_commits}",
+                    "--reverse",
+                    "--format=%x1e%h%x1f%aI%x1f%s",
+                    "--name-only",
+                    "HEAD",
+                ],
+            )
+    else:
+        raw_log = _run_git(
+            repo_dir,
+            [
+                "log",
+                f"-n{max_initial_commits}",
+                "--reverse",
+                "--format=%x1e%h%x1f%aI%x1f%s",
+                "--name-only",
+                "HEAD",
+            ],
+        )
+
+    if not raw_log:
+        return head_sha, []
+
+    events: list[ChangelogEvent] = []
+    for record in raw_log.split("\x1e"):
+        record = record.strip()
+        if not record:
+            continue
+        lines = record.splitlines()
+        header_parts = lines[0].split("\x1f")
+        if len(header_parts) < 3:
+            continue
+        short_sha, iso_ts, subject = (
+            header_parts[0].strip(),
+            header_parts[1].strip(),
+            header_parts[2].strip(),
+        )
+        event_id = f"git:{short_sha}"
+        if event_id in existing_ids:
+            continue
+        touched = [
+            ln.strip()
+            for ln in lines[1:]
+            if ln.strip() and not _is_redacted_path(ln.strip())
+        ]
+        if len(touched) > 12:
+            details = tuple(touched[:12]) + (f"... (+{len(touched) - 12} more files)",)
+        else:
+            details = tuple(touched)
+        events.append(
+            ChangelogEvent(
+                id=event_id,
+                timestamp_utc=iso_ts,
+                source="git_commit",
+                title=subject,
+                details=details,
+            )
+        )
+    return head_sha, events
+
+
+def sync_changelog(
+    *,
+    changelog_path: str | Path | None = None,
+    repo_dir: str | Path | None = None,
+    config_dir: str | Path | None = None,
+    baseline_sha: str | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Sync `data/changelog.json` from real Git commits and non-secret config diffs.
+
+    Safe to call at deploy time or turn start: if `git` is unavailable or `repo_dir`
+    is not a Git repo, silently skips Git sync while still tracking config changes.
+    """
+    path = resolve_changelog_path(changelog_path)
+    store = _load_store(path)
+    existing_ids = {str(ev.get("id")) for ev in store["events"] if isinstance(ev, dict)}
+    changed = False
+    added_events: list[ChangelogEvent] = []
+
+    now_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    now_iso = now_dt.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # 1. Sync real Git commits
+    effective_repo = Path(repo_dir) if repo_dir is not None else get_base_dir()
+    start_sha = (
+        baseline_sha.strip()
+        if baseline_sha is not None and not store["last_synced_sha"]
+        else store["last_synced_sha"]
+    )
+    if effective_repo.is_dir():
+        new_head, git_events = _collect_git_events(
+            effective_repo,
+            last_synced_sha=start_sha,
+            existing_ids=existing_ids,
+        )
+        if new_head and new_head != store["last_synced_sha"]:
+            store["last_synced_sha"] = new_head
+            changed = True
+        for ev in git_events:
+            store["events"].append(ev.to_dict())
+            existing_ids.add(ev.id)
+            added_events.append(ev)
+            changed = True
+
+    # 2. Sync non-secret config changes
+    cfg_dir = Path(config_dir) if config_dir is not None else get_config_dir()
+    if cfg_dir.is_dir():
+        for filename in _NON_SECRET_CONFIG_FILES:
+            cfg_file = cfg_dir / filename
+            if not cfg_file.is_file():
+                continue
+            try:
+                raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(raw_cfg, dict):
+                continue
+            sanitized = _sanitize_config_snapshot(filename, raw_cfg)
+            digest = hashlib.sha256(
+                json.dumps(sanitized, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            prior_hash = store["config_hashes"].get(filename)
+            prior_snap = store["config_snapshots"].get(filename)
+
+            if prior_hash is None:
+                # Baseline silently on first observation.
+                store["config_hashes"][filename] = digest
+                store["config_snapshots"][filename] = sanitized
+                changed = True
+            elif prior_hash != digest:
+                diffs = (
+                    _diff_snapshots(prior_snap, sanitized)
+                    if isinstance(prior_snap, dict)
+                    else ["config updated"]
+                )
+                ev = ChangelogEvent(
+                    id=f"config:{filename}:{digest[:10]}",
+                    timestamp_utc=now_iso,
+                    source="config_change",
+                    title=f"config/{filename} updated",
+                    details=tuple(diffs or ["config updated"]),
+                )
+                if ev.id not in existing_ids:
+                    store["events"].append(ev.to_dict())
+                    existing_ids.add(ev.id)
+                    added_events.append(ev)
+                store["config_hashes"][filename] = digest
+                store["config_snapshots"][filename] = sanitized
+                changed = True
+
+    if changed or not path.is_file():
+        _atomic_write_json(path, store)
+
+    return {
+        "path": str(path),
+        "last_synced_sha": store["last_synced_sha"],
+        "added_count": len(added_events),
+        "total_events": len(store["events"]),
+    }
+
+
+def record_changelog_event(
+    *,
+    event_id: str,
+    source: str,
+    title: str,
+    details: Sequence[str] = (),
+    changelog_path: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> ChangelogEvent:
+    """Append a factual runtime/migration event to `data/changelog.json` idempotently."""
+    path = resolve_changelog_path(changelog_path)
+    store = _load_store(path)
+    now_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    now_iso = now_dt.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    ev = ChangelogEvent(
+        id=event_id.strip(),
+        timestamp_utc=now_iso,
+        source=source.strip(),
+        title=title.strip(),
+        details=tuple(str(d).strip() for d in details if str(d).strip()),
+    )
+    existing_ids = {str(item.get("id")) for item in store["events"] if isinstance(item, dict)}
+    if ev.id not in existing_ids:
+        store["events"].append(ev.to_dict())
+        _atomic_write_json(path, store)
+    return ev
+
+
+def load_changelog_events(
+    *,
+    changelog_path: str | Path | None = None,
+) -> list[ChangelogEvent]:
+    path = resolve_changelog_path(changelog_path)
+    store = _load_store(path)
+    out: list[ChangelogEvent] = []
+    for item in store["events"]:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        out.append(
+            ChangelogEvent(
+                id=str(item["id"]),
+                timestamp_utc=str(item.get("timestamp_utc") or ""),
+                source=str(item.get("source") or "unknown"),
+                title=str(item.get("title") or ""),
+                details=tuple(str(d) for d in (item.get("details") or [])),
+            )
+        )
+    return out
+
+
+def _get_seen_ids(turns_con: sqlite3.Connection) -> set[str]:
+    raw = get_meta(turns_con, _META_SEEN_IDS)
+    if not raw:
+        return set()
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return set()
+    return {str(x) for x in parsed} if isinstance(parsed, list) else set()
+
+
+def get_unseen_changelog_events(
+    turns_con: sqlite3.Connection,
+    *,
+    changelog_path: str | Path | None = None,
+) -> list[ChangelogEvent]:
+    seen = _get_seen_ids(turns_con)
+    return [ev for ev in load_changelog_events(changelog_path=changelog_path) if ev.id not in seen]
+
+
+def mark_changelog_events_seen(
+    turns_con: sqlite3.Connection,
+    event_ids: Sequence[str],
+) -> None:
+    if not event_ids:
+        return
+    seen = _get_seen_ids(turns_con)
+    seen.update(str(eid) for eid in event_ids if eid)
+    set_meta(turns_con, _META_SEEN_IDS, json.dumps(sorted(seen)))
+
+
+def render_unseen_changelog_block(
+    events: Sequence[ChangelogEvent],
+    *,
+    max_inline: int = 15,
+) -> str:
+    if not events:
+        return ""
+    shown = list(events[-max_inline:])
+    omitted = len(events) - len(shown)
+    lines = [
+        "\n\n=== SYSTEM CHANGELOG (MEASURED DEPLOY/CONFIG EVENTS SINCE LAST ACTIVE) ==="
+    ]
+    if omitted > 0:
+        lines.append(
+            f"({omitted} earlier unseen events omitted here; call `read_changelog` to inspect full history.)"
+        )
+    for ev in shown:
+        ts_short = ev.timestamp_utc[:19] if ev.timestamp_utc else ""
+        header = f"- [{ev.source} | {ev.id} | {ts_short}] {ev.title}"
+        if ev.details:
+            detail_preview = ", ".join(ev.details[:6])
+            if len(ev.details) > 6:
+                detail_preview += f", +{len(ev.details) - 6} more"
+            header += f" ({detail_preview})"
+        lines.append(header)
+    return "\n".join(lines)
+
+
+READ_CHANGELOG_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "read_changelog",
+    "description": (
+        "Read-only tool to inspect measured system changelog events (Git commits, "
+        "non-secret config diffs, and state migrations) recorded in `data/changelog.json`."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "limit": {
+                "type": "integer",
+                "description": "Maximum number of most recent events to return (1 to 50, default 10).",
+            },
+            "source": {
+                "type": "string",
+                "enum": ["all", "git_commit", "config_change", "migration"],
+                "description": "Optional filter by event source.",
+            },
+            "since_date": {
+                "type": "string",
+                "description": "Optional ISO date prefix YYYY-MM-DD to return events on or after that date.",
+            },
+        },
+    },
+}
+
+
+def make_read_changelog_tool_handler(
+    *,
+    changelog_path: str | Path | None = None,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    def _handler(args: dict[str, Any]) -> dict[str, Any]:
+        events = load_changelog_events(changelog_path=changelog_path)
+        source = str(args.get("source") or "all").strip()
+        if source and source != "all":
+            events = [e for e in events if e.source == source]
+
+        since_date = str(args.get("since_date") or "").strip()
+        if since_date:
+            events = [e for e in events if e.timestamp_utc[:10] >= since_date]
+
+        raw_limit = args.get("limit", 10)
+        try:
+            limit = max(1, min(50, int(raw_limit)))
+        except (TypeError, ValueError):
+            limit = 10
+
+        sliced = events[-limit:]
+        return {
+            "events": [e.to_dict() for e in sliced],
+            "returned": len(sliced),
+            "total_matching": len(events),
+        }
+
+    return _handler

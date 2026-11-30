@@ -1,0 +1,874 @@
+"""Retrieval router, cue-index matcher, and read-only Tier 2 / Tier 3 tools.
+
+- `parse_cue_index()` / `route_phrase()`: maps casual, indirect human phrasing
+  through `data/shelf/cue_index.md` to Tier 2 library block IDs.
+- `load_block(block_id)`: read-only Tier 2 tool handler returning structured
+  claims with inline corrections, or a clean structured not-found result.
+- `search_archive(query)`: read-only Tier 3 tool searching `turns.sqlite`
+  (opened strictly read-only with schema verification) and `data/archive/`
+  without auto-injecting or mutating state.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import re
+import sqlite3
+import unicodedata
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from companion.config import get_data_dir, load_companion_config
+from companion.engine.clock import compute_record_age
+from companion.guards.db import (
+    TURNS_EXPECTED_TABLES,
+    SchemaError,
+    format_epoch_utc,
+    get_session,
+    get_session_turns_window,
+    list_sessions_with_counts,
+    open_turns_db,
+    resolve_turn_speaker,
+)
+from companion.memory.library import (
+    Claim,
+    LibraryBlock,
+    list_library_blocks,
+    load_library_block,
+    normalize_block_id,
+    render_block_for_context,
+    resolve_library_dir,
+)
+from companion.memory.shelf import resolve_shelf_dir
+
+_CUE_LINE_RE = re.compile(
+    r"^\s*[-*]\s*`(?P<block_id>[a-z0-9][a-z0-9_./-]*)`\s*\|\s*(?P<summary>[^|]+?)\s*\|\s*cues:\s*(?P<cues>.+?)\s*$",
+    re.IGNORECASE,
+)
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a", "about", "all", "am", "an", "and", "any", "are", "as", "at",
+        "be", "been", "but", "by", "can", "could", "did", "do", "does",
+        "for", "from", "get", "got", "had", "has", "have", "he", "her",
+        "here", "him", "his", "how", "i", "if", "in", "into", "is", "it",
+        "its", "just", "like", "me", "more", "my", "no", "not", "now", "of",
+        "on", "one", "or", "our", "out", "really", "say", "she", "so",
+        "some", "still", "tell", "than", "that", "the", "their", "them",
+        "then", "there", "these", "they", "thing", "things", "this", "those",
+        "to", "too", "up", "us", "very", "was", "we", "were", "what", "when",
+        "where", "which", "who", "why", "will", "with", "would", "you", "your",
+    }
+)
+
+
+@dataclass(frozen=True)
+class CueEntry:
+    id: str
+    summary: str
+    cues: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class RouteMatch:
+    id: str
+    score: float
+    matched_cues: tuple[str, ...]
+    summary: str
+    block: LibraryBlock | None = None
+
+
+@dataclass(frozen=True)
+class CueAutoLoadItem:
+    id: str
+    matched_cues: tuple[str, ...]
+    score: float
+    loaded: bool
+    summary: str
+    block: LibraryBlock | None = None
+
+
+def _ascii_fold(text: str) -> str:
+    return unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode("ascii")
+
+
+def _normalize_text(text: str) -> str:
+    tokens = _TOKEN_RE.findall(_ascii_fold(text).lower())
+    return " ".join(tokens)
+
+
+def _stem_token(tok: str) -> str:
+    if len(tok) > 5 and tok.endswith("ing"):
+        return tok[:-3]
+    if len(tok) > 4 and tok.endswith("ies"):
+        return tok[:-3] + "y"
+    if len(tok) > 4 and tok.endswith("ed"):
+        return tok[:-2]
+    if len(tok) > 4 and tok.endswith("es"):
+        return tok[:-2]
+    if len(tok) > 3 and tok.endswith("s") and not tok.endswith("ss"):
+        return tok[:-1]
+    return tok
+
+
+def _content_tokens(text: str) -> set[str]:
+    return {
+        _stem_token(t)
+        for t in _TOKEN_RE.findall(_ascii_fold(text).lower())
+        if t not in _STOPWORDS and len(t) > 1
+    }
+
+
+def parse_cue_index_text(text: str) -> list[CueEntry]:
+    """Parse cue index lines of the form: `- `block_id` | summary | cues: a, b, c`."""
+    entries: list[CueEntry] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        match = _CUE_LINE_RE.match(stripped)
+        if not match:
+            continue
+        block_id = match.group("block_id").strip().lower()
+        summary = match.group("summary").strip()
+        cues = tuple(
+            c.strip() for c in match.group("cues").split(",") if c.strip()
+        )
+        entries.append(CueEntry(id=block_id, summary=summary, cues=cues))
+    return entries
+
+
+def load_cue_index(*, shelf_dir: str | Path | None = None) -> list[CueEntry]:
+    cue_path = resolve_shelf_dir(shelf_dir) / "cue_index.md"
+    if not cue_path.is_file():
+        return []
+    return parse_cue_index_text(cue_path.read_text(encoding="utf-8"))
+
+
+def route_phrase(
+    phrase: str,
+    *,
+    entries: list[CueEntry] | None = None,
+    shelf_dir: str | Path | None = None,
+    library_dir: str | Path | None = None,
+    min_score: float = 1.0,
+) -> RouteMatch | None:
+    """Route a casual human phrase to the best matching Tier 2 library block ID."""
+    if not phrase or not phrase.strip():
+        return None
+
+    cue_entries = entries if entries is not None else load_cue_index(shelf_dir=shelf_dir)
+    if not cue_entries:
+        return None
+
+    norm_phrase = _normalize_text(phrase)
+    phrase_tokens = _content_tokens(phrase)
+
+    best_entry: CueEntry | None = None
+    best_score = 0.0
+    best_matched: list[str] = []
+
+    for entry in cue_entries:
+        score = 0.0
+        matched: list[str] = []
+
+        for cue in entry.cues:
+            norm_cue = _normalize_text(cue)
+            if not norm_cue:
+                continue
+            # 1. Exact whole-phrase boundary match inside normalized input
+            if re.search(rf"(?:^|\s){re.escape(norm_cue)}(?:\s|$)", norm_phrase):
+                cue_word_count = len(norm_cue.split())
+                score += 4.0 + 1.5 * cue_word_count
+                matched.append(cue)
+                continue
+
+            # 2. Content-token overlap against individual cue phrase
+            cue_tokens = _content_tokens(cue)
+            if cue_tokens and phrase_tokens:
+                overlap = cue_tokens & phrase_tokens
+                if overlap:
+                    ratio = len(overlap) / len(cue_tokens)
+                    if ratio == 1.0:
+                        score += 3.0 + len(overlap)
+                        matched.append(cue)
+                    elif len(overlap) >= 2 or (len(cue_tokens) == 1 and ratio == 1.0):
+                        score += 2.0 * ratio + 0.5 * len(overlap)
+                        matched.append(cue)
+                    elif ratio >= 0.5:
+                        score += 1.0 * ratio
+                        matched.append(cue)
+
+        # 3. Low-weight summary token overlap as gentle fallback / tie-breaker
+        summary_tokens = _content_tokens(entry.summary)
+        summary_overlap = summary_tokens & phrase_tokens
+        if summary_overlap:
+            score += 0.35 * len(summary_overlap)
+
+        # 4. Exact block_id token mention
+        if _stem_token(entry.id) in phrase_tokens:
+            score += 0.75
+
+        if score > best_score:
+            best_score = score
+            best_entry = entry
+            best_matched = matched
+
+    if best_entry is None or best_score < min_score:
+        return None
+
+    block = load_library_block(best_entry.id, library_dir=library_dir)
+    return RouteMatch(
+        id=best_entry.id,
+        score=best_score,
+        matched_cues=tuple(dict.fromkeys(best_matched)),
+        summary=best_entry.summary,
+        block=block,
+    )
+
+
+def _filter_block_claims(
+    block: LibraryBlock,
+    allowed_claim_filter: Callable[[str, Claim], bool] | None,
+) -> LibraryBlock:
+    if allowed_claim_filter is None:
+        return block
+    filtered_claims = tuple(
+        c for c in block.claims if allowed_claim_filter(block.id, c)
+    )
+    if len(filtered_claims) == len(block.claims):
+        return block
+    return LibraryBlock(
+        id=block.id,
+        summary=block.summary,
+        cross_links=block.cross_links,
+        claims=filtered_claims,
+        path=block.path,
+        entry_schema=block.entry_schema,
+        rules=block.rules,
+    )
+
+
+def match_cue_blocks(
+    phrase: str,
+    *,
+    entries: list[CueEntry] | None = None,
+    shelf_dir: str | Path | None = None,
+    library_dir: str | Path | None = None,
+    allowed_block_filter: Callable[[str], bool] | None = None,
+    allowed_claim_filter: Callable[[str, Claim], bool] | None = None,
+    max_auto_load: int = 2,
+) -> list[CueAutoLoadItem]:
+    """Deterministically match explicit cues in a user message against `cue_index.md`.
+
+    Matches use exact normalized phrase boundaries (plus full stemmed matching
+    for cues composed strictly of content words, so stopword phrases like
+    'my work' never false-trigger on 'work'). Top `max_auto_load` matching
+    blocks are marked `loaded=True` with their `LibraryBlock` attached; any
+    remaining matched blocks are marked `loaded=False` so the model can choose
+    to fetch them via `load_block`.
+    """
+    if not phrase or not phrase.strip():
+        return []
+
+    cue_entries = entries if entries is not None else load_cue_index(shelf_dir=shelf_dir)
+    if not cue_entries:
+        return []
+
+    norm_phrase = _normalize_text(phrase)
+    if not norm_phrase:
+        return []
+    phrase_tokens = _content_tokens(phrase)
+    cap = max(0, int(max_auto_load))
+
+    candidates: list[tuple[CueEntry, float, tuple[str, ...], int, int]] = []
+    for idx, entry in enumerate(cue_entries):
+        if allowed_block_filter is not None and not allowed_block_filter(entry.id):
+            continue
+
+        score = 0.0
+        matched: list[str] = []
+        earliest_pos = len(norm_phrase) + 1
+
+        for cue in entry.cues:
+            norm_cue = _normalize_text(cue)
+            if not norm_cue:
+                continue
+
+            exact_match = re.search(
+                rf"(?:^|\s)({re.escape(norm_cue)})(?:\s|$)",
+                norm_phrase,
+            )
+            if exact_match is not None:
+                cue_word_count = len(norm_cue.split())
+                score += 4.0 + 1.5 * cue_word_count
+                matched.append(cue)
+                earliest_pos = min(earliest_pos, exact_match.start(1))
+                continue
+
+            raw_cue_words = norm_cue.split()
+            if (
+                raw_cue_words
+                and phrase_tokens
+                and all(w not in _STOPWORDS and len(w) > 1 for w in raw_cue_words)
+            ):
+                stemmed_cue = {_stem_token(w) for w in raw_cue_words}
+                if stemmed_cue <= phrase_tokens:
+                    score += 3.0 + len(stemmed_cue)
+                    matched.append(cue)
+                    for tok_m in _TOKEN_RE.finditer(norm_phrase):
+                        if _stem_token(tok_m.group(0)) in stemmed_cue:
+                            earliest_pos = min(earliest_pos, tok_m.start())
+                            break
+
+        if matched:
+            deduped = tuple(dict.fromkeys(matched))
+            candidates.append((entry, score, deduped, earliest_pos, idx))
+
+    if not candidates:
+        return []
+
+    candidates.sort(key=lambda item: (-item[1], item[3], item[4]))
+
+    results: list[CueAutoLoadItem] = []
+    loaded_count = 0
+    for entry, score, matched_cues, _pos, _idx in candidates:
+        block = load_library_block(entry.id, library_dir=library_dir)
+        if block is None:
+            continue
+        block = _filter_block_claims(block, allowed_claim_filter)
+        if loaded_count < cap:
+            loaded_count += 1
+            results.append(
+                CueAutoLoadItem(
+                    id=entry.id,
+                    matched_cues=matched_cues,
+                    score=score,
+                    loaded=True,
+                    summary=entry.summary,
+                    block=block,
+                )
+            )
+        else:
+            results.append(
+                CueAutoLoadItem(
+                    id=entry.id,
+                    matched_cues=matched_cues,
+                    score=score,
+                    loaded=False,
+                    summary=entry.summary,
+                    block=None,
+                )
+            )
+    return results
+
+
+def render_cue_matches_block(
+    items: list[CueAutoLoadItem],
+    *,
+    max_auto_load: int = 2,
+) -> str:
+    """Format deterministic cue matches with LOADED contents and NOT LOADED pointers."""
+    if not items:
+        return ""
+
+    lines = [
+        "\n\n=== MATCHED CUES (DETERMINISTIC) ===",
+        f"Deterministic Tier 2 cue matches for the latest user message (auto-load cap: {max(0, int(max_auto_load))} per turn).",
+        "Blocks marked LOADED are already provided below; blocks marked NOT LOADED were capped—use `load_block` to get them if you want.",
+    ]
+
+    for item in items:
+        cues_label = ", ".join(item.matched_cues)
+        if item.loaded and item.block is not None:
+            lines.append("")
+            lines.append(f"[CUE: {item.id} | matched: {cues_label}] LOADED")
+            lines.append(render_block_for_context(item.block))
+        else:
+            lines.append("")
+            lines.append(
+                f'[CUE: {item.id} | matched: {cues_label}] NOT LOADED — use `load_block("{item.id}")` to get it if you want.'
+            )
+
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Read-only Tier 2 and Tier 3 tool handlers
+# ---------------------------------------------------------------------------
+
+
+def load_block(
+    block_id: str,
+    *,
+    library_dir: str | Path | None = None,
+    allowed_block_filter: Callable[[str], bool] | None = None,
+    allowed_claim_filter: Callable[[str, Claim], bool] | None = None,
+) -> dict[str, Any]:
+    """Read-only Tier 2 tool: load a library block by ID or path (`data/library/<id>.json`)."""
+    norm_id = normalize_block_id(block_id)
+    check_id = norm_id if norm_id is not None else block_id
+    if allowed_block_filter is not None and not allowed_block_filter(check_id):
+        available = [
+            b.id
+            for b in list_library_blocks(library_dir=library_dir)
+            if allowed_block_filter(b.id)
+        ]
+        return {
+            "found": False,
+            "block_id": check_id,
+            "error": f"library block {block_id!r} is not accessible in this session",
+            "available_blocks": available,
+        }
+    block = load_library_block(check_id, library_dir=library_dir)
+    if block is None:
+        available = [
+            b.id
+            for b in list_library_blocks(library_dir=library_dir)
+            if allowed_block_filter is None or allowed_block_filter(b.id)
+        ]
+        return {
+            "found": False,
+            "block_id": block_id,
+            "error": f"library block {block_id!r} not found",
+            "available_blocks": available,
+        }
+    block = _filter_block_claims(block, allowed_claim_filter)
+    out: dict[str, Any] = {
+        "found": True,
+        "block_id": block.id,
+        "entry_schema": block.entry_schema,
+        "summary": block.summary,
+        "cross_links": list(block.cross_links),
+        "claims": [c.to_dict() for c in block.claims],
+        "rendered": render_block_for_context(block),
+    }
+    if block.rules:
+        out["rules"] = list(block.rules)
+    return out
+
+
+def _excerpt(text: str, query_lower: str, radius: int = 120) -> str:
+    idx = text.lower().find(query_lower)
+    if idx < 0:
+        # Fall back to the first matching token offset for multi-word queries.
+        tokens = _TOKEN_RE.findall(_ascii_fold(query_lower))
+        lower_folded = _ascii_fold(text).lower()
+        for tok in tokens:
+            pos = lower_folded.find(tok)
+            if pos >= 0:
+                idx = pos
+                break
+    if idx < 0:
+        return text[: radius * 2].strip()
+    start = max(0, idx - radius)
+    end = min(len(text), idx + len(query_lower) + radius)
+    prefix = "..." if start > 0 else ""
+    suffix = "..." if end < len(text) else ""
+    return f"{prefix}{text[start:end].strip()}{suffix}"
+
+
+def _match_rank(haystack: str, q_lower: str, query_tokens: list[str]) -> int:
+    """Return 2 for exact phrase match, 1 for all-tokens match (accent-folded), 0 otherwise."""
+    if not haystack:
+        return 0
+    if q_lower in haystack.lower():
+        return 2
+    folded_q = _ascii_fold(q_lower)
+    folded_hay = _ascii_fold(haystack).lower()
+    if folded_q and folded_q in folded_hay:
+        return 2
+    if len(query_tokens) >= 2:
+        if all(tok in folded_hay for tok in query_tokens):
+            return 1
+    return 0
+
+
+def _safe_names() -> tuple[str, str, str]:
+    try:
+        cfg = load_companion_config()
+        return cfg.name, cfg.primary_username, cfg.primary_display_name
+    except Exception:
+        return "Azoth", "sofia", "Sofia"
+
+
+def search_archive(
+    query: str,
+    *,
+    turns_db_path: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    limit: int = 10,
+    owner_username: str | None = None,
+    include_archive_files: bool = True,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Read-only Tier 3 archive search across `turns.sqlite` and `data/archive/`.
+
+    Supports exact phrase matching (ranked first) AND multi-word all-tokens
+    matching with accent folding. Labels every matched turn with its actual
+    `speaker` (`Azoth`, `Sofia`, or `@guest`) and `timestamp_utc` rather than
+    raw API role strings. Never creates or mutates SQLite files or archive files.
+    """
+    cleaned = (query or "").strip()
+    if not cleaned:
+        return {"query": cleaned, "matches": [], "total": 0}
+
+    q_lower = cleaned.lower()
+    query_tokens = [
+        t for t in _TOKEN_RE.findall(_ascii_fold(q_lower))
+        if len(t) > 1 and t not in _STOPWORDS
+    ] or _TOKEN_RE.findall(_ascii_fold(q_lower))
+
+    ref_now = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    comp_name, prim_user, prim_display = _safe_names()
+    ranked_matches: list[tuple[int, float, dict[str, Any]]] = []
+
+    # 1. Read-only search in turns.sqlite (only if it already exists)
+    db_path = (
+        Path(turns_db_path)
+        if turns_db_path is not None
+        else get_data_dir() / "db" / "turns.sqlite"
+    )
+    if db_path.is_file():
+        uri = f"file:{db_path.resolve().as_posix()}?mode=ro"
+        con = sqlite3.connect(uri, uri=True)
+        con.row_factory = sqlite3.Row
+        try:
+            present = {
+                r[0]
+                for r in con.execute(
+                    "SELECT name FROM sqlite_master "
+                    "WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            }
+            extra = present - TURNS_EXPECTED_TABLES
+            if extra:
+                raise SchemaError(
+                    f"refusing read-only search on {db_path.name}: unexpected tables {sorted(extra)}"
+                )
+            if "turns" in present:
+                turn_cols = {
+                    str(c["name"])
+                    for c in con.execute("PRAGMA table_info(turns)").fetchall()
+                }
+                has_speaker_col = "speaker" in turn_cols
+                has_iso_col = "created_at_utc" in turn_cols
+                has_sessions = "sessions" in present
+                sess_cols = (
+                    {
+                        str(c["name"])
+                        for c in con.execute("PRAGMA table_info(sessions)").fetchall()
+                    }
+                    if has_sessions
+                    else set()
+                )
+                sel_speaker = "t.speaker" if has_speaker_col else "'' AS speaker"
+                sel_iso = "t.created_at_utc" if has_iso_col else "'' AS created_at_utc"
+
+                if owner_username is not None and has_sessions:
+                    if "owner_username" in sess_cols:
+                        rows = con.execute(
+                            f"SELECT t.turn_id, t.session_id, t.role, {sel_speaker}, {sel_iso}, "
+                            "       t.content, t.shadow_note, t.started_at, s.owner_username "
+                            "FROM turns t "
+                            "JOIN sessions s ON t.session_id = s.session_id "
+                            "WHERE s.owner_username = ? AND t.status = 'done' "
+                            "ORDER BY t.started_at DESC",
+                            (owner_username.strip().lower(),),
+                        ).fetchall()
+                    else:
+                        rows = []
+                elif has_sessions and "owner_username" in sess_cols:
+                    rows = con.execute(
+                        f"SELECT t.turn_id, t.session_id, t.role, {sel_speaker}, {sel_iso}, "
+                        "       t.content, t.shadow_note, t.started_at, s.owner_username "
+                        "FROM turns t "
+                        "LEFT JOIN sessions s ON t.session_id = s.session_id "
+                        "WHERE t.status = 'done' ORDER BY t.started_at DESC"
+                    ).fetchall()
+                else:
+                    rows = con.execute(
+                        f"SELECT turn_id, session_id, role, {sel_speaker}, {sel_iso}, "
+                        "       content, shadow_note, started_at, '' AS owner_username "
+                        "FROM turns WHERE status = 'done' ORDER BY started_at DESC"
+                    ).fetchall()
+
+                for row in rows:
+                    haystack = f"{row['content'] or ''}\n{row['shadow_note'] or ''}"
+                    rank = _match_rank(haystack, q_lower, query_tokens)
+                    if rank > 0:
+                        spk = (row["speaker"] or "").strip() or resolve_turn_speaker(
+                            row["role"],
+                            owner_username=row["owner_username"] or "",
+                            companion_name=comp_name,
+                            primary_username=prim_user,
+                            primary_display_name=prim_display,
+                        )
+                        ts_val = float(row["started_at"] or 0.0)
+                        ts_iso = (row["created_at_utc"] or "").strip() or format_epoch_utc(ts_val)
+                        match_item: dict[str, Any] = {
+                            "source": "turns",
+                            "ref": f"session:{row['session_id']}/turn:{row['turn_id']}",
+                            "session_id": row["session_id"],
+                            "turn_id": row["turn_id"],
+                            "speaker": spk,
+                            "timestamp": ts_val,
+                            "timestamp_utc": ts_iso,
+                            "excerpt": _excerpt(row["content"] or row["shadow_note"], q_lower),
+                        }
+                        rec_age = compute_record_age(ts_iso or ts_val, now_utc=ref_now)
+                        if rec_age is not None:
+                            match_item["age"], match_item["age_hours"] = rec_age
+                        ranked_matches.append((rank, ts_val, match_item))
+        finally:
+            con.close()
+
+    # 2. Read-only search in data/archive/ files (skipped for isolated guest sessions)
+    arch_dir = (
+        Path(archive_dir)
+        if archive_dir is not None
+        else get_data_dir() / "archive"
+    )
+    if include_archive_files and arch_dir.is_dir():
+        for file_path in sorted(arch_dir.rglob("*")):
+            if not file_path.is_file() or file_path.name == ".gitkeep":
+                continue
+            try:
+                text = file_path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            rank = _match_rank(text, q_lower, query_tokens)
+            if rank > 0:
+                rel = file_path.relative_to(arch_dir).as_posix()
+                mtime = file_path.stat().st_mtime
+                arch_ts_iso = format_epoch_utc(mtime)
+                arch_item: dict[str, Any] = {
+                    "source": "archive",
+                    "ref": rel,
+                    "speaker": "archive",
+                    "timestamp": mtime,
+                    "timestamp_utc": arch_ts_iso,
+                    "excerpt": _excerpt(text, q_lower),
+                }
+                arch_age = compute_record_age(arch_ts_iso, now_utc=ref_now)
+                if arch_age is not None:
+                    arch_item["age"], arch_item["age_hours"] = arch_age
+                ranked_matches.append((rank, mtime, arch_item))
+
+    # Sort exact-phrase matches first, then newest first.
+    ranked_matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    final_matches = [m[2] for m in ranked_matches[:limit]]
+    return {
+        "query": cleaned,
+        "matches": final_matches,
+        "total": len(final_matches),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Cross-session read-only continuity tools (`list_sessions`, `read_session_turns`)
+# ---------------------------------------------------------------------------
+
+
+def list_sessions_for_tool(
+    *,
+    turns_db_path: str | Path | None = None,
+    owner_username: str | None = None,
+    limit: int = 10,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Read-only tool: list recent sessions with titles, turn counts, and UTC timestamps."""
+    db_path = (
+        Path(turns_db_path)
+        if turns_db_path is not None
+        else get_data_dir() / "db" / "turns.sqlite"
+    )
+    if not db_path.is_file():
+        return {"sessions": [], "count": 0}
+    cap = max(1, min(30, int(limit)))
+    con = open_turns_db(db_path)
+    try:
+        rows = list_sessions_with_counts(con, owner_username=owner_username, limit=cap)
+    finally:
+        con.close()
+    ref_now = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    sessions: list[dict[str, Any]] = []
+    for r in rows:
+        updated_iso = r.get("updated_at_utc") or ""
+        s_item: dict[str, Any] = {
+            "session_id": r["session_id"],
+            "title": r["title"],
+            "owner_username": r["owner_username"],
+            "turn_count": int(r.get("turn_count") or 0),
+            "created_at_utc": r.get("created_at_utc") or "",
+            "updated_at_utc": updated_iso,
+        }
+        s_age = compute_record_age(updated_iso, now_utc=ref_now)
+        if s_age is not None:
+            s_item["age"], s_item["age_hours"] = s_age
+        sessions.append(s_item)
+    return {"sessions": sessions, "count": len(sessions)}
+
+
+def read_session_turns_for_tool(
+    session_id: str,
+    *,
+    limit: int = 20,
+    around_turn_id: str | None = None,
+    turns_db_path: str | Path | None = None,
+    owner_username: str | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Read-only tool: read completed turns from a specific session (speaker-scoped)."""
+    sid = (session_id or "").strip()
+    if not sid:
+        return {"found": False, "error": "session_id is required"}
+    db_path = (
+        Path(turns_db_path)
+        if turns_db_path is not None
+        else get_data_dir() / "db" / "turns.sqlite"
+    )
+    if not db_path.is_file():
+        return {"found": False, "session_id": sid, "error": "turns database not found"}
+
+    ref_now = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    comp_name, prim_user, prim_display = _safe_names()
+    con = open_turns_db(db_path)
+    try:
+        sess = get_session(con, sid)
+        if sess is None and len(sid) >= 8 and re.fullmatch(r"[0-9a-fA-F]+", sid):
+            prefix_lower = sid.lower()
+            if owner_username is not None:
+                cand_rows = con.execute(
+                    "SELECT session_id, title, owner_username, created_at, updated_at "
+                    "FROM sessions WHERE LOWER(session_id) LIKE ? AND owner_username = ? LIMIT 3",
+                    (f"{prefix_lower}%", owner_username.strip().lower()),
+                ).fetchall()
+            else:
+                cand_rows = con.execute(
+                    "SELECT session_id, title, owner_username, created_at, updated_at "
+                    "FROM sessions WHERE LOWER(session_id) LIKE ? LIMIT 3",
+                    (f"{prefix_lower}%",),
+                ).fetchall()
+            if len(cand_rows) == 1:
+                sess = dict(cand_rows[0])
+            elif len(cand_rows) > 1:
+                return {
+                    "found": False,
+                    "session_id": sid,
+                    "error": (
+                        f"ambiguous session_id prefix {sid!r} matches multiple sessions; "
+                        "pass the full session_id from list_sessions"
+                    ),
+                }
+        if sess is None:
+            return {"found": False, "session_id": sid, "error": f"session {sid!r} not found"}
+        if owner_username is not None and sess.get("owner_username") != owner_username.strip().lower():
+            return {
+                "found": False,
+                "session_id": sid,
+                "error": f"session {sid!r} is not accessible in this account scope",
+            }
+        resolved_sid = str(sess["session_id"])
+        rows = get_session_turns_window(
+            con,
+            resolved_sid,
+            limit=limit,
+            around_turn_id=(around_turn_id or "").strip() or None,
+        )
+    finally:
+        con.close()
+
+    sess_owner = str(sess.get("owner_username") or "")
+    turns_out: list[dict[str, Any]] = []
+    for r in rows:
+        spk = (str(r.get("speaker") or "")).strip() or resolve_turn_speaker(
+            str(r.get("role") or ""),
+            owner_username=sess_owner,
+            companion_name=comp_name,
+            primary_username=prim_user,
+            primary_display_name=prim_display,
+        )
+        ts_iso = (str(r.get("created_at_utc") or "")).strip() or format_epoch_utc(
+            r.get("finished_at") or r.get("started_at")
+        )
+        turn_content = r["content"]
+        from companion.memory.attachments import (
+            format_attachments_label,
+            parse_attachments_json,
+        )
+
+        atts = parse_attachments_json(r.get("attachments_json"))
+        if atts:
+            att_note = f"[Attached image(s): {format_attachments_label(atts)}]"
+            turn_content = f"{turn_content}\n{att_note}".strip() if turn_content else att_note
+        turn_entry: dict[str, Any] = {
+            "turn_id": r["turn_id"],
+            "session_id": resolved_sid,
+            "speaker": spk,
+            "timestamp_utc": ts_iso,
+            "content": turn_content,
+        }
+        t_age = compute_record_age(ts_iso, now_utc=ref_now)
+        if t_age is not None:
+            turn_entry["age"], turn_entry["age_hours"] = t_age
+        turns_out.append(turn_entry)
+    return {
+        "found": True,
+        "session_id": resolved_sid,
+        "title": sess["title"],
+        "owner_username": sess_owner,
+        "turns": turns_out,
+        "count": len(turns_out),
+    }
+
+
+LIST_SESSIONS_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "list_sessions",
+    "description": (
+        "Read-only cross-session continuity tool. List recent sessions with their session_id, "
+        "title, turn_count, and timestamps (strictly scoped to the current user on guest turns)."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "limit": {
+                "type": "integer",
+                "description": "Maximum number of sessions to return (1 to 30, default 10).",
+            }
+        },
+    },
+}
+
+
+READ_SESSION_TURNS_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "read_session_turns",
+    "description": (
+        "Read-only cross-session continuity tool. Read completed messages from a specific session "
+        "by `session_id` (optionally centered around `around_turn_id`). Each turn includes exact "
+        "`turn_id`, `speaker` (actual name), `timestamp_utc`, and `content`. Strictly scoped to "
+        "the current user on guest turns."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "session_id": {
+                "type": "string",
+                "description": "Exact session_id from `list_sessions` or `search_archive`.",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum turns to return (1 to 50, default 20).",
+            },
+            "around_turn_id": {
+                "type": "string",
+                "description": "Optional turn_id to center the returned window around.",
+            },
+        },
+        "required": ["session_id"],
+    },
+}

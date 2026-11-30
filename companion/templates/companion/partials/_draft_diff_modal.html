@@ -1,0 +1,113 @@
+<div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Inspect draft diff" onclick="if(event.target === this) window.closeCompanionModal();">
+  <div class="modal-dialog">
+    <header class="modal-header">
+      <div>
+        <h2 style="margin: 0; font-family: var(--font-serif); font-size: 1.1rem;">
+          {{ target_path }}
+        </h2>
+        <div style="font-size: 0.78rem; color: var(--text-muted); font-family: var(--font-mono);">
+          {{ draft_id }} | {{ draft.operation }} | revision {{ draft.revision|default:1 }}
+          {% if draft.resubmission_kind %}| {{ draft.resubmission_kind }}{% endif %}
+        </div>
+      </div>
+      <button type="button" class="btn btn-small" onclick="window.closeCompanionModal()">Close</button>
+    </header>
+
+    <div class="modal-body">
+      <div style="font-size: 0.85rem;">
+        <strong>Rationale:</strong> {{ draft.rationale }}
+      </div>
+
+      {% if draft.companion_response %}
+      <div class="notice-ok">
+        <strong>Azoth's resubmission note ({{ draft.resubmission_kind }}):</strong>
+        {{ draft.companion_response }}
+      </div>
+      {% endif %}
+
+      {% if draft.history %}
+      <details class="shadow-details">
+        <summary>Revision History ({{ draft.history|length }} event{{ draft.history|length|pluralize }})</summary>
+        <div class="shadow-details-body">
+          {% for h in draft.history %}
+          <div style="margin-bottom: 4px;">
+            <code>r{{ h.round }} {{ h.event }}</code> ({{ h.timestamp_utc }}):
+            {% if h.sofia_justification %}Sofia: {{ h.sofia_justification }}{% endif %}
+            {% if h.companion_note %}Azoth: {{ h.companion_note }}{% endif %}
+          </div>
+          {% endfor %}
+        </div>
+      </details>
+      {% endif %}
+
+      {% if preview_error %}
+      <div class="notice-err">
+        <strong>Cannot preview or apply this draft against the current live file:</strong>
+        {{ preview_error }}
+      </div>
+      {% else %}
+      <div class="section-label">Unified Diff Against Live File</div>
+      {% if diff_lines %}
+      <div class="diff-block">
+        {% for line in diff_lines %}
+        <div class="diff-line diff-{{ line.kind }}">{{ line.text }}</div>
+        {% endfor %}
+      </div>
+      {% else %}
+      <p style="font-size: 0.82rem; color: var(--text-muted);">No textual diff detected against current live file.</p>
+      {% endif %}
+      {% endif %}
+
+      <div class="modal-actions-grid">
+        {% if not preview_error %}
+        <form
+          method="post"
+          action="{% url 'companion:approve_draft' draft_id %}"
+          hx-post="{% url 'companion:approve_draft' draft_id %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+          hx-on::after-request="if(event.detail.successful) window.closeCompanionModal();"
+          style="display: flex; flex-direction: column; gap: 6px;"
+        >
+          {% csrf_token %}
+          <label class="section-label" for="approve-note-{{ draft_id }}">Optional Approval Note</label>
+          <input
+            id="approve-note-{{ draft_id }}"
+            type="text"
+            name="review_note"
+            class="composer-input login-input"
+            placeholder="Optional note..."
+          >
+          <button type="submit" class="btn btn-primary">
+            Approve &amp; Push Live (Saves Backup)
+          </button>
+        </form>
+        {% endif %}
+
+        <form
+          method="post"
+          action="{% url 'companion:reject_draft' draft_id %}"
+          hx-post="{% url 'companion:reject_draft' draft_id %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+          hx-on::after-request="if(event.detail.successful) window.closeCompanionModal();"
+          style="display: flex; flex-direction: column; gap: 6px;"
+        >
+          {% csrf_token %}
+          <label class="section-label" for="deny-note-{{ draft_id }}">Justification to Deny (Required)</label>
+          <textarea
+            id="deny-note-{{ draft_id }}"
+            name="review_note"
+            class="composer-input"
+            rows="2"
+            placeholder="Explain why you're denying this so Azoth can revise, stand by, or withdraw..."
+            required
+          ></textarea>
+          <button type="submit" class="btn btn-danger">
+            Deny with Justification
+          </button>
+        </form>
+      </div>
+    </div>
+  </div>
+</div>

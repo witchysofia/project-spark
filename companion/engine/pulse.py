@@ -1,0 +1,1192 @@
+"""Configurable randomized-interval autonomous pulse check engine.
+
+Schedules autonomous background modules (starting with `diary`) across a
+per-module `[min_interval, max_interval]` window configured in `config/pulse.json`
+using human-readable durations such as `"6h"` / `"12h"` or `"25m"` / `"4h45m"`.
+
+Design & Priority Guarantees:
+- **Zero wasted calls:** Each module runs a cheap local preflight check first.
+  For `diary`, if `count_unrecorded_turns() == 0`, the pulse rolls the next
+  randomized window and makes ZERO LLM calls.
+- **Lower priority than active chat & human triggers:** Before executing any
+  module, checks `locks.sqlite` for any active `session:*` turn lock or
+  `diary:consider` lock and yields with a short backoff (`PULSE_YIELD_BACKOFF_S`).
+- **Explicit background chip policy:** Every pulse module enforces
+  `resolve_background_chip()` BEFORE any model call. By default background paths
+  permit only `cheap` / `local`; `"premium"` is accepted only when explicitly
+  configured in `config/pulse.json` for opted-in deliberate modules
+  (`PREMIUM_CAPABLE_PULSE_MODULES`), while `reach_out` remains cheap/local only.
+- **Persistent randomized schedule:** Stores `pulse:<module>:next_run_ts` and
+  `pulse:<module>:last_run_ts` inside `turns.sqlite -> meta` so schedules survive
+  restarts without altering the 3-table `turns.sqlite` schema guard.
+- **Honest seam:** `config/pulse.json` is tracked in `data/changelog.json` so
+  Azoth knows the timer window Sofia sets, while his own decisions remain his.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import os
+import random
+import re
+import sys
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from companion.config import ModelsConfig, get_config_dir, load_models_config
+from companion.guards.chip_policy import ConfigError, resolve_background_chip
+from companion.guards.db import (
+    count_unrecorded_turns,
+    count_unreflected_turns,
+    get_active_suppression,
+    get_meta,
+    has_active_lock_prefix,
+    open_locks_db,
+    open_turns_db,
+    set_meta,
+    set_suppression_lease,
+)
+from companion.llm.client import LLMClient
+from companion.logging_store import log_companion_event
+from companion.memory.diary import consider_diary_entry
+from companion.memory.stats import record_decision_event
+from companion.engine.dreamcycle import run_dreamcycle
+from companion.engine.idle_thoughts import run_idle_thoughts
+from companion.engine.raw_model_logs import (
+    RAW_MODEL_LOG_RETENTION_DAYS,
+    prune_raw_model_logs,
+)
+from companion.engine.reachout import (
+    get_unanswered_reachout_count,
+    load_reachout_config,
+    roll_next_reachout_ts,
+    run_reachout_knock,
+)
+from companion.engine.reflection import run_self_reflection
+
+_DURATION_TOKEN_RE = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
+_UNIT_SECONDS: dict[str, int] = {
+    "d": 86400,
+    "h": 3600,
+    "m": 60,
+    "s": 1,
+}
+
+PULSE_YIELD_BACKOFF_SECONDS: float = 120.0
+PULSE_BUSY_LOCK_PREFIXES: tuple[str, ...] = (
+    "session:",
+    "diary:",
+    "reflection:",
+    "dream:",
+    "permanence:",
+    "browser:",
+)
+PULSE_RATE_LIMIT_BACKOFF_SECONDS: float = 300.0
+PULSE_TRANSIENT_ERROR_BACKOFF_SECONDS: float = 120.0
+PREMIUM_CAPABLE_PULSE_MODULES: frozenset[str] = frozenset(
+    {"self_reflection", "idle_thoughts", "dreamcycle", "diary"}
+)
+
+
+def _classify_pulse_error_backoff(detail: str) -> tuple[float, str] | None:
+    """Detect operational rate-limit / transient upstream errors warranting a backoff lease."""
+    low = (detail or "").lower()
+    if any(tok in low for tok in ("http 429", "429", "rate limit", "too many requests", "quota")):
+        return PULSE_RATE_LIMIT_BACKOFF_SECONDS, "http_429_rate_limit"
+    if any(
+        tok in low
+        for tok in ("http 502", "http 503", "http 504", "http 529", "overloaded", "timed out", "timeout")
+    ):
+        return PULSE_TRANSIENT_ERROR_BACKOFF_SECONDS, "upstream_transient_error"
+    return None
+
+
+@dataclass(frozen=True)
+class PulseModuleConfig:
+    name: str
+    enabled: bool
+    min_interval: str
+    max_interval: str
+    min_seconds: int
+    max_seconds: int
+    chip: str
+    description: str = ""
+
+
+@dataclass(frozen=True)
+class PulseConfig:
+    enabled: bool
+    poll_interval_seconds: int
+    modules: dict[str, PulseModuleConfig]
+
+
+@dataclass(frozen=True)
+class PulseRunResult:
+    module: str
+    status: str  # "disabled" | "scheduled" | "not_due" | "yielded_busy" | "skipped_empty" | "executed" | "error" | "unknown_module"
+    detail: str
+    next_run_ts: float | None
+    llm_called: bool = False
+
+
+def parse_duration_seconds(raw: str) -> int:
+    """Parse human-friendly durations like `'6h'`, `'25m'`, `'4h45m'`, `'1d2h30m'`."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ConfigError(f"duration must be a non-empty string, got {raw!r}")
+    compact = re.sub(r"\s+", "", raw.strip())
+    pos = 0
+    total = 0
+    for match in _DURATION_TOKEN_RE.finditer(compact):
+        if match.start() != pos:
+            raise ConfigError(f"invalid duration format: {raw!r}")
+        amount = int(match.group(1))
+        unit = match.group(2).lower()
+        total += amount * _UNIT_SECONDS[unit]
+        pos = match.end()
+    if pos != len(compact) or total <= 0:
+        raise ConfigError(f"invalid or non-positive duration: {raw!r}")
+    return total
+
+
+def resolve_pulse_config_path(cfg_path: str | Path | None = None) -> Path:
+    if cfg_path is not None:
+        return Path(cfg_path)
+    return get_config_dir() / "pulse.json"
+
+
+def load_pulse_config(cfg_path: str | Path | None = None) -> PulseConfig:
+    path = resolve_pulse_config_path(cfg_path)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"failed to load pulse config {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError(f"pulse config must be a JSON object: {path}")
+
+    enabled = bool(raw.get("enabled", False))
+    poll_s = int(raw.get("poll_interval_seconds", 60))
+    if poll_s < 5:
+        raise ConfigError("pulse.json 'poll_interval_seconds' must be >= 5")
+
+    raw_modules = raw.get("modules", {})
+    if not isinstance(raw_modules, dict):
+        raise ConfigError("pulse.json 'modules' must be an object")
+
+    modules: dict[str, PulseModuleConfig] = {}
+    for name, entry in raw_modules.items():
+        if not isinstance(entry, dict):
+            raise ConfigError(f"pulse module {name!r} must be a JSON object")
+        min_raw = str(entry.get("min_interval") or "").strip()
+        max_raw = str(entry.get("max_interval") or "").strip()
+        min_s = parse_duration_seconds(min_raw)
+        max_s = parse_duration_seconds(max_raw)
+        if min_s > max_s:
+            raise ConfigError(
+                f"pulse module {name!r} min_interval ({min_raw!r}) > max_interval ({max_raw!r})"
+            )
+        chip = resolve_background_chip(
+            entry.get("chip", "cheap"),
+            allow_premium=(str(name) in PREMIUM_CAPABLE_PULSE_MODULES),
+        )
+        modules[str(name)] = PulseModuleConfig(
+            name=str(name),
+            enabled=bool(entry.get("enabled", True)),
+            min_interval=min_raw,
+            max_interval=max_raw,
+            min_seconds=min_s,
+            max_seconds=max_s,
+            chip=chip,
+            description=str(entry.get("description") or "").strip(),
+        )
+
+    return PulseConfig(
+        enabled=enabled,
+        poll_interval_seconds=poll_s,
+        modules=modules,
+    )
+
+
+def _meta_next_key(module_name: str) -> str:
+    return f"pulse:{module_name}:next_run_ts"
+
+
+def _meta_last_key(module_name: str) -> str:
+    return f"pulse:{module_name}:last_run_ts"
+
+
+def _meta_last_event_ts_key(module_name: str) -> str:
+    return f"pulse:{module_name}:last_event_ts"
+
+
+def _meta_last_action_count_key(module_name: str) -> str:
+    return f"pulse:{module_name}:last_action_count"
+
+
+def _meta_last_color_key(module_name: str) -> str:
+    return f"pulse:{module_name}:last_color"
+
+
+def _meta_last_summary_key(module_name: str) -> str:
+    return f"pulse:{module_name}:last_summary"
+
+
+_FAILED_REFLECTION_OUTCOME_STATUSES: frozenset[str] = frozenset(
+    {"skipped_invalid_json", "refused", "error", "parse_error"}
+)
+
+
+def _record_pulse_outcome_meta(
+    turns_db_path: str | Path | None,
+    module_name: str,
+    *,
+    event_ts: float,
+    action_count: int,
+    color: str,
+    summary: str,
+) -> None:
+    """Persist last pulse outcome metadata atomically into `turns.sqlite -> meta`."""
+    meta_con = open_turns_db(turns_db_path)
+    try:
+        set_meta(meta_con, _meta_last_event_ts_key(module_name), str(event_ts))
+        set_meta(meta_con, _meta_last_action_count_key(module_name), str(int(action_count)))
+        set_meta(meta_con, _meta_last_color_key(module_name), str(color))
+        set_meta(meta_con, _meta_last_summary_key(module_name), str(summary))
+    finally:
+        meta_con.close()
+
+
+def pulse_attention_color(action_count: int) -> str:
+    """Map pulse decision count to Sofia's 3-color attention state.
+
+    - 0 actions (decided not to do anything): 'red'
+    - 1..5 actions (decided to do at least one thing): 'green'
+    - 6+ actions: 'blue'
+    """
+    if action_count <= 0:
+        return "red"
+    if action_count >= 6:
+        return "blue"
+    return "green"
+
+
+def _roll_next_run_ts(
+    now_epoch: float,
+    mod_cfg: PulseModuleConfig,
+    rng: random.Random,
+) -> float:
+    if mod_cfg.min_seconds == mod_cfg.max_seconds:
+        delta = float(mod_cfg.min_seconds)
+    else:
+        delta = rng.uniform(float(mod_cfg.min_seconds), float(mod_cfg.max_seconds))
+    return now_epoch + delta
+
+
+# ---------------------------------------------------------------------------
+# Built-in & extensible pulse module registry
+# ---------------------------------------------------------------------------
+
+PulseModuleHandler = Callable[..., tuple[str, str, bool]]
+PULSE_MODULE_REGISTRY: dict[str, PulseModuleHandler] = {}
+
+
+def register_pulse_module(name: str, handler: PulseModuleHandler) -> None:
+    """Register a pulse module handler returning `(status, detail, llm_called)`."""
+    PULSE_MODULE_REGISTRY[name] = handler
+
+
+def _run_diary_pulse_module(
+    *,
+    mod_cfg: PulseModuleConfig,
+    client: LLMClient | None,
+    models_cfg: ModelsConfig | None,
+    turns_db_path: str | Path | None,
+    locks_db_path: str | Path | None,
+    shelf_dir: str | Path | None,
+    diary_dir: str | Path | None,
+    companion_cfg_path: str | Path | None,
+    now_fn: Callable[[], dt.datetime],
+) -> tuple[str, str, bool]:
+    # Cheap preflight BEFORE any model call: if 0 unrecorded turns, skip completely!
+    con = open_turns_db(turns_db_path)
+    try:
+        unrecorded = count_unrecorded_turns(con)
+    finally:
+        con.close()
+
+    if unrecorded == 0:
+        return "skipped_empty", "0 unrecorded messages; no decision needed", False
+
+    res = consider_diary_entry(
+        trigger="pulse",
+        chip_override=mod_cfg.chip,
+        allow_premium_background=(mod_cfg.chip == "premium"),
+        client=client,
+        models_cfg=models_cfg,
+        turns_db_path=turns_db_path,
+        locks_db_path=locks_db_path,
+        shelf_dir=shelf_dir,
+        diary_dir=diary_dir,
+        companion_cfg_path=companion_cfg_path,
+        now_fn=now_fn,
+    )
+    if res.reason == "no_unrecorded_turns":
+        return "skipped_empty", "0 unrecorded messages", False
+    if res.reason == "busy":
+        return "yielded_busy", "diary lock busy", False
+    if res.reason == "cooldown":
+        return "executed", f"cooldown ({res.cooldown_remaining_s}s remaining)", False
+    if res.reason == "parse_error":
+        return (
+            "executed",
+            f"diary parse error after checking {res.turns_considered} turns; turns kept unrecorded (chip={res.chip_id})",
+            True,
+        )
+    if res.wrote:
+        return (
+            "executed",
+            f"wrote diary entry for {res.date_str} ({res.turns_recorded} turns recorded, chip={res.chip_id})",
+            True,
+        )
+    return (
+        "executed",
+        f"being declined after checking {res.turns_considered} turns (chip={res.chip_id})",
+        True,
+    )
+
+
+register_pulse_module("diary", _run_diary_pulse_module)
+
+
+def _run_self_reflection_pulse_module(
+    *,
+    mod_cfg: PulseModuleConfig,
+    client: LLMClient | None,
+    models_cfg: ModelsConfig | None,
+    turns_db_path: str | Path | None,
+    locks_db_path: str | Path | None,
+    shelf_dir: str | Path | None,
+    diary_dir: str | Path | None,
+    companion_cfg_path: str | Path | None,
+    now_fn: Callable[[], dt.datetime],
+    library_dir: str | Path | None = None,
+    drafts_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    backups_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
+    objections_dir: str | Path | None = None,
+    suggestions_dir: str | Path | None = None,
+    **_extra: Any,
+) -> tuple[str, str, bool]:
+    # Cheap preflight BEFORE any model call: if nothing new AND no pending reviews, skip!
+    con = open_turns_db(turns_db_path)
+    try:
+        unreflected = count_unreflected_turns(con)
+        unrecorded_diary = count_unrecorded_turns(con)
+    finally:
+        con.close()
+
+    from companion.memory.autonomy import list_autonomous_changes
+    from companion.memory.promotion import list_drafts
+
+    eff_changes = (
+        Path(changes_dir)
+        if changes_dir is not None
+        else (Path(turns_db_path).parent / "changes" if turns_db_path is not None else None)
+    )
+    denied_count = len(list_drafts(drafts_dir=drafts_dir, status="denied_justified"))
+    flagged_count = len(list_autonomous_changes(changes_dir=eff_changes, awaiting_azoth_only=True))
+    if unreflected == 0 and unrecorded_diary == 0 and denied_count == 0 and flagged_count == 0:
+        eff_stats = Path(turns_db_path).parent / "stats" if turns_db_path is not None else None
+        record_decision_event(
+            kind="self_reflection",
+            trigger="pulse",
+            chip_id=mod_cfg.chip,
+            model="",
+            offered_actions=[],
+            chosen_actions=[],
+            reason="skipped_empty",
+            skip_reason="preflight: 0 unreflected turns, 0 unrecorded diary turns, 0 denied drafts, 0 flagged changes",
+            llm_calls=0,
+            turns_considered=0,
+            stats_dir=eff_stats,
+            now_utc=now_fn(),
+        )
+        return "skipped_empty", "0 unreflected, 0 unrecorded diary, 0 denied/flagged reviews", False
+
+    try:
+        res = run_self_reflection(
+            trigger="pulse",
+            chip_override=mod_cfg.chip,
+            allow_premium_background=(mod_cfg.chip == "premium"),
+            client=client,
+            models_cfg=models_cfg,
+            turns_db_path=turns_db_path,
+            locks_db_path=locks_db_path,
+            shelf_dir=shelf_dir,
+            library_dir=library_dir,
+            drafts_dir=drafts_dir,
+            archive_dir=archive_dir,
+            backups_dir=backups_dir,
+            changes_dir=eff_changes,
+            diary_dir=diary_dir,
+            objections_dir=objections_dir,
+            suggestions_dir=suggestions_dir,
+            companion_cfg_path=companion_cfg_path,
+            now_fn=now_fn,
+        )
+    except Exception as exc:
+        err_summary = f"error: {str(exc)[:120]}"
+        _record_pulse_outcome_meta(
+            turns_db_path,
+            "self_reflection",
+            event_ts=now_fn().timestamp(),
+            action_count=0,
+            color="red",
+            summary=err_summary,
+        )
+        return "error", err_summary, True
+
+    if res.reason == "nothing_new":
+        return "skipped_empty", "no new messages", False
+    if res.reason == "busy":
+        return "yielded_busy", "reflection lock busy", False
+    if res.reason == "cooldown":
+        return "executed", f"cooldown ({res.cooldown_remaining_s}s remaining)", False
+    if res.reason == "triage_parse_error":
+        err_summary = f"triage parse error; turns kept unreflected (chip={res.chip_id})"
+        _record_pulse_outcome_meta(
+            turns_db_path,
+            "self_reflection",
+            event_ts=now_fn().timestamp(),
+            action_count=0,
+            color="red",
+            summary=f"error: {err_summary[:112]}",
+        )
+        return "error", err_summary, True
+
+    if res.action_outcomes:
+        succeeded_actions = [
+            str(o.get("action") or "")
+            for o in res.action_outcomes
+            if str(o.get("status") or "").strip().lower() not in _FAILED_REFLECTION_OUTCOME_STATUSES
+        ]
+        failed_actions = [
+            str(o.get("action") or "")
+            for o in res.action_outcomes
+            if str(o.get("status") or "").strip().lower() in _FAILED_REFLECTION_OUTCOME_STATUSES
+        ]
+        action_count = len(succeeded_actions)
+    else:
+        succeeded_actions = list(res.chosen_actions)
+        failed_actions = []
+        action_count = len(succeeded_actions)
+
+    event_ts = now_fn().timestamp()
+    if res.chosen_actions and action_count == 0 and failed_actions:
+        err_summary = f"error: all chosen action(s) failed [{', '.join(failed_actions)}]"
+        _record_pulse_outcome_meta(
+            turns_db_path,
+            "self_reflection",
+            event_ts=event_ts,
+            action_count=0,
+            color="red",
+            summary=err_summary[:120],
+        )
+        return (
+            "error",
+            f"triaged {res.turns_reviewed} turn(s); {err_summary} (chip={res.chip_id})",
+            True,
+        )
+
+    color = pulse_attention_color(action_count)
+    summary = (
+        "chose no actions"
+        if action_count == 0
+        else f"{action_count} action(s): {', '.join(succeeded_actions)}"
+    )
+    _record_pulse_outcome_meta(
+        turns_db_path,
+        "self_reflection",
+        event_ts=event_ts,
+        action_count=action_count,
+        color=color,
+        summary=summary,
+    )
+
+    if not res.chosen_actions:
+        return (
+            "executed",
+            f"triaged {res.turns_reviewed} turn(s); chose no actions (chip={res.chip_id})",
+            True,
+        )
+    actions_str = ", ".join(succeeded_actions)
+    return (
+        "executed",
+        f"triaged {res.turns_reviewed} turn(s); executed [{actions_str}] (chip={res.chip_id})",
+        True,
+    )
+
+
+register_pulse_module("self_reflection", _run_self_reflection_pulse_module)
+
+
+def _run_dreamcycle_pulse_module(
+    *,
+    mod_cfg: PulseModuleConfig,
+    client: LLMClient | None,
+    models_cfg: ModelsConfig | None,
+    turns_db_path: str | Path | None,
+    locks_db_path: str | Path | None,
+    shelf_dir: str | Path | None,
+    diary_dir: str | Path | None,
+    companion_cfg_path: str | Path | None,
+    now_fn: Callable[[], dt.datetime],
+    library_dir: str | Path | None = None,
+    drafts_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    backups_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
+    objections_dir: str | Path | None = None,
+    suggestions_dir: str | Path | None = None,
+    **_extra: Any,
+) -> tuple[str, str, bool]:
+    try:
+        res = run_dreamcycle(
+            trigger="pulse",
+            chip_override=mod_cfg.chip,
+            allow_premium_background=(mod_cfg.chip == "premium"),
+            client=client,
+            models_cfg=models_cfg,
+            turns_db_path=turns_db_path,
+            locks_db_path=locks_db_path,
+            shelf_dir=shelf_dir,
+            library_dir=library_dir,
+            drafts_dir=drafts_dir,
+            archive_dir=archive_dir,
+            backups_dir=backups_dir,
+            changes_dir=changes_dir,
+            diary_dir=diary_dir,
+            objections_dir=objections_dir,
+            suggestions_dir=suggestions_dir,
+            companion_cfg_path=companion_cfg_path,
+            now_fn=now_fn,
+        )
+    except Exception as exc:
+        err_summary = f"error: {str(exc)[:120]}"
+        _record_pulse_outcome_meta(
+            turns_db_path,
+            "dreamcycle",
+            event_ts=now_fn().timestamp(),
+            action_count=0,
+            color="red",
+            summary=err_summary,
+        )
+        return "error", err_summary, True
+
+    if res.reason == "nothing_aged":
+        return "skipped_empty", res.skip_reason or "no aged shelf material", False
+    if res.reason == "busy":
+        return "yielded_busy", "dreamcycle lock busy", False
+    if res.reason == "error":
+        err_summary = f"error: {(res.skip_reason or 'dreamcycle failed')[:120]}"
+        _record_pulse_outcome_meta(
+            turns_db_path,
+            "dreamcycle",
+            event_ts=now_fn().timestamp(),
+            action_count=0,
+            color="red",
+            summary=err_summary,
+        )
+        return "error", err_summary, res.llm_calls > 0
+
+    op_count = len(res.operations_drafted)
+    color = pulse_attention_color(op_count)
+    event_ts = now_fn().timestamp()
+    summary = (
+        f"SILENCE ({res.llm_calls} call): {res.skip_reason}"
+        if op_count == 0
+        else f"{op_count} consolidation draft(s)"
+    )
+    _record_pulse_outcome_meta(
+        turns_db_path,
+        "dreamcycle",
+        event_ts=event_ts,
+        action_count=op_count,
+        color=color,
+        summary=summary,
+    )
+
+    return "executed", summary, res.llm_calls > 0
+
+
+register_pulse_module("dreamcycle", _run_dreamcycle_pulse_module)
+
+
+def _run_idle_thoughts_pulse_module(
+    *,
+    mod_cfg: PulseModuleConfig,
+    client: LLMClient | None,
+    models_cfg: ModelsConfig | None,
+    turns_db_path: str | Path | None,
+    locks_db_path: str | Path | None,
+    shelf_dir: str | Path | None,
+    diary_dir: str | Path | None,
+    companion_cfg_path: str | Path | None,
+    now_fn: Callable[[], dt.datetime],
+    library_dir: str | Path | None = None,
+    drafts_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    backups_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
+    **_extra: Any,
+) -> tuple[str, str, bool]:
+    try:
+        res = run_idle_thoughts(
+            trigger="pulse",
+            chip_override=mod_cfg.chip,
+            allow_premium_background=(mod_cfg.chip == "premium"),
+            client=client,
+            models_cfg=models_cfg,
+            turns_db_path=turns_db_path,
+            locks_db_path=locks_db_path,
+            shelf_dir=shelf_dir,
+            library_dir=library_dir,
+            drafts_dir=drafts_dir,
+            archive_dir=archive_dir,
+            backups_dir=backups_dir,
+            changes_dir=changes_dir,
+            diary_dir=diary_dir,
+            companion_cfg_path=companion_cfg_path,
+            now_fn=now_fn,
+        )
+    except Exception as exc:
+        err_summary = f"error: {str(exc)[:120]}"
+        _record_pulse_outcome_meta(
+            turns_db_path,
+            "idle_thoughts",
+            event_ts=now_fn().timestamp(),
+            action_count=0,
+            color="red",
+            summary=err_summary,
+        )
+        return "error", err_summary, True
+
+    if res.reason == "nothing_open":
+        return "skipped_empty", res.skip_reason or "0 open threads and 0 carryover items", False
+    if res.reason == "busy":
+        return "yielded_busy", "idle_thoughts lock busy", False
+    if res.reason == "error" or res.destination == "none":
+        err_summary = f"error: {(res.skip_reason or 'idle_thoughts apply failed')[:120]}"
+        _record_pulse_outcome_meta(
+            turns_db_path,
+            "idle_thoughts",
+            event_ts=now_fn().timestamp(),
+            action_count=0,
+            color="red",
+            summary=err_summary,
+        )
+        return "error", err_summary, res.llm_calls > 0
+
+    acted = 0 if res.destination == "silence" else 1
+    color = pulse_attention_color(acted)
+    event_ts = now_fn().timestamp()
+    summary = (
+        f"SILENCE ({res.llm_calls} call): {res.skip_reason}"
+        if acted == 0
+        else f"idle thought -> {res.destination}"
+    )
+    _record_pulse_outcome_meta(
+        turns_db_path,
+        "idle_thoughts",
+        event_ts=event_ts,
+        action_count=acted,
+        color=color,
+        summary=summary,
+    )
+
+    return "executed", summary, res.llm_calls > 0
+
+
+register_pulse_module("idle_thoughts", _run_idle_thoughts_pulse_module)
+
+
+def _run_reach_out_pulse_module(
+    *,
+    mod_cfg: PulseModuleConfig,
+    client: LLMClient | None,
+    models_cfg: ModelsConfig | None,
+    turns_db_path: str | Path | None,
+    locks_db_path: str | Path | None,
+    shelf_dir: str | Path | None,
+    diary_dir: str | Path | None,
+    companion_cfg_path: str | Path | None,
+    now_fn: Callable[[], dt.datetime],
+    library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    backups_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
+    reachout_cfg_path: str | Path | None = None,
+    idle_seconds_fn: Callable[[], float | None] | None = None,
+    **_extra: Any,
+) -> tuple[str, str, bool]:
+    try:
+        res = run_reachout_knock(
+            trigger="pulse",
+            chip_override=mod_cfg.chip,
+            client=client,
+            models_cfg=models_cfg,
+            reachout_cfg_path=reachout_cfg_path,
+            turns_db_path=turns_db_path,
+            locks_db_path=locks_db_path,
+            shelf_dir=shelf_dir,
+            library_dir=library_dir,
+            archive_dir=archive_dir,
+            backups_dir=backups_dir,
+            changes_dir=changes_dir,
+            diary_dir=diary_dir,
+            companion_cfg_path=companion_cfg_path,
+            now_fn=now_fn,
+            idle_seconds_fn=idle_seconds_fn,
+        )
+    except Exception as exc:
+        err_summary = f"error: {str(exc)[:120]}"
+        _record_pulse_outcome_meta(
+            turns_db_path,
+            "reach_out",
+            event_ts=now_fn().timestamp(),
+            action_count=0,
+            color="red",
+            summary=err_summary,
+        )
+        return "error", err_summary, True
+
+    if res.reason == "paused_host_idle":
+        return "paused_host_idle", res.skip_reason or "host PC idle > threshold", False
+    if res.reason == "disabled":
+        return "disabled", res.skip_reason or "reachout disabled", False
+    if res.reason == "no_material":
+        return "skipped_empty", res.skip_reason or "no material for reach-out", False
+    if res.reason == "busy":
+        return "yielded_busy", "reach_out lock busy", False
+
+    acted = 1 if res.reason == "reached_out" else 0
+    color = pulse_attention_color(acted)
+    event_ts = now_fn().timestamp()
+    if acted:
+        summary = f"reached out ({res.grounds_type}) in session {(res.session_id or '')[:8]}"
+    elif res.reason in ("refused_invalid_grounds", "refused_invalid_citation"):
+        summary = f"refused: {res.error[:120]}"
+    else:
+        summary = f"SILENCE ({res.llm_calls} call): {res.skip_reason}"
+    _record_pulse_outcome_meta(
+        turns_db_path,
+        "reach_out",
+        event_ts=event_ts,
+        action_count=acted,
+        color=color,
+        summary=summary,
+    )
+
+    return "executed", summary, res.llm_calls > 0
+
+
+register_pulse_module("reach_out", _run_reach_out_pulse_module)
+
+
+def run_pulse_tick(
+    *,
+    force_module: str | None = None,
+    pulse_cfg_path: str | Path | None = None,
+    reachout_cfg_path: str | Path | None = None,
+    client: LLMClient | None = None,
+    models_cfg: ModelsConfig | None = None,
+    turns_db_path: str | Path | None = None,
+    locks_db_path: str | Path | None = None,
+    shelf_dir: str | Path | None = None,
+    library_dir: str | Path | None = None,
+    drafts_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    backups_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
+    diary_dir: str | Path | None = None,
+    objections_dir: str | Path | None = None,
+    suggestions_dir: str | Path | None = None,
+    companion_cfg_path: str | Path | None = None,
+    now_fn: Callable[[], dt.datetime] | None = None,
+    idle_seconds_fn: Callable[[], float | None] | None = None,
+    rng: random.Random | None = None,
+) -> list[PulseRunResult]:
+    """Evaluate all configured pulse modules once and execute any that are due."""
+    cfg = load_pulse_config(pulse_cfg_path)
+    clock_fn = now_fn if now_fn is not None else (lambda: dt.datetime.now(dt.timezone.utc))
+    now_dt = clock_fn()
+    now_epoch = now_dt.timestamp()
+    rand = rng if rng is not None else random.Random()
+
+    if not cfg.enabled and force_module is None:
+        return [
+            PulseRunResult(
+                module=name,
+                status="disabled",
+                detail="pulse.json enabled=false",
+                next_run_ts=None,
+                llm_called=False,
+            )
+            for name in cfg.modules
+        ]
+
+    pulse_logs_dir = Path(turns_db_path).parent / "logs" if turns_db_path is not None else None
+    try:
+        prune_raw_model_logs(
+            logs_dir=pulse_logs_dir,
+            retention_days=RAW_MODEL_LOG_RETENTION_DAYS,
+            now_utc=now_dt,
+        )
+    except Exception:
+        pass
+
+    target_names = [force_module] if force_module is not None else list(cfg.modules.keys())
+    results: list[PulseRunResult] = []
+
+    for name in target_names:
+        mod_cfg = cfg.modules.get(name)
+        if mod_cfg is None:
+            results.append(
+                PulseRunResult(
+                    module=name,
+                    status="unknown_module",
+                    detail=f"module {name!r} not configured in pulse.json",
+                    next_run_ts=None,
+                )
+            )
+            continue
+        if not mod_cfg.enabled and force_module is None:
+            results.append(
+                PulseRunResult(
+                    module=name,
+                    status="disabled",
+                    detail="module disabled",
+                    next_run_ts=None,
+                )
+            )
+            continue
+
+        handler = PULSE_MODULE_REGISTRY.get(name)
+        if handler is None:
+            results.append(
+                PulseRunResult(
+                    module=name,
+                    status="unknown_module",
+                    detail=f"no handler registered for module {name!r}",
+                    next_run_ts=None,
+                )
+            )
+            continue
+
+        turns_con = open_turns_db(turns_db_path)
+        try:
+            raw_next = get_meta(turns_con, _meta_next_key(name))
+            next_ts = float(raw_next) if raw_next is not None else None
+            if next_ts is None and force_module is None:
+                # First boot: schedule randomly inside [min_interval, max_interval].
+                rolled = _roll_next_run_ts(now_epoch, mod_cfg, rand)
+                set_meta(turns_con, _meta_next_key(name), str(rolled))
+                results.append(
+                    PulseRunResult(
+                        module=name,
+                        status="scheduled",
+                        detail=f"initial randomized window [{mod_cfg.min_interval}, {mod_cfg.max_interval}]",
+                        next_run_ts=rolled,
+                    )
+                )
+                continue
+        finally:
+            turns_con.close()
+
+        if force_module is None and next_ts is not None and now_epoch < next_ts:
+            results.append(
+                PulseRunResult(
+                    module=name,
+                    status="not_due",
+                    detail=f"{int(round(next_ts - now_epoch))}s until next check",
+                    next_run_ts=next_ts,
+                )
+            )
+            continue
+
+        # Pulse is lower priority than active human chat turns or active background/browser locks.
+        locks_con = open_locks_db(locks_db_path)
+        try:
+            any_busy = any(
+                has_active_lock_prefix(locks_con, pfx, now=now_epoch)
+                for pfx in PULSE_BUSY_LOCK_PREFIXES
+            )
+            active_lease = None
+            if not any_busy and force_module is None:
+                active_lease = get_active_suppression(
+                    locks_con, f"provider:{mod_cfg.chip}", now=now_epoch
+                ) or get_active_suppression(locks_con, f"pulse:{name}", now=now_epoch)
+        finally:
+            locks_con.close()
+
+        if any_busy:
+            backoff_ts = now_epoch + PULSE_YIELD_BACKOFF_SECONDS
+            turns_con = open_turns_db(turns_db_path)
+            try:
+                set_meta(turns_con, _meta_next_key(name), str(backoff_ts))
+            finally:
+                turns_con.close()
+            results.append(
+                PulseRunResult(
+                    module=name,
+                    status="yielded_busy",
+                    detail="yielded to active chat turn or human-triggered check",
+                    next_run_ts=backoff_ts,
+                )
+            )
+            continue
+
+        if active_lease is not None:
+            lease_until = float(active_lease["expires_at"])
+            turns_con = open_turns_db(turns_db_path)
+            try:
+                set_meta(turns_con, _meta_next_key(name), str(lease_until))
+            finally:
+                turns_con.close()
+            results.append(
+                PulseRunResult(
+                    module=name,
+                    status="suppressed_backoff",
+                    detail=(
+                        f"operational suppression active on {active_lease['target_channel']} "
+                        f"({active_lease['reason']}; {int(round(active_lease['remaining_s']))}s remaining)"
+                    ),
+                    next_run_ts=lease_until,
+                    llm_called=False,
+                )
+            )
+            continue
+
+        handler_kwargs: dict[str, Any] = {
+            "mod_cfg": mod_cfg,
+            "client": client,
+            "models_cfg": models_cfg if models_cfg is not None else load_models_config(),
+            "turns_db_path": turns_db_path,
+            "locks_db_path": locks_db_path,
+            "shelf_dir": shelf_dir,
+            "diary_dir": diary_dir,
+            "companion_cfg_path": companion_cfg_path,
+            "now_fn": clock_fn,
+        }
+        if name in ("self_reflection", "dreamcycle", "idle_thoughts", "reach_out"):
+            handler_kwargs.update(
+                {
+                    "library_dir": library_dir,
+                    "drafts_dir": drafts_dir,
+                    "archive_dir": archive_dir,
+                    "backups_dir": backups_dir,
+                    "changes_dir": changes_dir,
+                    "objections_dir": objections_dir,
+                    "suggestions_dir": suggestions_dir,
+                    "reachout_cfg_path": reachout_cfg_path,
+                    "idle_seconds_fn": idle_seconds_fn,
+                }
+            )
+        try:
+            status, detail, llm_called = handler(**handler_kwargs)
+        except Exception as exc:
+            status = "error"
+            detail = f"unhandled error: {str(exc)[:160]}"
+            llm_called = True
+            if name in ("self_reflection", "dreamcycle", "idle_thoughts", "reach_out"):
+                try:
+                    _record_pulse_outcome_meta(
+                        turns_db_path,
+                        name,
+                        event_ts=now_epoch,
+                        action_count=0,
+                        color="red",
+                        summary=detail[:120],
+                    )
+                except Exception:
+                    pass
+
+        # Operational backoff lease on HTTP 429 / transient upstream errors (A5).
+        backoff_floor_ts: float | None = None
+        if status == "error":
+            backoff_hit = _classify_pulse_error_backoff(detail)
+            if backoff_hit is not None:
+                backoff_s, backoff_reason = backoff_hit
+                lcon = open_locks_db(locks_db_path)
+                try:
+                    lease = set_suppression_lease(
+                        lcon,
+                        f"provider:{mod_cfg.chip}",
+                        duration_s=backoff_s,
+                        reason=backoff_reason,
+                        source_layer="pulse_backoff",
+                        mode="backoff",
+                        now=now_epoch,
+                    )
+                    backoff_floor_ts = float(lease["expires_at"])
+                finally:
+                    lcon.close()
+
+        # Roll next randomized schedule window cleanly (with soft escalation for reach_out!).
+        turns_con = open_turns_db(turns_db_path)
+        try:
+            if name == "reach_out":
+                if status == "paused_host_idle":
+                    # Gently re-check in 15m without advancing last_run_ts or burning calls.
+                    new_next_ts = now_epoch + 900.0
+                    set_meta(turns_con, _meta_next_key(name), str(new_next_ts))
+                else:
+                    ro_cfg = load_reachout_config(reachout_cfg_path)
+                    unanswered = get_unanswered_reachout_count(turns_con)
+                    new_next_ts, _window_lbl = roll_next_reachout_ts(
+                        now_epoch,
+                        cfg=ro_cfg,
+                        unanswered_count=unanswered,
+                        rng=rand,
+                    )
+                    if backoff_floor_ts is not None:
+                        new_next_ts = max(new_next_ts, backoff_floor_ts)
+                    set_meta(turns_con, _meta_last_key(name), str(now_epoch))
+                    set_meta(turns_con, _meta_next_key(name), str(new_next_ts))
+            else:
+                new_next_ts = _roll_next_run_ts(now_epoch, mod_cfg, rand)
+                if backoff_floor_ts is not None:
+                    new_next_ts = max(new_next_ts, backoff_floor_ts)
+                set_meta(turns_con, _meta_last_key(name), str(now_epoch))
+                set_meta(turns_con, _meta_next_key(name), str(new_next_ts))
+        finally:
+            turns_con.close()
+
+        results.append(
+            PulseRunResult(
+                module=name,
+                status=status,
+                detail=detail,
+                next_run_ts=new_next_ts,
+                llm_called=llm_called,
+            )
+        )
+        log_companion_event(
+            category="pulse",
+            level="error" if status == "error" else "info",
+            message=f"Pulse module {name!r} -> {status}: {detail}",
+            detail={"module": name, "status": status, "llm_called": llm_called},
+            logs_dir=pulse_logs_dir,
+            now_utc=now_dt,
+        )
+
+    return results
+
+
+def get_pulse_status(
+    *,
+    pulse_cfg_path: str | Path | None = None,
+    turns_db_path: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return human-readable schedule status for every configured pulse module."""
+    cfg = load_pulse_config(pulse_cfg_path)
+    turns_con = open_turns_db(turns_db_path)
+    try:
+        rows: list[dict[str, Any]] = []
+        for name, mod in cfg.modules.items():
+            raw_last = get_meta(turns_con, _meta_last_key(name))
+            raw_next = get_meta(turns_con, _meta_next_key(name))
+            raw_ev_ts = get_meta(turns_con, _meta_last_event_ts_key(name))
+            raw_act_cnt = get_meta(turns_con, _meta_last_action_count_key(name))
+            raw_color = get_meta(turns_con, _meta_last_color_key(name))
+            raw_summary = get_meta(turns_con, _meta_last_summary_key(name))
+            rows.append(
+                {
+                    "module": name,
+                    "enabled": cfg.enabled and mod.enabled,
+                    "min_interval": mod.min_interval,
+                    "max_interval": mod.max_interval,
+                    "chip": mod.chip,
+                    "last_run_ts": float(raw_last) if raw_last else None,
+                    "next_run_ts": float(raw_next) if raw_next else None,
+                    "last_event_ts": float(raw_ev_ts) if raw_ev_ts else None,
+                    "last_action_count": int(raw_act_cnt) if raw_act_cnt is not None else None,
+                    "last_color": raw_color or "",
+                    "last_summary": raw_summary or "",
+                }
+            )
+        return rows
+    finally:
+        turns_con.close()
+
+
+# ---------------------------------------------------------------------------
+# In-process background daemon thread for `manage.py runserver`
+# ---------------------------------------------------------------------------
+
+_logger = logging.getLogger("companion.pulse")
+_PULSE_THREAD_LOCK = threading.Lock()
+_PULSE_THREAD: threading.Thread | None = None
+_PULSE_STOP_EVENT = threading.Event()
+
+
+def should_autostart_pulse(
+    argv: list[str] | None = None,
+    env: dict[str, str] | None = None,
+) -> bool:
+    """Return True only inside `manage.py runserver`'s actual serving process.
+
+    Prevents running during `pytest`, `migrate`, `check`, `run_pulse`, etc., and
+    avoids spawning a duplicate thread in Django's outer autoreloader watcher.
+    """
+    args = list(sys.argv) if argv is None else list(argv)
+    environ = os.environ if env is None else env
+
+    if str(environ.get("COMPANION_DISABLE_PULSE_THREAD", "")).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    ):
+        return False
+    if "runserver" not in args:
+        return False
+    if "--noreload" in args:
+        return True
+    return str(environ.get("RUN_MAIN", "")).strip().lower() == "true"
+
+
+def _pulse_daemon_loop(stop_event: threading.Event) -> None:
+    while not stop_event.is_set():
+        poll_s = 60
+        try:
+            cfg = load_pulse_config()
+            poll_s = max(5, int(cfg.poll_interval_seconds))
+            if cfg.enabled:
+                run_pulse_tick()
+        except Exception:
+            _logger.exception("Pulse tick failed; continuing background loop.")
+        stop_event.wait(timeout=poll_s)
+
+
+def start_pulse_background_thread() -> bool:
+    """Start the single daemon pulse thread if not already running."""
+    global _PULSE_THREAD
+    with _PULSE_THREAD_LOCK:
+        if _PULSE_THREAD is not None and _PULSE_THREAD.is_alive():
+            return False
+        _PULSE_STOP_EVENT.clear()
+        thread = threading.Thread(
+            target=_pulse_daemon_loop,
+            args=(_PULSE_STOP_EVENT,),
+            name="companion-pulse",
+            daemon=True,
+        )
+        thread.start()
+        _PULSE_THREAD = thread
+        return True
+

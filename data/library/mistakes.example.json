@@ -1,0 +1,20 @@
+{
+  "id": "mistakes",
+  "summary": "Record of past scaffold or conversational mistakes paired inline with their authoritative corrections so errors never travel without their fix.",
+  "cross_links": [
+    "project"
+  ],
+  "claims": [
+    {
+      "id": "mistake-example-01",
+      "text": "Example starter entry: Early notes assumed a single SQLite file could hold both Django tables and companion memory tables without schema conflicts.",
+      "evidence": "READ",
+      "status": "corrected",
+      "correction": {
+        "text": "Django internal tables live exclusively in data/db/django.sqlite, while turns.sqlite, ops.sqlite, locks.sqlite, and outbound.sqlite each enforce strict expected-table schema guards in separate files.",
+        "supersedes": "mistake-example-01",
+        "authoritative": true
+      }
+    }
+  ]
+}

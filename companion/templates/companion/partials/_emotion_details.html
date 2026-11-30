@@ -1,0 +1,12 @@
+<details class="shadow-details emotion-details">
+  <summary>
+    emotion: {{ emotion_display|default:emotion|default:"neutral" }}{% if emotion_source == "fallback" %} &middot; fallback{% endif %}
+  </summary>
+  <div class="shadow-details-body">
+    {% if emotion_reasoning %}
+    <p style="margin: 0;">{{ emotion_reasoning }}</p>
+    {% else %}
+    <p style="margin: 0; font-style: italic;">(no emotion reasoning recorded)</p>
+    {% endif %}
+  </div>
+</details>

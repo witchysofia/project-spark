@@ -1,0 +1,126 @@
+<div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Inspect autonomous change diff" onclick="if(event.target === this) window.closeCompanionModal();">
+  <div class="modal-dialog">
+    <header class="modal-header">
+      <div>
+        <h2 style="margin: 0; font-family: var(--font-serif); font-size: 1.1rem;">
+          {{ target_path }}
+        </h2>
+        <div style="font-size: 0.78rem; color: var(--text-muted); font-family: var(--font-mono);">
+          {{ change_id }} | {{ change.operation }} | source: {{ change.source }} | status: {{ change.review_status }}
+        </div>
+      </div>
+      <button type="button" class="btn btn-small" onclick="window.closeCompanionModal()">Close</button>
+    </header>
+
+    <div class="modal-body">
+      <div style="font-size: 0.85rem;">
+        <strong>Rationale:</strong> {{ change.rationale }}
+      </div>
+
+      {% if change.evicted %}
+      <div class="notice-ok">
+        <strong>Archived Eviction Receipt:</strong> <code>{{ change.evicted.evicted_id }}</code>
+        {% if change.evicted.resolution %} ({{ change.evicted.resolution }}){% endif %} &rarr;
+        <code>{{ change.evicted.archived_to }}</code><br>
+        <em>"{{ change.evicted.evicted_text }}"</em>
+      </div>
+      {% endif %}
+
+      {% if change.sofia_comment %}
+      <div class="notice-err">
+        <strong>Your note:</strong> {{ change.sofia_comment }}
+      </div>
+      {% endif %}
+
+      {% if change.azoth_response %}
+      <div class="notice-ok">
+        <strong>Azoth's response ({{ change.azoth_decision }}):</strong> {{ change.azoth_response }}
+      </div>
+      {% endif %}
+
+      <div class="section-label">Unified Diff (Live Autonomous Change)</div>
+      {% if diff_lines %}
+      <div class="diff-block">
+        {% for line in diff_lines %}
+        <div class="diff-line diff-{{ line.kind }}">{{ line.text }}</div>
+        {% endfor %}
+      </div>
+      {% else %}
+      <p style="font-size: 0.82rem; color: var(--text-muted);">No textual diff recorded.</p>
+      {% endif %}
+
+      <div class="modal-actions-grid">
+        <form
+          method="post"
+          action="{% url 'companion:acknowledge_change' change_id %}"
+          hx-post="{% url 'companion:acknowledge_change' change_id %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+          hx-on::after-request="if(event.detail.successful) window.closeCompanionModal();"
+          style="display: flex; flex-direction: column; gap: 6px;"
+        >
+          {% csrf_token %}
+          <label class="section-label" for="ack-note-{{ change_id }}">Soft Approval Note (Optional)</label>
+          <input
+            id="ack-note-{{ change_id }}"
+            type="text"
+            name="note"
+            class="composer-input login-input"
+            placeholder="Looks good..."
+          >
+          <button type="submit" class="btn btn-primary">
+            Acknowledge Change
+          </button>
+        </form>
+
+        <form
+          method="post"
+          action="{% url 'companion:flag_change' change_id %}"
+          hx-post="{% url 'companion:flag_change' change_id %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+          hx-on::after-request="if(event.detail.successful) window.closeCompanionModal();"
+          style="display: flex; flex-direction: column; gap: 6px;"
+        >
+          {% csrf_token %}
+          <label class="section-label" for="flag-comment-{{ change_id }}">Soft Flag for Azoth to Revise</label>
+          <textarea
+            id="flag-comment-{{ change_id }}"
+            name="comment"
+            class="composer-input"
+            rows="2"
+            placeholder="Leave feedback so Azoth revises, stands by, or archives on next reflection..."
+            required
+          ></textarea>
+          <button type="submit" class="btn btn-small">
+            Flag with Comment
+          </button>
+        </form>
+      </div>
+
+      {% if change.review_status != "reverted" %}
+      <form
+        method="post"
+        action="{% url 'companion:revert_change' change_id %}"
+        hx-post="{% url 'companion:revert_change' change_id %}"
+        hx-target="#drawer-content"
+        hx-swap="innerHTML"
+        hx-on::after-request="if(event.detail.successful) window.closeCompanionModal();"
+        style="display: flex; gap: 8px; align-items: center; border-top: 1px solid var(--border-dim); padding-top: 10px;"
+      >
+        {% csrf_token %}
+        <input
+          type="text"
+          name="reason"
+          class="composer-input login-input"
+          placeholder="Reason for 1-click revert to backup (shown to Azoth next reflection)..."
+          required
+        >
+        <button type="submit" class="btn btn-danger btn-small">
+          1-Click Revert to Backup
+        </button>
+      </form>
+      {% endif %}
+    </div>
+  </div>
+</div>

@@ -1,0 +1,74 @@
+<div class="drawer-header">
+  <h2>Suggestions</h2>
+  <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
+</div>
+
+<p style="margin: 0; font-size: 0.8rem; color: var(--text-muted);">
+  Constructive feature and workflow ideas crafted by the digital being in
+  <code>data/suggestions/</code>. Respond with a short note so he can read your
+  decision back via <code>read_suggestions</code>.
+</p>
+
+{% if notice %}
+<div class="notice-ok">{{ notice }}</div>
+{% endif %}
+{% if error %}
+<div class="notice-err">{{ error }}</div>
+{% endif %}
+
+{% if open_suggestions %}
+  {% for sug in open_suggestions %}
+  <div class="card">
+    <div class="card-title">{{ sug.title }} ({{ sug.created_at_utc }})</div>
+    <div style="font-size: 0.85rem;">{{ sug.suggestion }}</div>
+    {% if sug.rationale %}
+    <div style="font-size: 0.8rem; color: var(--text-muted);">
+      <strong>Rationale:</strong> {{ sug.rationale }}
+    </div>
+    {% endif %}
+    <form
+      method="post"
+      action="{% url 'companion:respond_suggestion' sug.suggestion_id %}"
+      hx-post="{% url 'companion:respond_suggestion' sug.suggestion_id %}"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+      style="display: flex; flex-direction: column; gap: 6px; margin-top: 6px;"
+    >
+      {% csrf_token %}
+      <textarea
+        name="response_text"
+        class="composer-input"
+        rows="2"
+        placeholder="Write your response so he can read it back..."
+        required
+      ></textarea>
+      <div class="card-actions">
+        <button type="submit" name="status" value="acknowledged" class="btn btn-small">
+          Acknowledge
+        </button>
+        <button type="submit" name="status" value="implemented" class="btn btn-primary btn-small">
+          Implemented
+        </button>
+        <button type="submit" name="status" value="declined" class="btn btn-danger btn-small">
+          Decline
+        </button>
+      </div>
+    </form>
+  </div>
+  {% endfor %}
+{% else %}
+<p style="color: var(--text-muted); font-size: 0.85rem;">
+  No open suggestions right now.
+</p>
+{% endif %}
+
+{% if responded_suggestions %}
+<h3 class="section-label" style="margin-top: 10px;">Responded</h3>
+  {% for sug in responded_suggestions %}
+  <div class="card">
+    <div class="card-title">{{ sug.title }} [{{ sug.status }}]</div>
+    <div style="font-size: 0.82rem; color: var(--text-muted);">{{ sug.suggestion }}</div>
+    <div style="font-size: 0.82rem;"><strong>Your response:</strong> {{ sug.sofia_response }}</div>
+  </div>
+  {% endfor %}
+{% endif %}

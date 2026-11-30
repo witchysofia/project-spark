@@ -1,0 +1,170 @@
+<div class="drawer-header">
+  <h2>Drafts &amp; Changes</h2>
+  <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
+</div>
+
+<p style="margin: 0; font-size: 0.78rem; color: var(--text-muted);">
+  <strong>Recent Autonomous Changes</strong> are live updates Azoth wrote to his own Tier 2 mind
+  (always backed up in <code>data/backups/</code>)—acknowledge, flag with a comment for him to
+  revise, or 1-click revert. <strong>Pending Drafts</strong> gate Sofia-authored reference files
+  and <code>cue_index.md</code> before they go live.
+</p>
+
+{% if notice %}
+<div class="notice-ok">{{ notice }}</div>
+{% endif %}
+{% if error %}
+<div class="notice-err">{{ error }}</div>
+{% endif %}
+
+<h3 class="section-label" style="margin-top: 6px;">Recent Autonomous Changes ({{ unreviewed_changes|length }} unreviewed)</h3>
+{% if unreviewed_changes %}
+  {% for c in unreviewed_changes %}
+  <div class="card" data-change-id="{{ c.change_id }}">
+    <div class="draft-card-top">
+      <span class="card-title">{{ c.target_path }}</span>
+      <span class="badge">{{ c.operation }}</span>
+      <span class="badge">{{ c.source }}</span>
+    </div>
+    <div style="font-size: 0.8rem; color: var(--text-muted);">
+      {{ c.rationale }}
+    </div>
+    {% if c.azoth_response %}
+    <div style="font-size: 0.78rem; color: #d8c8f0;">
+      <strong>Azoth ({{ c.azoth_decision }}):</strong> {{ c.azoth_response }}
+    </div>
+    {% endif %}
+    <div class="card-actions">
+      <button
+        type="button"
+        class="btn btn-primary btn-small"
+        hx-get="{% url 'companion:change_diff' c.change_id %}"
+        hx-target="#modal-root"
+        hx-swap="innerHTML"
+      >
+        Inspect Diff &amp; Review
+      </button>
+      <form
+        method="post"
+        action="{% url 'companion:acknowledge_change' c.change_id %}"
+        hx-post="{% url 'companion:acknowledge_change' c.change_id %}"
+        hx-target="#drawer-content"
+        hx-swap="innerHTML"
+        style="margin: 0;"
+      >
+        {% csrf_token %}
+        <button type="submit" class="btn btn-small">Acknowledge</button>
+      </form>
+    </div>
+  </div>
+  {% endfor %}
+{% else %}
+<p style="color: var(--text-muted); font-size: 0.82rem; margin: 0;">
+  No unreviewed autonomous Tier 2 changes.
+</p>
+{% endif %}
+
+{% if flagged_changes %}
+<h3 class="section-label" style="margin-top: 8px;">Flagged / Reverted (Awaiting Azoth)</h3>
+  {% for c in flagged_changes %}
+  <div class="card" data-flagged-change-id="{{ c.change_id }}">
+    <div class="draft-card-top">
+      <span class="card-title">{{ c.target_path }}</span>
+      <span class="badge is-warn">{{ c.review_status }}</span>
+    </div>
+    <div style="font-size: 0.78rem; color: var(--text-muted);">
+      <strong>Your comment:</strong> {{ c.sofia_comment }}
+    </div>
+    <div class="card-actions">
+      <button
+        type="button"
+        class="btn btn-small"
+        hx-get="{% url 'companion:change_diff' c.change_id %}"
+        hx-target="#modal-root"
+        hx-swap="innerHTML"
+      >
+        View Diff
+      </button>
+    </div>
+  </div>
+  {% endfor %}
+{% endif %}
+
+<h3 class="section-label" style="margin-top: 10px;">Pending Drafts (Pre-Approval Queue)</h3>
+{% if grouped_pending_drafts %}
+  {% for group in grouped_pending_drafts %}
+  <section class="draft-file-group" data-target-file="{{ group.target_path }}">
+    <header class="draft-file-header">
+      <span class="card-title">{{ group.target_path }}</span>
+      <span class="badge has-items">{{ group.count }} pending</span>
+    </header>
+
+    {% for d in group.drafts %}
+    <div class="card" data-draft-id="{{ d.draft_id }}">
+      <div class="draft-card-top">
+        <span class="card-title">{{ d.draft_id }} (r{{ d.revision|default:1 }})</span>
+        <span class="badge">{{ d.operation }}</span>
+        {% if d.resubmission_kind %}
+        <span class="badge is-warn">{{ d.resubmission_kind }}</span>
+        {% endif %}
+      </div>
+      <div style="font-size: 0.82rem; color: var(--text-muted);">
+        {{ d.rationale }}
+      </div>
+      {% if d.companion_response %}
+      <div style="font-size: 0.8rem; color: #d8c8f0;">
+        <strong>Azoth's response:</strong> {{ d.companion_response }}
+      </div>
+      {% endif %}
+      <div class="card-actions">
+        <button
+          type="button"
+          class="btn btn-primary btn-small"
+          hx-get="{% url 'companion:draft_diff' d.draft_id %}"
+          hx-target="#modal-root"
+          hx-swap="innerHTML"
+        >
+          Inspect Diff &amp; Decide
+        </button>
+      </div>
+    </div>
+    {% endfor %}
+  </section>
+  {% endfor %}
+{% else %}
+<p style="color: var(--text-muted); font-size: 0.82rem; margin: 0;">
+  No pending drafts in <code>data/drafts/</code>. Sofia-authored files and <code>cue_index.md</code> change only after explicit approval.
+</p>
+{% endif %}
+
+{% if denied_drafts %}
+<h3 class="section-label" style="margin-top: 10px;">Justified Denied (Awaiting Azoth)</h3>
+  {% for d in denied_drafts %}
+  <div class="card" data-denied-draft-id="{{ d.draft_id }}">
+    <div class="card-title">{{ d.draft_id }} &rarr; {{ d.target_path }} (r{{ d.revision|default:1 }})</div>
+    <div style="font-size: 0.8rem; color: var(--text-muted);">
+      <strong>Your justification:</strong> {{ d.review_note }}
+    </div>
+  </div>
+  {% endfor %}
+{% endif %}
+
+{% if acknowledged_changes %}
+<h3 class="section-label" style="margin-top: 10px;">Recently Acknowledged Changes</h3>
+  {% for c in acknowledged_changes %}
+  <div class="card">
+    <div class="card-title">{{ c.change_id }} [{{ c.operation }}] &rarr; {{ c.target_path }}</div>
+    <div style="font-size: 0.76rem; color: var(--text-faint);">{{ c.rationale }}</div>
+  </div>
+  {% endfor %}
+{% endif %}
+
+{% if reviewed_drafts %}
+<h3 class="section-label" style="margin-top: 10px;">Recently Finalized Drafts</h3>
+  {% for d in reviewed_drafts %}
+  <div class="card">
+    <div class="card-title">{{ d.draft_id }} [{{ d.status }}]</div>
+    <div style="font-size: 0.78rem; color: var(--text-faint);">{{ d.target_path }}</div>
+  </div>
+  {% endfor %}
+{% endif %}

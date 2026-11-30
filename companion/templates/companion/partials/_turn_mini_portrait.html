@@ -1,0 +1,31 @@
+{% load companion_tags %}{% with state=portrait_state|default:'neutral' %}{% portrait_url state as resolved_url %}<div
+  class="msg-mini-portrait-frame{% if state == 'talking' %} is-talking{% endif %}{% if state != 'talking' and 'no_portrait.png' in resolved_url %} is-placeholder{% endif %}"
+  data-portrait-state="{{ state }}"
+  title="{{ companion_name }} — {{ state|portrait_caption }}"
+>
+  {% if state == "talking" %}
+  <img
+    class="portrait-img portrait-talk-frame portrait-talk-frame-1"
+    src="{% portrait_url 'talking_1' %}"
+    alt="{{ companion_name }} speaking (frame 1)"
+    width="256"
+    height="256"
+  >
+  <img
+    class="portrait-img portrait-talk-frame portrait-talk-frame-2"
+    src="{% portrait_url 'talking_2' %}"
+    alt="{{ companion_name }} speaking (frame 2)"
+    width="256"
+    height="256"
+  >
+  {% else %}
+  <img
+    class="portrait-img"
+    src="{{ resolved_url }}"
+    alt="{{ companion_name }} ({{ state }})"
+    width="256"
+    height="256"
+    loading="lazy"
+  >
+  {% endif %}
+</div>{% endwith %}

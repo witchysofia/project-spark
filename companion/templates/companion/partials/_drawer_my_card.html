@@ -1,0 +1,29 @@
+<div class="drawer-header">
+  <h2>My Notes Card (@{{ speaker.username }})</h2>
+  <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
+</div>
+
+<p style="margin: 0; font-size: 0.8rem; color: var(--text-muted);">
+  Read-only view of the notes {{ companion_name }} keeps about your account in
+  <code>data/library/people/{{ speaker.username }}.json</code>. {{ visibility_notice }}
+</p>
+
+{% if card and card.claims %}
+  {% for claim in card.claims %}
+  <div class="card">
+    <div class="card-title">
+      {{ claim.id }} | {{ claim.evidence }} | {{ claim.status }}{% if claim.date %} | {{ claim.date }}{% endif %}
+    </div>
+    <div style="font-size: 0.85rem;">{{ claim.text }}</div>
+    {% if claim.correction %}
+    <div class="notice-ok" style="margin-top: 4px;">
+      <strong>Correction:</strong> {{ claim.correction.text }}
+    </div>
+    {% endif %}
+  </div>
+  {% endfor %}
+{% else %}
+<p style="color: var(--text-muted); font-size: 0.85rem;">
+  {{ companion_name }} has not recorded any notes on your card yet.
+</p>
+{% endif %}

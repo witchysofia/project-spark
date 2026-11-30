@@ -1,0 +1,431 @@
+"""Tool call ergonomics: conditional help text, error gating, and explicit 3-state outcomes.
+
+Implements `sug_2ec6fe0f31ae`:
+1. Conditional help text: concise payload-shape specs emitted ONLY when complex
+   nested tools (`update_person_notes`, `propose_memory_update`, `manage_threads`,
+   `review_shelf_proposal`) are active in the turn.
+2. Error classification (`validation` vs `semantic_refusal`): gates the single
+   validation retry with verbatim validator feedback (0 retries for semantic refusals).
+3. Explicit outcome states (`SUCCEEDED AND WROTE`, `SUCCEEDED (READ-ONLY)`,
+   `RAN BUT FOUND NOTHING / NO-OP`, `FAILED / UNEXPECTED`) so empty reads and
+   no-ops are never misreported as writes.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+
+class SchemaValidationError(ValueError):
+    """Raised on malformed/missing-field payloads eligible for 1 schema retry."""
+
+
+COMPLEX_TOOL_HELP: dict[str, str] = {
+    "update_person_notes": (
+        "- `update_person_notes`: payload MUST wrap a `claim` object for `add_claim`:\n"
+        '  `{"username": "<slug>", "operation": "add_claim", "payload": {"claim": {"id": "<unique-id>", "text": "...", "evidence": "TOLD|READ|MEASURED", "date": "YYYY-MM-DD"}}}`\n'
+        '  For `correct_claim`: `{"claim_id": "<id>", "correction_text": "...", "authoritative": true}`; '
+        'for `archive_claim`: `{"claim_id": "<id>", "reason": "..."}`.'
+    ),
+    "propose_memory_update": (
+        "- `propose_memory_update`: pass `target` (`data/library/<block>.json` or `data/shelf/cue_index.md`), "
+        "`operation`, `payload`, `rationale`.\n"
+        '  For claim-schema `upsert_claim`: `payload={"claim": {"id": "...", "text": "...", "evidence": "TOLD|READ|MEASURED"}}` '
+        '(for `positions.json`, `claim` ALSO requires `"date": "YYYY-MM-DD"` and `"topic": "<slug>"`).\n'
+        '  For belief-schema (`data/library/beliefs.json`): `upsert_claim` requires '
+        '`payload={"claim": {"id": "...", "text": "...", "chosen_on": "YYYY-MM-DD", "commits_to": "...", "abandonment_condition": "..."}}` '
+        '(and FORBIDS `evidence`); `add_reaffirmation` takes `payload={"claim_id": "bel-01", "date": "YYYY-MM-DD"}`.\n'
+        '  For `cue_index.md` `upsert_cue_entry`: `payload={"block_id": "<id>", "summary": "...", "cues": ["..."]}`.'
+    ),
+    "manage_threads": (
+        "- `manage_threads`: pass `action` (`list|open_thread|touch_thread|close_thread`).\n"
+        '  `open_thread`/`touch_thread` require `thread_id` + `text` (and accept optional `user`: `<existing-username>|any`, default `sofia`); '
+        '`close_thread` requires `thread_id`, `resolution` (`resolved|dead|superseded`), and `reason`.'
+    ),
+    "review_shelf_proposal": (
+        "- `review_shelf_proposal`: pass `action` (`inspect|respond`) + `proposal_id`.\n"
+        '  `respond` requires `decision` (`accept|counter_propose|refuse`) + `note` '
+        "(and `counter_content` when `decision='counter_propose'`)."
+    ),
+}
+
+
+def build_conditional_tool_help_block(active_tool_names: Sequence[str]) -> str:
+    """Render concise payload-shape help ONLY for complex nested tools present in `active_tool_names`."""
+    selected = [COMPLEX_TOOL_HELP[name] for name in active_tool_names if name in COMPLEX_TOOL_HELP]
+    if not selected:
+        return ""
+    return (
+        "\n\n=== COMPLEX TOOL PAYLOAD SHAPES (CONDITIONAL HELP) ===\n"
+        + "\n".join(selected)
+    )
+
+
+def get_tool_shape_hint(tool_name: str) -> str:
+    return COMPLEX_TOOL_HELP.get((tool_name or "").strip(), "")
+
+
+_SEMANTIC_REFUSAL_MARKERS: tuple[str, ...] = (
+    "not found",
+    "already exists",
+    "silent overwrites are refused",
+    "active claim cap",
+    "reserved",
+    "cannot mutate",
+    "protected shelf file",
+    "human-authored shelf file",
+    "guest sessions may only",
+    "not accessible in this account scope",
+    "is not permitted",
+    "refusing automated write",
+    "cannot remove baseline",
+    "already been responded",
+    "cannot respond",
+    "quota spent",
+    "invalid grounds",
+    "citation verification failed",
+    "not a valid autonomous",
+    "read-only reference block",
+    "hard-blocked",
+    "cannot create, archive, or rewrite",
+)
+
+_VALIDATION_MARKERS: tuple[str, ...] = (
+    "requires ",
+    "require ",
+    "forbids the 'evidence' field",
+    "must be ",
+    "must contain",
+    "must not be empty",
+    "invalid iso date",
+    "invalid thread resolution",
+    "invalid action",
+    "invalid decision",
+    "invalid emotion label",
+    "invalid block_id",
+    "invalid change_id",
+    "invalid username",
+    "invalid claim",
+    "unsupported ",
+    "unknown operation",
+    "unknown action",
+    "expected ",
+    "missing ",
+    "exceeds short token",
+    "exceeding the ",
+    "exceeds the ",
+    "non-empty",
+)
+
+
+def classify_tool_error(exc_or_msg: Exception | str, *, tool_name: str = "") -> str:
+    """Classify a failure as `'validation'` (1 retry allowed) or `'semantic_refusal'` (0 retries)."""
+    _ = tool_name
+    if isinstance(exc_or_msg, SchemaValidationError):
+        return "validation"
+    if isinstance(exc_or_msg, (PermissionError, KeyError, FileNotFoundError)):
+        return "semantic_refusal"
+
+    msg = str(exc_or_msg or "").strip().lower()
+    if not msg:
+        return "semantic_refusal"
+
+    for marker in _SEMANTIC_REFUSAL_MARKERS:
+        if marker in msg:
+            return "semantic_refusal"
+    for marker in _VALIDATION_MARKERS:
+        if marker in msg:
+            return "validation"
+    return "semantic_refusal"
+
+
+def _write_summary(tool_name: str, result: dict[str, Any]) -> str:
+    if tool_name == "update_person_notes":
+        diff = result.get("diff") if isinstance(result.get("diff"), dict) else {}
+        return f"updated {result.get('target_path', 'person card')} ({diff.get('action', 'updated')} {diff.get('claim_id', '')})".strip()
+    if tool_name == "propose_memory_update":
+        return f"queued draft {result.get('draft_id', '')} for {result.get('target_path', '')}".strip()
+    if tool_name == "manage_threads":
+        return f"updated threads.json (change_id={result.get('change_id', '')})".strip()
+    if tool_name == "file_suggestion":
+        return f"filed suggestion {result.get('suggestion_id', '')}: {result.get('title', '')}".strip()
+    if tool_name == "file_design_objection":
+        return f"filed objection {result.get('objection_id', '')} on {result.get('target', '')}".strip()
+    if tool_name == "review_shelf_proposal":
+        return f"recorded shelf proposal verdict ({result.get('status', 'responded')}) for {result.get('proposal_id', '')}".strip()
+    if tool_name == "update_emotions":
+        return f"updated {result.get('target_path', 'data/shelf/emotions.md')} ({result.get('operation', 'updated')})".strip()
+    if tool_name == "consider_diary":
+        date_val = result.get("date") or result.get("date_str") or ""
+        return f"wrote diary entry for {date_val} ({result.get('turns_recorded', 0)} turns)".strip()
+    if tool_name == "self_reflect":
+        return f"completed self_reflection with actions={list(result.get('chosen_actions') or [])}".strip()
+    return f"{tool_name} wrote changes"
+
+
+def annotate_tool_result(
+    tool_name: str,
+    args: dict[str, Any] | None,
+    result: dict[str, Any],
+) -> dict[str, Any]:
+    """Attach explicit `outcome_state` and `result_line` distinguishing writes, no-ops, reads, and failures."""
+    out = dict(result)
+    status = str(out.get("status") or "").strip().lower()
+    err_text = str(out.get("error") or out.get("detail") or "").strip()
+
+    # 1. Explicit failures / refusals
+    if status in ("error", "refused") or out.get("ok") is False:
+        err_kind = str(out.get("error_kind") or classify_tool_error(err_text, tool_name=tool_name))
+        out["error_kind"] = err_kind
+        out["outcome_state"] = "FAILED / UNEXPECTED"
+        out["result_line"] = f"FAILED / UNEXPECTED [{err_kind}]: {err_text or status or 'tool refused'}"
+        return out
+
+    # 2. Replay dedupe / skipped no-ops
+    if status == "not_replayed":
+        out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+        out["result_line"] = f"RAN BUT FOUND NOTHING / NO-OP: {out.get('detail') or 'already executed in this turn'}"
+        return out
+
+    # 3. Tool-specific write vs no-op vs read-only classification
+    if tool_name == "consider_diary":
+        if status == "parse_error":
+            out["error_kind"] = "semantic_refusal"
+            out["outcome_state"] = "FAILED / UNEXPECTED"
+            out["result_line"] = (
+                "FAILED / UNEXPECTED [semantic_refusal]: consider_diary output could not be parsed; turns kept unrecorded"
+            )
+        elif out.get("wrote"):
+            out["outcome_state"] = "SUCCEEDED AND WROTE"
+            out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+        else:
+            reason_val = out.get("reason") or out.get("status") or "skipped"
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = (
+                f"RAN BUT FOUND NOTHING / NO-OP: consider_diary did not write (reason={reason_val})"
+            )
+        return out
+
+    if tool_name == "self_reflect":
+        if status == "triage_parse_error":
+            out["error_kind"] = "semantic_refusal"
+            out["outcome_state"] = "FAILED / UNEXPECTED"
+            out["result_line"] = (
+                "FAILED / UNEXPECTED [semantic_refusal]: self_reflect triage output could not be parsed; turns kept unreflected"
+            )
+            return out
+        outcomes = out.get("action_outcomes") or []
+        wrote_any = any(
+            isinstance(item, dict)
+            and (
+                item.get("status") in ("updated", "drafted", "filed", "reviewed")
+                or item.get("wrote") is True
+            )
+            for item in outcomes
+        )
+        if out.get("ran") and wrote_any:
+            out["outcome_state"] = "SUCCEEDED AND WROTE"
+            out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+        else:
+            reason_val = out.get("reason") or out.get("status") or "nothing_new"
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = (
+                f"RAN BUT FOUND NOTHING / NO-OP: self_reflect made 0 writes (reason={reason_val})"
+            )
+        return out
+
+    if tool_name in (
+        "update_person_notes",
+        "propose_memory_update",
+        "file_suggestion",
+        "file_design_objection",
+        "update_emotions",
+    ):
+        out["outcome_state"] = "SUCCEEDED AND WROTE"
+        out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+        return out
+
+    if tool_name == "manage_threads":
+        action = str((args or {}).get("action") or "").strip().lower()
+        if action in ("open_thread", "touch_thread", "close_thread"):
+            out["outcome_state"] = "SUCCEEDED AND WROTE"
+            out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+        else:
+            raw_threads = (
+                out.get("active_threads")
+                if isinstance(out.get("active_threads"), list)
+                else (out.get("threads") or [])
+            )
+            cnt = int(out["count"]) if out.get("count") is not None else len(raw_threads)
+            if cnt == 0:
+                out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+                out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: 0 active open threads"
+            else:
+                out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+                out["result_line"] = f"SUCCEEDED (READ-ONLY): listed {cnt} active thread(s)"
+        return out
+
+    if tool_name == "review_shelf_proposal":
+        action = str((args or {}).get("action") or "").strip().lower()
+        if action == "respond":
+            out["outcome_state"] = "SUCCEEDED AND WROTE"
+            out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+        elif action == "list" or ("proposals" in out and "proposal_id" not in out):
+            raw_props = out.get("proposals") or []
+            cnt = int(out["count"]) if out.get("count") is not None else len(raw_props)
+            if cnt == 0:
+                out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+                out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: 0 shelf proposals found"
+            else:
+                out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+                out["result_line"] = f"SUCCEEDED (READ-ONLY): listed {cnt} shelf proposal(s)"
+        elif out.get("found") is False:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: proposal not found"
+        else:
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = f"SUCCEEDED (READ-ONLY): inspected shelf proposal {out.get('proposal_id', '')}"
+        return out
+
+    # Read-only lookup tools
+    if tool_name == "load_block":
+        if out.get("found") is False:
+            err_msg = str(out.get("error") or "").strip()
+            if "not accessible" in err_msg.lower():
+                out["error_kind"] = "semantic_refusal"
+                out["outcome_state"] = "FAILED / UNEXPECTED"
+                out["result_line"] = f"FAILED / UNEXPECTED [semantic_refusal]: {err_msg}"
+            else:
+                out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+                out["result_line"] = f"RAN BUT FOUND NOTHING / NO-OP: block {out.get('block_id', '')!r} not found"
+        else:
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = f"SUCCEEDED (READ-ONLY): loaded block {out.get('block_id', '')!r}"
+        return out
+
+    if tool_name == "search_archive":
+        total = int(out.get("total") or len(out.get("matches") or []))
+        if total == 0:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = f"RAN BUT FOUND NOTHING / NO-OP: search_archive matched 0 results for {out.get('query', '')!r}"
+        else:
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = f"SUCCEEDED (READ-ONLY): search_archive found {total} match(es)"
+        return out
+
+    if tool_name == "list_sessions":
+        cnt = int(out.get("count") or len(out.get("sessions") or []))
+        if cnt == 0:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: 0 sessions found"
+        else:
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = f"SUCCEEDED (READ-ONLY): listed {cnt} session(s)"
+        return out
+
+    if tool_name == "read_session_turns":
+        if out.get("found") is False:
+            if out.get("error"):
+                out["outcome_state"] = "FAILED / UNEXPECTED"
+                out["error_kind"] = "semantic_refusal"
+                out["result_line"] = f"FAILED / UNEXPECTED [semantic_refusal]: {out['error']}"
+            else:
+                out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+                out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: session not found"
+        elif int(out.get("count") or len(out.get("turns") or [])) == 0:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: 0 turns in session"
+        else:
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = f"SUCCEEDED (READ-ONLY): read {out.get('count', 0)} turn(s) from session"
+        return out
+
+    if tool_name == "read_diary":
+        is_list_only = bool((args or {}).get("list_only")) or (
+            "dates" in out and "entries" not in out
+        )
+        if is_list_only:
+            dates = out.get("dates") or []
+            date_cnt = (
+                int(out["total_dates"])
+                if out.get("total_dates") is not None
+                else len(dates)
+            )
+            entry_total = (
+                int(out["total_entries"])
+                if out.get("total_entries") is not None
+                else sum(
+                    int(d.get("entry_count") or 0)
+                    for d in dates
+                    if isinstance(d, dict)
+                )
+            )
+            if date_cnt == 0 and entry_total == 0:
+                out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+                out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: 0 diary dates found"
+            else:
+                out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+                out["result_line"] = (
+                    f"SUCCEEDED (READ-ONLY): listed {date_cnt} diary date(s) "
+                    f"({entry_total} total entry(s))"
+                )
+            return out
+
+        cnt = len(out.get("entries") or [])
+        if cnt == 0:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: 0 diary entries matched"
+        else:
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = f"SUCCEEDED (READ-ONLY): read {cnt} diary entry(s)"
+        return out
+
+    if tool_name == "read_logs":
+        cnt = int(out.get("companion_count") or 0) + int(out.get("server_count") or 0)
+        if cnt == 0:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: 0 log lines matched"
+        else:
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = f"SUCCEEDED (READ-ONLY): read {cnt} log record(s)"
+        return out
+
+    if tool_name in ("read_suggestions", "read_design_objections", "read_changelog"):
+        list_key = (
+            "suggestions"
+            if tool_name == "read_suggestions"
+            else ("objections" if tool_name == "read_design_objections" else "events")
+        )
+        cnt = len(out.get(list_key) or [])
+        if cnt == 0:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = f"RAN BUT FOUND NOTHING / NO-OP: {tool_name} returned 0 items"
+        else:
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = f"SUCCEEDED (READ-ONLY): {tool_name} returned {cnt} item(s)"
+        return out
+
+    if tool_name == "web_search":
+        cnt = len(out.get("results") or [])
+        if cnt == 0:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: web_search returned 0 results"
+        else:
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = f"SUCCEEDED (READ-ONLY): web_search returned {cnt} result(s)"
+        return out
+
+    if tool_name == "fetch_webpage":
+        text = str(out.get("text") or out.get("content") or "").strip()
+        if not text:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: fetched empty page"
+        else:
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = f"SUCCEEDED (READ-ONLY): fetched webpage ({len(text)} chars)"
+        return out
+
+    out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+    out["result_line"] = f"SUCCEEDED (READ-ONLY): {tool_name} completed"
+    return out

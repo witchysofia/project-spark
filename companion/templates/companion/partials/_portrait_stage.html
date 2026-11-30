@@ -1,0 +1,35 @@
+{% load companion_tags %}
+<div
+  class="portrait-frame {% if portrait_state == 'talking' %}is-talking{% endif %}"
+  style="--portrait-scale: {{ portrait_scale }};"
+  data-portrait-state="{{ portrait_state }}"
+>
+  {% if portrait_state == "talking" %}
+  <img
+    class="portrait-img portrait-talk-frame portrait-talk-frame-1"
+    src="{% portrait_url 'talking_1' %}"
+    alt="{{ companion_name }} speaking (frame 1)"
+    width="256"
+    height="256"
+  >
+  <img
+    class="portrait-img portrait-talk-frame portrait-talk-frame-2"
+    src="{% portrait_url 'talking_2' %}"
+    alt="{{ companion_name }} speaking (frame 2)"
+    width="256"
+    height="256"
+  >
+  {% else %}
+  <img
+    class="portrait-img"
+    src="{% portrait_url portrait_state %}"
+    alt="{{ companion_name }} portrait ({{ portrait_state }})"
+    width="256"
+    height="256"
+  >
+  {% endif %}
+</div>
+<div class="portrait-meta">
+  <span class="portrait-name">{{ companion_name }}</span>
+  <span class="portrait-state-label">{{ portrait_state|portrait_caption }}</span>
+</div>

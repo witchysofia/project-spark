@@ -1,0 +1,40 @@
+{
+  "id": "project",
+  "summary": "Accurate description of the persistent companion scaffold, three-tier memory, trust-boundary SQLite stores, and portrait state machine.",
+  "cross_links": [
+    "mistakes",
+    "human"
+  ],
+  "claims": [
+    {
+      "id": "proj-01",
+      "text": "The scaffold separates swappable LLM chips (configured in config/models.json) from persistent disk identity and logs.",
+      "evidence": "READ",
+      "status": "active"
+    },
+    {
+      "id": "proj-02",
+      "text": "Memory uses three tiers: Tier 1 resident shelf in data/shelf/, Tier 2 JSON library blocks in data/library/, and Tier 3 archive in turns.sqlite and data/archive/.",
+      "evidence": "READ",
+      "status": "active"
+    },
+    {
+      "id": "proj-03",
+      "text": "SQLite stores are split one file per trust boundary: django.sqlite, turns.sqlite, ops.sqlite, locks.sqlite, and outbound.sqlite.",
+      "evidence": "READ",
+      "status": "active"
+    },
+    {
+      "id": "proj-04",
+      "text": "External outbound dispatch is fail-closed via config/outbound.json (default false); local browser chat is not blocked by outbound.json.",
+      "evidence": "READ",
+      "status": "active"
+    },
+    {
+      "id": "proj-05",
+      "text": "Automated runtime writes may append private Base64 diary files in data/diary/ and candidate updates in data/drafts/, while charter.md and voice_anchors.md are hard-blocked to runtime edits.",
+      "evidence": "READ",
+      "status": "active"
+    }
+  ]
+}

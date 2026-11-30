@@ -1,0 +1,61 @@
+{% extends "companion/base.html" %}
+{% load static %}
+
+{% block content %}
+<main class="login-shell">
+  <section class="login-card" aria-label="Sign in">
+    <div class="login-portrait">
+      <img
+        src="{% static 'portraits/neutral.png' %}"
+        alt="{{ companion_name }}"
+        class="login-portrait-img"
+      >
+    </div>
+    <header class="login-header">
+      <h1 class="brand-title">{{ companion_name }}</h1>
+      <p class="brand-sub">Sign in to continue</p>
+    </header>
+
+    {% if form.errors %}
+    <div class="notice-err" role="alert">
+      Invalid username or password.
+    </div>
+    {% endif %}
+
+    <form method="post" action="{% url 'companion:login' %}" class="login-form">
+      {% csrf_token %}
+      {% if next %}
+      <input type="hidden" name="next" value="{{ next }}">
+      {% endif %}
+
+      <label class="login-field">
+        <span class="section-label">Username</span>
+        <input
+          type="text"
+          name="username"
+          value="{{ form.username.value|default:'' }}"
+          class="composer-input login-input"
+          autocomplete="username"
+          required
+          autofocus
+        >
+      </label>
+
+      <label class="login-field">
+        <span class="section-label">Password</span>
+        <input
+          type="password"
+          name="password"
+          class="composer-input login-input"
+          autocomplete="current-password"
+          required
+        >
+      </label>
+
+      <button type="submit" class="btn btn-primary" style="width: 100%;">
+        Sign In
+      </button>
+    </form>
+  </section>
+</main>
+{% endblock %}

@@ -1,0 +1,10 @@
+{
+  "name": "Companion",
+  "last_name": "",
+  "primary_username": "host",
+  "primary_display_name": "Host",
+  "timezone": "UTC",
+  "portrait_scale": 1,
+  "shelf_token_cap": 5000,
+  "max_cue_autoload": 2
+}
