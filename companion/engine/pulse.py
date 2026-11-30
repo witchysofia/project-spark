@@ -115,7 +115,7 @@ PULSE_BUSY_LOCK_PREFIXES: tuple[str, ...] = (
 PULSE_RATE_LIMIT_BACKOFF_SECONDS: float = 300.0
 PULSE_TRANSIENT_ERROR_BACKOFF_SECONDS: float = 120.0
 PREMIUM_CAPABLE_PULSE_MODULES: frozenset[str] = frozenset(
-    {"self_reflection", "idle_thoughts", "tune", "dreamcycle", "diary"}
+    {"self_reflection", "idle_thoughts", "tune", "dreamcycle", "diary", "dream"}
 )
 
 _PULSE_MODULE_TO_WORKLOAD: dict[str, str] = {
@@ -193,6 +193,11 @@ class PulseModuleConfig:
     max_seconds: int
     chip: str
     description: str = ""
+    quiet_idle_minutes: int = 30
+    quiet_night_start_hour: int = 2
+    quiet_night_end_hour: int = 8
+    active_start_hour: int = 9
+    active_end_hour: int = 23
 
 
 class PulseModulesDict(dict[str, PulseModuleConfig]):
@@ -290,6 +295,11 @@ def load_pulse_config(cfg_path: str | Path | None = None) -> PulseConfig:
             max_seconds=max_s,
             chip=chip,
             description=str(entry.get("description") or "").strip(),
+            quiet_idle_minutes=max(1, int(entry.get("quiet_idle_minutes", 30))),
+            quiet_night_start_hour=int(entry.get("quiet_night_start_hour", 2)) % 24,
+            quiet_night_end_hour=int(entry.get("quiet_night_end_hour", 8)) % 24,
+            active_start_hour=int(entry.get("active_start_hour", 9)) % 24,
+            active_end_hour=int(entry.get("active_end_hour", 23)) % 24,
         )
 
     return PulseConfig(
@@ -958,6 +968,149 @@ def _run_reach_out_pulse_module(
 register_pulse_module("reach_out", _run_reach_out_pulse_module)
 
 
+def _run_dream_pulse_module(
+    *,
+    mod_cfg: PulseModuleConfig,
+    client: LLMClient | None,
+    models_cfg: ModelsConfig | None,
+    turns_db_path: str | Path | None,
+    locks_db_path: str | Path | None,
+    shelf_dir: str | Path | None,
+    diary_dir: str | Path | None,
+    companion_cfg_path: str | Path | None,
+    now_fn: Callable[[], dt.datetime],
+    library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    stats_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    switches_dir: str | Path | None = None,
+    idle_seconds_fn: Callable[[], float | None] | None = None,
+    **_extra: Any,
+) -> tuple[str, str, bool]:
+    _ = diary_dir
+    # Lazy import preserves strict parallel import independence between tracks 09a and 09b.
+    from companion.engine.dream import run_biological_sleep
+
+    dream_kwargs = _filter_supported_kwargs(
+        run_biological_sleep,
+        {
+            "trigger": "pulse",
+            "chip_override": mod_cfg.chip,
+            "allow_premium_background": (mod_cfg.chip == "premium"),
+            "min_interval_hours": float(mod_cfg.min_seconds) / 3600.0,
+            "max_interval_hours": float(mod_cfg.max_seconds) / 3600.0,
+            "idle_threshold_seconds": float(mod_cfg.quiet_idle_minutes) * 60.0,
+            "night_start_hour": mod_cfg.quiet_night_start_hour,
+            "night_end_hour": mod_cfg.quiet_night_end_hour,
+            "client": client,
+            "models_cfg": models_cfg,
+            "turns_db_path": turns_db_path,
+            "locks_db_path": locks_db_path,
+            "shelf_dir": shelf_dir,
+            "library_dir": library_dir,
+            "archive_dir": archive_dir,
+            "stats_dir": stats_dir,
+            "logs_dir": logs_dir,
+            "switches_dir": switches_dir,
+            "companion_cfg_path": companion_cfg_path,
+            "now_fn": now_fn,
+            "idle_seconds_fn": idle_seconds_fn,
+        },
+    )
+    res = run_biological_sleep(**dream_kwargs)
+    if res.reason in ("too_soon", "waiting_for_quiet_window"):
+        return res.reason, f"sleep preflight: {res.reason}", False
+    if res.reason == "busy":
+        return "yielded_busy", "dream lock busy", False
+
+    rem_cnt = len(res.rem.candidates_written) if res.rem is not None else 0
+    nrem_prom = res.nrem.ltm_promoted if res.nrem is not None else 0
+    action_count = rem_cnt + nrem_prom
+    summary = f"NREM +{nrem_prom} LTM; REM +{rem_cnt} candidate(s)"
+    _record_pulse_outcome_meta(
+        turns_db_path,
+        "dream",
+        event_ts=now_fn().timestamp(),
+        action_count=action_count,
+        color=pulse_attention_color(action_count),
+        summary=summary,
+    )
+    return "executed", summary, res.llm_calls > 0
+
+
+register_pulse_module("dream", _run_dream_pulse_module)
+
+
+def _run_permanence_pulse_module(
+    *,
+    mod_cfg: PulseModuleConfig,
+    client: LLMClient | None,
+    models_cfg: ModelsConfig | None,
+    turns_db_path: str | Path | None,
+    locks_db_path: str | Path | None,
+    shelf_dir: str | Path | None,
+    diary_dir: str | Path | None,
+    companion_cfg_path: str | Path | None,
+    now_fn: Callable[[], dt.datetime],
+    library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    backups_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
+    stats_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    switches_dir: str | Path | None = None,
+    **_extra: Any,
+) -> tuple[str, str, bool]:
+    _ = diary_dir
+    from companion.engine.permanence import run_permanence_cycle
+
+    res = run_permanence_cycle(
+        trigger="pulse",
+        chip_override=mod_cfg.chip,
+        active_start_hour=mod_cfg.active_start_hour,
+        active_end_hour=mod_cfg.active_end_hour,
+        client=client,
+        models_cfg=models_cfg,
+        turns_db_path=turns_db_path,
+        locks_db_path=locks_db_path,
+        shelf_dir=shelf_dir,
+        library_dir=library_dir,
+        archive_dir=archive_dir,
+        backups_dir=backups_dir,
+        changes_dir=changes_dir,
+        stats_dir=stats_dir,
+        logs_dir=logs_dir,
+        switches_dir=switches_dir,
+        companion_cfg_path=companion_cfg_path,
+        now_fn=now_fn,
+    )
+    if res.reason == "outside_active_hours":
+        return "outside_active_hours", res.skip_reason, False
+    if res.reason.startswith("budget_halted"):
+        return "skipped_empty", res.skip_reason, False
+    if res.reason == "busy":
+        return "yielded_busy", "permanence lock busy", False
+
+    acted = len(res.recorded_ids)
+    summary = (
+        f"SILENCE ({res.llm_calls} call): {res.skip_reason}"
+        if acted == 0
+        else f"permanence ({res.activity_chosen}): +{acted} reading entry(s)"
+    )
+    _record_pulse_outcome_meta(
+        turns_db_path,
+        "permanence",
+        event_ts=now_fn().timestamp(),
+        action_count=acted,
+        color=pulse_attention_color(acted),
+        summary=summary,
+    )
+    return "executed", summary, res.llm_calls > 0
+
+
+register_pulse_module("permanence", _run_permanence_pulse_module)
+
+
 def run_pulse_tick(
     *,
     force_module: str | None = None,
@@ -1375,7 +1528,7 @@ def run_pulse_tick(
             status = "error"
             detail = _format_pulse_exception_detail(exc)
             llm_called = True
-            if name in ("self_reflection", "tune", "dreamcycle", "idle_thoughts", "reach_out"):
+            if name in ("self_reflection", "tune", "dreamcycle", "idle_thoughts", "reach_out", "dream", "permanence"):
                 try:
                     _record_pulse_outcome_meta(
                         turns_db_path,
@@ -1430,6 +1583,13 @@ def run_pulse_tick(
                         new_next_ts = max(new_next_ts, backoff_floor_ts)
                     set_meta(turns_con, _meta_last_key(name), str(now_epoch))
                     set_meta(turns_con, _meta_next_key(name), str(new_next_ts))
+            elif name == "dream" and status in ("too_soon", "waiting_for_quiet_window"):
+                # Gently re-check in 30m without advancing last_run_ts or burning calls.
+                new_next_ts = now_epoch + 1800.0
+                set_meta(turns_con, _meta_next_key(name), str(new_next_ts))
+            elif name == "permanence" and status == "outside_active_hours":
+                new_next_ts = now_epoch + 1800.0
+                set_meta(turns_con, _meta_next_key(name), str(new_next_ts))
             else:
                 new_next_ts = _roll_next_run_ts(now_epoch, mod_cfg, rand)
                 if backoff_floor_ts is not None:

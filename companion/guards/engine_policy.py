@@ -86,17 +86,66 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
     "dream": frozenset({"read_diary", "load_block", "search_archive"}),
     "permanence": frozenset(
         {
+            "outward_feed_reading",
+            "outward_serial_reading",
+            "outward_visual_archive",
+            "outward_music_study",
+            "outward_tech_study",
+            "outward_world_window",
+            "record_reading",
             "web_search",
             "fetch_webpage",
-            "browser_open",
-            "browser_read",
-            "browser_click",
+            "browser_list_tabs",
+            "browser_new_tab",
+            "browser_switch_tab",
+            "browser_close_tab",
+            "browser_navigate",
+            "browser_search",
+            "browser_open_link",
+            "browser_history",
+            "browser_read_page",
             "browser_scroll",
-            "browser_back",
+            "browser_find_in_page",
+            "browser_screenshot",
+            "browser_bookmark",
+            "browser_session_control",
+            "mailbox_list",
+            "mailbox_open_letter",
+            "mailbox_queue_letter",
+            "mailbox_withdraw_letter",
         }
     ),
     # Sealed adversarial sandbox mounts ZERO live tools.
     "nightmares": frozenset(),
+}
+
+# Permanence conditionally mounts web_search/fetch_webpage, browser_*, and mailbox_*
+# based on config/web_search.json, config/browser.json, and data/switches/mailbox.OFF.
+_CONDITIONAL_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
+    "permanence": frozenset(
+        {
+            "web_search",
+            "fetch_webpage",
+            "browser_list_tabs",
+            "browser_new_tab",
+            "browser_switch_tab",
+            "browser_close_tab",
+            "browser_navigate",
+            "browser_search",
+            "browser_open_link",
+            "browser_history",
+            "browser_read_page",
+            "browser_scroll",
+            "browser_find_in_page",
+            "browser_screenshot",
+            "browser_bookmark",
+            "browser_session_control",
+            "mailbox_list",
+            "mailbox_open_letter",
+            "mailbox_queue_letter",
+            "mailbox_withdraw_letter",
+        }
+    )
 }
 
 ALLOWED_WRITE_SINKS: dict[str, frozenset[str]] = {
@@ -174,8 +223,9 @@ def assert_engine_tool_allowlist(
             f"{forbidden_house}; non-interactive engines may NEVER mount house write tools"
         )
 
+    optional = _CONDITIONAL_OPTIONAL_TOOLS.get(clean_engine, frozenset())
     unexpected = sorted(actual - expected)
-    missing = sorted(expected - actual)
+    missing = sorted((expected - optional) - actual)
     if unexpected or missing:
         parts: list[str] = []
         if unexpected:

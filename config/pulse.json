@@ -29,6 +29,25 @@
       "max_interval": "2h",
       "chip": "cheap",
       "description": "Soft-escalating reach-out knock (30m..2h after the primary host's last message; backs off to 2h..8h while unanswered; pauses with 0 calls when host PC is idle > 3h). Zero templates; verified grounds and source citations required."
+    },
+    "dream": {
+      "enabled": false,
+      "min_interval": "20h",
+      "max_interval": "36h",
+      "quiet_idle_minutes": 30,
+      "quiet_night_start_hour": 2,
+      "quiet_night_end_hour": 8,
+      "chip": "cheap",
+      "description": "Phase 5B Two-Stage Biological Sleep: Stage 1 per-scope NREM consolidation (memory_vectors.sqlite only) + Stage 2 REM synthesis into data/dreams/ quarantine awaiting waking endorsement."
+    },
+    "permanence": {
+      "enabled": false,
+      "min_interval": "8h",
+      "max_interval": "14h",
+      "active_start_hour": 9,
+      "active_end_hour": 23,
+      "chip": "cheap",
+      "description": "Phase 5C air-gapped autonomous outward inquiry (curated feeds, serial reading, world window, study APIs, optional headed browser & peer mailbox metadata; zero private reads, max 2 reading ledger writes/cycle)."
     }
   }
 }
