@@ -87,6 +87,10 @@ _TURNS_SCHEMA_STATEMENTS: tuple[str, ...] = (
         ON turns(session_id, started_at)
     """,
     """
+    CREATE INDEX IF NOT EXISTS idx_turns_status_started
+        ON turns(status, started_at)
+    """,
+    """
     CREATE TABLE IF NOT EXISTS meta (
         key   TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -356,6 +360,10 @@ def _migrate_turns_schema(con: sqlite3.Connection) -> None:
         con.execute(
             "CREATE INDEX IF NOT EXISTS idx_turns_reflection_reviewed "
             "ON turns(reflection_reviewed, status, started_at)"
+        )
+        con.execute(
+            "CREATE INDEX IF NOT EXISTS idx_turns_status_started "
+            "ON turns(status, started_at)"
         )
         con.execute("COMMIT")
     except Exception:
@@ -1117,6 +1125,42 @@ def get_turns_by_ids(
         f"WHERE t.turn_id IN ({placeholders}) AND t.status = 'done' "
         "ORDER BY t.started_at ASC, t.rowid ASC",
         ids,
+    ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def list_turns_in_utc_window(
+    con: sqlite3.Connection,
+    *,
+    start_epoch: float,
+    end_epoch: float,
+    owner_username: str | None = None,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """Return completed turns strictly inside `[start_epoch, end_epoch]` (deterministic UTC bounds)."""
+    lo = float(start_epoch)
+    hi = float(end_epoch)
+    if lo > hi:
+        raise ValueError(f"start_epoch ({lo}) must be <= end_epoch ({hi})")
+    cap = max(1, int(limit))
+    clauses = [
+        "t.status = 'done'",
+        "t.role IN ('user', 'assistant')",
+        "t.started_at >= ?",
+        "t.started_at <= ?",
+    ]
+    params: list[Any] = [lo, hi]
+    if owner_username is not None:
+        clauses.append("s.owner_username = ?")
+        params.append(owner_username.strip().lower())
+    params.append(cap)
+    rows = con.execute(
+        "SELECT t.*, s.title AS session_title, s.owner_username AS owner_username "
+        "FROM turns t "
+        "JOIN sessions s ON t.session_id = s.session_id "
+        f"WHERE {' AND '.join(clauses)} "
+        "ORDER BY t.started_at ASC, t.rowid ASC LIMIT ?",
+        params,
     ).fetchall()
     return [dict(r) for r in rows]
 
