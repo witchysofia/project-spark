@@ -17,6 +17,15 @@ from companion.config import CompanionSettings, ModelsConfig, load_companion_con
 GUEST_ALLOWED_TIERS: frozenset[str] = frozenset({"cheap"})
 FAMILY_GROUP_NAME = "family"
 
+# 3-tier server-verified trust ladder (Clause VII).
+TRUST_PRIMARY = "primary_human"
+TRUST_PERMANENT = "permanent_user"
+TRUST_EPHEMERAL = "ephemeral_guest"
+EPHEMERAL_GUEST_GROUP = "ephemeral_guest"
+VALID_TRUST_TIERS: frozenset[str] = frozenset(
+    {TRUST_PRIMARY, TRUST_PERMANENT, TRUST_EPHEMERAL}
+)
+
 
 @dataclass(frozen=True)
 class SpeakerIdentity:
@@ -27,6 +36,25 @@ class SpeakerIdentity:
     is_primary: bool
     is_authenticated: bool = True
     is_family: bool = False
+    trust_tier: str = TRUST_PRIMARY
+    self_reported_name: str = ""
+
+    def __post_init__(self) -> None:
+        if self.is_primary:
+            if self.trust_tier != TRUST_PRIMARY:
+                object.__setattr__(self, "trust_tier", TRUST_PRIMARY)
+        elif self.trust_tier == TRUST_PRIMARY:
+            object.__setattr__(self, "trust_tier", TRUST_PERMANENT)
+        elif self.trust_tier not in VALID_TRUST_TIERS:
+            raise ValueError(f"invalid trust_tier: {self.trust_tier!r}")
+
+    @property
+    def is_ephemeral_guest(self) -> bool:
+        return self.trust_tier == TRUST_EPHEMERAL
+
+    @property
+    def is_permanent_user(self) -> bool:
+        return self.trust_tier == TRUST_PERMANENT
 
     @property
     def role_label(self) -> str:
@@ -60,6 +88,7 @@ def default_primary_speaker(
         display_name=cfg.primary_display_name,
         is_primary=True,
         is_authenticated=True,
+        trust_tier=TRUST_PRIMARY,
     )
 
 
@@ -161,6 +190,16 @@ def validate_thread_user(
     return cleaned
 
 
+def _user_in_ephemeral_group(user: Any) -> bool:
+    groups = getattr(user, "groups", None)
+    if groups is None or not hasattr(groups, "filter"):
+        return False
+    try:
+        return bool(groups.filter(name=EPHEMERAL_GUEST_GROUP).exists())
+    except Exception:
+        return False
+
+
 def resolve_speaker_from_user(
     user: Any,
     *,
@@ -179,7 +218,8 @@ def resolve_speaker_from_user(
     raw_username = str(getattr(user, "username", "")).strip()
     username = normalize_username(raw_username)
     primary = username == normalize_username(cfg.primary_username)
-    family = (not primary) and is_family_user(user, companion_cfg=cfg)
+    ephemeral = (not primary) and _user_in_ephemeral_group(user)
+    family = (not primary) and (not ephemeral) and is_family_user(user, companion_cfg=cfg)
 
     full_name = ""
     if hasattr(user, "get_full_name"):
@@ -195,12 +235,24 @@ def resolve_speaker_from_user(
     else:
         display_name = raw_username
 
+    if primary:
+        trust_tier = TRUST_PRIMARY
+        self_reported_name = ""
+    elif ephemeral:
+        trust_tier = TRUST_EPHEMERAL
+        self_reported_name = display_name
+    else:
+        trust_tier = TRUST_PERMANENT
+        self_reported_name = ""
+
     return SpeakerIdentity(
         username=username,
         display_name=display_name,
         is_primary=primary,
         is_authenticated=True,
         is_family=family,
+        trust_tier=trust_tier,
+        self_reported_name=self_reported_name,
     )
 
 

@@ -71,12 +71,14 @@ _TURNS_SCHEMA_STATEMENTS: tuple[str, ...] = (
         diary_recorded    INTEGER NOT NULL DEFAULT 0,
         reflection_reviewed INTEGER NOT NULL DEFAULT 0,
         speaker           TEXT NOT NULL DEFAULT '',
-        created_at_utc    TEXT NOT NULL DEFAULT '',
-        initiative_meta   TEXT NOT NULL DEFAULT '',
-        emotion_reasoning TEXT NOT NULL DEFAULT '',
-        emotion_source    TEXT NOT NULL DEFAULT '',
-        opened_emotion    TEXT NOT NULL DEFAULT '',
-        attachments_json  TEXT NOT NULL DEFAULT '',
+        created_at_utc           TEXT NOT NULL DEFAULT '',
+        initiative_meta          TEXT NOT NULL DEFAULT '',
+        emotion_reasoning        TEXT NOT NULL DEFAULT '',
+        emotion_source           TEXT NOT NULL DEFAULT '',
+        opened_emotion           TEXT NOT NULL DEFAULT '',
+        attachments_json         TEXT NOT NULL DEFAULT '',
+        speaker_username_at_turn TEXT NOT NULL DEFAULT '',
+        trust_tier_at_turn       TEXT NOT NULL DEFAULT '',
         FOREIGN KEY (session_id) REFERENCES sessions(session_id)
     )
     """,
@@ -291,6 +293,14 @@ def _migrate_turns_schema(con: sqlite3.Connection) -> None:
             con.execute(
                 "ALTER TABLE turns ADD COLUMN attachments_json TEXT NOT NULL DEFAULT ''"
             )
+        if "speaker_username_at_turn" not in turn_cols:
+            con.execute(
+                "ALTER TABLE turns ADD COLUMN speaker_username_at_turn TEXT NOT NULL DEFAULT ''"
+            )
+        if "trust_tier_at_turn" not in turn_cols:
+            con.execute(
+                "ALTER TABLE turns ADD COLUMN trust_tier_at_turn TEXT NOT NULL DEFAULT ''"
+            )
 
         # Backfill missing speaker & created_at_utc on existing rows cleanly.
         missing_rows = con.execute(
@@ -314,6 +324,25 @@ def _migrate_turns_schema(con: sqlite3.Connection) -> None:
                 con.execute(
                     "UPDATE turns SET speaker = ?, created_at_utc = ? WHERE turn_id = ?",
                     (spk, iso_ts, r["turn_id"]),
+                )
+
+        # Backfill immutable provenance once on legacy rows where both fields are still empty.
+        missing_prov = con.execute(
+            "SELECT t.turn_id, COALESCE(s.owner_username, '') AS owner_username "
+            "FROM turns t "
+            "LEFT JOIN sessions s ON t.session_id = s.session_id "
+            "WHERE t.speaker_username_at_turn = '' AND t.trust_tier_at_turn = ''"
+        ).fetchall()
+        if missing_prov:
+            _, prim_user, _ = _safe_companion_names()
+            norm_prim = prim_user.strip().lower()
+            for r in missing_prov:
+                owner = str(r["owner_username"] or "").strip().lower() or norm_prim
+                tier_val = "primary_human" if owner == norm_prim else "permanent_user"
+                con.execute(
+                    "UPDATE turns SET speaker_username_at_turn = ?, trust_tier_at_turn = ? "
+                    "WHERE turn_id = ? AND speaker_username_at_turn = '' AND trust_tier_at_turn = ''",
+                    (owner, tier_val, r["turn_id"]),
                 )
 
         con.execute(
@@ -536,6 +565,51 @@ def delete_session(con: sqlite3.Connection, session_id: str) -> bool:
         raise
 
 
+def reassign_sessions_owner(
+    con: sqlite3.Connection,
+    *,
+    old_owner: str,
+    new_owner: str,
+    session_ids: Sequence[str] | None = None,
+) -> list[str]:
+    """Re-scope `sessions.owner_username` WITHOUT EVER modifying immutable `turns.*_at_turn` columns."""
+    src = (old_owner or "").strip().lower()
+    dst = (new_owner or "").strip().lower()
+    if not src or not dst:
+        raise ValueError("old_owner and new_owner must be non-empty")
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        if session_ids is not None:
+            target_ids = [str(sid) for sid in session_ids if sid]
+            if not target_ids:
+                con.execute("COMMIT")
+                return []
+            placeholders = ",".join("?" for _ in target_ids)
+            con.execute(
+                f"UPDATE sessions SET owner_username = ? "
+                f"WHERE owner_username = ? AND session_id IN ({placeholders})",
+                [dst, src, *target_ids],
+            )
+            con.execute("COMMIT")
+            return target_ids
+        rows = con.execute(
+            "SELECT session_id FROM sessions WHERE owner_username = ?",
+            (src,),
+        ).fetchall()
+        moved = [str(r["session_id"]) for r in rows]
+        if moved:
+            con.execute(
+                "UPDATE sessions SET owner_username = ? WHERE owner_username = ?",
+                (dst, src),
+            )
+        con.execute("COMMIT")
+        return moved
+    except Exception:
+        if con.in_transaction:
+            con.execute("ROLLBACK")
+        raise
+
+
 def create_turn(
     con: sqlite3.Connection,
     *,
@@ -560,18 +634,22 @@ def create_turn(
     emotion_source: str = "",
     opened_emotion: str = "",
     attachments_json: str = "",
+    speaker_username_at_turn: str = "",
+    trust_tier_at_turn: str = "",
 ) -> dict[str, Any]:
     tid = turn_id or uuid.uuid4().hex
     started = time.time() if started_at is None else float(started_at)
     iso_ts = (created_at_utc or "").strip() or format_epoch_utc(started)
+    sess_row = con.execute(
+        "SELECT owner_username FROM sessions WHERE session_id = ?",
+        (session_id,),
+    ).fetchone()
+    owner_u = str(sess_row["owner_username"]).strip().lower() if sess_row is not None else ""
+    comp_name, prim_user, prim_display = _safe_companion_names()
+    norm_prim = prim_user.strip().lower()
+
     resolved_speaker = (speaker or "").strip()
     if not resolved_speaker:
-        sess_row = con.execute(
-            "SELECT owner_username FROM sessions WHERE session_id = ?",
-            (session_id,),
-        ).fetchone()
-        owner_u = str(sess_row["owner_username"]) if sess_row is not None else ""
-        comp_name, prim_user, prim_display = _safe_companion_names()
         resolved_speaker = resolve_turn_speaker(
             role,
             owner_username=owner_u,
@@ -579,6 +657,12 @@ def create_turn(
             primary_username=prim_user,
             primary_display_name=prim_display,
         )
+
+    stamped_username = (speaker_username_at_turn or "").strip().lower() or owner_u or norm_prim
+    stamped_tier = (trust_tier_at_turn or "").strip()
+    if not stamped_tier:
+        stamped_tier = "primary_human" if stamped_username == norm_prim else "permanent_user"
+
     con.execute("BEGIN IMMEDIATE")
     try:
         con.execute(
@@ -586,8 +670,9 @@ def create_turn(
             "turn_id, session_id, role, status, content, shadow_note, emotion, "
             "emotion_reasoning, emotion_source, opened_emotion, "
             "chip_id, model, endpoint, prompt_tokens, completion_tokens, started_at, finished_at, "
-            "speaker, created_at_utc, initiative_meta, attachments_json"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "speaker, created_at_utc, initiative_meta, attachments_json, "
+            "speaker_username_at_turn, trust_tier_at_turn"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 tid,
                 session_id,
@@ -610,6 +695,8 @@ def create_turn(
                 iso_ts,
                 initiative_meta or "",
                 attachments_json or "",
+                stamped_username,
+                stamped_tier,
             ),
         )
         con.execute(

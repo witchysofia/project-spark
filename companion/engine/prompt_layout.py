@@ -40,7 +40,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from companion.auth import SpeakerIdentity
+from companion.auth import TRUST_EPHEMERAL, SpeakerIdentity
 from companion.engine.tool_ergonomics import build_conditional_tool_help_block
 
 PROMPT_LAYOUT_VERSION = "v2_ontological_4block"
@@ -151,6 +151,12 @@ def build_block1_turn_protocol(
     )
 
 
+def _escape_self_reported_name(raw_name: str) -> str:
+    single_line = " ".join(str(raw_name or "").replace("\r", " ").replace("\n", " ").split())
+    escaped = escape_prompt_tags(single_line, is_guest=True)
+    return escaped.replace('"', "'")[:64]
+
+
 def build_block1_speaker_static(
     speaker: SpeakerIdentity,
     *,
@@ -158,15 +164,32 @@ def build_block1_speaker_static(
 ) -> str:
     """Static server-verified speaker identity bedrock (mutable counters live in Block 3)."""
     host_name = (primary_display_name or "Host").strip()
+    display_label = (
+        _escape_self_reported_name(speaker.display_name)
+        if speaker.trust_tier == TRUST_EPHEMERAL
+        else " ".join(str(speaker.display_name or "").split())
+    )
     lines = [
         "\n\n=== AUTHENTICATED SPEAKER (SERVER-VERIFIED) ===",
         "verified: true",
         f"username: {speaker.username}",
-        f"display_name: {speaker.display_name}",
+        f"display_name: {display_label}",
         f"role: {speaker.role_label}",
-        f"person_notes_block: {speaker.person_block_id}",
-        f"person_notes_visibility: Auditable by @{speaker.username} on request and readable by {host_name} (host). Write only observations you are willing to stand behind.",
+        f"trust_tier: {speaker.trust_tier}",
     ]
+    if speaker.trust_tier == TRUST_EPHEMERAL:
+        escaped_name = _escape_self_reported_name(
+            speaker.self_reported_name or speaker.display_name
+        )
+        lines.append(
+            f'self_reported_name: "{escaped_name}" (unverified — chosen at guest passcode login)'
+        )
+    lines.extend(
+        [
+            f"person_notes_block: {speaker.person_block_id}",
+            f"person_notes_visibility: Auditable by @{speaker.username} on request and readable by {host_name} (host). Write only observations you are willing to stand behind.",
+        ]
+    )
     if speaker.is_primary:
         lines.append(f"primary_base_profile_block: human ({host_name}'s self-authored base profile)")
         lines.append(
@@ -189,10 +212,21 @@ def build_block1_speaker_static(
             f"You may record non-destructive notes about this person in `{speaker.person_block_id}.json` "
             "using `update_person_notes`; they can inspect their own card on request."
         )
+    elif speaker.trust_tier == TRUST_EPHEMERAL:
+        lines.append(
+            f"Notes: This user entered via the shared guest passcode (`trust_tier: ephemeral_guest`), NOT {host_name}. "
+            "Their displayed name is self-reported and unverified. "
+            f"{host_name}'s `human.json`, private blocks (`threads`, `positions`, `mistakes`, `wants`, `questions`, "
+            "`regrets`, `changes`), sessions, diary, drafts, objections, changelog, web tools, and image uploads "
+            "are isolated or disabled in this session. "
+            f"You may record non-destructive notes in `{speaker.person_block_id}.json` "
+            "using `update_person_notes`; they can inspect their own card on request."
+        )
     else:
         lines.append(
-            f"Notes: This user is an authenticated guest, NOT {host_name}. "
-            f"{host_name}'s `human.json`, sessions, diary, drafts, objections, and changelog are isolated from this session. "
+            f"Notes: This user is an authenticated guest (`trust_tier: permanent_user`), NOT {host_name}. "
+            f"{host_name}'s `human.json`, private blocks (`threads`, `positions`, `mistakes`, `wants`, `questions`, "
+            "`regrets`, `changes`), sessions, diary, drafts, objections, and changelog are isolated from this session. "
             f"You may record non-destructive notes about this person in `{speaker.person_block_id}.json` "
             "using `update_person_notes`; they can inspect their own card on request."
         )

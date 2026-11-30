@@ -270,11 +270,20 @@ class TestThreadsUserField:
         )
         assert {c["id"] for c in sofia_loaded["claims"]} == {"th-sofia-private", "th-lucas-item", "th-for-anyone"}
 
-        cues = match_cue_blocks(
+        guest_cues = match_cue_blocks(
             "any loose threads to pick up?",
             shelf_dir=ws["shelf_dir"],
             library_dir=ws["library_dir"],
             allowed_block_filter=_make_block_filter(lucas),
+            allowed_claim_filter=lucas_filter,
+        )
+        assert all(item.id != "threads" for item in guest_cues)
+
+        cues = match_cue_blocks(
+            "any loose threads to pick up?",
+            shelf_dir=ws["shelf_dir"],
+            library_dir=ws["library_dir"],
+            allowed_block_filter=_make_block_filter(lucas_family),
             allowed_claim_filter=lucas_filter,
         )
         th_cue = next((item for item in cues if item.id == "threads"), None)

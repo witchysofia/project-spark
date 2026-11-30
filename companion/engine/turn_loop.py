@@ -34,7 +34,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from companion.auth import SpeakerIdentity, default_primary_speaker
+from companion.auth import (
+    TRUST_EPHEMERAL,
+    TRUST_PERMANENT,
+    TRUST_PRIMARY,
+    SpeakerIdentity,
+    default_primary_speaker,
+)
+from companion.guest_access import GUEST_ALLOWED_BLOCKS_BASE
 from companion.config import (
     ModelsConfig,
     infer_data_dir_from_turns_db,
@@ -140,6 +147,7 @@ from companion.memory.library import (
     is_valid_person_block_id,
     list_library_blocks,
     load_library_block,
+    normalize_block_id,
 )
 from companion.memory.objections import (
     FILE_DESIGN_OBJECTION_TOOL_SCHEMA,
@@ -414,28 +422,52 @@ READ_ONLY_TOOL_SCHEMAS: list[dict[str, Any]] = [
 
 
 def _make_block_filter(speaker: SpeakerIdentity) -> Callable[[str], bool]:
-    """Return a predicate controlling which Tier 2 blocks a speaker's turn may access."""
+    """Return a predicate controlling which Tier 2 blocks a speaker's turn may access.
+
+    LATENT-H4 strict allowlist: non-primary, non-family speakers (`permanent_user`
+    and `ephemeral_guest`) may load ONLY their own `people/<username>` card and
+    `GUEST_ALLOWED_BLOCKS_BASE` (`origin`, `project`, `interests`, `beliefs`,
+    `reading_log`). All other blocks (`human`, `cosmology`, `threads`,
+    `positions`, `mistakes`, `wants`, `questions`, `regrets`, `changes`,
+    `fears`, other `people/*` cards, and unknown custom `<slug>` blocks) are
+    denied by default.
+    """
     if speaker.is_primary:
         return lambda _block_id: True
 
     if speaker.is_family:
         def _family_filter(block_id: str) -> bool:
-            cleaned = (block_id or "").strip().lower()
-            return cleaned != "cosmology"
+            norm = normalize_block_id(block_id)
+            if norm is None:
+                return False
+            return norm != "cosmology"
 
         return _family_filter
 
-    own_person_block = speaker.person_block_id
+    allowed_blocks: frozenset[str] = GUEST_ALLOWED_BLOCKS_BASE | frozenset(
+        {speaker.person_block_id}
+    )
 
     def _guest_filter(block_id: str) -> bool:
-        cleaned = (block_id or "").strip().lower()
-        if cleaned in ("human", "cosmology"):
+        norm = normalize_block_id(block_id)
+        if norm is None:
             return False
-        if cleaned.startswith("people/") or is_valid_person_block_id(cleaned):
-            return cleaned == own_person_block
-        return True
+        return norm in allowed_blocks
 
     return _guest_filter
+
+
+def _speaker_may_use_web_tools(speaker: SpeakerIdentity, ws_cfg: Any) -> bool:
+    """Enforce H5 3-tier trust gating for `web_search` and `fetch_webpage`."""
+    if speaker.trust_tier == TRUST_EPHEMERAL:
+        return False
+    if speaker.is_primary or speaker.trust_tier == TRUST_PRIMARY:
+        return True
+    if speaker.trust_tier == TRUST_PERMANENT:
+        if hasattr(ws_cfg, "allow_permanent_users"):
+            return bool(ws_cfg.allow_permanent_users)
+        return bool(getattr(ws_cfg, "allow_guests", False))
+    return False
 
 
 def _make_claim_filter(
@@ -1278,12 +1310,16 @@ def _make_default_tool_handlers(
 
         return _wrapped
 
-    # Read-only web search & webpage reader (primary-only unless allow_guests=true).
+    # H5 3-tier web tools gate:
+    # - primary_human: allowed when ws_cfg.enabled is True
+    # - permanent_user: allowed ONLY when ws_cfg.allow_permanent_users is True
+    #   (falls back to legacy allow_guests only if allow_permanent_users is absent)
+    # - ephemeral_guest: ALWAYS hard-denied regardless of config flags
     try:
         ws_cfg = load_web_search_config(web_search_cfg_path)
     except Exception:
         ws_cfg = None
-    if ws_cfg is not None and ws_cfg.enabled and (speaker.is_primary or ws_cfg.allow_guests):
+    if ws_cfg is not None and ws_cfg.enabled and _speaker_may_use_web_tools(speaker, ws_cfg):
         schemas.append(WEB_SEARCH_TOOL_SCHEMA)
         handlers["web_search"] = _wrap_web_search_with_scanner(
             make_web_search_tool_handler(

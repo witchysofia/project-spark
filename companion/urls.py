@@ -6,6 +6,7 @@ app_name = "companion"
 
 urlpatterns = [
     path("login/", views.CompanionLoginView.as_view(), name="login"),
+    path("login/guest/", views.guest_login_view, name="guest_login"),
     path("logout/", views.CompanionLogoutView.as_view(), name="logout"),
     path("", views.index_view, name="index"),
     path("sessions/new/", views.new_session_view, name="new_session"),
@@ -95,6 +96,32 @@ urlpatterns = [
         name="respond_suggestion",
     ),
     path("drawers/reflection/", views.drawer_reflection_view, name="drawer_reflection"),
+    path("drawers/guests/", views.drawer_guests_view, name="drawer_guests"),
+    path(
+        "guests/passcode/rotate/",
+        views.rotate_guest_passcode_view,
+        name="rotate_guest_passcode",
+    ),
+    path(
+        "guests/passcode/disable/",
+        views.disable_guest_passcode_view,
+        name="disable_guest_passcode",
+    ),
+    path(
+        "guests/passcode/resume/",
+        views.resume_guest_tab_view,
+        name="resume_guest_tab",
+    ),
+    path(
+        "guests/<str:username>/revoke/",
+        views.revoke_guest_view,
+        name="revoke_guest",
+    ),
+    path(
+        "guests/<str:username>/promote/",
+        views.promote_guest_view,
+        name="promote_guest",
+    ),
     path("reflection/run/", views.run_reflection_view, name="run_reflection"),
     path("reflection/dreamcycle/", views.run_dreamcycle_view, name="run_dreamcycle"),
     path("reflection/idle-thoughts/", views.run_idle_thoughts_view, name="run_idle_thoughts"),

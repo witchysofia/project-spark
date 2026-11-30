@@ -22,6 +22,7 @@ import time
 from collections.abc import Iterator
 from typing import Any
 
+from django.contrib.auth import get_user_model, login as django_login
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.views import LoginView, LogoutView
 from django.http import (
@@ -39,10 +40,26 @@ from django.template.loader import render_to_string
 from django.views.decorators.http import require_GET, require_POST
 
 from companion.auth import (
+    TRUST_EPHEMERAL,
     SpeakerIdentity,
     allowed_tiers_for_speaker,
     require_primary_user,
     resolve_speaker_from_user,
+)
+from companion.guest_access import (
+    GuestNameRejectedError,
+    create_ephemeral_guest_user,
+    disable_guest_passcode,
+    get_guest_access_public_status,
+    list_ephemeral_guests,
+    load_guest_access_state,
+    normalize_and_check_guest_name,
+    promote_guest_account,
+    resolve_client_ip,
+    resume_guest_tab,
+    revoke_ephemeral_guest,
+    rotate_guest_passcode,
+    verify_guest_passcode,
 )
 from companion.config import (
     load_companion_config,
@@ -149,15 +166,90 @@ from companion.memory.threads import list_active_threads
 from companion.security.untrusted import load_security_config, set_injection_scanner_enabled
 
 
+def _login_guest_context(
+    request: HttpRequest,
+    *,
+    active_tab: str = "signin",
+    guest_error: str = "",
+    chosen_name: str = "",
+) -> dict[str, Any]:
+    companion_cfg = load_companion_config()
+    guest_status = get_guest_access_public_status()
+    requested_tab = str(request.GET.get("tab") or active_tab).strip().lower()
+    return {
+        "companion_name": companion_cfg.effective_name,
+        "guest_access_enabled": guest_status["enabled"],
+        "guest_access_paused": guest_status["paused"],
+        "active_tab": "guest" if requested_tab == "guest" else "signin",
+        "guest_error": guest_error,
+        "chosen_name": chosen_name,
+    }
+
+
 class CompanionLoginView(LoginView):
     template_name = "companion/login.html"
     redirect_authenticated_user = True
 
     def get_context_data(self, **kwargs: Any) -> dict[str, Any]:
         ctx = super().get_context_data(**kwargs)
-        companion_cfg = load_companion_config()
-        ctx["companion_name"] = companion_cfg.effective_name
+        ctx.update(_login_guest_context(self.request, active_tab="signin"))
         return ctx
+
+
+@require_POST
+def guest_login_view(request: HttpRequest) -> HttpResponse:
+    """Authenticate an ephemeral guest via shared passcode + confusable-checked display name."""
+    if getattr(request.user, "is_authenticated", False):
+        return redirect("companion:index")
+
+    chosen_raw = str(request.POST.get("chosen_name") or "").strip()
+    passcode_raw = str(request.POST.get("passcode") or "")
+    client_ip = resolve_client_ip(request)
+
+    check = verify_guest_passcode(passcode_raw, client_ip=client_ip)
+    if not check.allowed:
+        ctx = _login_guest_context(
+            request,
+            active_tab="guest",
+            guest_error=check.message,
+            chosen_name=chosen_raw,
+        )
+        return render(request, "companion/login.html", ctx, status=check.status_code)
+
+    User = get_user_model()
+    companion_cfg = load_companion_config()
+    existing_users = list(User.objects.all().only("username", "first_name", "last_name"))
+    existing_usernames = [u.username for u in existing_users]
+    existing_display_names = [
+        (u.get_full_name() or u.first_name or u.username) for u in existing_users
+    ]
+
+    try:
+        clean_name = normalize_and_check_guest_name(
+            chosen_raw,
+            existing_usernames=existing_usernames,
+            existing_display_names=existing_display_names,
+            companion_cfg=companion_cfg,
+        )
+    except GuestNameRejectedError as exc:
+        ctx = _login_guest_context(
+            request,
+            active_tab="guest",
+            guest_error=str(exc),
+            chosen_name=chosen_raw,
+        )
+        return render(request, "companion/login.html", ctx, status=400)
+
+    guest_user = create_ephemeral_guest_user(
+        clean_name,
+        existing_usernames=existing_usernames,
+    )
+    django_login(
+        request,
+        guest_user,
+        backend="django.contrib.auth.backends.ModelBackend",
+    )
+    return redirect("companion:index")
 
 
 class CompanionLogoutView(LogoutView):
@@ -713,6 +805,11 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
             f"Tier {selected_tier!r} is not permitted for this account."
         )
 
+    if uploaded_files and speaker.trust_tier == TRUST_EPHEMERAL:
+        return HttpResponseForbidden(
+            "Image attachments are disabled for ephemeral guest passcode sessions."
+        )
+
     tier_cfg = models_cfg.get_tier(selected_tier)
     if uploaded_files and not tier_cfg.supports_vision:
         return HttpResponseBadRequest(
@@ -765,6 +862,8 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
                 attachments_json=attachments_json_str,
                 started_at=now,
                 finished_at=now,
+                speaker_username_at_turn=speaker.username,
+                trust_tier_at_turn=speaker.trust_tier,
             )
             assistant_turn = create_turn(
                 con,
@@ -777,6 +876,8 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
                 emotion="neutral",
                 chip_id=selected_tier,
                 started_at=now + 0.001,
+                speaker_username_at_turn=speaker.username,
+                trust_tier_at_turn=speaker.trust_tier,
             )
         except Exception:
             if saved_attachments:
@@ -1909,4 +2010,131 @@ def toggle_injection_scanner_view(request: HttpRequest) -> HttpResponse:
         request,
         "companion/partials/_drawer_reflection.html",
         _reflection_drawer_context(notice=notice, error=error),
+    )
+
+
+def _guest_drawer_context(
+    *,
+    notice: str = "",
+    error: str = "",
+    revealed_passcode: str = "",
+) -> dict[str, Any]:
+    state = load_guest_access_state()
+    now_ts = time.time()
+    paused_until = float(state.get("guest_tab_paused_until") or 0.0)
+    return {
+        "guest_state": state,
+        "guest_enabled": bool(state.get("enabled", False)) and bool(state.get("passcode_hash")),
+        "guest_paused": paused_until > now_ts,
+        "guest_pause_remaining_s": max(0, int(round(paused_until - now_ts))),
+        "guest_pause_reason": str(state.get("guest_tab_pause_reason") or ""),
+        "ephemeral_guests": list_ephemeral_guests(),
+        "revealed_passcode": revealed_passcode,
+        "notice": notice,
+        "error": error,
+    }
+
+
+@login_required
+@require_primary_user
+@require_GET
+def drawer_guests_view(request: HttpRequest) -> HttpResponse:
+    return render(
+        request,
+        "companion/partials/_drawer_guests.html",
+        _guest_drawer_context(),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def rotate_guest_passcode_view(request: HttpRequest) -> HttpResponse:
+    custom_code = str(request.POST.get("custom_passcode") or "").strip()
+    notice = ""
+    error = ""
+    revealed = ""
+    try:
+        revealed, _ = rotate_guest_passcode(custom_passcode=custom_code or None)
+        notice = "Guest passcode rotated and enabled. Copy it now — it is hashed on disk and will not be shown again."
+    except ValueError as exc:
+        error = str(exc)
+    return render(
+        request,
+        "companion/partials/_drawer_guests.html",
+        _guest_drawer_context(notice=notice, error=error, revealed_passcode=revealed),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def disable_guest_passcode_view(request: HttpRequest) -> HttpResponse:
+    disable_guest_passcode()
+    return render(
+        request,
+        "companion/partials/_drawer_guests.html",
+        _guest_drawer_context(notice="Guest passcode access disabled."),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def resume_guest_tab_view(request: HttpRequest) -> HttpResponse:
+    resume_guest_tab()
+    return render(
+        request,
+        "companion/partials/_drawer_guests.html",
+        _guest_drawer_context(notice="Guest login tab pause cleared."),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def revoke_guest_view(request: HttpRequest, username: str) -> HttpResponse:
+    notice = ""
+    error = ""
+    try:
+        res = revoke_ephemeral_guest(username)
+        notice = (
+            f"Revoked @{res['username']} (active sessions invalidated: "
+            f"{res['sessions_invalidated']})."
+        )
+    except (ValueError, KeyError, PermissionError) as exc:
+        error = str(exc)
+    return render(
+        request,
+        "companion/partials/_drawer_guests.html",
+        _guest_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def promote_guest_view(request: HttpRequest, username: str) -> HttpResponse:
+    new_username = str(request.POST.get("new_username") or "").strip()
+    new_password = str(request.POST.get("new_password") or "")
+    new_display_name = str(request.POST.get("new_display_name") or "").strip()
+    notice = ""
+    error = ""
+    try:
+        res = promote_guest_account(
+            username,
+            new_username,
+            new_password=new_password,
+            new_display_name=new_display_name,
+        )
+        notice = (
+            f"Promoted @{username} -> @{res['new_username']} "
+            f"(sessions moved: {res['sessions_migrated']}, historical turn provenance preserved)."
+        )
+    except Exception as exc:
+        error = str(exc)
+    return render(
+        request,
+        "companion/partials/_drawer_guests.html",
+        _guest_drawer_context(notice=notice, error=error),
     )

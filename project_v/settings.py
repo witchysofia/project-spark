@@ -96,6 +96,12 @@ COMPANION_NATIVE_THINKING_DEBUG = os.environ.get(
     "COMPANION_NATIVE_THINKING_DEBUG", "0"
 ).strip().lower() in ("1", "true", "yes")
 
+# Reverse-proxy IPs or CIDRs trusted to forward X-Forwarded-For (rightmost untrusted hop wins).
+_raw_trusted_proxies = os.environ.get("COMPANION_TRUSTED_PROXY_IPS", "127.0.0.1,::1")
+TRUSTED_PROXY_IPS: tuple[str, ...] = tuple(
+    ip.strip() for ip in _raw_trusted_proxies.split(",") if ip.strip()
+)
+
 INSTALLED_APPS = [
     "django.contrib.admin",
     "django.contrib.auth",

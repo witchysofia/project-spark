@@ -16,46 +16,144 @@
       <p class="brand-sub">Sign in to continue</p>
     </header>
 
-    {% if form.errors %}
-    <div class="notice-err" role="alert">
-      Invalid username or password.
+    <div class="mode-toggle" role="tablist" aria-label="Login method">
+      <button
+        type="button"
+        id="tab-btn-signin"
+        class="mode-btn{% if active_tab != 'guest' %} is-active{% endif %}"
+        role="tab"
+        aria-selected="{% if active_tab != 'guest' %}true{% else %}false{% endif %}"
+        aria-controls="panel-signin"
+        data-login-tab="signin"
+      >Sign In</button>
+      <button
+        type="button"
+        id="tab-btn-guest"
+        class="mode-btn{% if active_tab == 'guest' %} is-active{% endif %}"
+        role="tab"
+        aria-selected="{% if active_tab == 'guest' %}true{% else %}false{% endif %}"
+        aria-controls="panel-guest"
+        data-login-tab="guest"
+      >Guest Access</button>
     </div>
-    {% endif %}
 
-    <form method="post" action="{% url 'companion:login' %}" class="login-form">
-      {% csrf_token %}
-      {% if next %}
-      <input type="hidden" name="next" value="{{ next }}">
+    <div id="panel-signin" role="tabpanel" aria-labelledby="tab-btn-signin" {% if active_tab == 'guest' %}hidden{% endif %}>
+      {% if form.errors %}
+      <div class="notice-err" role="alert">
+        Invalid username or password.
+      </div>
       {% endif %}
 
-      <label class="login-field">
-        <span class="section-label">Username</span>
-        <input
-          type="text"
-          name="username"
-          value="{{ form.username.value|default:'' }}"
-          class="composer-input login-input"
-          autocomplete="username"
-          required
-          autofocus
-        >
-      </label>
+      <form method="post" action="{% url 'companion:login' %}" class="login-form">
+        {% csrf_token %}
+        {% if next %}
+        <input type="hidden" name="next" value="{{ next }}">
+        {% endif %}
 
-      <label class="login-field">
-        <span class="section-label">Password</span>
-        <input
-          type="password"
-          name="password"
-          class="composer-input login-input"
-          autocomplete="current-password"
-          required
-        >
-      </label>
+        <label class="login-field">
+          <span class="section-label">Username</span>
+          <input
+            type="text"
+            name="username"
+            value="{{ form.username.value|default:'' }}"
+            class="composer-input login-input"
+            autocomplete="username"
+            required
+            {% if active_tab != 'guest' %}autofocus{% endif %}
+          >
+        </label>
 
-      <button type="submit" class="btn btn-primary" style="width: 100%;">
-        Sign In
-      </button>
-    </form>
+        <label class="login-field">
+          <span class="section-label">Password</span>
+          <input
+            type="password"
+            name="password"
+            class="composer-input login-input"
+            autocomplete="current-password"
+            required
+          >
+        </label>
+
+        <button type="submit" class="btn btn-primary" style="width: 100%;">
+          Sign In
+        </button>
+      </form>
+    </div>
+
+    <div id="panel-guest" role="tabpanel" aria-labelledby="tab-btn-guest" {% if active_tab != 'guest' %}hidden{% endif %}>
+      {% if guest_error %}
+      <div class="notice-err" role="alert">
+        {{ guest_error }}
+      </div>
+      {% endif %}
+
+      {% if not guest_access_enabled %}
+      <p style="margin: 0; font-size: 0.84rem; color: var(--text-muted); text-align: center;">
+        Guest passcode access is currently disabled by the host.
+      </p>
+      {% elif guest_access_paused %}
+      <div class="notice-err" role="alert">
+        Guest access is temporarily paused due to repeated failed attempts. Please try again later.
+      </div>
+      {% else %}
+      <form method="post" action="{% url 'companion:guest_login' %}" class="login-form">
+        {% csrf_token %}
+        <p style="margin: 0; font-size: 0.8rem; color: var(--text-muted);">
+          Enter the host-shared passcode and the name you want to be called. Ephemeral guest sessions are isolated from private house state and do not include web tools or image uploads.
+        </p>
+
+        <label class="login-field">
+          <span class="section-label">Your Name</span>
+          <input
+            type="text"
+            name="chosen_name"
+            value="{{ chosen_name|default:'' }}"
+            class="composer-input login-input"
+            maxlength="32"
+            autocomplete="nickname"
+            required
+            {% if active_tab == 'guest' %}autofocus{% endif %}
+          >
+        </label>
+
+        <label class="login-field">
+          <span class="section-label">Guest Passcode</span>
+          <input
+            type="password"
+            name="passcode"
+            class="composer-input login-input"
+            autocomplete="one-time-code"
+            required
+          >
+        </label>
+
+        <button type="submit" class="btn btn-primary" style="width: 100%;">
+          Enter as Guest
+        </button>
+      </form>
+      {% endif %}
+    </div>
   </section>
 </main>
+<script>
+  (function () {
+    var btns = document.querySelectorAll("[data-login-tab]");
+    var panels = {
+      signin: document.getElementById("panel-signin"),
+      guest: document.getElementById("panel-guest")
+    };
+    for (var i = 0; i < btns.length; i++) {
+      btns[i].addEventListener("click", function () {
+        var target = this.getAttribute("data-login-tab");
+        for (var j = 0; j < btns.length; j++) {
+          var isAct = btns[j].getAttribute("data-login-tab") === target;
+          btns[j].classList.toggle("is-active", isAct);
+          btns[j].setAttribute("aria-selected", isAct ? "true" : "false");
+        }
+        if (panels.signin) panels.signin.hidden = target !== "signin";
+        if (panels.guest) panels.guest.hidden = target !== "guest";
+      });
+    }
+  })();
+</script>
 {% endblock %}

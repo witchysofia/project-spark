@@ -1,0 +1,170 @@
+<div class="drawer-header">
+  <h2>Guest Access</h2>
+  <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
+</div>
+
+<p style="margin: 0; font-size: 0.8rem; color: var(--text-muted);">
+  Manage the shared ephemeral guest passcode (stored salted &amp; hashed in
+  <code>data/guest_access.json</code>), revoke active ephemeral guests, or promote an
+  ephemeral guest into a permanent account with immutable historical provenance.
+</p>
+
+{% if notice %}
+<div class="notice-ok">{{ notice }}</div>
+{% endif %}
+{% if error %}
+<div class="notice-err">{{ error }}</div>
+{% endif %}
+
+{% if guest_paused %}
+<div class="notice-err" role="alert">
+  <strong>Brute-force pause active ({{ guest_pause_remaining_s }}s remaining):</strong>
+  {{ guest_pause_reason }}
+  <form
+    method="post"
+    action="{% url 'companion:resume_guest_tab' %}"
+    hx-post="{% url 'companion:resume_guest_tab' %}"
+    hx-target="#drawer-content"
+    hx-swap="innerHTML"
+    style="margin-top: 6px;"
+  >
+    {% csrf_token %}
+    <button type="submit" class="btn btn-small">Resume Guest Tab Now</button>
+  </form>
+</div>
+{% endif %}
+
+{% if revealed_passcode %}
+<div class="card" style="border-color: var(--ok-green);">
+  <div class="card-title">New Guest Passcode (Shown Once)</div>
+  <pre class="pre-block" style="font-size: 0.92rem; color: #b4e6c6;">{{ revealed_passcode }}</pre>
+</div>
+{% endif %}
+
+<div class="card">
+  <div class="card-title">
+    Passcode Status: {% if guest_enabled %}ENABLED{% else %}DISABLED{% endif %}
+  </div>
+  {% if guest_state.rotated_at_utc %}
+  <div style="font-size: 0.78rem; color: var(--text-muted);">
+    Last rotated: <code>{{ guest_state.rotated_at_utc }}</code>
+  </div>
+  {% endif %}
+
+  <form
+    method="post"
+    action="{% url 'companion:rotate_guest_passcode' %}"
+    hx-post="{% url 'companion:rotate_guest_passcode' %}"
+    hx-target="#drawer-content"
+    hx-swap="innerHTML"
+    style="display: flex; flex-direction: column; gap: 6px; margin-top: 4px;"
+  >
+    {% csrf_token %}
+    <input
+      type="text"
+      name="custom_passcode"
+      class="composer-input"
+      style="min-height: 34px;"
+      placeholder="Optional custom passcode (min 8 chars; leave blank to generate)"
+    >
+    <div class="card-actions">
+      <button type="submit" class="btn btn-primary btn-small">
+        Rotate &amp; Enable Passcode
+      </button>
+    </div>
+  </form>
+
+  {% if guest_enabled %}
+  <form
+    method="post"
+    action="{% url 'companion:disable_guest_passcode' %}"
+    hx-post="{% url 'companion:disable_guest_passcode' %}"
+    hx-target="#drawer-content"
+    hx-swap="innerHTML"
+    style="margin-top: 4px;"
+  >
+    {% csrf_token %}
+    <button type="submit" class="btn btn-small">Disable Guest Passcode</button>
+  </form>
+  {% endif %}
+</div>
+
+<h3 class="section-label" style="margin-top: 8px;">
+  Ephemeral Guests ({{ ephemeral_guests|length }})
+</h3>
+
+{% if ephemeral_guests %}
+  {% for g in ephemeral_guests %}
+  <div class="card">
+    <div class="card-title">
+      {{ g.display_name }} (<code>@{{ g.username }}</code>)
+      {% if not g.is_active %}[REVOKED]{% endif %}
+    </div>
+    <div style="font-size: 0.78rem; color: var(--text-muted);">
+      Joined: {{ g.date_joined_utc }} &middot; Sessions: {{ g.session_count }} &middot;
+      Turns: {{ g.turn_count }} &middot; Card: {% if g.has_person_card %}yes{% else %}none{% endif %}
+    </div>
+
+    {% if g.is_active %}
+    <form
+      method="post"
+      action="{% url 'companion:revoke_guest' g.username %}"
+      hx-post="{% url 'companion:revoke_guest' g.username %}"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+      onsubmit="return confirm('Revoke @{{ g.username }} and log them out immediately?');"
+    >
+      {% csrf_token %}
+      <button type="submit" class="btn btn-small">Revoke Access</button>
+    </form>
+    {% endif %}
+
+    <details style="margin-top: 4px;">
+      <summary style="cursor: pointer; font-size: 0.8rem; color: var(--text-muted);">
+        Promote to Permanent User
+      </summary>
+      <form
+        method="post"
+        action="{% url 'companion:promote_guest' g.username %}"
+        hx-post="{% url 'companion:promote_guest' g.username %}"
+        hx-target="#drawer-content"
+        hx-swap="innerHTML"
+        style="display: flex; flex-direction: column; gap: 6px; margin-top: 6px;"
+      >
+        {% csrf_token %}
+        <input
+          type="text"
+          name="new_username"
+          class="composer-input"
+          style="min-height: 34px;"
+          placeholder="Permanent username (e.g. marina)"
+          required
+        >
+        <input
+          type="text"
+          name="new_display_name"
+          value="{{ g.display_name }}"
+          class="composer-input"
+          style="min-height: 34px;"
+          placeholder="Display name"
+        >
+        <input
+          type="password"
+          name="new_password"
+          class="composer-input"
+          style="min-height: 34px;"
+          placeholder="Permanent password (min 8 chars)"
+          required
+        >
+        <button type="submit" class="btn btn-primary btn-small">
+          Promote Account
+        </button>
+      </form>
+    </details>
+  </div>
+  {% endfor %}
+{% else %}
+<p style="color: var(--text-muted); font-size: 0.84rem;">
+  No ephemeral guest accounts yet.
+</p>
+{% endif %}
