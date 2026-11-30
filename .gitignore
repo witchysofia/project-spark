@@ -239,6 +239,7 @@ data/diary/*.md
 data/diary/*.json
 data/changelog.json
 data/carryover.json
+data/scheduled_knocks.json
 data/drafts/*.json
 data/changes/*.json
 data/shelf_proposals/*.json

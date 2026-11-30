@@ -70,6 +70,7 @@ from companion.guards.db import (
     create_turn,
     finish,
     format_epoch_utc,
+    get_active_suppression,
     get_last_completed_turn_ts,
     get_meta,
     get_session,
@@ -81,6 +82,7 @@ from companion.guards.db import (
     open_turns_db,
     resolve_turn_speaker,
     set_meta,
+    set_suppression_lease,
 )
 from companion.guards.dedupe import action_key, claim_once
 from companion.guards.engine_policy import (
@@ -108,6 +110,17 @@ from companion.memory.router import (
 )
 from companion.memory.shelf import load_shelf, load_stance_summary, parse_emotions_shelf
 from companion.memory.stats import record_decision_event, resolve_stats_dir
+from companion.memory.scheduled_knocks import (
+    ACTIVE_CHAT_GAP_SECONDS,
+    MAX_IDLE_EXEMPT_SCHEDULED_STREAK,
+    MAX_PENDING_SCHEDULED_KNOCKS,
+    MIN_SCHEDULE_LEAD_SECONDS,
+    MIN_SCHEDULE_SPACING_SECONDS,
+    OVERDUE_EXPIRY_SECONDS,
+    get_host_presence_override,
+    mark_scheduled_knock_fired,
+    schedule_knock,
+)
 from companion.memory.threads import close_thread, list_active_threads
 
 REACHOUT_LOCK_KEY = "reach_out:run"
@@ -116,6 +129,8 @@ _META_UNANSWERED_COUNT = "reachout_unanswered_count"
 _META_UNREAD_SESSIONS = "reachout_unread_sessions"
 _META_LAST_SENT_TS = "reachout_last_sent_ts"
 _META_PULSE_NEXT_REACHOUT = "pulse:reach_out:next_run_ts"
+_META_IDLE_SCHEDULED_STREAK = "reachout_idle_scheduled_streak"
+_SUPPRESSION_ACTIVE_CHAT_CHANNEL = "reach_out:active_chat"
 
 VALID_GROUNDS_TYPES: frozenset[str] = frozenset(
     {"recent_turn", "open_thread", "unresolved_question"}
@@ -160,12 +175,23 @@ class ReachoutConfig:
     allow_new_session: bool
     allow_external_notify: bool
     chip: str
+    scheduled_knocks_enabled: bool = True
+    max_pending_scheduled_knocks: int = MAX_PENDING_SCHEDULED_KNOCKS
+    min_schedule_lead: str = "15m"
+    min_schedule_lead_seconds: int = MIN_SCHEDULE_LEAD_SECONDS
+    min_schedule_spacing: str = "30m"
+    min_schedule_spacing_seconds: int = MIN_SCHEDULE_SPACING_SECONDS
+    scheduled_overdue_expiry: str = "48h"
+    scheduled_overdue_expiry_seconds: int = OVERDUE_EXPIRY_SECONDS
+    active_chat_deferral_gap: str = "30m"
+    active_chat_deferral_gap_seconds: int = ACTIVE_CHAT_GAP_SECONDS
+    max_idle_exempt_scheduled_streak: int = MAX_IDLE_EXEMPT_SCHEDULED_STREAK
 
 
 @dataclass(frozen=True)
 class ReachoutResult:
     ran: bool
-    reason: str  # "reached_out"|"silence"|"paused_host_idle"|"disabled"|"no_material"|"busy"|"refused_invalid_grounds"|"refused_invalid_citation"
+    reason: str  # "reached_out"|"silence"|"paused_host_idle"|"paused_presence_override"|"deferred_active_conversation"|"disabled"|"no_material"|"busy"|"refused_invalid_grounds"|"refused_invalid_citation"
     decision: str  # "reach_out" | "silence" | "none"
     skip_reason: str
     session_id: str | None
@@ -182,6 +208,8 @@ class ReachoutResult:
     completion_tokens: int
     error: str = ""
     host_idle_seconds: float | None = None
+    scheduled_knock_id: str = ""
+    scheduled_followup_id: str = ""
 
 
 def resolve_reachout_config_path(cfg_path: str | Path | None = None) -> Path:
@@ -239,6 +267,11 @@ def load_reachout_config(cfg_path: str | Path | None = None) -> ReachoutConfig:
     scope_msgs = max(1, min(60, int(raw.get("scope_messages_per_session", 20))))
     chip = resolve_background_chip(raw.get("chip", "cheap"))
 
+    sched_lead_raw = str(raw.get("min_schedule_lead") or "15m").strip()
+    sched_space_raw = str(raw.get("min_schedule_spacing") or "30m").strip()
+    sched_exp_raw = str(raw.get("scheduled_overdue_expiry") or "48h").strip()
+    active_gap_raw = str(raw.get("active_chat_deferral_gap") or "30m").strip()
+
     return ReachoutConfig(
         enabled=bool(raw.get("enabled", True)),
         scope_sessions=scope_sessions,
@@ -256,6 +289,19 @@ def load_reachout_config(cfg_path: str | Path | None = None) -> ReachoutConfig:
         allow_new_session=bool(raw.get("allow_new_session", True)),
         allow_external_notify=bool(raw.get("allow_external_notify", False)),
         chip=chip,
+        scheduled_knocks_enabled=bool(raw.get("scheduled_knocks_enabled", True)),
+        max_pending_scheduled_knocks=max(1, min(10, int(raw.get("max_pending_scheduled_knocks", 3)))),
+        min_schedule_lead=sched_lead_raw,
+        min_schedule_lead_seconds=_parse_duration_s(sched_lead_raw),
+        min_schedule_spacing=sched_space_raw,
+        min_schedule_spacing_seconds=_parse_duration_s(sched_space_raw),
+        scheduled_overdue_expiry=sched_exp_raw,
+        scheduled_overdue_expiry_seconds=_parse_duration_s(sched_exp_raw),
+        active_chat_deferral_gap=active_gap_raw,
+        active_chat_deferral_gap_seconds=_parse_duration_s(active_gap_raw),
+        max_idle_exempt_scheduled_streak=max(
+            0, min(10, int(raw.get("max_idle_exempt_scheduled_streak", 2)))
+        ),
     )
 
 
@@ -267,6 +313,30 @@ def get_unanswered_reachout_count(turns_con: sqlite3.Connection) -> int:
         return max(0, int(raw))
     except ValueError:
         return 0
+
+
+def get_idle_scheduled_streak(turns_con: sqlite3.Connection) -> int:
+    raw = get_meta(turns_con, _META_IDLE_SCHEDULED_STREAK)
+    if raw is None:
+        return 0
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
+def _unanswered_reachouts_by_session(*, stats_dir: str | Path | None) -> dict[str, int]:
+    """G11: Count unanswered reach-out rows grouped by session_id from `reachout_log.jsonl`."""
+    counts: dict[str, int] = {}
+    for row in list_reachout_audit(stats_dir=stats_dir, limit=250):
+        if row.get("event") == "expired_overdue":
+            continue
+        if row.get("replied"):
+            continue
+        sid = str(row.get("session_id") or "").strip()
+        if sid:
+            counts[sid] = counts.get(sid, 0) + 1
+    return counts
 
 
 def roll_next_reachout_ts(
@@ -455,6 +525,7 @@ def reset_reachout_schedule_on_user_message(
     con = open_turns_db(turns_db_path)
     try:
         set_meta(con, _META_UNANSWERED_COUNT, "0")
+        set_meta(con, _META_IDLE_SCHEDULED_STREAK, "0")
         mark_session_reachout_read(session_id, turns_con=con)
         set_meta(con, _META_PULSE_NEXT_REACHOUT, str(next_ts))
     finally:
@@ -496,7 +567,11 @@ _REACHOUT_SYSTEM_SUFFIX = (
     "5. **Write in your own voice.** No templates, no helpdesk openers. You may optionally "
     "begin `message` with a 1-sentence `<shadow>...</shadow>` note if you wish.\n"
     "6. You have up to 2 rounds of read-only tools (`read_diary` with `include_source_turns=true`, "
-    "`load_block`, `search_archive`, `list_sessions`, `read_session_turns`) to verify details.\n\n"
+    "`load_block`, `search_archive`, `list_sessions`, `read_session_turns`) to verify details.\n"
+    "7. **Optional follow-up scheduling:** In EITHER Option A (`silence`) or Option B (`reach_out`), "
+    "you may optionally include `\"schedule_knock\": {\"in_duration\": \"2h\", \"rationale\": \"...\", "
+    "\"anchor_turn_id\": \"...\", \"anchor_thread_id\": \"...\"}` (or `\"target_time_iso\"` instead "
+    "of `\"in_duration\"`) to schedule a future knock opportunity for yourself (up to 3 pending slots).\n\n"
     "Respond ONLY with a single valid JSON object (no prose outside JSON):\n"
     "Option A — Silence (default when nothing concrete warrants reaching out):\n"
     '{"decision": "silence", "skip_reason": "honest 1-sentence reason", '
@@ -824,7 +899,7 @@ def _apply_thread_closures(
 
 def run_reachout_knock(
     *,
-    trigger: str = "pulse",  # "pulse" | "user_prompt" | "self_reflection"
+    trigger: str = "pulse",  # "pulse" | "scheduled" | "user_prompt" | "self_reflection"
     chip_override: str | None = None,
     explicit_user_tier: str | None = None,
     force: bool = False,
@@ -846,6 +921,8 @@ def run_reachout_knock(
     companion_cfg_path: str | Path | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
     idle_seconds_fn: Callable[[], float | None] | None = None,
+    scheduled_knock: dict[str, Any] | None = None,
+    knocks_path: str | Path | None = None,
 ) -> ReachoutResult:
     """Offer Azoth a reach-out knock with strict idle pause, grounds, and citation checks."""
     ro_cfg = load_reachout_config(reachout_cfg_path)
@@ -901,6 +978,12 @@ def run_reachout_knock(
         if switches_dir is not None
         else (base_data_dir / "switches" if base_data_dir is not None else None)
     )
+    effective_knocks_path = (
+        Path(knocks_path)
+        if knocks_path is not None
+        else (base_data_dir / "scheduled_knocks.json" if base_data_dir is not None else None)
+    )
+    sched_knock_id = str((scheduled_knock or {}).get("knock_id") or "")
 
     if not ro_cfg.enabled and not force:
         return ReachoutResult(
@@ -964,60 +1047,184 @@ def run_reachout_knock(
             completion_tokens=0,
         )
 
-    # Host OS idle pause check BEFORE any LLM call (default 3h -> assume sleeping/away).
+    # Host OS idle signal (present-moment input idle only; zero history stored).
     idle_s = get_host_idle_seconds(
         turns_db_path=turns_db_path,
         now_epoch=now_epoch,
         idle_seconds_fn=idle_seconds_fn,
     )
-    if (
-        not force
-        and idle_s is not None
-        and idle_s >= float(ro_cfg.pause_when_host_idle_seconds)
-    ):
-        why = (
-            f"preflight: host idle {int(idle_s)}s >= {ro_cfg.pause_when_host_idle_after} "
-            "(assuming the primary host is sleeping or away)"
-        )
-        record_decision_event(
-            kind="reach_out",
-            trigger=trigger,
-            chip_id=tier.chip_id,
-            model=tier.model,
-            offered_actions=[],
-            chosen_actions=[],
-            reason="paused_host_idle",
-            skip_reason=why,
-            llm_calls=0,
-            turns_considered=0,
-            stats_dir=effective_stats_dir,
-            now_utc=now_utc,
-        )
-        return ReachoutResult(
-            ran=False,
-            reason="paused_host_idle",
-            decision="none",
-            skip_reason=why,
-            session_id=None,
-            turn_id=None,
-            grounds_type="",
-            grounds_summary="",
-            citations=(),
-            closed_threads=(),
-            llm_calls=0,
-            chip_id=tier.chip_id,
-            model=tier.model,
-            endpoint=tier.endpoint,
-            prompt_tokens=0,
-            completion_tokens=0,
-            host_idle_seconds=idle_s,
-        )
+    host_is_idle = (
+        idle_s is not None and idle_s >= float(ro_cfg.pause_when_host_idle_seconds)
+    )
 
     locks_con = open_locks_db(locks_db_path)
     lock_acquired = False
     turns_con = open_turns_db(turns_db_path)
     try:
-        if trigger == "pulse" and (
+        # Guard A: 30m active-conversation deferral (applies to BOTH randomized & scheduled knocks;
+        # preserves scheduled knock as pending with its rationale intact and spends 0 LLM calls).
+        if not force and trigger in ("pulse", "scheduled"):
+            active_session_lock = has_active_lock_prefix(locks_con, "session:", now=now_epoch)
+            active_chat_lease = get_active_suppression(
+                locks_con,
+                _SUPPRESSION_ACTIVE_CHAT_CHANNEL,
+                now=now_epoch,
+            )
+            last_user_ts = get_last_completed_turn_ts(turns_con, session_id=None, role="user")
+            recent_chat_remaining = 0.0
+            if last_user_ts is not None:
+                elapsed_since_user = max(0.0, now_epoch - float(last_user_ts))
+                if elapsed_since_user < float(ro_cfg.active_chat_deferral_gap_seconds):
+                    recent_chat_remaining = float(ro_cfg.active_chat_deferral_gap_seconds) - elapsed_since_user
+                    set_suppression_lease(
+                        locks_con,
+                        _SUPPRESSION_ACTIVE_CHAT_CHANNEL,
+                        duration_s=max(1.0, recent_chat_remaining),
+                        reason="active_conversation_guard",
+                        source_layer="reach_out",
+                        mode="inhibit",
+                        now=now_epoch,
+                    )
+
+            if active_session_lock or active_chat_lease is not None or recent_chat_remaining > 0.0:
+                rem_s = int(
+                    round(
+                        recent_chat_remaining
+                        or (float(active_chat_lease["remaining_s"]) if active_chat_lease else 60.0)
+                    )
+                )
+                why = (
+                    f"preflight: active conversation guard ({ro_cfg.active_chat_deferral_gap} quiet gap; "
+                    f"~{rem_s}s remaining; scheduled knock preserved pending)"
+                )
+                record_decision_event(
+                    kind="reach_out",
+                    trigger=trigger,
+                    chip_id=tier.chip_id,
+                    model=tier.model,
+                    offered_actions=[],
+                    chosen_actions=[],
+                    reason="deferred_active_conversation",
+                    skip_reason=why,
+                    llm_calls=0,
+                    turns_considered=0,
+                    stats_dir=effective_stats_dir,
+                    now_utc=now_utc,
+                )
+                return ReachoutResult(
+                    ran=False,
+                    reason="deferred_active_conversation",
+                    decision="none",
+                    skip_reason=why,
+                    session_id=None,
+                    turn_id=None,
+                    grounds_type="",
+                    grounds_summary="",
+                    citations=(),
+                    closed_threads=(),
+                    llm_calls=0,
+                    chip_id=tier.chip_id,
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    host_idle_seconds=idle_s,
+                    scheduled_knock_id=sched_knock_id,
+                )
+
+        # Explicit primary host presence override (`asleep` | `do_not_disturb`) pauses randomized knocks.
+        presence_override = get_host_presence_override(turns_con)
+        if not force and scheduled_knock is None and presence_override in ("asleep", "do_not_disturb"):
+            why_presence = f"host_presence_override={presence_override}"
+            record_decision_event(
+                kind="reach_out",
+                trigger=trigger,
+                chip_id=tier.chip_id,
+                model=tier.model,
+                offered_actions=[],
+                chosen_actions=[],
+                reason="paused_presence_override",
+                skip_reason=why_presence,
+                llm_calls=0,
+                turns_considered=0,
+                stats_dir=effective_stats_dir,
+                now_utc=now_utc,
+            )
+            return ReachoutResult(
+                ran=False,
+                reason="paused_presence_override",
+                decision="none",
+                skip_reason=why_presence,
+                session_id=None,
+                turn_id=None,
+                grounds_type="",
+                grounds_summary="",
+                citations=(),
+                closed_threads=(),
+                llm_calls=0,
+                chip_id=tier.chip_id,
+                model=tier.model,
+                endpoint=tier.endpoint,
+                prompt_tokens=0,
+                completion_tokens=0,
+                host_idle_seconds=idle_s,
+                scheduled_knock_id=sched_knock_id,
+            )
+
+        # Guard B: Host OS idle split (>= 3h pauses randomized knocks; allows self-scheduled knocks
+        # up to `max_idle_exempt_scheduled_streak` consecutive idle knocks before pausing).
+        idle_streak = get_idle_scheduled_streak(turns_con)
+        if not force and host_is_idle:
+            if scheduled_knock is None:
+                why = (
+                    f"preflight: host idle {int(idle_s or 0)}s >= {ro_cfg.pause_when_host_idle_after} "
+                    "(assuming the primary host is sleeping or away)"
+                )
+            elif idle_streak >= ro_cfg.max_idle_exempt_scheduled_streak:
+                why = (
+                    f"preflight: host idle {int(idle_s or 0)}s >= {ro_cfg.pause_when_host_idle_after} "
+                    f"and idle-exempt scheduled streak cap reached ({idle_streak}/{ro_cfg.max_idle_exempt_scheduled_streak})"
+                )
+            else:
+                why = ""
+
+            if why:
+                record_decision_event(
+                    kind="reach_out",
+                    trigger=trigger,
+                    chip_id=tier.chip_id,
+                    model=tier.model,
+                    offered_actions=[],
+                    chosen_actions=[],
+                    reason="paused_host_idle",
+                    skip_reason=why,
+                    llm_calls=0,
+                    turns_considered=0,
+                    stats_dir=effective_stats_dir,
+                    now_utc=now_utc,
+                )
+                return ReachoutResult(
+                    ran=False,
+                    reason="paused_host_idle",
+                    decision="none",
+                    skip_reason=why,
+                    session_id=None,
+                    turn_id=None,
+                    grounds_type="",
+                    grounds_summary="",
+                    citations=(),
+                    closed_threads=(),
+                    llm_calls=0,
+                    chip_id=tier.chip_id,
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    host_idle_seconds=idle_s,
+                    scheduled_knock_id=sched_knock_id,
+                )
+
+        if trigger in ("pulse", "scheduled") and (
             has_active_lock_prefix(locks_con, "session:", now=now_epoch)
             or has_active_lock_prefix(locks_con, "reflection:", now=now_epoch)
             or has_active_lock_prefix(locks_con, "diary:", now=now_epoch)
@@ -1181,12 +1388,26 @@ def run_reachout_knock(
         pad_block = render_carryover_pad_for_prompt(effective_carryover, include_when_empty=True)
 
         host_label = companion_cfg.primary_display_name
+        unanswered_map = _unanswered_reachouts_by_session(stats_dir=effective_stats_dir)
+        by_sess_str = (
+            ", ".join(f"{sid[:8]}={cnt}" for sid, cnt in sorted(unanswered_map.items()))
+            if unanswered_map
+            else "none"
+        )
+
         status_block = (
             "=== REACH-OUT STATUS (MEASURED) ===\n"
+            f"knock_origin: {'self_scheduled' if scheduled_knock is not None else 'randomized_pulse'}\n"
             f"scope_configured: last {ro_cfg.scope_sessions} {host_label} sessions x {ro_cfg.scope_messages_per_session} messages\n"
             f"unanswered_reachouts_currently_sitting_in_chat: {unanswered}\n"
+            f"unanswered_reachouts_by_session: {by_sess_str}\n"
+            f"idle_exempt_scheduled_streak: {idle_streak}/{ro_cfg.max_idle_exempt_scheduled_streak}\n"
             f"allow_new_session: {'true' if ro_cfg.allow_new_session else 'false'}\n"
-            f"host_idle_seconds: {int(idle_s) if idle_s is not None else 'unknown'}"
+            f"host_presence_override: {presence_override}\n"
+            f"host_idle_seconds: {int(idle_s) if idle_s is not None else 'unknown'}\n"
+            f"host_idle_seconds_now (present-moment input idle only; no history stored; "
+            f"presence adjusts timing and NEVER constitutes permission to knock): "
+            f"{int(idle_s) if idle_s is not None else 'unknown'}"
         )
         if unanswered > 0:
             status_block += (
@@ -1194,6 +1415,71 @@ def run_reachout_knock(
                 f"{host_label}. Exercise real restraint—only speak again if something genuinely new or urgent "
                 "warrants it."
             )
+
+        scheduled_sections: list[str] = []
+        if scheduled_knock is not None:
+            sched_ctx_lines = [
+                "=== SCHEDULED KNOCK CONTEXT ===",
+                f"knock_id: {scheduled_knock.get('knock_id', '')}",
+                f"scheduled_at_utc: {scheduled_knock.get('created_at_utc', '')}",
+                f"scheduled_for_utc: {scheduled_knock.get('scheduled_for_utc', '')}",
+                f"rationale_written_at_scheduling_time: {scheduled_knock.get('rationale', '')}",
+                "Note: You scheduled this knock opportunity yourself. Silence is still a complete "
+                "answer if the moment passed or nothing concrete warrants reaching out now.",
+            ]
+            scheduled_sections.append("\n".join(sched_ctx_lines))
+
+            anchor_lines: list[str] = []
+            a_tid = str(scheduled_knock.get("anchor_turn_id") or "").strip()
+            a_th_id = str(scheduled_knock.get("anchor_thread_id") or "").strip()
+            if a_tid:
+                a_row = get_turn(turns_con, a_tid)
+                if a_row is not None and a_row.get("status") == "done":
+                    a_sid = str(a_row["session_id"])
+                    a_sess = get_session(turns_con, a_sid)
+                    a_owner = str((a_sess or {}).get("owner_username") or primary_user)
+                    a_window = get_session_turns_window(
+                        turns_con,
+                        a_sid,
+                        limit=5,  # anchor_turn_id +/- 2 surrounding turns
+                        around_turn_id=a_tid,
+                    )
+                    anchor_lines.append(
+                        f"Anchor turn window (±2 turns around {a_tid} in session {a_sid}):"
+                    )
+                    for r in a_window:
+                        spk = (str(r.get("speaker") or "")).strip() or resolve_turn_speaker(
+                            str(r.get("role") or ""),
+                            owner_username=a_owner,
+                            companion_name=shelf.companion_name,
+                            primary_username=primary_user,
+                            primary_display_name=companion_cfg.primary_display_name,
+                        )
+                        ts_iso = (str(r.get("created_at_utc") or "")).strip() or format_epoch_utc(
+                            r.get("finished_at") or r.get("started_at")
+                        )
+                        marker = " [ANCHOR]" if r["turn_id"] == a_tid else ""
+                        anchor_lines.append(
+                            f"[{a_sid} | {r['turn_id']} | {ts_iso} | {spk}]{marker} {r['content']}"
+                        )
+                else:
+                    anchor_lines.append(f"Anchor turn {a_tid!r}: no longer present on disk.")
+            if a_th_id:
+                th_match = next((t for t in active_threads if str(t.get("id")) == a_th_id), None)
+                if th_match is not None:
+                    anchor_lines.append(
+                        f"Anchor thread [{a_th_id}] ({th_match.get('date', '')}): {th_match.get('text', '')}"
+                    )
+                else:
+                    anchor_lines.append(
+                        f"Anchor thread [{a_th_id}]: no longer active in threads.json (closed since scheduling)."
+                    )
+            if anchor_lines:
+                scheduled_sections.append(
+                    "=== SCHEDULED KNOCK ANCHOR CONTEXT ===\n" + "\n".join(anchor_lines)
+                )
+
+        sched_prefix = ("\n\n".join(scheduled_sections) + "\n\n") if scheduled_sections else ""
 
         sys_prompt = (
             shelf.rendered_text
@@ -1203,6 +1489,7 @@ def run_reachout_knock(
         )
         user_msg = (
             f"{status_block}\n\n"
+            f"{sched_prefix}"
             f"{pad_block.strip()}\n\n"
             f"=== OPEN THREADS ===\n{threads_rendered}\n\n"
             f"=== RECENT {host_label.upper()} SESSIONS (VERIFIABLE CITATION SCOPE) ===\n"
@@ -1278,6 +1565,60 @@ def run_reachout_knock(
             now_utc=now_utc,
         )
 
+        scheduled_followup_id = ""
+        raw_followup = obj.get("schedule_knock")
+        if isinstance(raw_followup, dict) and ro_cfg.scheduled_knocks_enabled:
+            try:
+                f_rec = schedule_knock(
+                    target_time_iso=str(raw_followup.get("target_time_iso") or ""),
+                    in_duration=str(raw_followup.get("in_duration") or ""),
+                    rationale=str(raw_followup.get("rationale") or ""),
+                    anchor_turn_id=str(raw_followup.get("anchor_turn_id") or ""),
+                    anchor_session_id=str(raw_followup.get("anchor_session_id") or ""),
+                    anchor_thread_id=str(raw_followup.get("anchor_thread_id") or ""),
+                    source="reach_out",
+                    knocks_path=effective_knocks_path,
+                    turns_db_path=turns_db_path,
+                    library_dir=library_dir,
+                    companion_cfg_path=companion_cfg_path,
+                    max_pending=ro_cfg.max_pending_scheduled_knocks,
+                    min_lead_seconds=ro_cfg.min_schedule_lead_seconds,
+                    min_spacing_seconds=ro_cfg.min_schedule_spacing_seconds,
+                    now_utc=now_utc,
+                )
+                scheduled_followup_id = str(f_rec["knock_id"])
+            except (ValueError, PermissionError, KeyError) as exc:
+                log_companion_event(
+                    category="reach_out",
+                    level="warning",
+                    message=f"Reach-out optional schedule_knock ignored: {exc}",
+                    detail={"trigger": trigger, "error": str(exc)},
+                    logs_dir=effective_logs_dir,
+                    now_utc=now_utc,
+                )
+
+        def _finalize_scheduled_knock(
+            outcome_label: str,
+            *,
+            out_turn_id: str | None = None,
+            out_session_id: str | None = None,
+        ) -> None:
+            if scheduled_knock is None:
+                return
+            try:
+                mark_scheduled_knock_fired(
+                    sched_knock_id,
+                    outcome=outcome_label,
+                    turn_id=out_turn_id,
+                    session_id=out_session_id,
+                    knocks_path=effective_knocks_path,
+                    now_utc=now_utc,
+                )
+            except KeyError:
+                pass
+            if host_is_idle:
+                set_meta(turns_con, _META_IDLE_SCHEDULED_STREAK, str(idle_streak + 1))
+
         decision = str(obj.get("decision") or "").strip().lower()
         if decision == "silence":
             skip_reason = (
@@ -1348,6 +1689,7 @@ def run_reachout_knock(
                 logs_dir=effective_logs_dir,
                 now_utc=now_utc,
             )
+            _finalize_scheduled_knock("silence")
             return ReachoutResult(
                 ran=True,
                 reason="silence",
@@ -1366,6 +1708,8 @@ def run_reachout_knock(
                 prompt_tokens=res.prompt_tokens,
                 completion_tokens=res.completion_tokens,
                 host_idle_seconds=idle_s,
+                scheduled_knock_id=sched_knock_id,
+                scheduled_followup_id=scheduled_followup_id,
             )
 
         if decision != "reach_out":
@@ -1424,6 +1768,7 @@ def run_reachout_knock(
                 stats_dir=effective_stats_dir,
                 now_utc=now_utc,
             )
+            _finalize_scheduled_knock("refused_invalid_grounds")
             return ReachoutResult(
                 ran=True,
                 reason="refused_invalid_grounds",
@@ -1443,6 +1788,8 @@ def run_reachout_knock(
                 completion_tokens=res.completion_tokens,
                 error=err,
                 host_idle_seconds=idle_s,
+                scheduled_knock_id=sched_knock_id,
+                scheduled_followup_id=scheduled_followup_id,
             )
 
         # Hard Verification #2: Verify EVERY cited turn_id & thread_id exists on disk!
@@ -1486,6 +1833,7 @@ def run_reachout_knock(
                 stats_dir=effective_stats_dir,
                 now_utc=now_utc,
             )
+            _finalize_scheduled_knock("refused_invalid_citation")
             return ReachoutResult(
                 ran=True,
                 reason="refused_invalid_citation",
@@ -1505,6 +1853,8 @@ def run_reachout_knock(
                 completion_tokens=res.completion_tokens,
                 error=err,
                 host_idle_seconds=idle_s,
+                scheduled_knock_id=sched_knock_id,
+                scheduled_followup_id=scheduled_followup_id,
             )
 
         raw_msg = str(obj.get("message") or "").strip()
@@ -1693,6 +2043,8 @@ def run_reachout_knock(
         initiative_payload = {
             "kind": "reach_out",
             "trigger": trigger,
+            "knock_origin": "scheduled" if scheduled_knock else "randomized",
+            "scheduled_knock_id": sched_knock_id,
             "grounds_type": grounds_type,
             "grounds_summary": grounds_summary,
             "citations": verified_citations,
@@ -1730,6 +2082,8 @@ def run_reachout_knock(
             "reachout_id": f"ro_{uuid.uuid4().hex[:10]}",
             "timestamp_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "trigger": trigger,
+            "knock_origin": "scheduled" if scheduled_knock else "randomized",
+            "scheduled_knock_id": sched_knock_id,
             "chip_id": res.chip_id,
             "model": res.model,
             "session_id": target_sid,
@@ -1782,6 +2136,11 @@ def run_reachout_knock(
             now_utc=now_utc,
         )
 
+        _finalize_scheduled_knock(
+            "reached_out",
+            out_turn_id=created_turn["turn_id"],
+            out_session_id=target_sid,
+        )
         return ReachoutResult(
             ran=True,
             reason="reached_out",
@@ -1800,6 +2159,8 @@ def run_reachout_knock(
             prompt_tokens=res.prompt_tokens,
             completion_tokens=res.completion_tokens,
             host_idle_seconds=idle_s,
+            scheduled_knock_id=sched_knock_id,
+            scheduled_followup_id=scheduled_followup_id,
         )
     finally:
         if lock_acquired:

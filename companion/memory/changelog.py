@@ -186,6 +186,13 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "allow_new_session": bool(raw.get("allow_new_session", True)),
             "allow_external_notify": bool(raw.get("allow_external_notify", False)),
             "chip": raw.get("chip", "cheap"),
+            "scheduled_knocks_enabled": bool(raw.get("scheduled_knocks_enabled", True)),
+            "max_pending_scheduled_knocks": raw.get("max_pending_scheduled_knocks", 3),
+            "min_schedule_lead": raw.get("min_schedule_lead", "15m"),
+            "min_schedule_spacing": raw.get("min_schedule_spacing", "30m"),
+            "scheduled_overdue_expiry": raw.get("scheduled_overdue_expiry", "48h"),
+            "active_chat_deferral_gap": raw.get("active_chat_deferral_gap", "30m"),
+            "max_idle_exempt_scheduled_streak": raw.get("max_idle_exempt_scheduled_streak", 2),
         }
     if filename == "web_search.json":
         from urllib.parse import urlparse

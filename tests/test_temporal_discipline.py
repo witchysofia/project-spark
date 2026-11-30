@@ -369,7 +369,10 @@ class TestTemporalPromptWiringCheck:
 
         # 4. reach_out
         ro_cfg = tmp_path / "reachout.json"
-        ro_cfg.write_text(json.dumps({"enabled": True, "chip": "cheap"}), encoding="utf-8")
+        ro_cfg.write_text(
+            json.dumps({"enabled": True, "chip": "cheap", "active_chat_deferral_gap": "5m"}),
+            encoding="utf-8",
+        )
         llm_ro = RecordingCompleteLLM([json.dumps({"decision": "silence", "skip_reason": "Quiet night."})])
         run_reachout_knock(
             trigger="pulse",

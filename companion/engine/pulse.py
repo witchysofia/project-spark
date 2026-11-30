@@ -84,6 +84,10 @@ from companion.engine.reachout import (
     run_reachout_knock,
 )
 from companion.engine.reflection import run_self_reflection
+from companion.memory.scheduled_knocks import (
+    expire_overdue_scheduled_knocks,
+    get_due_scheduled_knock,
+)
 
 _DURATION_TOKEN_RE = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
 _LLM_CATEGORY_TAG_RE = re.compile(r"\[llm_category=([a-z0-9_]+)\]", re.IGNORECASE)
@@ -904,8 +908,10 @@ def _run_reach_out_pulse_module(
 
     if res.reason in ("switched_off", "budget_exhausted"):
         return res.reason, res.skip_reason or f"reach_out {res.reason}", False
-    if res.reason == "paused_host_idle":
-        return "paused_host_idle", res.skip_reason or "host PC idle > threshold", False
+    if res.reason == "deferred_active_conversation":
+        return "deferred_active_conversation", res.skip_reason or "active conversation guard", False
+    if res.reason in ("paused_host_idle", "paused_presence_override"):
+        return res.reason, res.skip_reason or "host paused reach-out", False
     if res.reason == "disabled":
         return "disabled", res.skip_reason or "reachout disabled", False
     if res.reason == "no_material":
@@ -962,6 +968,7 @@ def run_pulse_tick(
     now_fn: Callable[[], dt.datetime] | None = None,
     idle_seconds_fn: Callable[[], float | None] | None = None,
     rng: random.Random | None = None,
+    knocks_path: str | Path | None = None,
 ) -> list[PulseRunResult]:
     """Evaluate all configured pulse modules once and execute any that are due."""
     cfg = load_pulse_config(pulse_cfg_path)
@@ -1010,7 +1017,178 @@ def run_pulse_tick(
     target_names = [force_module] if force_module is not None else list(cfg.modules.keys())
     results: list[PulseRunResult] = []
 
+    effective_knocks_path: str | Path | None = knocks_path
+    if effective_knocks_path is None and base_data_dir is not None:
+        effective_knocks_path = base_data_dir / "scheduled_knocks.json"
+
+    scheduled_reachout_handled = False
+    reachout_mod_cfg = cfg.modules.get("reach_out")
+    if (
+        reachout_mod_cfg is not None
+        and (reachout_mod_cfg.enabled or force_module == "reach_out")
+        and (force_module is None or force_module == "reach_out")
+    ):
+        try:
+            ro_cfg_tick = load_reachout_config(reachout_cfg_path)
+        except Exception:
+            ro_cfg_tick = None
+        if ro_cfg_tick is not None and ro_cfg_tick.enabled and ro_cfg_tick.scheduled_knocks_enabled:
+            expire_overdue_scheduled_knocks(
+                knocks_path=effective_knocks_path,
+                stats_dir=pulse_stats_dir,
+                overdue_grace_seconds=ro_cfg_tick.scheduled_overdue_expiry_seconds,
+                now_utc=now_dt,
+            )
+            due_knock = get_due_scheduled_knock(
+                knocks_path=effective_knocks_path,
+                overdue_grace_seconds=ro_cfg_tick.scheduled_overdue_expiry_seconds,
+                now_utc=now_dt,
+            )
+            if due_knock is not None:
+                scheduled_reachout_handled = True
+                locks_con = open_locks_db(locks_db_path)
+                try:
+                    any_busy = any(
+                        has_active_lock_prefix(locks_con, pfx, now=now_epoch)
+                        for pfx in PULSE_BUSY_LOCK_PREFIXES
+                    )
+                    active_lease = None
+                    if not any_busy:
+                        active_lease = get_active_suppression(
+                            locks_con, f"provider:{reachout_mod_cfg.chip}", now=now_epoch
+                        ) or get_active_suppression(locks_con, "pulse:reach_out", now=now_epoch)
+                finally:
+                    locks_con.close()
+
+                if any_busy:
+                    results.append(
+                        PulseRunResult(
+                            module="reach_out",
+                            status="yielded_busy",
+                            detail=f"scheduled knock {due_knock['knock_id']} yielded to active lock",
+                            next_run_ts=now_epoch + PULSE_YIELD_BACKOFF_SECONDS,
+                            llm_called=False,
+                        )
+                    )
+                elif active_lease is not None:
+                    results.append(
+                        PulseRunResult(
+                            module="reach_out",
+                            status="suppressed_backoff",
+                            detail=(
+                                f"scheduled knock {due_knock['knock_id']} suppressed by "
+                                f"{active_lease['target_channel']} ({active_lease['reason']})"
+                            ),
+                            next_run_ts=float(active_lease["expires_at"]),
+                            llm_called=False,
+                        )
+                    )
+                else:
+                    s_res = run_reachout_knock(
+                        trigger="scheduled",
+                        chip_override=reachout_mod_cfg.chip,
+                        client=client,
+                        models_cfg=models_cfg if models_cfg is not None else load_models_config(),
+                        reachout_cfg_path=reachout_cfg_path,
+                        turns_db_path=turns_db_path,
+                        locks_db_path=locks_db_path,
+                        shelf_dir=shelf_dir,
+                        library_dir=library_dir,
+                        archive_dir=archive_dir,
+                        backups_dir=backups_dir,
+                        changes_dir=changes_dir,
+                        diary_dir=diary_dir,
+                        stats_dir=pulse_stats_dir,
+                        logs_dir=pulse_logs_dir,
+                        switches_dir=pulse_switches_dir,
+                        companion_cfg_path=companion_cfg_path,
+                        now_fn=clock_fn,
+                        idle_seconds_fn=idle_seconds_fn,
+                        scheduled_knock=due_knock,
+                        knocks_path=effective_knocks_path,
+                    )
+                    if s_res.reason == "deferred_active_conversation":
+                        results.append(
+                            PulseRunResult(
+                                module="reach_out",
+                                status="deferred_active_conversation",
+                                detail=s_res.skip_reason or "deferred for 30m active chat gap",
+                                next_run_ts=None,
+                                llm_called=False,
+                            )
+                        )
+                    elif s_res.reason in ("paused_host_idle", "paused_presence_override"):
+                        results.append(
+                            PulseRunResult(
+                                module="reach_out",
+                                status=s_res.reason,
+                                detail=s_res.skip_reason,
+                                next_run_ts=now_epoch + 900.0,
+                                llm_called=False,
+                            )
+                        )
+                    elif s_res.reason in ("switched_off", "budget_exhausted", "disabled"):
+                        results.append(
+                            PulseRunResult(
+                                module="reach_out",
+                                status=s_res.reason,
+                                detail=s_res.skip_reason or f"reach_out {s_res.reason}",
+                                next_run_ts=None,
+                                llm_called=False,
+                            )
+                        )
+                    elif s_res.reason == "busy":
+                        results.append(
+                            PulseRunResult(
+                                module="reach_out",
+                                status="yielded_busy",
+                                detail=f"scheduled knock {due_knock['knock_id']} yielded to lock",
+                                next_run_ts=now_epoch + PULSE_YIELD_BACKOFF_SECONDS,
+                                llm_called=False,
+                            )
+                        )
+                    else:
+                        # Scheduled knock actually ran -> re-roll randomized pulse:reach_out:next_run_ts!
+                        tcon = open_turns_db(turns_db_path)
+                        try:
+                            unanswered = get_unanswered_reachout_count(tcon)
+                            new_next_ts, _lbl = roll_next_reachout_ts(
+                                now_epoch,
+                                cfg=ro_cfg_tick,
+                                unanswered_count=unanswered,
+                                rng=rand,
+                            )
+                            set_meta(tcon, _meta_last_key("reach_out"), str(now_epoch))
+                            set_meta(tcon, _meta_next_key("reach_out"), str(new_next_ts))
+                        finally:
+                            tcon.close()
+                        acted = 1 if s_res.reason == "reached_out" else 0
+                        summary = (
+                            f"scheduled knock {due_knock['knock_id']}: reached out ({s_res.grounds_type})"
+                            if acted
+                            else f"scheduled knock {due_knock['knock_id']}: {s_res.reason}"
+                        )
+                        _record_pulse_outcome_meta(
+                            turns_db_path,
+                            "reach_out",
+                            event_ts=now_epoch,
+                            action_count=acted,
+                            color=pulse_attention_color(acted),
+                            summary=summary[:120],
+                        )
+                        results.append(
+                            PulseRunResult(
+                                module="reach_out",
+                                status="executed",
+                                detail=summary,
+                                next_run_ts=new_next_ts,
+                                llm_called=s_res.llm_calls > 0,
+                            )
+                        )
+
     for name in target_names:
+        if name == "reach_out" and scheduled_reachout_handled:
+            continue
         mod_cfg = cfg.modules.get(name)
         if mod_cfg is None:
             results.append(
@@ -1220,7 +1398,7 @@ def run_pulse_tick(
         turns_con = open_turns_db(turns_db_path)
         try:
             if name == "reach_out":
-                if status == "paused_host_idle":
+                if status in ("paused_host_idle", "paused_presence_override", "deferred_active_conversation"):
                     # Gently re-check in 15m without advancing last_run_ts or burning calls.
                     new_next_ts = now_epoch + 900.0
                     set_meta(turns_con, _meta_next_key(name), str(new_next_ts))
