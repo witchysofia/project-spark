@@ -366,6 +366,74 @@ def _compute_idle_cold_start_seed(
     return hasher.hexdigest(), "\n".join(seed_lines)
 
 
+def _build_inward_ltm_spark(
+    *,
+    vectors_db_path: str | Path | None,
+    primary_username: str,
+    limit: int = 2,
+) -> str:
+    """Inward pass ONLY: optional read-only LTM spark (up to 2 rows, strictly zero STM/guest-private)."""
+    try:
+        from companion.memory.vector_store import open_vectors_db
+
+        vcon = open_vectors_db(vectors_db_path, readonly=True)
+        try:
+            rows = vcon.execute(
+                "SELECT ltm_id, kind, visibility, text, created_at_utc "
+                "FROM ltm_memories "
+                "WHERE status = 'active' "
+                "  AND ((owner_scope = ? AND visibility IN ('primary', 'shared')) "
+                "       OR (owner_scope = 'external' AND visibility = 'external')) "
+                "ORDER BY created_at_utc DESC, rowid DESC "
+                "LIMIT ?",
+                ((primary_username or "host").strip().lower(), max(1, int(limit))),
+            ).fetchall()
+        finally:
+            vcon.close()
+    except Exception:
+        return ""
+
+    if not rows:
+        return ""
+    lines = [
+        "=== OPTIONAL LTM SPARK (READ-ONLY CONSOLIDATED MEMORY — ZERO OBLIGATION) ==="
+    ]
+    for r in rows:
+        lines.append(
+            f"- [{r['ltm_id']} | {r['kind']} | {r['visibility']} | {r['created_at_utc']}] "
+            f"{str(r['text'] or '').strip()[:260]}"
+        )
+    return "\n".join(lines)
+
+
+def _best_effort_sync_idle_ltm(
+    *,
+    vectors_db_path: str | Path | None,
+    library_dir: str | Path | None,
+    carryover_path: str | Path | None,
+    owner_scope: str,
+    now_utc: dt.datetime | None = None,
+) -> None:
+    """Best-effort sync of updated threads pointers into `memory_vectors.sqlite`."""
+    _ = carryover_path
+    try:
+        from companion.memory.associative import sync_library_pointers_to_ltm
+        from companion.memory.vector_store import open_vectors_db
+
+        vcon = open_vectors_db(vectors_db_path)
+        try:
+            sync_library_pointers_to_ltm(
+                vcon,
+                library_dir=library_dir,
+                primary_username=owner_scope,
+                now_utc=now_utc,
+            )
+        finally:
+            vcon.close()
+    except Exception:
+        pass
+
+
 def _run_idle_completion(
     *,
     llm: LLMClient,
@@ -566,6 +634,7 @@ def run_idle_thoughts(
     models_cfg: ModelsConfig | None = None,
     turns_db_path: str | Path | None = None,
     locks_db_path: str | Path | None = None,
+    vectors_db_path: str | Path | None = None,
     shelf_dir: str | Path | None = None,
     library_dir: str | Path | None = None,
     drafts_dir: str | Path | None = None,
@@ -652,6 +721,11 @@ def run_idle_thoughts(
         Path(scheduled_knocks_path)
         if scheduled_knocks_path is not None
         else (base_data_dir / "scheduled_knocks.json" if base_data_dir is not None else None)
+    )
+    effective_vectors_db = (
+        Path(vectors_db_path)
+        if vectors_db_path is not None
+        else (base_data_dir / "db" / "memory_vectors.sqlite" if base_data_dir is not None else None)
     )
 
     # A0-4: Check `idle_thoughts.OFF` switch and daily/monthly token ceilings BEFORE any LLM call.
@@ -840,10 +914,20 @@ def run_idle_thoughts(
             if (idle_mode == "inward" and cold_start_mode and cold_seed_text)
             else ""
         )
+        ltm_spark = (
+            _build_inward_ltm_spark(
+                vectors_db_path=effective_vectors_db,
+                primary_username=companion_cfg.primary_username,
+                limit=2,
+            )
+            if idle_mode == "inward"
+            else ""
+        )
+        spark_section = f"\n\n{ltm_spark}" if ltm_spark else ""
         user_msg = (
             f"{pad_block.strip()}\n\n"
             f"=== OPEN THREADS (active: {len(active_threads)}/{MAX_ACTIVE_THREADS}) ===\n"
-            f"{threads_rendered}{seed_section}\n\n"
+            f"{threads_rendered}{seed_section}{spark_section}\n\n"
             "Turn over any open thread, carryover thought, or seed above (or choose `silence` with "
             "`skip_reason` if nothing warrants a note right now). Reply with strict JSON."
         )
@@ -1131,6 +1215,14 @@ def run_idle_thoughts(
                         logs_dir=effective_logs_dir,
                         now_utc=now_utc,
                     )
+                    if effective_vectors_db is not None:
+                        _best_effort_sync_idle_ltm(
+                            vectors_db_path=effective_vectors_db,
+                            library_dir=library_dir,
+                            carryover_path=effective_carryover,
+                            owner_scope=companion_cfg.primary_username,
+                            now_utc=now_utc,
+                        )
                     return IdleThoughtsResult(
                         ran=True,
                         reason="carryover",
@@ -1328,6 +1420,14 @@ def run_idle_thoughts(
                                 "schedule_knock is permitted on inward idle_thoughts passes only; "
                                 "outward web-reading passes cannot schedule knocks"
                             )
+                    if effective_vectors_db is not None:
+                        _best_effort_sync_idle_ltm(
+                            vectors_db_path=effective_vectors_db,
+                            library_dir=library_dir,
+                            carryover_path=effective_carryover,
+                            owner_scope=companion_cfg.primary_username,
+                            now_utc=now_utc,
+                        )
                     return IdleThoughtsResult(
                         ran=True,
                         reason="thread",

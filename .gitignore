@@ -258,6 +258,8 @@ data/archive/*
 !data/archive/.gitkeep
 data/attachments/*
 !data/attachments/.gitkeep
+data/dreams/*
+!data/dreams/.gitkeep
 data/browser_profile/
 data/browser_state.json
 data/browser_bookmarks.json

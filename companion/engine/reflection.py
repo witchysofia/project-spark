@@ -138,6 +138,10 @@ from companion.memory.shelf import (
     resolve_shelf_dir,
     update_emotions_shelf,
 )
+from companion.memory.dream_endorsement import (
+    endorse_dream_candidate,
+    list_dream_candidates,
+)
 from companion.memory.stats import (
     build_weekly_posture_digest,
     record_decision_event,
@@ -169,6 +173,7 @@ REFLECTION_ACTIONS: tuple[str, ...] = (
     "emotions",
     "denied_drafts",
     "flagged_changes",
+    "endorse_dreams",
     "reach_out",
     "schedule_knock",
 )
@@ -285,6 +290,9 @@ _TRIAGE_SYSTEM_SUFFIX = (
     "- `denied_drafts`: Review drafts the primary host denied with a written justification (only "
     "available when justified denied drafts exist) and decide for each whether to "
     "`revise`, `stand_by` with a counter-rationale, or `withdraw`.\n"
+    "- `endorse_dreams`: Review quarantined overnight REM dream candidates awaiting "
+    "your waking endorsement (only available when pending candidates exist in "
+    "`data/dreams/`) and choose `endorse`, `reject`, or `ignore` for each.\n"
     "- `reach_out`: Optional initiative knock (only when offered) to decide whether to "
     "reach out to the primary host on concrete, verifiable grounds.\n"
     "- `schedule_knock`: Schedule a future reach-out knock opportunity in "
@@ -928,6 +936,7 @@ def parse_triage_selection(
     diary_available: bool,
     denied_drafts_available: bool = False,
     flagged_changes_available: bool = False,
+    dream_candidates_available: bool = False,
     reach_out_available: bool = False,
     max_actions: int = MAX_REFLECTION_ACTIONS_PER_CYCLE,
 ) -> tuple[list[str], dict[str, str]]:
@@ -953,6 +962,8 @@ def parse_triage_selection(
         if name == "denied_drafts" and not denied_drafts_available:
             continue
         if name == "flagged_changes" and not flagged_changes_available:
+            continue
+        if name == "endorse_dreams" and not dream_candidates_available:
             continue
         if name == "reach_out" and not reach_out_available:
             continue
@@ -1163,6 +1174,132 @@ def _render_expired_knocks_notice(receipts: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _measure_sleep_and_epistemic_health(
+    *,
+    vectors_db_path: str | Path | None,
+    logs_dir: str | Path | None,
+    now_utc: dt.datetime | None = None,
+) -> tuple[str, str]:
+    """Compute 1-line latest NREM digest & `3.1B` Psi-Lite epistemic-tension counter (0 LLM calls)."""
+    ref_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ref_dt.tzinfo is None:
+        ref_dt = ref_dt.replace(tzinfo=dt.timezone.utc)
+    else:
+        ref_dt = ref_dt.astimezone(dt.timezone.utc)
+    cutoff_14d = (ref_dt - dt.timedelta(days=14)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cutoff_7d = (ref_dt - dt.timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    nrem_digest_line = ""
+    aged_contradictions_14d = 0
+    pending_labile_ltm = 0
+
+    try:
+        from companion.memory.vector_store import open_vectors_db
+
+        vcon = open_vectors_db(vectors_db_path, readonly=True)
+        try:
+            run_row = vcon.execute(
+                "SELECT started_at_utc, stm_processed, ltm_created, links_upserted, detail_json "
+                "FROM consolidation_runs WHERE stage = 'nrem' "
+                "ORDER BY started_at DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+            if run_row is not None:
+                detail_obj: dict[str, Any] = {}
+                try:
+                    parsed_detail = json.loads(str(run_row["detail_json"] or "{}"))
+                    if isinstance(parsed_detail, dict):
+                        detail_obj = parsed_detail
+                except ValueError:
+                    detail_obj = {}
+                clusters_n = int(detail_obj.get("clusters_evaluated", run_row["stm_processed"]) or 0)
+                promoted_n = int(detail_obj.get("promoted_count", run_row["ltm_created"]) or 0)
+                contradictions_n = int(
+                    detail_obj.get("contradictions_linked", run_row["links_upserted"]) or 0
+                )
+                pruned_n = int(detail_obj.get("stm_pruned", 0) or 0)
+                nrem_digest_line = (
+                    f"- latest_nrem_digest: [{run_row['started_at_utc']}] "
+                    f"clusters={clusters_n} promoted={promoted_n} "
+                    f"contradictions={contradictions_n} stm_pruned={pruned_n}"
+                )
+
+            c_row = vcon.execute(
+                "SELECT COUNT(*) AS cnt "
+                "FROM ltm_links l "
+                "JOIN ltm_memories a ON l.src_id = a.id "
+                "JOIN ltm_memories b ON l.dst_id = b.id "
+                "WHERE l.link_type = 'contradicts' "
+                "  AND a.status = 'active' AND b.status = 'active' "
+                "  AND l.created_at_utc <= ?",
+                (cutoff_14d,),
+            ).fetchone()
+            if c_row is not None:
+                aged_contradictions_14d = int(c_row["cnt"] or 0)
+
+            ltm_cols = {
+                str(r["name"])
+                for r in vcon.execute("PRAGMA table_info(ltm_memories)").fetchall()
+            }
+            if "consolidation_state" in ltm_cols:
+                l_row = vcon.execute(
+                    "SELECT COUNT(*) AS cnt FROM ltm_memories "
+                    "WHERE status = 'active' AND consolidation_state = 'labile'"
+                ).fetchone()
+            elif "labile" in ltm_cols:
+                l_row = vcon.execute(
+                    "SELECT COUNT(*) AS cnt FROM ltm_memories "
+                    "WHERE status = 'active' AND labile = 1"
+                ).fetchone()
+            else:
+                l_row = vcon.execute(
+                    "SELECT COUNT(*) AS cnt FROM ltm_memories "
+                    "WHERE status = 'active' AND COALESCE(recall_count, 0) = 0"
+                ).fetchone()
+            if l_row is not None:
+                pending_labile_ltm = int(l_row["cnt"] or 0)
+        finally:
+            vcon.close()
+    except Exception:
+        pass
+
+    # Measure 7-day tool failure rate from companion.jsonl (0 LLM calls).
+    tool_total = 0
+    tool_failed = 0
+    try:
+        from companion.logging_store import resolve_logs_dir
+
+        log_path = resolve_logs_dir(logs_dir) / "companion.jsonl"
+        if log_path.is_file():
+            for raw_line in log_path.read_text(encoding="utf-8").splitlines():
+                cleaned = raw_line.strip()
+                if not cleaned:
+                    continue
+                try:
+                    ev = json.loads(cleaned)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                ts_val = str(ev.get("ts") or ev.get("timestamp_utc") or "")
+                if not ts_val or ts_val < cutoff_7d:
+                    continue
+                if str(ev.get("category") or "").strip().lower() == "tool":
+                    tool_total += 1
+                    if str(ev.get("level") or "").strip().lower() in ("warning", "error"):
+                        tool_failed += 1
+    except Exception:
+        pass
+
+    fail_pct = (100.0 * tool_failed / tool_total) if tool_total > 0 else 0.0
+    epistemic_line = (
+        f"- epistemic_health_7d (MEASURED, zero obligation): "
+        f"aged_contradictions_14d={aged_contradictions_14d} | "
+        f"pending_labile_ltm={pending_labile_ltm} | "
+        f"tool_failure_rate_7d={fail_pct:.1f}%"
+    )
+    return nrem_digest_line, epistemic_line
+
+
 def _build_compact_memory_overview(
     *,
     shelf_dir: str | Path | None,
@@ -1175,6 +1312,10 @@ def _build_compact_memory_overview(
     autonomous_since_ts: float | None = None,
     posture_digest_text: str = "",
     expired_knocks_text: str = "",
+    vectors_db_path: str | Path | None = None,
+    dreams_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
 ) -> str:
     lines = ["=== CURRENT MEMORY & FEEDBACK OVERVIEW (MEASURED) ==="]
     starter_ids = {
@@ -1288,6 +1429,27 @@ def _build_compact_memory_overview(
     if posture_digest_text.strip():
         lines.append("")
         lines.append(posture_digest_text.strip())
+
+    pending_dreams = list_dream_candidates(
+        status="awaiting_waking_endorsement",
+        dreams_dir=dreams_dir,
+        now_utc=now_utc,
+    )
+    lines.append(f"- pending_dream_candidates_awaiting_waking_endorsement: {len(pending_dreams)}")
+    for drm in pending_dreams[:5]:
+        lines.append(
+            f"  * {drm['dream_id']} ({drm.get('suggested_destination', 'carryover')}): "
+            f"{drm['title']} — {str(drm.get('synthesis') or '')[:120]}"
+        )
+
+    nrem_digest_line, epistemic_line = _measure_sleep_and_epistemic_health(
+        vectors_db_path=vectors_db_path,
+        logs_dir=logs_dir,
+        now_utc=now_utc,
+    )
+    if nrem_digest_line:
+        lines.append(nrem_digest_line)
+    lines.append(epistemic_line)
 
     return "\n".join(lines)
 
@@ -2593,6 +2755,122 @@ def _execute_flagged_changes_action(
     )
 
 
+def _execute_endorse_dreams_action(
+    *,
+    llm: LLMClient,
+    tier: Any,
+    shelf_text: str,
+    intent_note: str,
+    dreams_dir: str | Path | None,
+    vectors_db_path: str | Path | None,
+    library_dir: str | Path | None,
+    carryover_path: str | Path | None,
+    archive_dir: str | Path | None,
+    backups_dir: str | Path | None,
+    changes_dir: str | Path | None,
+    logs_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+    tool_schemas: list[dict[str, Any]] | None = None,
+    tool_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
+) -> tuple[dict[str, Any], int, int]:
+    pending = list_dream_candidates(
+        status="awaiting_waking_endorsement",
+        dreams_dir=dreams_dir,
+        now_utc=now_utc,
+    )
+    if not pending:
+        return {"action": "endorse_dreams", "status": "none_pending", "responses": []}, 0, 0
+
+    summary_payload = [
+        {
+            "dream_id": d["dream_id"],
+            "created_at_utc": d.get("created_at_utc", ""),
+            "expires_at_utc": d.get("expires_at_utc", ""),
+            "title": d.get("title", ""),
+            "synthesis": d.get("synthesis", ""),
+            "suggested_destination": d.get("suggested_destination", "carryover"),
+            "rationale": d.get("rationale", ""),
+        }
+        for d in pending[:5]
+    ]
+    sys_prompt = (
+        shelf_text
+        + "\n\n=== SELF-REFLECTION ACTION: WAKING DREAM ENDORSEMENT ===\n"
+        "Review quarantined overnight Stage 2 REM dream candidates from `data/dreams/`. "
+        "Only the waking companion may promote them. For each candidate you choose to resolve now:\n"
+        "- `endorse`: promote into `carryover` or a companion-owned Tier 2 block (`threads`, "
+        "`questions`, `interests`, `positions`) with optional `edited_text`.\n"
+        "- `reject`: reject and record its theme vector so REM avoids repeating it.\n"
+        "- `ignore`: dismiss quietly without suppressing future similar thoughts.\n"
+        "Do NOT include `<shadow>...</shadow>` tags or prose outside JSON. Return ONLY JSON:\n"
+        '{"responses": [{"dream_id": "...", "decision": "endorse|reject|ignore", '
+        '"destination": "carryover", "edited_text": "", "note": "..."}]}'
+    )
+    obj, pt, ct, parse_err = _complete_json_action(
+        action_name="endorse_dreams",
+        llm=llm,
+        tier=tier,
+        system_prompt=sys_prompt,
+        user_content=(
+            f"Intent: {intent_note}\n\n"
+            f"Pending quarantined dream candidates:\n{json.dumps(summary_payload, indent=2, ensure_ascii=False)}"
+        ),
+        logs_dir=logs_dir,
+        tool_schemas=tool_schemas,
+        tool_handlers=tool_handlers,
+    )
+    if not obj or not isinstance(obj.get("responses"), list):
+        return (
+            {
+                "action": "endorse_dreams",
+                "status": "skipped_invalid_json",
+                "error": parse_err,
+                "responses": [],
+            },
+            pt,
+            ct,
+        )
+
+    applied: list[dict[str, Any]] = []
+    for item in obj["responses"]:
+        if not isinstance(item, dict):
+            continue
+        did = str(item.get("dream_id") or "").strip()
+        dec = str(item.get("decision") or "").strip().lower()
+        if not did or not dec:
+            continue
+        try:
+            out = endorse_dream_candidate(
+                did,
+                decision=dec,
+                destination=str(item.get("destination") or ""),
+                edited_text=str(item.get("edited_text") or ""),
+                note=str(item.get("note") or ""),
+                actor="waking_companion",
+                dreams_dir=dreams_dir,
+                vectors_db_path=vectors_db_path,
+                library_dir=library_dir,
+                carryover_path=carryover_path,
+                archive_dir=archive_dir,
+                backups_dir=backups_dir,
+                changes_dir=changes_dir,
+                now_utc=now_utc,
+            )
+            applied.append(out)
+        except (FileNotFoundError, PermissionError, ValueError, KeyError) as exc:
+            applied.append({"dream_id": did, "status": "refused", "error": str(exc)})
+
+    return (
+        {
+            "action": "endorse_dreams",
+            "status": "reviewed" if applied else "no_changes",
+            "responses": applied,
+        },
+        pt,
+        ct,
+    )
+
+
 def _execute_schedule_knock_action(
     *,
     llm: LLMClient,
@@ -2702,6 +2980,8 @@ def run_self_reflection(
     logs_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
     vectors_db_path: str | Path | None = None,
+    dreams_dir: str | Path | None = None,
+    carryover_path: str | Path | None = None,
     embedding_client: Any = None,
     optins_path: str | Path | None = None,
     scheduled_knocks_path: str | Path | None = None,
@@ -2800,6 +3080,16 @@ def run_self_reflection(
                 else None
             )
         )
+        effective_dreams_dir = (
+            Path(dreams_dir)
+            if dreams_dir is not None
+            else (base_data_dir / "dreams" if base_data_dir is not None else None)
+        )
+        effective_carryover_path = (
+            Path(carryover_path)
+            if carryover_path is not None
+            else (base_data_dir / "carryover.json" if base_data_dir is not None else None)
+        )
         effective_optins_path = (
             Path(optins_path)
             if optins_path is not None
@@ -2843,12 +3133,18 @@ def run_self_reflection(
             changes_dir=effective_changes_dir,
             awaiting_azoth_only=True,
         )
+        pending_dreams = list_dream_candidates(
+            status="awaiting_waking_endorsement",
+            dreams_dir=effective_dreams_dir,
+            now_utc=now_utc,
+        )
         if (
             not unreflected
             and diary_unrecorded_count == 0
             and not denied_drafts
             and not flagged_changes
             and not unseen_expired_knocks
+            and not pending_dreams
         ):
             return SelfReflectionResult(
                 ran=False,
@@ -2993,6 +3289,10 @@ def run_self_reflection(
             autonomous_since_ts=prev_reflection_ts,
             posture_digest_text=posture_digest_text,
             expired_knocks_text=expired_knocks_text,
+            vectors_db_path=effective_vectors_db_path,
+            dreams_dir=effective_dreams_dir,
+            logs_dir=effective_logs_dir,
+            now_utc=now_utc,
         )
         if quarantined_non_primary:
             overview_text = (
@@ -3283,6 +3583,7 @@ def run_self_reflection(
             if (a != "diary" or diary_unrecorded_count > 0)
             and (a != "denied_drafts" or bool(denied_drafts))
             and (a != "flagged_changes" or bool(flagged_changes))
+            and (a != "endorse_dreams" or bool(pending_dreams))
             and (a != "reach_out" or effective_allow_reach_out)
             and (not quarantined_non_primary or a not in _H3_QUARANTINED_ACTIONS)
         ]
@@ -3291,6 +3592,7 @@ def run_self_reflection(
             diary_available=(diary_unrecorded_count > 0),
             denied_drafts_available=bool(denied_drafts),
             flagged_changes_available=bool(flagged_changes),
+            dream_candidates_available=bool(pending_dreams),
             reach_out_available=allow_reach_out,
         )
         quarantined_outcomes: list[dict[str, Any]] = []
@@ -3634,6 +3936,27 @@ def run_self_reflection(
                 total_prompt_tokens += pt
                 total_completion_tokens += ct
                 outcomes.append(out)
+            elif action == "endorse_dreams":
+                out, pt, ct = _execute_endorse_dreams_action(
+                    llm=llm,
+                    tier=tier,
+                    shelf_text=phase2_shelf_text,
+                    intent_note=note,
+                    dreams_dir=effective_dreams_dir,
+                    vectors_db_path=effective_vectors_db_path,
+                    library_dir=library_dir,
+                    carryover_path=effective_carryover_path,
+                    archive_dir=effective_archive_dir,
+                    backups_dir=effective_backups_dir,
+                    changes_dir=effective_changes_dir,
+                    logs_dir=effective_logs_dir,
+                    now_utc=now_utc,
+                    tool_schemas=ro_schemas,
+                    tool_handlers=ro_handlers,
+                )
+                total_prompt_tokens += pt
+                total_completion_tokens += ct
+                outcomes.append(out)
             elif action == "reach_out":
                 from companion.engine.reachout import run_reachout_knock
 
@@ -3852,6 +4175,8 @@ def make_self_reflect_tool_handler(
     logs_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
     vectors_db_path: str | Path | None = None,
+    dreams_dir: str | Path | None = None,
+    carryover_path: str | Path | None = None,
     embedding_client: Any = None,
     optins_path: str | Path | None = None,
     companion_cfg_path: str | Path | None = None,
@@ -3877,6 +4202,8 @@ def make_self_reflect_tool_handler(
             logs_dir=logs_dir,
             switches_dir=switches_dir,
             vectors_db_path=vectors_db_path,
+            dreams_dir=dreams_dir,
+            carryover_path=carryover_path,
             embedding_client=embedding_client,
             optins_path=optins_path,
             companion_cfg_path=companion_cfg_path,
