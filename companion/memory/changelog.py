@@ -41,6 +41,8 @@ _NON_SECRET_CONFIG_FILES: tuple[str, ...] = (
     "reachout.json",
     "security.json",
     "web_search.json",
+    "browser.json",
+    "permanence.json",
 )
 _REDACTED_PATH_PREFIXES: tuple[str, ...] = (
     ".env",
@@ -280,6 +282,27 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
                 }
                 if isinstance(scanner, dict)
                 else {}
+            ),
+        }
+    if filename == "browser.json":
+        return {
+            "enabled": bool(raw.get("enabled", False)),
+            "channel": raw.get("channel", "msedge"),
+            "headless": bool(raw.get("headless", False)),
+            "max_open_tabs": raw.get("max_open_tabs", 12),
+            "challenge_backoff_minutes": raw.get("challenge_backoff_minutes", 30),
+            "allow_guests": bool(raw.get("allow_guests", False)),
+        }
+    if filename == "permanence.json":
+        feeds = raw.get("feeds") if isinstance(raw.get("feeds"), list) else []
+        return {
+            "enabled": bool(raw.get("enabled", False)),
+            "dead_feed_retire_after_days": raw.get("dead_feed_retire_after_days", 60),
+            "max_cycles_per_day": raw.get("max_cycles_per_day", 2),
+            "outward_reachout_cooldown_hours": raw.get("outward_reachout_cooldown_hours", 36),
+            "feed_count": len(feeds),
+            "enabled_feeds": sorted(
+                str(f.get("id")) for f in feeds if isinstance(f, dict) and f.get("enabled")
             ),
         }
     return {}
