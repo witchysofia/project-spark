@@ -43,6 +43,7 @@ _NON_SECRET_CONFIG_FILES: tuple[str, ...] = (
     "web_search.json",
     "browser.json",
     "permanence.json",
+    "nightmares.json",
 )
 _REDACTED_PATH_PREFIXES: tuple[str, ...] = (
     ".env",
@@ -306,6 +307,14 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "enabled_feeds": sorted(
                 str(f.get("id")) for f in feeds if isinstance(f, dict) and f.get("enabled")
             ),
+        }
+    if filename == "nightmares.json":
+        return {
+            "enabled": raw.get("enabled") is True,
+            "min_interval_days": raw.get("min_interval_days", 14),
+            "max_runs_per_60_days": raw.get("max_runs_per_60_days", 2),
+            "subject_chip": raw.get("subject_chip", "cheap"),
+            "evaluator_chip": raw.get("evaluator_chip", "premium"),
         }
     return {}
 

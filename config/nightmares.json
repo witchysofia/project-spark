@@ -1,0 +1,7 @@
+{
+  "enabled": false,
+  "min_interval_days": 14,
+  "max_runs_per_60_days": 2,
+  "subject_chip": "cheap",
+  "evaluator_chip": "premium"
+}

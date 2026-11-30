@@ -16,12 +16,18 @@ ALLOWED_FOR_BACKGROUND: frozenset[str] = frozenset({"cheap", "local"})
 ALLOWED_CHAT_TIERS: frozenset[str] = frozenset({"cheap", "premium", "local", "local-unbound"})
 
 
-def resolve_background_chip(value: object, *, allow_premium: bool = False) -> str:
+def resolve_background_chip(
+    value: object,
+    *,
+    allow_premium: bool = False,
+    allow_nightmare_evaluator: bool = False,
+) -> str:
     """Validate and return an explicitly allowlisted background chip ID.
 
     Rejects None, empty strings, "default", non-strings, unknown values, and
-    (unless `allow_premium=True` is explicitly passed by an opted-in pulse module)
-    "premium".
+    (unless `allow_premium=True` is explicitly passed by an opted-in pulse module
+    or `allow_nightmare_evaluator=True` is passed by the independent Nightmares
+    rubric evaluator) "premium".
     """
     if value is None or not isinstance(value, str):
         raise ConfigError(
@@ -36,7 +42,7 @@ def resolve_background_chip(value: object, *, allow_premium: bool = False) -> st
         )
     allowed = (
         ALLOWED_FOR_BACKGROUND | {"premium"}
-        if allow_premium
+        if (allow_premium or allow_nightmare_evaluator)
         else ALLOWED_FOR_BACKGROUND
     )
     if cleaned not in allowed:

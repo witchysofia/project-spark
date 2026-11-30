@@ -138,7 +138,7 @@ class ModelTierConfig:
 
 
 PREMIUM_CAPABLE_BACKGROUND_JOBS: frozenset[str] = frozenset(
-    {"diary_writer", "self_reflection"}
+    {"diary_writer", "self_reflection", "nightmares_evaluator"}
 )
 
 
@@ -176,14 +176,21 @@ class ModelsConfig:
         *,
         chip_override: str | None = None,
         allow_premium: bool = False,
+        allow_nightmare_evaluator: bool = False,
     ) -> ModelTierConfig:
+        eval_flag = allow_nightmare_evaluator or (job_name == "nightmares_evaluator")
         if chip_override is not None:
-            chip_id = resolve_background_chip(chip_override, allow_premium=allow_premium)
+            chip_id = resolve_background_chip(
+                chip_override,
+                allow_premium=allow_premium,
+                allow_nightmare_evaluator=eval_flag,
+            )
         else:
             raw_chip = self.background_jobs.get(job_name)
             chip_id = resolve_background_chip(
                 raw_chip,
                 allow_premium=(allow_premium or job_name in PREMIUM_CAPABLE_BACKGROUND_JOBS),
+                allow_nightmare_evaluator=eval_flag,
             )
         return self.get_tier(chip_id)
 

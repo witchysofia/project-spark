@@ -52,6 +52,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _FORBIDDEN_DETAIL_KEYS: frozenset[str] = frozenset({"body_b64", "diary_prose", "diary_body"})
+_SEALED_LOG_CATEGORIES: frozenset[str] = frozenset({"nightmare_sealed"})
 
 
 def resolve_logs_dir(logs_dir: str | Path | None = None) -> Path:
@@ -161,7 +162,7 @@ def log_companion_event(
         except OSError:
             pass
 
-    if emit_python_log:
+    if emit_python_log and record["category"] not in _SEALED_LOG_CATEGORIES:
         py_logger = logging.getLogger(f"companion.{record['category']}")
         log_fn = getattr(py_logger, clean_level, py_logger.info)
         try:
@@ -340,6 +341,8 @@ def read_logs(
                 continue
             if not isinstance(ev, dict):
                 continue
+            if str(ev.get("category", "")).strip().lower() in _SEALED_LOG_CATEGORIES:
+                continue
             if clean_level != "all" and str(ev.get("level", "")).lower() != clean_level:
                 continue
             if clean_cat:
@@ -368,6 +371,8 @@ def read_logs(
         for ln in raw_srv:
             redacted = redact_secrets(ln)
             low = redacted.lower()
+            if any(cat in low for cat in _SEALED_LOG_CATEGORIES):
+                continue
             if clean_level != "all" and clean_level not in low:
                 continue
             if clean_cat and clean_cat not in low:
