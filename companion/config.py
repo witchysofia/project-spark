@@ -65,6 +65,18 @@ def get_static_dir() -> Path:
     return get_base_dir() / "static"
 
 
+def infer_data_dir_from_turns_db(turns_db_path: str | Path | None) -> Path | None:
+    """Resolve the enclosing data root from `turns.sqlite` in both live (`data/db/turns.sqlite`)
+    and `tmp_path` test layouts (`tmp_path/turns.sqlite`)."""
+    if turns_db_path is None:
+        return None
+    p = Path(turns_db_path)
+    return p.parent.parent if p.parent.name == "db" else p.parent
+
+
+VALID_INSTRUCTION_STYLES: frozenset[str] = frozenset({"standard", "anthropic"})
+
+
 @dataclass(frozen=True)
 class CompanionSettings:
     name: str
@@ -103,6 +115,11 @@ class ModelTierConfig:
     max_tokens: int = 1024
     temperature: float = 0.7
     supports_vision: bool = False
+    context_window_tokens: int = 128000
+    supports_developer_role: bool = False
+    send_prompt_cache_key: bool = False
+    strip_empty_required: bool = False
+    instruction_style: str = "standard"
 
     def resolve_api_key(self) -> str:
         if not self.api_key_env:
@@ -272,6 +289,36 @@ def load_models_config(cfg_path: str | Path | None = None) -> ModelsConfig:
             raise ConfigError(
                 f"tier {tier_name!r} 'supports_vision' must be a boolean"
             )
+        context_window_tokens = entry.get("context_window_tokens", 128000)
+        if (
+            not isinstance(context_window_tokens, int)
+            or isinstance(context_window_tokens, bool)
+            or context_window_tokens < 1024
+        ):
+            raise ConfigError(
+                f"tier {tier_name!r} 'context_window_tokens' must be an integer >= 1024"
+            )
+        supports_developer_role = entry.get("supports_developer_role", False)
+        if not isinstance(supports_developer_role, bool):
+            raise ConfigError(
+                f"tier {tier_name!r} 'supports_developer_role' must be a boolean"
+            )
+        send_prompt_cache_key = entry.get("send_prompt_cache_key", False)
+        if not isinstance(send_prompt_cache_key, bool):
+            raise ConfigError(
+                f"tier {tier_name!r} 'send_prompt_cache_key' must be a boolean"
+            )
+        strip_empty_required = entry.get("strip_empty_required", False)
+        if not isinstance(strip_empty_required, bool):
+            raise ConfigError(
+                f"tier {tier_name!r} 'strip_empty_required' must be a boolean"
+            )
+        instruction_style = str(entry.get("instruction_style", "standard")).strip().lower()
+        if instruction_style not in VALID_INSTRUCTION_STYLES:
+            raise ConfigError(
+                f"tier {tier_name!r} 'instruction_style' must be one of "
+                f"{sorted(VALID_INSTRUCTION_STYLES)}, got {instruction_style!r}"
+            )
         tiers[tier_name] = ModelTierConfig(
             chip_id=chip_id.strip(),
             provider=provider,
@@ -281,6 +328,11 @@ def load_models_config(cfg_path: str | Path | None = None) -> ModelsConfig:
             max_tokens=int(max_tokens),
             temperature=float(temperature),
             supports_vision=supports_vision,
+            context_window_tokens=context_window_tokens,
+            supports_developer_role=supports_developer_role,
+            send_prompt_cache_key=send_prompt_cache_key,
+            strip_empty_required=strip_empty_required,
+            instruction_style=instruction_style,
         )
 
     if default_chat_tier not in tiers:

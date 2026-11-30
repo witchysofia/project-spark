@@ -22,10 +22,29 @@ from typing import Any
 import httpx
 
 from companion.config import ModelTierConfig
+from companion.llm.errors import (
+    ERROR_BAD_REQUEST,
+    ERROR_PROVIDER_ERROR,
+    classify_exception,
+    classify_http_error,
+)
 
 
 class LLMError(RuntimeError):
     """Raised when an LLM HTTP call or stream response fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        category: str = ERROR_PROVIDER_ERROR,
+        status_code: int | None = None,
+        provider: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.category: str = category
+        self.status_code: int | None = status_code
+        self.provider: str = provider
 
 
 CLEAN_FINISH_REASONS: frozenset[str] = frozenset(
@@ -79,6 +98,8 @@ class StreamChunk:
     uncached_input_tokens: int | None = None
     cache_reporting_status: str = "provider_not_reported"
     is_summary: bool = False
+    raw_assistant_blocks: tuple[dict[str, Any], ...] = ()
+    effective_temperature: float | None = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +118,8 @@ class CompletionResult:
     cache_creation_tokens: int | None = None
     uncached_input_tokens: int | None = None
     cache_reporting_status: str = "provider_not_reported"
+    raw_assistant_blocks: tuple[dict[str, Any], ...] = ()
+    effective_temperature: float | None = None
 
 
 def _classify_cache_reporting_status(
@@ -165,10 +188,13 @@ def _normalize_message_images(msg: dict[str, Any]) -> list[dict[str, str]]:
 def _to_openai_messages(
     system_prompt: str,
     messages: list[dict[str, Any]],
+    *,
+    supports_developer_role: bool = False,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     if system_prompt:
-        out.append({"role": "system", "content": system_prompt})
+        sys_role = "developer" if supports_developer_role else "system"
+        out.append({"role": sys_role, "content": system_prompt})
     for msg in messages:
         role = msg["role"]
         if role == "tool":
@@ -224,23 +250,66 @@ def _to_openai_messages(
     return out
 
 
-def _to_openai_tools(tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _sanitize_tool_parameters(
+    params: dict[str, Any],
+    *,
+    strip_empty_required: bool = False,
+) -> dict[str, Any]:
+    if not strip_empty_required or not isinstance(params, dict):
+        return params
+    cleaned = dict(params)
+    if "required" in cleaned and isinstance(cleaned["required"], list) and len(cleaned["required"]) == 0:
+        cleaned.pop("required", None)
+    return cleaned
+
+
+def _to_openai_tools(
+    tools: list[dict[str, Any]],
+    *,
+    strip_empty_required: bool = False,
+) -> list[dict[str, Any]]:
     return [
         {
             "type": "function",
             "function": {
                 "name": tool["name"],
                 "description": tool["description"],
-                "parameters": tool["parameters"],
+                "parameters": _sanitize_tool_parameters(
+                    tool["parameters"],
+                    strip_empty_required=strip_empty_required,
+                ),
             },
         }
         for tool in tools
     ]
 
 
-def _to_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _attach_anthropic_cache_control(msg: dict[str, Any]) -> None:
+    """Attach `cache_control: {'type': 'ephemeral'}` onto the last block of an Anthropic message."""
+    content = msg.get("content")
+    if isinstance(content, str):
+        msg["content"] = [
+            {
+                "type": "text",
+                "text": content,
+                "cache_control": {"type": "ephemeral"},
+            }
+        ]
+    elif isinstance(content, list) and content:
+        last_block = dict(content[-1])
+        last_block["cache_control"] = {"type": "ephemeral"}
+        msg["content"] = [*content[:-1], last_block]
+
+
+def _to_anthropic_messages(
+    messages: list[dict[str, Any]],
+    *,
+    history_cache_index: int | None = None,
+) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    for msg in messages:
+    out_index_by_input: dict[int, int] = {}
+
+    for in_idx, msg in enumerate(messages):
         role = msg["role"]
         if role == "tool":
             block = {
@@ -252,25 +321,46 @@ def _to_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any
                 out[-1]["content"].append(block)
             else:
                 out.append({"role": "user", "content": [block]})
-        elif role == "assistant" and msg.get("tool_calls"):
-            blocks: list[dict[str, Any]] = []
-            if msg.get("content"):
-                blocks.append({"type": "text", "text": str(msg["content"])})
-            for tc in msg["tool_calls"]:
-                blocks.append(
-                    {
-                        "type": "tool_use",
-                        "id": tc["id"],
-                        "name": tc["name"],
-                        "input": tc.get("arguments", {}),
-                    }
-                )
-            out.append({"role": "assistant", "content": blocks})
+            out_index_by_input[in_idx] = len(out) - 1
+        elif role == "assistant" and (msg.get("tool_calls") or msg.get("raw_assistant_blocks")):
+            raw_blocks = msg.get("raw_assistant_blocks")
+            if isinstance(raw_blocks, (list, tuple)) and raw_blocks:
+                # Replay signed thinking / redacted_thinking / text / tool_use blocks verbatim.
+                blocks: list[dict[str, Any]] = [
+                    dict(b) for b in raw_blocks if isinstance(b, dict) and b.get("type")
+                ]
+                has_tool_use = any(b.get("type") == "tool_use" for b in blocks)
+                if not has_tool_use and msg.get("tool_calls"):
+                    for tc in msg["tool_calls"]:
+                        blocks.append(
+                            {
+                                "type": "tool_use",
+                                "id": tc["id"],
+                                "name": tc["name"],
+                                "input": tc.get("arguments", {}),
+                            }
+                        )
+                out.append({"role": "assistant", "content": blocks})
+            else:
+                blocks = []
+                if msg.get("content"):
+                    blocks.append({"type": "text", "text": str(msg["content"])})
+                for tc in msg["tool_calls"]:
+                    blocks.append(
+                        {
+                            "type": "tool_use",
+                            "id": tc["id"],
+                            "name": tc["name"],
+                            "input": tc.get("arguments", {}),
+                        }
+                    )
+                out.append({"role": "assistant", "content": blocks})
+            out_index_by_input[in_idx] = len(out) - 1
         else:
             images = _normalize_message_images(msg)
             text = str(msg.get("content", ""))
             if role == "user" and images:
-                blocks: list[dict[str, Any]] = []
+                blocks = []
                 for img in images:
                     blocks.append(
                         {
@@ -304,6 +394,12 @@ def _to_anthropic_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any
                 out[-1]["content"].append({"type": "text", "text": text})
             else:
                 out.append({"role": role, "content": text})
+            out_index_by_input[in_idx] = len(out) - 1
+
+    if history_cache_index is not None and history_cache_index in out_index_by_input:
+        target_out_idx = out_index_by_input[history_cache_index]
+        if 0 <= target_out_idx < len(out):
+            _attach_anthropic_cache_control(out[target_out_idx])
     return out
 
 
@@ -483,6 +579,9 @@ class LLMClient:
         temperature: float | None = None,
         reasoning_effort: str | None = None,
         include_thoughts: bool = False,
+        prompt_cache_key: str | None = None,
+        history_cache_index: int | None = None,
+        cache_system: bool = False,
     ) -> Iterator[StreamChunk]:
         has_images = False
         for msg in messages:
@@ -493,12 +592,16 @@ class LLMClient:
             if msg.get("role") != "user":
                 raise LLMError(
                     f"Image attachments are only supported on 'user' messages "
-                    f"(got role={msg.get('role')!r})."
+                    f"(got role={msg.get('role')!r}).",
+                    category=ERROR_BAD_REQUEST,
+                    provider=tier.provider,
                 )
         if has_images and not tier.supports_vision:
             raise LLMError(
                 f"Model tier {tier.chip_id!r} ({tier.model}) does not have "
-                "supports_vision enabled; refusing to send image attachments."
+                "supports_vision enabled; refusing to send image attachments.",
+                category=ERROR_BAD_REQUEST,
+                provider=tier.provider,
             )
 
         if tier.provider == "openai_compatible":
@@ -512,6 +615,7 @@ class LLMClient:
                 temperature=temperature,
                 reasoning_effort=reasoning_effort,
                 include_thoughts=include_thoughts,
+                prompt_cache_key=prompt_cache_key,
             )
         elif tier.provider == "anthropic":
             yield from self._stream_anthropic(
@@ -524,6 +628,9 @@ class LLMClient:
                 temperature=temperature,
                 reasoning_effort=reasoning_effort,
                 include_thoughts=include_thoughts,
+                prompt_cache_key=prompt_cache_key,
+                history_cache_index=history_cache_index,
+                cache_system=cache_system,
             )
         elif tier.provider == "gemini":
             yield from self._stream_gemini(
@@ -538,7 +645,11 @@ class LLMClient:
                 include_thoughts=include_thoughts,
             )
         else:
-            raise LLMError(f"unsupported provider: {tier.provider!r}")
+            raise LLMError(
+                f"unsupported provider: {tier.provider!r}",
+                category=ERROR_BAD_REQUEST,
+                provider=tier.provider,
+            )
 
     def complete(
         self,
@@ -552,6 +663,9 @@ class LLMClient:
         temperature: float | None = None,
         reasoning_effort: str | None = None,
         include_thoughts: bool = False,
+        prompt_cache_key: str | None = None,
+        history_cache_index: int | None = None,
+        cache_system: bool = False,
     ) -> CompletionResult:
         parts: list[str] = []
         thought_parts: list[str] = []
@@ -569,6 +683,12 @@ class LLMClient:
             stream_kwargs["reasoning_effort"] = reasoning_effort
         if include_thoughts:
             stream_kwargs["include_thoughts"] = True
+        if prompt_cache_key is not None:
+            stream_kwargs["prompt_cache_key"] = prompt_cache_key
+        if history_cache_index is not None:
+            stream_kwargs["history_cache_index"] = history_cache_index
+        if cache_system:
+            stream_kwargs["cache_system"] = True
         for chunk in self.stream_chat(tier, **stream_kwargs):
             if chunk.kind == "text":
                 parts.append(chunk.text)
@@ -578,6 +698,7 @@ class LLMClient:
                 done_chunk = chunk
 
         reasoning = "".join(thought_parts)
+        eff_temp = float(temperature if temperature is not None else tier.temperature)
         if done_chunk is None:
             return CompletionResult(
                 content="".join(parts),
@@ -589,6 +710,7 @@ class LLMClient:
                 completion_tokens=0,
                 finish_reason="missing_done_chunk",
                 reasoning_content=reasoning,
+                effective_temperature=eff_temp,
             )
 
         return CompletionResult(
@@ -605,6 +727,12 @@ class LLMClient:
             cache_creation_tokens=done_chunk.cache_creation_tokens,
             uncached_input_tokens=done_chunk.uncached_input_tokens,
             cache_reporting_status=done_chunk.cache_reporting_status,
+            raw_assistant_blocks=done_chunk.raw_assistant_blocks,
+            effective_temperature=(
+                done_chunk.effective_temperature
+                if done_chunk.effective_temperature is not None
+                else eff_temp
+            ),
         )
 
     def _stream_openai(
@@ -619,31 +747,45 @@ class LLMClient:
         temperature: float | None,
         reasoning_effort: str | None = None,
         include_thoughts: bool = False,
+        prompt_cache_key: str | None = None,
     ) -> Iterator[StreamChunk]:
         headers = {"Content-Type": "application/json"}
         api_key = tier.resolve_api_key()
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
+        eff_temp = float(temperature if temperature is not None else tier.temperature)
         payload: dict[str, Any] = {
             "model": tier.model,
-            "messages": _to_openai_messages(system_prompt, messages),
+            "messages": _to_openai_messages(
+                system_prompt,
+                messages,
+                supports_developer_role=tier.supports_developer_role,
+            ),
             "max_tokens": max_tokens if max_tokens is not None else tier.max_tokens,
-            "temperature": temperature if temperature is not None else tier.temperature,
+            "temperature": eff_temp,
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if tier.send_prompt_cache_key and prompt_cache_key:
+            payload["prompt_cache_key"] = str(prompt_cache_key)
         effort = _normalize_reasoning_effort(reasoning_effort)
         if effort and _is_deepseek_tier(tier):
             payload["reasoning_effort"] = effort
         if tools:
-            payload["tools"] = _to_openai_tools(tools)
+            payload["tools"] = _to_openai_tools(
+                tools,
+                strip_empty_required=tier.strip_empty_required,
+            )
             if tool_choice:
                 payload["tool_choice"] = tool_choice
         else:
             history_stubs = _collect_history_tool_stubs(messages)
             if history_stubs:
-                payload["tools"] = _to_openai_tools(history_stubs)
+                payload["tools"] = _to_openai_tools(
+                    history_stubs,
+                    strip_empty_required=tier.strip_empty_required,
+                )
                 payload["tool_choice"] = "none"
 
         actual_model = tier.model
@@ -661,7 +803,10 @@ class LLMClient:
                 if resp.status_code >= 400:
                     body = resp.read().decode("utf-8", errors="replace")
                     raise LLMError(
-                        f"OpenAI-compatible endpoint returned HTTP {resp.status_code}: {body[:300]}"
+                        f"OpenAI-compatible endpoint returned HTTP {resp.status_code}: {body[:300]}",
+                        category=classify_http_error("openai_compatible", resp.status_code, body),
+                        status_code=resp.status_code,
+                        provider="openai_compatible",
                     )
 
                 for raw_line in resp.iter_lines():
@@ -727,7 +872,11 @@ class LLMClient:
                         if fn.get("arguments"):
                             entry["arguments"] += str(fn["arguments"])
         except httpx.HTTPError as exc:
-            raise LLMError(f"HTTP error talking to {tier.endpoint}: {exc}") from exc
+            raise LLMError(
+                f"HTTP error talking to {tier.endpoint}: {exc}",
+                category=classify_exception(exc),
+                provider="openai_compatible",
+            ) from exc
         finally:
             if should_close:
                 client.close()
@@ -760,6 +909,7 @@ class LLMClient:
             cache_creation_tokens=cache_creation_tokens,
             uncached_input_tokens=uncached_input_tokens,
             cache_reporting_status=cache_status,
+            effective_temperature=eff_temp,
         )
 
     def _stream_anthropic(
@@ -774,6 +924,9 @@ class LLMClient:
         temperature: float | None,
         reasoning_effort: str | None = None,
         include_thoughts: bool = False,
+        prompt_cache_key: str | None = None,
+        history_cache_index: int | None = None,
+        cache_system: bool = False,
     ) -> Iterator[StreamChunk]:
         headers = {
             "Content-Type": "application/json",
@@ -783,12 +936,34 @@ class LLMClient:
         if api_key:
             headers["x-api-key"] = api_key
 
+        eff_temp = float(temperature if temperature is not None else tier.temperature)
+        enable_anth_cache = bool(
+            tier.send_prompt_cache_key
+            or history_cache_index is not None
+            or prompt_cache_key
+            or cache_system
+        )
+        system_field: Any
+        if enable_anth_cache and system_prompt:
+            system_field = [
+                {
+                    "type": "text",
+                    "text": system_prompt,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ]
+        else:
+            system_field = system_prompt
+
         payload: dict[str, Any] = {
             "model": tier.model,
             "max_tokens": max_tokens if max_tokens is not None else tier.max_tokens,
-            "temperature": temperature if temperature is not None else tier.temperature,
-            "system": system_prompt,
-            "messages": _to_anthropic_messages(messages),
+            "temperature": eff_temp,
+            "system": system_field,
+            "messages": _to_anthropic_messages(
+                messages,
+                history_cache_index=history_cache_index,
+            ),
             "stream": True,
         }
         if tools:
@@ -809,6 +984,7 @@ class LLMClient:
         uncached_input_tokens: int | None = None
         actual_finish_reason = ""
         tool_acc: dict[int, dict[str, Any]] = {}
+        block_acc: dict[int, dict[str, Any]] = {}
 
         client, should_close = self._get_client()
         try:
@@ -816,7 +992,10 @@ class LLMClient:
                 if resp.status_code >= 400:
                     body = resp.read().decode("utf-8", errors="replace")
                     raise LLMError(
-                        f"Anthropic endpoint returned HTTP {resp.status_code}: {body[:300]}"
+                        f"Anthropic endpoint returned HTTP {resp.status_code}: {body[:300]}",
+                        category=classify_http_error("anthropic", resp.status_code, body),
+                        status_code=resp.status_code,
+                        provider="anthropic",
                     )
 
                 for raw_line in resp.iter_lines():
@@ -850,7 +1029,8 @@ class LLMClient:
                     elif etype == "content_block_start":
                         idx = int(event.get("index", 0))
                         block = event.get("content_block") or {}
-                        if block.get("type") == "tool_use":
+                        btype = str(block.get("type") or "")
+                        if btype == "tool_use":
                             tool_acc[idx] = {
                                 "id": str(block.get("id", f"toolu_{idx}")),
                                 "name": str(block.get("name", "")),
@@ -859,6 +1039,32 @@ class LLMClient:
                                 if isinstance(block.get("input"), dict)
                                 else {},
                             }
+                            block_acc[idx] = {
+                                "type": "tool_use",
+                                "id": tool_acc[idx]["id"],
+                                "name": tool_acc[idx]["name"],
+                                "input": dict(tool_acc[idx]["input_obj"]),
+                            }
+                        elif btype == "thinking":
+                            init_thinking = str(block.get("thinking") or "")
+                            init_sig = str(block.get("signature") or "")
+                            block_acc[idx] = {
+                                "type": "thinking",
+                                "thinking": init_thinking,
+                                "signature": init_sig,
+                            }
+                            if init_thinking:
+                                yield StreamChunk(kind="thought", text=init_thinking)
+                        elif btype == "redacted_thinking":
+                            block_acc[idx] = {
+                                "type": "redacted_thinking",
+                                "data": str(block.get("data") or ""),
+                            }
+                        elif btype == "text":
+                            init_text = str(block.get("text") or "")
+                            block_acc[idx] = {"type": "text", "text": init_text}
+                            if init_text:
+                                yield StreamChunk(kind="text", text=init_text)
                     elif etype == "content_block_delta":
                         idx = int(event.get("index", 0))
                         delta = event.get("delta") or {}
@@ -866,11 +1072,29 @@ class LLMClient:
                         if dtype == "text_delta":
                             text = delta.get("text")
                             if isinstance(text, str) and text:
+                                blk = block_acc.setdefault(idx, {"type": "text", "text": ""})
+                                if blk.get("type") == "text":
+                                    blk["text"] += text
                                 yield StreamChunk(kind="text", text=text)
                         elif dtype == "thinking_delta":
                             thinking = delta.get("thinking")
                             if isinstance(thinking, str) and thinking:
+                                blk = block_acc.setdefault(
+                                    idx,
+                                    {"type": "thinking", "thinking": "", "signature": ""},
+                                )
+                                if blk.get("type") == "thinking":
+                                    blk["thinking"] += thinking
                                 yield StreamChunk(kind="thought", text=thinking)
+                        elif dtype == "signature_delta":
+                            sig = delta.get("signature")
+                            if isinstance(sig, str) and sig:
+                                blk = block_acc.setdefault(
+                                    idx,
+                                    {"type": "thinking", "thinking": "", "signature": ""},
+                                )
+                                if blk.get("type") == "thinking":
+                                    blk["signature"] = str(blk.get("signature") or "") + sig
                         elif dtype == "input_json_delta" and idx in tool_acc:
                             tool_acc[idx]["input_json"] += str(delta.get("partial_json", ""))
                     elif etype == "message_delta":
@@ -882,7 +1106,11 @@ class LLMClient:
                         if usage.get("output_tokens") is not None:
                             completion_tokens = int(usage["output_tokens"])
         except httpx.HTTPError as exc:
-            raise LLMError(f"HTTP error talking to {tier.endpoint}: {exc}") from exc
+            raise LLMError(
+                f"HTTP error talking to {tier.endpoint}: {exc}",
+                category=classify_exception(exc),
+                provider="anthropic",
+            ) from exc
         finally:
             if should_close:
                 client.close()
@@ -900,6 +1128,43 @@ class LLMClient:
             for _, entry in sorted(tool_acc.items())
             if entry["name"]
         )
+        # Finalize reconstructed raw assistant blocks in stream index order for intra-turn replay.
+        raw_blocks_list: list[dict[str, Any]] = []
+        for idx, blk in sorted(block_acc.items()):
+            btype = blk.get("type")
+            if btype == "tool_use" and idx in tool_acc:
+                entry = tool_acc[idx]
+                parsed_args = (
+                    _safe_parse_json_obj(entry["input_json"])
+                    if entry["input_json"].strip()
+                    else entry["input_obj"]
+                )
+                raw_blocks_list.append(
+                    {
+                        "type": "tool_use",
+                        "id": entry["id"],
+                        "name": entry["name"],
+                        "input": parsed_args,
+                    }
+                )
+            elif btype == "thinking":
+                out_blk: dict[str, Any] = {
+                    "type": "thinking",
+                    "thinking": str(blk.get("thinking") or ""),
+                }
+                if blk.get("signature"):
+                    out_blk["signature"] = str(blk["signature"])
+                raw_blocks_list.append(out_blk)
+            elif btype == "redacted_thinking":
+                raw_blocks_list.append(
+                    {
+                        "type": "redacted_thinking",
+                        "data": str(blk.get("data") or ""),
+                    }
+                )
+            elif btype == "text" and blk.get("text"):
+                raw_blocks_list.append({"type": "text", "text": str(blk["text"])})
+
         anthropic_caching_attempted = isinstance(payload.get("system"), list)
         cache_status = _classify_cache_reporting_status(
             cache_read_tokens=cache_read_tokens,
@@ -918,6 +1183,8 @@ class LLMClient:
             cache_creation_tokens=cache_creation_tokens,
             uncached_input_tokens=uncached_input_tokens,
             cache_reporting_status=cache_status,
+            raw_assistant_blocks=tuple(raw_blocks_list),
+            effective_temperature=eff_temp,
         )
 
     def _stream_gemini(
@@ -939,9 +1206,10 @@ class LLMClient:
         if api_key:
             headers["x-goog-api-key"] = api_key
 
+        eff_temp = float(temperature if temperature is not None else tier.temperature)
         generation_config: dict[str, Any] = {
             "maxOutputTokens": max_tokens if max_tokens is not None else tier.max_tokens,
-            "temperature": temperature if temperature is not None else tier.temperature,
+            "temperature": eff_temp,
         }
         effort = _normalize_reasoning_effort(reasoning_effort)
         thinking_cfg: dict[str, Any] = {}
@@ -982,7 +1250,10 @@ class LLMClient:
                 if resp.status_code >= 400:
                     body = resp.read().decode("utf-8", errors="replace")
                     raise LLMError(
-                        f"Google AI Studio endpoint returned HTTP {resp.status_code}: {body[:300]}"
+                        f"Google AI Studio endpoint returned HTTP {resp.status_code}: {body[:300]}",
+                        category=classify_http_error("gemini", resp.status_code, body),
+                        status_code=resp.status_code,
+                        provider="gemini",
                     )
 
                 for raw_line in resp.iter_lines():
@@ -1050,7 +1321,11 @@ class LLMClient:
                                 )
                             )
         except httpx.HTTPError as exc:
-            raise LLMError(f"HTTP error talking to {url}: {exc}") from exc
+            raise LLMError(
+                f"HTTP error talking to {url}: {exc}",
+                category=classify_exception(exc),
+                provider="gemini",
+            ) from exc
         finally:
             if should_close:
                 client.close()
@@ -1074,4 +1349,5 @@ class LLMClient:
             cache_creation_tokens=None,
             uncached_input_tokens=uncached_input_tokens,
             cache_reporting_status=cache_status,
+            effective_temperature=eff_temp,
         )

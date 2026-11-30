@@ -14,7 +14,12 @@
       "api_key_env": "LOCAL_LLM_API_KEY",
       "max_tokens": 2048,
       "temperature": 0.7,
-      "supports_vision": false
+      "supports_vision": false,
+      "context_window_tokens": 32768,
+      "supports_developer_role": false,
+      "send_prompt_cache_key": false,
+      "strip_empty_required": true,
+      "instruction_style": "standard"
     },
     "local-unbound": {
       "chip_id": "local-unbound",
@@ -24,7 +29,12 @@
       "api_key_env": "LOCAL_LLM_API_KEY",
       "max_tokens": 4096,
       "temperature": 0.7,
-      "supports_vision": false
+      "supports_vision": false,
+      "context_window_tokens": 32768,
+      "supports_developer_role": false,
+      "send_prompt_cache_key": false,
+      "strip_empty_required": true,
+      "instruction_style": "standard"
     },
     "cheap": {
       "chip_id": "cheap",
@@ -34,7 +44,12 @@
       "api_key_env": "DEEPSEEK_API_KEY",
       "max_tokens": 8192,
       "temperature": 0.7,
-      "supports_vision": true
+      "supports_vision": true,
+      "context_window_tokens": 128000,
+      "supports_developer_role": false,
+      "send_prompt_cache_key": false,
+      "strip_empty_required": false,
+      "instruction_style": "standard"
     },
     "premium": {
       "chip_id": "premium",
@@ -44,7 +59,12 @@
       "api_key_env": "GEMINI_API_KEY",
       "max_tokens": 8192,
       "temperature": 0.7,
-      "supports_vision": true
+      "supports_vision": true,
+      "context_window_tokens": 1000000,
+      "supports_developer_role": false,
+      "send_prompt_cache_key": false,
+      "strip_empty_required": false,
+      "instruction_style": "standard"
     }
   }
 }
