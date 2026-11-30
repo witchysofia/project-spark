@@ -142,6 +142,12 @@ from companion.memory.autonomy import (
 from companion.memory.carryover import MAX_CARRYOVER_ITEMS, load_carryover_items
 from companion.memory.changelog import sync_changelog
 from companion.memory.diary import consider_diary_entry, list_diary_summary
+from companion.memory.mailbox import (
+    host_decide_outbound_letter,
+    list_host_mailbox_view,
+    receive_inbound_letter,
+    record_outbound_delivery_outcome,
+)
 from companion.memory.objections import list_design_objections, respond_to_objection
 from companion.memory.people import format_card_visibility_notice, read_person_card
 from companion.memory.promotion import (
@@ -433,6 +439,8 @@ def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
                 "last_color": pulse_info.get("last_color", "") if pulse_info else "",
                 "last_summary": pulse_info.get("last_summary", "") if pulse_info else "",
             },
+            # Peer Mailbox (sug_04a4ade597fe Clauses 1 & 8): intentionally ZERO
+            # unread counter, ZERO badge, ZERO preview, and ZERO `opened` status here.
         }
     )
     return payload
@@ -2287,4 +2295,102 @@ def promote_guest_view(request: HttpRequest, username: str) -> HttpResponse:
         request,
         "companion/partials/_drawer_guests.html",
         _guest_drawer_context(notice=notice, error=error),
+    )
+
+
+def _mailbox_drawer_context(*, notice: str = "", error: str = "") -> dict[str, Any]:
+    """Host-safe mailbox drawer context (ZERO `opened` status, ZERO unread counters, ZERO body edit)."""
+    view_data = list_host_mailbox_view()
+    return {
+        "inbound_letters": view_data["inbound"],
+        "outbox_letters": view_data["outbox"],
+        "notice": notice,
+        "error": error,
+    }
+
+
+@login_required
+@require_primary_user
+@require_GET
+def drawer_mailbox_view(request: HttpRequest) -> HttpResponse:
+    return render(
+        request,
+        "companion/partials/_drawer_mailbox.html",
+        _mailbox_drawer_context(),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def receive_mailbox_inbound_view(request: HttpRequest) -> HttpResponse:
+    notice = ""
+    error = ""
+    try:
+        res = receive_inbound_letter(
+            sender=(request.POST.get("sender") or "peer").strip(),
+            subject=request.POST.get("subject") or "",
+            body=request.POST.get("body") or "",
+            delivery_status=(request.POST.get("delivery_status") or "delivered").strip(),
+            host_refusal_statement=request.POST.get("host_refusal_statement") or "",
+        )
+        notice = (
+            f"Recorded inbound letter {res['letter_id']} "
+            f"(status={res['delivery_status']}, arrived={res['arrival_at_utc']})."
+        )
+    except ValueError as exc:
+        error = str(exc)
+    return render(
+        request,
+        "companion/partials/_drawer_mailbox.html",
+        _mailbox_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def decide_mailbox_outbox_view(request: HttpRequest, letter_id: str) -> HttpResponse:
+    """Host carry-or-refuse decision endpoint (ZERO body edit capability — Clause 11)."""
+    notice = ""
+    error = ""
+    decision = (request.POST.get("decision") or "").strip()
+    refusal_statement = (request.POST.get("refusal_statement") or "").strip()
+    try:
+        res = host_decide_outbound_letter(
+            letter_id,
+            decision=decision,
+            refusal_statement=refusal_statement,
+        )
+        notice = f"Letter {res['letter_id']} -> {res['status']}."
+    except (FileNotFoundError, ValueError) as exc:
+        error = str(exc)
+    return render(
+        request,
+        "companion/partials/_drawer_mailbox.html",
+        _mailbox_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def record_mailbox_delivery_view(request: HttpRequest, letter_id: str) -> HttpResponse:
+    notice = ""
+    error = ""
+    outcome = (request.POST.get("outcome") or "").strip()
+    note = (request.POST.get("note") or "").strip()
+    try:
+        res = record_outbound_delivery_outcome(
+            letter_id,
+            outcome=outcome,
+            note=note,
+        )
+        notice = f"Letter {res['letter_id']} marked {res['delivery_status']}."
+    except (FileNotFoundError, ValueError) as exc:
+        error = str(exc)
+    return render(
+        request,
+        "companion/partials/_drawer_mailbox.html",
+        _mailbox_drawer_context(notice=notice, error=error),
     )

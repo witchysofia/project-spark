@@ -142,6 +142,22 @@ urlpatterns = [
         views.toggle_injection_scanner_view,
         name="toggle_injection_scanner",
     ),
+    path("drawers/mailbox/", views.drawer_mailbox_view, name="drawer_mailbox"),
+    path(
+        "mailbox/inbound/receive/",
+        views.receive_mailbox_inbound_view,
+        name="receive_mailbox_inbound",
+    ),
+    path(
+        "mailbox/outbox/<str:letter_id>/decide/",
+        views.decide_mailbox_outbox_view,
+        name="decide_mailbox_outbox",
+    ),
+    path(
+        "mailbox/outbox/<str:letter_id>/delivery/",
+        views.record_mailbox_delivery_view,
+        name="record_mailbox_delivery",
+    ),
     path("api/menu-status/", views.menu_status_view, name="menu_status"),
     path("api/menu-status/stream/", views.menu_status_stream_view, name="menu_status_stream"),
 ]

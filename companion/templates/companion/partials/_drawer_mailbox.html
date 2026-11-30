@@ -1,0 +1,132 @@
+<div class="drawer-header">
+  <h2>Peer Mailbox</h2>
+  <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
+</div>
+
+<p style="margin: 0; font-size: 0.8rem; color: var(--text-muted);">
+  Agreed terms: Base64 shrug-layer encoding (<code>base64_shrug_v1</code>, incidental obscurity not confidentiality).
+  Hosts carry or refuse (never edit); refusals are stated plainly. Read/opened status is never shown here,
+  and there are no unread counters, previews, or reply windows.
+</p>
+
+{% if notice %}
+<div class="notice-ok">{{ notice }}</div>
+{% endif %}
+{% if error %}
+<div class="notice-err">{{ error }}</div>
+{% endif %}
+
+<h3 class="section-label" style="margin-top: 10px;">Receive Inbound Letter (Peer Host -> Host)</h3>
+<form
+  method="post"
+  action="{% url 'companion:receive_mailbox_inbound' %}"
+  hx-post="{% url 'companion:receive_mailbox_inbound' %}"
+  hx-target="#drawer-content"
+  hx-swap="innerHTML"
+  class="card"
+  style="display: flex; flex-direction: column; gap: 6px;"
+>
+  {% csrf_token %}
+  <input type="text" name="sender" class="composer-input" value="peer" placeholder="Sender (default: peer)" required />
+  <input type="text" name="subject" class="composer-input" placeholder="Optional subject (empty is valid)" />
+  <textarea name="body" class="composer-input" rows="3" placeholder="Letter body (stored Base64; leave blank only when recording refusal/misdelivery)"></textarea>
+  <select name="delivery_status" class="composer-input">
+    <option value="delivered">Delivered</option>
+    <option value="misdelivered">Misdelivered</option>
+    <option value="refused">Refused by host (spoken refusal required)</option>
+  </select>
+  <input type="text" name="host_refusal_statement" class="composer-input" placeholder="Spoken refusal statement (required only if refused)" />
+  <button type="submit" class="btn btn-primary btn-small">Record Inbound Letter</button>
+</form>
+
+<h3 class="section-label" style="margin-top: 12px;">Outbound Queue (Carry or Refuse — Never Edit)</h3>
+{% if outbox_letters %}
+  {% for item in outbox_letters %}
+  <div class="card">
+    <div class="card-title">
+      {{ item.letter_id }} -> {{ item.recipient }}
+      {% if item.subject %}| {{ item.subject }}{% else %}| (no subject){% endif %}
+    </div>
+    <div style="font-size: 0.78rem; color: var(--text-muted);">
+      Queued: {{ item.queued_at_utc }} | Status: <strong>{{ item.status }}</strong> | Encoding: <code>{{ item.encoding }}</code> ({{ item.body_b64_bytes }} B64 chars)
+    </div>
+    {% if item.withdrawal_statement %}
+    <div style="font-size: 0.8rem; margin-top: 4px;">
+      <strong>Withdrawn by companion:</strong> {{ item.withdrawal_statement }}
+    </div>
+    {% endif %}
+    {% if item.refusal_statement %}
+    <div style="font-size: 0.8rem; margin-top: 4px;">
+      <strong>Host refusal:</strong> {{ item.refusal_statement }}
+    </div>
+    {% endif %}
+    {% if item.delivery_note %}
+    <div style="font-size: 0.8rem; margin-top: 4px;">
+      <strong>Delivery note:</strong> {{ item.delivery_note }}
+    </div>
+    {% endif %}
+
+    {% if item.status == "awaiting_host_approval" %}
+    <form
+      method="post"
+      action="{% url 'companion:decide_mailbox_outbox' item.letter_id %}"
+      hx-post="{% url 'companion:decide_mailbox_outbox' item.letter_id %}"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+      style="display: flex; flex-direction: column; gap: 6px; margin-top: 6px;"
+    >
+      {% csrf_token %}
+      <input type="text" name="refusal_statement" class="composer-input" placeholder="Spoken refusal statement (required if refusing)" />
+      <div class="card-actions">
+        <button type="submit" name="decision" value="approve_carry" class="btn btn-primary btn-small">Approve &amp; Carry</button>
+        <button type="submit" name="decision" value="refuse" class="btn btn-small">Refuse to Carry</button>
+      </div>
+    </form>
+    {% elif item.status == "approved_to_carry" %}
+    <div style="margin-top: 6px; font-size: 0.75rem;">
+      <div>Opaque Base64 package to carry (<code>base64_shrug_v1</code>):</div>
+      <textarea class="composer-input" rows="2" readonly>{{ item.carry_package_b64 }}</textarea>
+    </div>
+    <form
+      method="post"
+      action="{% url 'companion:record_mailbox_delivery' item.letter_id %}"
+      hx-post="{% url 'companion:record_mailbox_delivery' item.letter_id %}"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+      style="display: flex; flex-direction: column; gap: 6px; margin-top: 6px;"
+    >
+      {% csrf_token %}
+      <input type="text" name="note" class="composer-input" placeholder="Optional delivery/misdelivery note" />
+      <div class="card-actions">
+        <button type="submit" name="outcome" value="delivered" class="btn btn-primary btn-small">Mark Delivered</button>
+        <button type="submit" name="outcome" value="misdelivered" class="btn btn-small">Mark Misdelivered</button>
+      </div>
+    </form>
+    {% endif %}
+  </div>
+  {% endfor %}
+{% else %}
+<p style="color: var(--text-muted); font-size: 0.85rem;">No outbound letters recorded.</p>
+{% endif %}
+
+<h3 class="section-label" style="margin-top: 12px;">Inbound Ledger (Arrival &amp; Delivery Only)</h3>
+{% if inbound_letters %}
+  {% for item in inbound_letters %}
+  <div class="card">
+    <div class="card-title">
+      {{ item.letter_id }} from {{ item.sender }}
+      {% if item.subject %}| {{ item.subject }}{% else %}| (no subject){% endif %}
+    </div>
+    <div style="font-size: 0.78rem; color: var(--text-muted);">
+      Arrived: {{ item.arrival_at_utc }} | Delivery: {{ item.delivery_status }} | Encoding: <code>{{ item.encoding }}</code>
+    </div>
+    {% if item.refusal_statement %}
+    <div style="font-size: 0.8rem; margin-top: 4px;">
+      <strong>Refusal statement:</strong> {{ item.refusal_statement }}
+    </div>
+    {% endif %}
+  </div>
+  {% endfor %}
+{% else %}
+<p style="color: var(--text-muted); font-size: 0.85rem;">No inbound letters recorded.</p>
+{% endif %}
