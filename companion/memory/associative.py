@@ -41,6 +41,10 @@ from companion.memory.library import (
     is_valid_person_block_id,
     list_library_blocks,
 )
+from companion.memory.pointer_audit import (
+    build_canonical_claim_pointer_text,
+    compute_claim_source_sha256,
+)
 from companion.memory.stats import resolve_stats_dir
 from companion.memory.vector_store import (
     cosine_similarity_unit,
@@ -1201,22 +1205,30 @@ def sync_library_pointers_to_ltm(
             if claim.status != "active":
                 continue
             live_keys.add((block.id, claim.id))
-            pointer_text = claim.text.strip()
+            claim_dict = claim.to_dict()
+            pointer_text = build_canonical_claim_pointer_text(block.id, claim_dict)
             if claim.entry_schema == "belief" and claim.commits_to:
                 pointer_text = f"{pointer_text} (Commits to: {claim.commits_to})"
-            text_sha = hashlib.sha256(pointer_text.encode("utf-8")).hexdigest()
+            text_sha = compute_claim_source_sha256(block.id, claim_dict)
             ltm_id = f"ltm_{block.id.replace('/', '_')}_{claim.id}"
 
             existing = vectors_con.execute(
-                "SELECT id, producer_json, status FROM ltm_memories WHERE id = ?",
+                "SELECT id, producer_json, metadata_json, status FROM ltm_memories WHERE id = ?",
                 (ltm_id,),
             ).fetchone()
             if existing is not None and str(existing["status"] or "") == "active":
                 try:
-                    prev_meta = json.loads(str(existing["producer_json"] or "{}"))
+                    prev_meta = json.loads(str(existing["metadata_json"] or "{}"))
                 except ValueError:
                     prev_meta = {}
-                if prev_meta.get("source_text_sha256") == text_sha:
+                try:
+                    prev_prod = json.loads(str(existing["producer_json"] or "{}"))
+                except ValueError:
+                    prev_prod = {}
+                if prev_meta.get("source_text_sha256") == text_sha or (
+                    not prev_meta.get("source_text_sha256")
+                    and prev_prod.get("source_text_sha256") == text_sha
+                ):
                     skipped_unchanged += 1
                     continue
 
@@ -1264,6 +1276,7 @@ def sync_library_pointers_to_ltm(
                 created_at=now_epoch,
                 evidence=evidence_val,
                 producer_json=json.dumps(producer, ensure_ascii=False),
+                metadata={"source_text_sha256": text_sha},
             )
             synced += 1
             changed_rows.append(

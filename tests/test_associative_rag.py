@@ -933,3 +933,61 @@ def test_turn_loop_associative_shadow_active_and_nonfatal_isolation(tmp_path: Pa
         )
     )
     assert any(ev.event == "done" for ev in events)
+
+
+def test_synced_library_pointers_pass_pointer_consistency_audit(tmp_path: Path) -> None:
+    """Pointers synced by `sync_library_pointers_to_ltm` pass `verify_ltm_pointer_consistency` with 0 drift."""
+    from companion.memory.associative import sync_library_pointers_to_ltm
+    from companion.memory.pointer_audit import verify_ltm_pointer_consistency
+
+    lib_dir = tmp_path / "library"
+    (lib_dir / "people").mkdir(parents=True)
+    (lib_dir / "interests.json").write_text(
+        json.dumps(
+            {
+                "id": "interests",
+                "summary": "Interests",
+                "claims": [
+                    {"id": "int-1", "text": "Astronomy and orbital mechanics.", "evidence": "TOLD", "status": "active"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (lib_dir / "mistakes.json").write_text(
+        json.dumps(
+            {
+                "id": "mistakes",
+                "summary": "Mistakes",
+                "claims": [
+                    {
+                        "id": "m-1",
+                        "text": "Guessed an unmeasured duration.",
+                        "evidence": "TOLD",
+                        "status": "active",
+                        "trigger_type": "topical",
+                        "behavioral_triggers": [],
+                        "correction": {"text": "Check runtime clock first.", "supersedes": "m-1", "authoritative": True},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    vcon = open_vectors_db(tmp_path / "memory_vectors.sqlite")
+    try:
+        embedder = ScriptedEmbeddingClient(default_vector=_unit_vec(1), model="embed-v1")
+        sync_res = sync_library_pointers_to_ltm(
+            vcon,
+            library_dir=lib_dir,
+            embedding_client=embedder,
+            primary_username="host",
+        )
+        assert sync_res["synced"] == 2
+        audit_rep = verify_ltm_pointer_consistency(vcon, library_dir=lib_dir)
+        assert audit_rep.checked_count == 2
+        assert audit_rep.healthy_count == 2
+        assert audit_rep.drifted_flagged == ()
+        assert audit_rep.orphans_archived == ()
+    finally:
+        vcon.close()

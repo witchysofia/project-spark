@@ -187,11 +187,8 @@ def verify_ltm_pointer_consistency(
     has_meta_json = "metadata_json" in cols
     has_sha_col = "source_text_sha256" in cols
     has_content_col = "content" in cols
-    embed_col = (
-        "embedding_blob"
-        if "embedding_blob" in cols
-        else ("embedding" if "embedding" in cols else "")
-    )
+    has_text_col = "text" in cols
+    embed_cols = [c for c in ("vector", "embedding", "embedding_blob") if c in cols]
 
     where_sql = "kind IN ('library_pointer', 'mistake_pointer')"
     if has_status:
@@ -288,11 +285,14 @@ def verify_ltm_pointer_consistency(
                 if has_content_col:
                     set_clauses.append("content = ?")
                     params.append(canonical_text)
+                if has_text_col:
+                    set_clauses.append("text = ?")
+                    params.append(canonical_text)
                 if has_sha_col:
                     set_clauses.append("source_text_sha256 = ?")
                     params.append(disk_sha)
-                if embed_col:
-                    set_clauses.append(f"{embed_col} = ?")
+                for ec in embed_cols:
+                    set_clauses.append(f"{ec} = ?")
                     params.append(new_blob)
                 if has_meta_json:
                     set_clauses.append("metadata_json = ?")
