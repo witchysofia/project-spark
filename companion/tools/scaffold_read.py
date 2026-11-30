@@ -1,0 +1,1284 @@
+"""Read-only scaffold source inspection, narrow telemetry summary, and citation verifier (`sug_0522f367dc2c`).
+
+Primary-user-only read-only tools allowing the companion to inspect its own scaffold
+source, verify plan citations against live AST/lines, check env variable names
+(never values), and independently verify measured cache & emotion telemetry.
+
+Hard Security Guarantees:
+- Strict read-only: zero write paths anywhere in this module.
+- `Path.resolve(strict=True)` is ALWAYS executed BEFORE allowlist prefix checks
+  so symlinks / directory junctions escaping allowlisted roots or targeting
+  `.env` / `data/diary/` / `data/nightmares/` / `data/db/` are hard-refused.
+- No tree-wide regex/glob text search tool (prevents token-flood scraping).
+- Every call (allowed or refused) is audit-logged to `data/logs/companion.jsonl`
+  under `category="scaffold_read"` without ever logging secrets or file bodies.
+"""
+
+from __future__ import annotations
+
+import ast
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+from companion.config import get_base_dir
+from companion.logging_store import log_companion_event
+from companion.memory.cache_telemetry import (
+    load_cache_telemetry_events,
+    summarize_cache_telemetry,
+)
+from companion.memory.emotion_telemetry import (
+    evaluate_format_reminder_gate,
+    load_emotion_telemetry_events,
+    summarize_emotion_telemetry,
+)
+
+ALLOWED_READ_ROOTS: tuple[str, ...] = (
+    "companion",
+    "config",
+    "tests",
+    "docs/future_implementations",
+    "data/library",
+    "data/shelf",
+)
+
+DENIED_PATH_PREFIXES: tuple[str, ...] = (
+    ".env",
+    "data/diary",
+    "data/nightmares",
+    "data/db",
+    "data/backups",
+    "data/browser_profile",
+    "data/attachments",
+    "data/mailbox",
+)
+
+MAX_LIST_ENTRIES: int = 200
+MAX_SPAN_LINES: int = 200
+MAX_SPAN_CHARS: int = 24_000
+MAX_SYMBOL_MATCHES: int = 30
+MAX_CITATIONS_PER_CALL: int = 50
+MAX_RECENT_TELEMETRY: int = 50
+
+_ENV_KEY_RE = re.compile(r"^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$")
+
+
+class ScaffoldAccessError(PermissionError):
+    """Raised when a requested path violates allowlist, denylist, or symlink confinement."""
+
+
+def _resolve_repo_root(repo_dir: str | Path | None = None) -> Path:
+    base = Path(repo_dir) if repo_dir is not None else get_base_dir()
+    return base.resolve(strict=True)
+
+
+def _normalize_rel_input(raw_path: str) -> str:
+    cleaned = str(raw_path or "").strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if not cleaned:
+        raise ValueError("path must be a non-empty repository-relative path")
+    if "\x00" in cleaned:
+        raise ScaffoldAccessError("denied scaffold path: NUL byte in path")
+    if cleaned.startswith("/") or (len(cleaned) >= 2 and cleaned[1] == ":"):
+        raise ScaffoldAccessError("denied scaffold path: absolute paths are not permitted")
+    parts = [p for p in cleaned.split("/") if p]
+    if any(p == ".." for p in parts):
+        raise ScaffoldAccessError("denied scaffold path: parent traversal '..' is not permitted")
+    return "/".join(parts)
+
+
+def _matches_denied_prefix(rel_posix: str) -> bool:
+    low = rel_posix.strip().lower().lstrip("/")
+    if not low:
+        return True
+    segments = low.split("/")
+    if any(seg == ".git" or seg == ".env" or seg.startswith(".env.") for seg in segments):
+        return True
+    for pref in DENIED_PATH_PREFIXES:
+        p = pref.lower().rstrip("/")
+        if low == p or low.startswith(p + "/"):
+            return True
+    return False
+
+
+def _matches_allowed_root(rel_posix: str) -> bool:
+    low = rel_posix.strip().lower().lstrip("/")
+    for root in ALLOWED_READ_ROOTS:
+        r = root.lower().rstrip("/")
+        if low == r or low.startswith(r + "/"):
+            return True
+    return False
+
+
+def _resolve_allowed_file(
+    raw_path: str,
+    *,
+    repo_root: Path,
+) -> tuple[Path, str]:
+    """Resolve `raw_path` with `Path.resolve(strict=True)` BEFORE allowlist validation."""
+    norm_input = _normalize_rel_input(raw_path)
+
+    # Check raw input against denied prefixes immediately (prevents existence probing).
+    if _matches_denied_prefix(norm_input):
+        raise ScaffoldAccessError(f"path is denied by scaffold policy: {norm_input!r}")
+
+    candidate = repo_root / Path(norm_input)
+    try:
+        resolved = candidate.resolve(strict=True)
+    except FileNotFoundError as exc:
+        if not _matches_allowed_root(norm_input):
+            raise ScaffoldAccessError(
+                f"path is outside allowlisted scaffold roots: {norm_input!r}"
+            ) from exc
+        raise FileNotFoundError(f"scaffold file not found: {norm_input!r}") from exc
+    except OSError as exc:
+        raise ScaffoldAccessError(f"cannot resolve scaffold path {norm_input!r}: {exc}") from exc
+
+    # Verify resolved real path stays inside repo_root (catches symlinks/junctions escaping repo).
+    if not resolved.is_relative_to(repo_root):
+        raise ScaffoldAccessError(
+            f"symlink escapes repository root for requested path: {norm_input!r}"
+        )
+
+    canonical_rel = resolved.relative_to(repo_root).as_posix()
+
+    # Check resolved canonical path against denylist AND allowlist.
+    if _matches_denied_prefix(canonical_rel):
+        raise ScaffoldAccessError(
+            f"path is denied by scaffold policy after symlink resolution: {norm_input!r}"
+        )
+    if not _matches_allowed_root(canonical_rel):
+        raise ScaffoldAccessError(
+            f"path is outside allowlisted scaffold roots after symlink resolution: {norm_input!r}"
+        )
+    if not resolved.is_file():
+        raise ValueError(f"target is not a regular file: {canonical_rel!r}")
+
+    return resolved, canonical_rel
+
+
+def _audit_log(
+    *,
+    tool: str,
+    status: str,
+    detail: dict[str, Any],
+    logs_dir: str | Path | None = None,
+    turn_id: str = "",
+    now_utc: dt.datetime | None = None,
+) -> None:
+    payload = {"tool": tool, "status": status, **detail}
+    if turn_id:
+        payload["turn_id"] = turn_id
+    log_companion_event(
+        category="scaffold_read",
+        level="info" if status == "ok" else "warning",
+        message=f"scaffold_read:{tool} ({status})",
+        detail=payload,
+        logs_dir=logs_dir,
+        now_utc=now_utc,
+        emit_python_log=False,
+    )
+
+
+def _iter_allowlisted_files(
+    repo_root: Path,
+    *,
+    prefix: str = "",
+) -> list[tuple[Path, str]]:
+    """Yield `(resolved_path, canonical_rel)` for all allowlisted regular files."""
+    clean_prefix = ""
+    if prefix:
+        clean_prefix = _normalize_rel_input(prefix)
+        if _matches_denied_prefix(clean_prefix):
+            raise ScaffoldAccessError(f"path is denied by scaffold policy: {clean_prefix!r}")
+        # Allow either a subpath of an allowed root OR an ancestor of an allowed root (e.g. "data" or "docs").
+        is_allowed_or_ancestor = _matches_allowed_root(clean_prefix) or any(
+            r.lower().startswith(clean_prefix.lower() + "/") for r in ALLOWED_READ_ROOTS
+        )
+        if not is_allowed_or_ancestor:
+            raise ScaffoldAccessError(
+                f"prefix is outside allowlisted scaffold roots: {clean_prefix!r}"
+            )
+
+    seen_rel: set[str] = set()
+    results: list[tuple[Path, str]] = []
+
+    for root_rel in ALLOWED_READ_ROOTS:
+        root_candidate = repo_root / Path(root_rel)
+        if not root_candidate.exists():
+            continue
+        try:
+            root_resolved = root_candidate.resolve(strict=True)
+        except OSError:
+            continue
+        if not root_resolved.is_relative_to(repo_root):
+            continue
+        for dirpath, dirnames, filenames in os.walk(root_resolved):
+            dirnames.sort()
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if d != "__pycache__"
+                and not d.startswith(".")
+                and not (Path(dirpath) / d).is_symlink()
+            ]
+            for fname in sorted(filenames):
+                if fname.endswith((".pyc", ".pyo")):
+                    continue
+                fpath = Path(dirpath) / fname
+                try:
+                    fresolved = fpath.resolve(strict=True)
+                except OSError:
+                    continue
+                if not fresolved.is_file() or not fresolved.is_relative_to(repo_root):
+                    continue
+                crel = fresolved.relative_to(repo_root).as_posix()
+                if _matches_denied_prefix(crel) or not _matches_allowed_root(crel):
+                    continue
+                if clean_prefix and not (
+                    crel == clean_prefix or crel.startswith(clean_prefix + "/")
+                ):
+                    continue
+                if crel not in seen_rel:
+                    seen_rel.add(crel)
+                    results.append((fresolved, crel))
+
+    results.sort(key=lambda item: item[1])
+    return results
+
+
+def _collect_ast_symbols(source: str) -> list[dict[str, Any]]:
+    """Extract classes, functions, async functions, and top-level constants via `ast.parse`."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return []
+
+    symbols: list[dict[str, Any]] = []
+
+    def _visit(node: ast.AST, parents: tuple[str, ...]) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                qual = ".".join((*parents, child.name))
+                symbols.append(
+                    {
+                        "qualname": qual,
+                        "name": child.name,
+                        "kind": "class",
+                        "start_line": int(child.lineno),
+                        "end_line": int(getattr(child, "end_lineno", child.lineno) or child.lineno),
+                        "signature": "",
+                    }
+                )
+                _visit(child, (*parents, child.name))
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                qual = ".".join((*parents, child.name))
+                kind = "async_function" if isinstance(child, ast.AsyncFunctionDef) else "function"
+                try:
+                    sig = f"({ast.unparse(child.args)})"
+                except Exception:
+                    sig = "()"
+                symbols.append(
+                    {
+                        "qualname": qual,
+                        "name": child.name,
+                        "kind": kind,
+                        "start_line": int(child.lineno),
+                        "end_line": int(getattr(child, "end_lineno", child.lineno) or child.lineno),
+                        "signature": sig,
+                    }
+                )
+                _visit(child, (*parents, child.name))
+            elif not parents and isinstance(child, ast.Assign):
+                for tgt in child.targets:
+                    if isinstance(tgt, ast.Name):
+                        symbols.append(
+                            {
+                                "qualname": tgt.id,
+                                "name": tgt.id,
+                                "kind": "constant",
+                                "start_line": int(child.lineno),
+                                "end_line": int(
+                                    getattr(child, "end_lineno", child.lineno) or child.lineno
+                                ),
+                                "signature": "",
+                            }
+                        )
+            elif not parents and isinstance(child, ast.AnnAssign) and isinstance(
+                child.target, ast.Name
+            ):
+                symbols.append(
+                    {
+                        "qualname": child.target.id,
+                        "name": child.target.id,
+                        "kind": "constant",
+                        "start_line": int(child.lineno),
+                        "end_line": int(
+                            getattr(child, "end_lineno", child.lineno) or child.lineno
+                        ),
+                        "signature": "",
+                    }
+                )
+
+    _visit(tree, ())
+    return symbols
+
+
+def _find_enclosing_symbol(
+    symbols: Sequence[dict[str, Any]],
+    start_line: int,
+    end_line: int,
+) -> dict[str, Any] | None:
+    """Return the innermost class/function enclosing `start_line` (or midpoint of span)."""
+    target_line = start_line
+    enclosing = [
+        s
+        for s in symbols
+        if s["kind"] in ("class", "function", "async_function")
+        and s["start_line"] <= target_line <= s["end_line"]
+    ]
+    if not enclosing and end_line >= start_line:
+        mid = (start_line + end_line) // 2
+        enclosing = [
+            s
+            for s in symbols
+            if s["kind"] in ("class", "function", "async_function")
+            and s["start_line"] <= mid <= s["end_line"]
+        ]
+    if not enclosing:
+        return None
+    enclosing.sort(key=lambda s: (s["end_line"] - s["start_line"], -s["qualname"].count(".")))
+    best = enclosing[0]
+    return {
+        "qualname": best["qualname"],
+        "kind": best["kind"],
+        "start_line": best["start_line"],
+        "end_line": best["end_line"],
+    }
+
+
+def list_scaffold_files(
+    prefix: str = "",
+    *,
+    max_entries: int = MAX_LIST_ENTRIES,
+    repo_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    turn_id: str = "",
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """List allowlisted scaffold files under an optional repository-relative prefix."""
+    repo_root = _resolve_repo_root(repo_dir)
+    cap = max(1, min(int(max_entries or MAX_LIST_ENTRIES), MAX_LIST_ENTRIES))
+    try:
+        items = _iter_allowlisted_files(repo_root, prefix=prefix)
+    except (ScaffoldAccessError, ValueError) as exc:
+        _audit_log(
+            tool="list_scaffold_files",
+            status="refused",
+            detail={"prefix": str(prefix or ""), "error": str(exc)},
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=now_utc,
+        )
+        return {"ok": False, "status": "refused", "error": str(exc)}
+
+    total = len(items)
+    truncated = total > cap
+    sliced = items[:cap]
+    entries = [
+        {"path": crel, "bytes": int(fpath.stat().st_size)}
+        for fpath, crel in sliced
+    ]
+    _audit_log(
+        tool="list_scaffold_files",
+        status="ok",
+        detail={
+            "prefix": str(prefix or ""),
+            "returned": len(entries),
+            "total_matching": total,
+            "truncated": truncated,
+        },
+        logs_dir=logs_dir,
+        turn_id=turn_id,
+        now_utc=now_utc,
+    )
+    return {
+        "ok": True,
+        "evidence": "MEASURED",
+        "prefix": str(prefix or ""),
+        "allowed_roots": list(ALLOWED_READ_ROOTS),
+        "files": entries,
+        "returned": len(entries),
+        "total_matching": total,
+        "truncated": truncated,
+        "cap_reason": "max_entries_cap" if truncated else "",
+    }
+
+
+def read_scaffold_span(
+    path: str,
+    start_line: int = 1,
+    end_line: int | None = None,
+    *,
+    max_lines: int = MAX_SPAN_LINES,
+    max_chars: int = MAX_SPAN_CHARS,
+    repo_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    turn_id: str = "",
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Read an exact numbered line span with AST enclosing symbol, total_lines, and loud truncation."""
+    repo_root = _resolve_repo_root(repo_dir)
+    try:
+        resolved, canonical_rel = _resolve_allowed_file(path, repo_root=repo_root)
+    except (ScaffoldAccessError, FileNotFoundError, ValueError) as exc:
+        _audit_log(
+            tool="read_scaffold_span",
+            status="refused",
+            detail={"path": str(path or ""), "error": str(exc)},
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=now_utc,
+        )
+        return {"ok": False, "status": "refused", "error": str(exc)}
+
+    raw_bytes = resolved.read_bytes()
+    sha12 = hashlib.sha256(raw_bytes).hexdigest()[:12]
+    text = raw_bytes.decode("utf-8", errors="replace")
+    all_lines = text.splitlines()
+    total_lines = len(all_lines)
+
+    eff_max_lines = max(1, min(int(max_lines or MAX_SPAN_LINES), MAX_SPAN_LINES))
+    eff_max_chars = max(200, min(int(max_chars or MAX_SPAN_CHARS), MAX_SPAN_CHARS))
+
+    try:
+        req_start = max(1, int(start_line))
+    except (TypeError, ValueError):
+        return {"ok": False, "status": "refused", "error": "start_line must be a positive integer"}
+
+    if end_line is None:
+        req_end = min(total_lines, req_start + eff_max_lines - 1) if total_lines > 0 else 0
+    else:
+        try:
+            req_end = int(end_line)
+        except (TypeError, ValueError):
+            return {"ok": False, "status": "refused", "error": "end_line must be an integer"}
+        if req_end < req_start:
+            return {"ok": False, "status": "refused", "error": "end_line must be >= start_line"}
+
+    if total_lines == 0 or req_start > total_lines:
+        _audit_log(
+            tool="read_scaffold_span",
+            status="ok",
+            detail={
+                "path": canonical_rel,
+                "start_line": req_start,
+                "end_line": req_end,
+                "total_lines": total_lines,
+                "returned_lines": 0,
+                "truncated": False,
+            },
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=now_utc,
+        )
+        return {
+            "ok": True,
+            "evidence": "MEASURED",
+            "path": canonical_rel,
+            "sha256_prefix": sha12,
+            "start_line": req_start,
+            "end_line": req_start - 1,
+            "total_lines": total_lines,
+            "requested_lines": 0,
+            "returned_lines": 0,
+            "truncated": False,
+            "cap_reason": "",
+            "enclosing_symbol": None,
+            "symbols_in_span": [],
+            "content": "",
+        }
+
+    clamped_req_end = min(req_end, total_lines)
+    requested_lines = clamped_req_end - req_start + 1
+
+    truncated = False
+    cap_reason = ""
+    effective_end = clamped_req_end
+    if requested_lines > eff_max_lines:
+        effective_end = req_start + eff_max_lines - 1
+        truncated = True
+        cap_reason = "max_lines_cap"
+
+    numbered: list[str] = []
+    used_chars = 0
+    actual_end = req_start - 1
+    for ln_no in range(req_start, effective_end + 1):
+        formatted = f"{ln_no}: {all_lines[ln_no - 1]}"
+        added = len(formatted) + (1 if numbered else 0)
+        if numbered and used_chars + added > eff_max_chars:
+            truncated = True
+            cap_reason = "max_chars_cap"
+            break
+        if not numbered and added > eff_max_chars:
+            numbered.append(formatted[:eff_max_chars])
+            used_chars = eff_max_chars
+            actual_end = ln_no
+            truncated = True
+            cap_reason = "max_chars_cap"
+            break
+        numbered.append(formatted)
+        used_chars += added
+        actual_end = ln_no
+
+    returned_lines = len(numbered)
+    enclosing_symbol: dict[str, Any] | None = None
+    symbols_in_span: list[dict[str, Any]] = []
+    if resolved.suffix.lower() == ".py":
+        ast_syms = _collect_ast_symbols(text)
+        enclosing_symbol = _find_enclosing_symbol(ast_syms, req_start, actual_end)
+        symbols_in_span = [
+            {
+                "qualname": s["qualname"],
+                "kind": s["kind"],
+                "start_line": s["start_line"],
+                "end_line": s["end_line"],
+            }
+            for s in ast_syms
+            if s["start_line"] <= actual_end and s["end_line"] >= req_start
+        ][:20]
+
+    _audit_log(
+        tool="read_scaffold_span",
+        status="ok",
+        detail={
+            "path": canonical_rel,
+            "start_line": req_start,
+            "end_line": actual_end,
+            "total_lines": total_lines,
+            "requested_lines": requested_lines,
+            "returned_lines": returned_lines,
+            "truncated": truncated,
+            "cap_reason": cap_reason,
+        },
+        logs_dir=logs_dir,
+        turn_id=turn_id,
+        now_utc=now_utc,
+    )
+
+    return {
+        "ok": True,
+        "evidence": "MEASURED",
+        "path": canonical_rel,
+        "sha256_prefix": sha12,
+        "start_line": req_start,
+        "end_line": actual_end,
+        "total_lines": total_lines,
+        "requested_lines": requested_lines,
+        "returned_lines": returned_lines,
+        "truncated": truncated,
+        "cap_reason": cap_reason,
+        "enclosing_symbol": enclosing_symbol,
+        "symbols_in_span": symbols_in_span,
+        "content": "\n".join(numbered),
+    }
+
+
+def lookup_scaffold_symbol(
+    symbol_name: str,
+    *,
+    path: str = "",
+    max_matches: int = MAX_SYMBOL_MATCHES,
+    repo_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    turn_id: str = "",
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """AST-only symbol definition lookup across allowlisted Python files (no regex text grep)."""
+    target = str(symbol_name or "").strip()
+    if not target:
+        return {"ok": False, "status": "refused", "error": "symbol_name must be a non-empty string"}
+
+    repo_root = _resolve_repo_root(repo_dir)
+    cap = max(1, min(int(max_matches or MAX_SYMBOL_MATCHES), MAX_SYMBOL_MATCHES))
+
+    try:
+        files = _iter_allowlisted_files(repo_root, prefix=path)
+    except (ScaffoldAccessError, ValueError) as exc:
+        _audit_log(
+            tool="lookup_scaffold_symbol",
+            status="refused",
+            detail={"symbol_name": target, "path": str(path or ""), "error": str(exc)},
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=now_utc,
+        )
+        return {"ok": False, "status": "refused", "error": str(exc)}
+
+    py_files = [(fp, rel) for fp, rel in files if fp.suffix.lower() == ".py"]
+    exact_matches: list[dict[str, Any]] = []
+    ci_matches: list[dict[str, Any]] = []
+    target_low = target.lower()
+
+    for fp, rel in py_files:
+        try:
+            src = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        total_lines = len(src.splitlines())
+        for sym in _collect_ast_symbols(src):
+            q = sym["qualname"]
+            n = sym["name"]
+            entry = {
+                "path": rel,
+                "qualname": q,
+                "kind": sym["kind"],
+                "start_line": sym["start_line"],
+                "end_line": sym["end_line"],
+                "signature": sym["signature"],
+                "total_lines": total_lines,
+            }
+            if q == target or n == target or q.endswith("." + target):
+                exact_matches.append(entry)
+            elif (
+                q.lower() == target_low
+                or n.lower() == target_low
+                or q.lower().endswith("." + target_low)
+            ):
+                ci_matches.append(entry)
+
+    all_matches = exact_matches if exact_matches else ci_matches
+    total = len(all_matches)
+    truncated = total > cap
+    sliced = all_matches[:cap]
+
+    _audit_log(
+        tool="lookup_scaffold_symbol",
+        status="ok",
+        detail={
+            "symbol_name": target,
+            "path": str(path or ""),
+            "returned": len(sliced),
+            "total_matches": total,
+            "truncated": truncated,
+        },
+        logs_dir=logs_dir,
+        turn_id=turn_id,
+        now_utc=now_utc,
+    )
+
+    return {
+        "ok": True,
+        "evidence": "MEASURED",
+        "symbol_name": target,
+        "matches": sliced,
+        "returned": len(sliced),
+        "total_matches": total,
+        "truncated": truncated,
+        "cap_reason": "max_matches_cap" if truncated else "",
+    }
+
+
+def list_env_var_names(
+    *,
+    repo_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    turn_id: str = "",
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Return ONLY environment variable names and boolean non-empty presence — NEVER values."""
+    repo_root = _resolve_repo_root(repo_dir)
+    dotenv_presence: dict[str, bool] = {}
+
+    dotenv_path = repo_root / ".env"
+    if dotenv_path.is_file() and not dotenv_path.is_symlink():
+        try:
+            for line in dotenv_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                m = _ENV_KEY_RE.match(stripped)
+                if m:
+                    key = m.group(1)
+                    val_non_empty = bool(m.group(2).strip().strip('"').strip("'"))
+                    dotenv_presence[key] = val_non_empty
+        except OSError:
+            pass
+
+    example_names: set[str] = set()
+    example_path = repo_root / ".env.example"
+    if example_path.is_file() and not example_path.is_symlink():
+        try:
+            for line in example_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                m = _ENV_KEY_RE.match(stripped)
+                if m:
+                    example_names.add(m.group(1))
+        except OSError:
+            pass
+
+    model_referenced: set[str] = set()
+    models_cfg_path = repo_root / "config" / "models.json"
+    if models_cfg_path.is_file():
+        try:
+            raw_models = json.loads(models_cfg_path.read_text(encoding="utf-8"))
+            tiers = raw_models.get("tiers") if isinstance(raw_models, dict) else None
+            if isinstance(tiers, dict):
+                for entry in tiers.values():
+                    if isinstance(entry, dict) and isinstance(entry.get("api_key_env"), str):
+                        env_name = entry["api_key_env"].strip()
+                        if env_name:
+                            model_referenced.add(env_name)
+        except (OSError, ValueError):
+            pass
+
+    all_names = sorted(set(dotenv_presence.keys()) | example_names | model_referenced)
+    variables = [
+        {
+            "name": name,
+            "in_dotenv": name in dotenv_presence,
+            "is_set_non_empty": bool(
+                dotenv_presence.get(name, False) or bool(os.environ.get(name, "").strip())
+            ),
+            "referenced_in_models_config": name in model_referenced,
+        }
+        for name in all_names
+    ]
+
+    _audit_log(
+        tool="list_env_var_names",
+        status="ok",
+        detail={"count": len(variables)},
+        logs_dir=logs_dir,
+        turn_id=turn_id,
+        now_utc=now_utc,
+    )
+
+    return {
+        "ok": True,
+        "evidence": "MEASURED",
+        "variables": variables,
+        "count": len(variables),
+        "values_exposed": False,
+    }
+
+
+def _aggregate_cache_slice(events: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    reported = [e for e in events if e.get("cache_read_tokens") is not None]
+    pt = sum(int(e.get("prompt_tokens") or 0) for e in reported)
+    cr = sum(int(e.get("cache_read_tokens") or 0) for e in reported)
+    ui = sum(int(e.get("uncached_input_tokens") or 0) for e in reported)
+    ct = sum(int(e.get("completion_tokens") or 0) for e in events)
+    return {
+        "calls": len(events),
+        "reported_calls": len(reported),
+        "prompt_tokens": pt,
+        "cache_read_tokens": cr,
+        "uncached_input_tokens": ui,
+        "completion_tokens": ct,
+        "effective_cache_hit_ratio": round(cr / pt, 4) if pt > 0 else None,
+    }
+
+
+def read_telemetry_summary(
+    stream: str = "cache",
+    recent_limit: int = 10,
+    *,
+    stats_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    turn_id: str = "",
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Return measured aggregate statistics + recent numeric/label rows (zero raw prose)."""
+    clean_stream = str(stream or "").strip().lower()
+    if clean_stream not in ("cache", "emotion"):
+        err = f"unsupported telemetry stream {clean_stream!r}; expected 'cache' or 'emotion'"
+        _audit_log(
+            tool="read_telemetry_summary",
+            status="refused",
+            detail={"stream": clean_stream, "error": err},
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=now_utc,
+        )
+        return {"ok": False, "status": "refused", "error": err}
+
+    try:
+        limit = max(1, min(int(recent_limit), MAX_RECENT_TELEMETRY))
+    except (TypeError, ValueError):
+        limit = 10
+
+    if clean_stream == "cache":
+        summary = summarize_cache_telemetry(stats_dir=stats_dir)
+        all_events = load_cache_telemetry_events(stats_dir=stats_dir)
+        v2_events = [
+            e for e in all_events if str(e.get("layout_version") or "").startswith("v2")
+        ]
+        v2_growing = [
+            e
+            for e in v2_events
+            if int(e.get("session_turn_index") or 0) < 14
+            and int(e.get("round_index") or 0) == 0
+        ]
+        v2_sliding = [
+            e
+            for e in v2_events
+            if int(e.get("session_turn_index") or 0) >= 14
+            and int(e.get("round_index") or 0) == 0
+        ]
+        v2_tool_rounds = [
+            e for e in v2_events if int(e.get("round_index") or 0) > 0
+        ]
+        v2_long_tail = [
+            e
+            for e in v2_events
+            if int(e.get("prompt_tokens") or 0) >= 30_000
+            and int(e.get("round_index") or 0) == 0
+        ]
+
+        peak_total = summary["peak_window_counts"]["peak"] + summary["peak_window_counts"]["off_peak"]
+        peak_pct = (
+            round(summary["peak_window_counts"]["peak"] / peak_total, 4)
+            if peak_total > 0
+            else None
+        )
+
+        recent = [
+            {
+                "timestamp_utc": str(ev.get("timestamp_utc") or ""),
+                "session_turn_index": int(ev.get("session_turn_index") or 0),
+                "round_index": int(ev.get("round_index") or 0),
+                "layout_version": str(ev.get("layout_version") or ""),
+                "chip_id": str(ev.get("chip_id") or ""),
+                "model": str(ev.get("model") or ""),
+                "provider": str(ev.get("provider") or ""),
+                "deepseek_peak_window": str(ev.get("deepseek_peak_window") or ""),
+                "prompt_tokens": int(ev.get("prompt_tokens") or 0),
+                "cache_read_tokens": ev.get("cache_read_tokens"),
+                "cache_creation_tokens": ev.get("cache_creation_tokens"),
+                "uncached_input_tokens": ev.get("uncached_input_tokens"),
+                "completion_tokens": int(ev.get("completion_tokens") or 0),
+                "cache_hit_ratio": ev.get("cache_hit_ratio"),
+                "cache_reporting_status": str(ev.get("cache_reporting_status") or ""),
+                "total_segment_bytes": int(ev.get("total_segment_bytes") or 0),
+                "segment_count": len(ev.get("prompt_segments") or []),
+            }
+            for ev in all_events[-limit:]
+        ]
+
+        _audit_log(
+            tool="read_telemetry_summary",
+            status="ok",
+            detail={"stream": "cache", "total_calls": summary["total_calls"], "recent_returned": len(recent)},
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=now_utc,
+        )
+        return {
+            "ok": True,
+            "evidence": "MEASURED",
+            "stream": "cache",
+            "summary": summary,
+            "v2_slices": {
+                "growing_r0_ti_lt_14": _aggregate_cache_slice(v2_growing),
+                "steady_state_sliding_r0_ti_ge_14": _aggregate_cache_slice(v2_sliding),
+                "intra_turn_tool_rounds_r_gt_0": _aggregate_cache_slice(v2_tool_rounds),
+                "long_session_tail_r0_pt_ge_30k": _aggregate_cache_slice(v2_long_tail),
+            },
+            "peak_share_ratio": peak_pct,
+            "recent": recent,
+            "recent_returned": len(recent),
+        }
+
+    # stream == "emotion"
+    summary = summarize_emotion_telemetry(stats_dir=stats_dir)
+    gate = evaluate_format_reminder_gate(stats_dir=stats_dir)
+    all_events = load_emotion_telemetry_events(stats_dir=stats_dir)
+    recent = [
+        {
+            "timestamp_utc": str(ev.get("timestamp_utc") or ""),
+            "chip_id": str(ev.get("chip_id") or ""),
+            "model": str(ev.get("model") or ""),
+            "turn_mode": str(ev.get("turn_mode") or ""),
+            "tool_rounds": int(ev.get("tool_rounds") or 0),
+            "completion_tokens": int(ev.get("completion_tokens") or 0),
+            "outcome": str(ev.get("outcome") or ""),
+            "settled_emotion": str(ev.get("settled_emotion") or ""),
+            "emotion_source": str(ev.get("emotion_source") or ""),
+            "start_emotion": str(ev.get("start_emotion") or ""),
+            "end_emotion": str(ev.get("end_emotion") or ""),
+            "start_error": str(ev.get("start_error") or ""),
+            "end_error": str(ev.get("end_error") or ""),
+            "revised": bool(ev.get("revised", False)),
+        }
+        for ev in all_events[-limit:]
+    ]
+
+    _audit_log(
+        tool="read_telemetry_summary",
+        status="ok",
+        detail={"stream": "emotion", "total_turns": summary["total_turns"], "recent_returned": len(recent)},
+        logs_dir=logs_dir,
+        turn_id=turn_id,
+        now_utc=now_utc,
+    )
+    return {
+        "ok": True,
+        "evidence": "MEASURED",
+        "stream": "emotion",
+        "summary": summary,
+        "format_reminder_gate": gate,
+        "recent": recent,
+        "recent_returned": len(recent),
+    }
+
+
+def verify_plan_citations(
+    citations: Sequence[dict[str, Any]],
+    *,
+    repo_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    turn_id: str = "",
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Verify file/line/symbol/snippet citations against the live allowlisted tree."""
+    if not isinstance(citations, Sequence) or isinstance(citations, (str, bytes)):
+        return {"ok": False, "status": "refused", "error": "citations must be a list of objects"}
+
+    repo_root = _resolve_repo_root(repo_dir)
+    total_requested = len(citations)
+    truncated = total_requested > MAX_CITATIONS_PER_CALL
+    batch = list(citations[:MAX_CITATIONS_PER_CALL])
+
+    results: list[dict[str, Any]] = []
+    counts = {"ok": 0, "drifted": 0, "missing": 0, "denied": 0}
+
+    for item in batch:
+        if not isinstance(item, dict):
+            results.append({"status": "missing", "error": "citation entry must be an object"})
+            counts["missing"] += 1
+            continue
+
+        raw_path = str(item.get("path") or "").strip()
+        exp_symbol = str(item.get("expected_symbol") or "").strip()
+        exp_snippet = str(item.get("expected_snippet") or "")
+        raw_start = item.get("start_line")
+        raw_end = item.get("end_line")
+
+        try:
+            resolved, crel = _resolve_allowed_file(raw_path, repo_root=repo_root)
+        except ScaffoldAccessError as exc:
+            results.append({"path": raw_path, "status": "denied", "error": str(exc)})
+            counts["denied"] += 1
+            continue
+        except (FileNotFoundError, ValueError) as exc:
+            results.append({"path": raw_path, "status": "missing_file", "error": str(exc)})
+            counts["missing"] += 1
+            continue
+
+        text = resolved.read_text(encoding="utf-8", errors="replace")
+        lines = text.splitlines()
+        total_lines = len(lines)
+
+        start_ln = 1 if raw_start is None else int(raw_start)
+        end_ln = start_ln if raw_end is None else int(raw_end)
+        if start_ln < 1 or end_ln < start_ln or start_ln > total_lines or end_ln > total_lines:
+            results.append(
+                {
+                    "path": crel,
+                    "start_line": start_ln,
+                    "end_line": end_ln,
+                    "total_lines": total_lines,
+                    "status": "out_of_range",
+                    "error": f"cited span L{start_ln}-L{end_ln} exceeds file bounds 1..{total_lines}",
+                }
+            )
+            counts["missing"] += 1
+            continue
+
+        span_text = "\n".join(lines[start_ln - 1 : end_ln])
+        verdict: dict[str, Any] = {
+            "path": crel,
+            "start_line": start_ln,
+            "end_line": end_ln,
+            "total_lines": total_lines,
+            "status": "ok",
+        }
+
+        if exp_symbol and resolved.suffix.lower() == ".py":
+            ast_syms = _collect_ast_symbols(text)
+            overlapping = [
+                s
+                for s in ast_syms
+                if s["start_line"] <= end_ln
+                and s["end_line"] >= start_ln
+                and (
+                    s["qualname"] == exp_symbol
+                    or s["name"] == exp_symbol
+                    or s["qualname"].endswith("." + exp_symbol)
+                )
+            ]
+            if not overlapping:
+                relocated = [
+                    {
+                        "qualname": s["qualname"],
+                        "start_line": s["start_line"],
+                        "end_line": s["end_line"],
+                    }
+                    for s in ast_syms
+                    if s["qualname"] == exp_symbol
+                    or s["name"] == exp_symbol
+                    or s["qualname"].endswith("." + exp_symbol)
+                ]
+                verdict["status"] = "drifted_symbol"
+                verdict["expected_symbol"] = exp_symbol
+                verdict["actual_enclosing"] = _find_enclosing_symbol(ast_syms, start_ln, end_ln)
+                verdict["relocated_matches"] = relocated[:5]
+                counts["drifted"] += 1
+                results.append(verdict)
+                continue
+
+        if exp_snippet and exp_snippet not in span_text:
+            verdict["status"] = "drifted_snippet"
+            verdict["expected_snippet"] = exp_snippet[:120]
+            counts["drifted"] += 1
+            results.append(verdict)
+            continue
+
+        counts["ok"] += 1
+        results.append(verdict)
+
+    all_valid = counts["drifted"] == 0 and counts["missing"] == 0 and counts["denied"] == 0
+    _audit_log(
+        tool="verify_plan_citations",
+        status="ok",
+        detail={
+            "checked": len(results),
+            "all_valid": all_valid,
+            **counts,
+        },
+        logs_dir=logs_dir,
+        turn_id=turn_id,
+        now_utc=now_utc,
+    )
+    return {
+        "ok": True,
+        "evidence": "MEASURED",
+        "all_valid": all_valid,
+        "checked": len(results),
+        "total_requested": total_requested,
+        "truncated": truncated,
+        "cap_reason": "max_citations_cap" if truncated else "",
+        "ok_count": counts["ok"],
+        "drifted_count": counts["drifted"],
+        "missing_count": counts["missing"],
+        "denied_count": counts["denied"],
+        "results": results,
+    }
+
+
+SCAFFOLD_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "name": "list_scaffold_files",
+        "description": (
+            "Read-only primary-only tool: list files under allowlisted scaffold roots "
+            "(`companion/`, `config/`, `tests/`, `docs/future_implementations/`, `data/library/`, `data/shelf/`). "
+            "Hard-refuses `.env`, `data/diary/`, `data/nightmares/`, `data/db/`, `data/backups/`, "
+            "`data/browser_profile/`, `data/attachments/`, and `data/mailbox/`."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "prefix": {
+                    "type": "string",
+                    "description": "Optional repo-relative directory prefix inside allowlisted roots (e.g. 'companion/engine').",
+                },
+                "max_entries": {
+                    "type": "integer",
+                    "description": "Max files to return (1-200, default 200).",
+                },
+            },
+        },
+    },
+    {
+        "name": "read_scaffold_span",
+        "description": (
+            "Read-only primary-only tool: read a numbered line span from an allowlisted scaffold file. "
+            "Returns `total_lines`, AST `enclosing_symbol` (for `.py` files), `sha256_prefix`, and loud "
+            "truncation flags (`truncated`, `requested_lines`, `returned_lines`, `cap_reason`) if capped."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Repo-relative path inside allowlisted scaffold roots.",
+                },
+                "start_line": {
+                    "type": "integer",
+                    "description": "1-based start line (default 1).",
+                },
+                "end_line": {
+                    "type": "integer",
+                    "description": "1-based inclusive end line (optional; capped at 200 lines / 24,000 chars).",
+                },
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "lookup_scaffold_symbol",
+        "description": (
+            "Read-only primary-only tool: AST-only symbol definition lookup (classes, functions, "
+            "async functions, top-level constants) across allowlisted Python files. Returns exact file "
+            "paths, start/end line spans, signatures, and `total_lines`."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "symbol_name": {
+                    "type": "string",
+                    "description": "Symbol name or qualified name (e.g. 'run_turn' or 'BackupManifest').",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Optional allowlisted subpath filter (e.g. 'companion/engine').",
+                },
+            },
+            "required": ["symbol_name"],
+        },
+    },
+    {
+        "name": "list_env_var_names",
+        "description": (
+            "Read-only primary-only tool: list environment variable NAMES configured in `.env`, "
+            "`.env.example`, or `config/models.json` with boolean non-empty status. NEVER returns secret values."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "read_telemetry_summary",
+        "description": (
+            "Read-only primary-only tool: read measured aggregate statistics and recent numeric/label "
+            "entries from `cache_telemetry.jsonl` (`stream='cache'`) or `emotion_telemetry.jsonl` "
+            "(`stream='emotion'`). Never exposes raw prompt or reply prose."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "stream": {
+                    "type": "string",
+                    "enum": ["cache", "emotion"],
+                    "description": "Telemetry stream to summarize ('cache' or 'emotion').",
+                },
+                "recent_limit": {
+                    "type": "integer",
+                    "description": "Number of recent numeric/label records to include (1-50, default 10).",
+                },
+            },
+            "required": ["stream"],
+        },
+    },
+    {
+        "name": "verify_plan_citations",
+        "description": (
+            "Read-only primary-only tool: verify a list of file/line/symbol/snippet citations against "
+            "the live allowlisted scaffold tree to detect drifted or missing spans."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "citations": {
+                    "type": "array",
+                    "description": "List of citation objects with `path` and optional `start_line`, `end_line`, `expected_symbol`, `expected_snippet`.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "start_line": {"type": "integer"},
+                            "end_line": {"type": "integer"},
+                            "expected_symbol": {"type": "string"},
+                            "expected_snippet": {"type": "string"},
+                        },
+                        "required": ["path"],
+                    },
+                }
+            },
+            "required": ["citations"],
+        },
+    },
+]
+
+
+def make_scaffold_tool_handlers(
+    *,
+    repo_dir: str | Path | None = None,
+    stats_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    turn_id: str = "",
+    now_fn: Callable[[], dt.datetime] | None = None,
+) -> dict[str, Callable[[dict[str, Any]], dict[str, Any]]]:
+    """Build primary-user-only read-only scaffold tool handlers bound to isolated paths."""
+
+    def _now() -> dt.datetime:
+        return now_fn() if now_fn is not None else dt.datetime.now(dt.timezone.utc)
+
+    return {
+        "list_scaffold_files": lambda args: list_scaffold_files(
+            prefix=str(args.get("prefix") or ""),
+            max_entries=int(args.get("max_entries") or MAX_LIST_ENTRIES),
+            repo_dir=repo_dir,
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=_now(),
+        ),
+        "read_scaffold_span": lambda args: read_scaffold_span(
+            path=str(args.get("path") or ""),
+            start_line=int(args.get("start_line") or 1),
+            end_line=int(args["end_line"]) if args.get("end_line") is not None else None,
+            repo_dir=repo_dir,
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=_now(),
+        ),
+        "lookup_scaffold_symbol": lambda args: lookup_scaffold_symbol(
+            symbol_name=str(args.get("symbol_name") or ""),
+            path=str(args.get("path") or ""),
+            repo_dir=repo_dir,
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=_now(),
+        ),
+        "list_env_var_names": lambda _args: list_env_var_names(
+            repo_dir=repo_dir,
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=_now(),
+        ),
+        "read_telemetry_summary": lambda args: read_telemetry_summary(
+            stream=str(args.get("stream") or "cache"),
+            recent_limit=int(args.get("recent_limit") or 10),
+            stats_dir=stats_dir,
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=_now(),
+        ),
+        "verify_plan_citations": lambda args: verify_plan_citations(
+            citations=args.get("citations") if isinstance(args.get("citations"), list) else [],
+            repo_dir=repo_dir,
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=_now(),
+        ),
+    }

@@ -172,6 +172,10 @@ from companion.memory.threads import (
     MANAGE_THREADS_TOOL_SCHEMA,
     make_manage_threads_tool_handler,
 )
+from companion.tools.scaffold_read import (
+    SCAFFOLD_TOOL_SCHEMAS,
+    make_scaffold_tool_handlers,
+)
 from companion.tools.web_search import (
     FETCH_WEBPAGE_TOOL_SCHEMA,
     WEB_SEARCH_TOOL_SCHEMA,
@@ -795,6 +799,9 @@ def _make_default_tool_handlers(
     client: LLMClient,
     models_cfg: ModelsConfig,
     now_fn: Callable[[], dt.datetime],
+    stats_dir: str | Path | None = None,
+    repo_dir: str | Path | None = None,
+    turn_id: str = "",
 ) -> tuple[list[dict[str, Any]], dict[str, Callable[[dict[str, Any]], dict[str, Any]]]]:
     def _handle_load_block(args: dict[str, Any]) -> dict[str, Any]:
         return load_block(
@@ -944,6 +951,17 @@ def _make_default_tool_handlers(
             now_fn=now_fn,
         )
 
+        # Read-only scaffold source inspection, telemetry summary, & citation verifier (`sug_0522f367dc2c`).
+        scaffold_handlers = make_scaffold_tool_handlers(
+            repo_dir=repo_dir,
+            stats_dir=stats_dir,
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_fn=now_fn,
+        )
+        schemas.extend(SCAFFOLD_TOOL_SCHEMAS)
+        handlers.update(scaffold_handlers)
+
     # Read-only web search & webpage reader (primary-only unless allow_guests=true).
     try:
         ws_cfg = load_web_search_config(web_search_cfg_path)
@@ -978,6 +996,9 @@ def _execute_tool_call(
         or tc.arguments.get("query")
         or tc.arguments.get("username")
         or tc.arguments.get("target")
+        or tc.arguments.get("path")
+        or tc.arguments.get("symbol_name")
+        or tc.arguments.get("stream")
         or ""
     )
     key = action_key(tc.name, target, canonical_args)
@@ -1271,6 +1292,9 @@ def run_turn(
             client=llm,
             models_cfg=cfg,
             now_fn=clock_fn,
+            stats_dir=effective_stats_dir,
+            repo_dir=repo_dir,
+            turn_id=turn_id,
         )
         if extra_tool_schemas:
             existing_names = {t["name"] for t in tool_schemas}

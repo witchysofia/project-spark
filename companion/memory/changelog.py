@@ -20,6 +20,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import uuid
@@ -44,7 +45,11 @@ _REDACTED_PATH_PREFIXES: tuple[str, ...] = (
     ".env",
     "data/diary/",
     "data/attachments/",
+    "data/nightmares/",
+    "data/mailbox/",
+    "data/browser_profile/",
 )
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
 @dataclass(frozen=True)
@@ -226,11 +231,91 @@ def _run_git(repo_dir: Path, args: list[str]) -> str | None:
 
 
 def _is_redacted_path(rel_path: str) -> bool:
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = rel_path.replace("\\", "/").lstrip("./").strip()
+    low = norm.lower()
+    if low == ".env" or low.startswith(".env.") or "/.env" in low:
+        return True
     return any(
-        norm == pref or norm.startswith(pref)
+        low == pref.rstrip("/") or low.startswith(pref)
         for pref in _REDACTED_PATH_PREFIXES
     )
+
+
+def _format_commit_location_diffs(
+    repo_dir: Path,
+    short_sha: str,
+    fallback_paths: Sequence[str],
+    *,
+    max_hunks_per_file: int = 4,
+) -> list[str]:
+    """Return compact `path:Lstart-Lend (+add/-del)` location diffs for one commit."""
+    raw_patch = _run_git(
+        repo_dir,
+        [
+            "show",
+            "--format=",
+            "--unified=0",
+            "--no-color",
+            "--no-renames",
+            short_sha,
+        ],
+    )
+    if not raw_patch:
+        return list(fallback_paths)
+
+    per_file: dict[str, dict[str, Any]] = {}
+    current_path: str | None = None
+
+    for line in raw_patch.splitlines():
+        if line.startswith("diff --git "):
+            parts = line.split(" ")
+            b_part = parts[-1].strip() if len(parts) >= 4 else ""
+            if b_part.startswith("b/"):
+                b_part = b_part[2:]
+            b_part = b_part.strip('"')
+            if not b_part or _is_redacted_path(b_part):
+                current_path = None
+            else:
+                current_path = b_part
+                per_file.setdefault(
+                    current_path,
+                    {"ranges": [], "added": 0, "deleted": 0},
+                )
+            continue
+
+        if current_path is None:
+            continue
+
+        m = _HUNK_HEADER_RE.match(line)
+        if m:
+            old_count = int(m.group(2)) if m.group(2) is not None else 1
+            new_start = int(m.group(3))
+            new_count = int(m.group(4)) if m.group(4) is not None else 1
+            entry = per_file[current_path]
+            entry["added"] += new_count
+            entry["deleted"] += old_count
+            if new_count <= 1:
+                span = f"L{new_start}"
+            else:
+                span = f"L{new_start}-L{new_start + new_count - 1}"
+            entry["ranges"].append(span)
+
+    if not per_file:
+        return list(fallback_paths)
+
+    formatted: list[str] = []
+    for path, info in per_file.items():
+        ranges: list[str] = info["ranges"]
+        added = int(info["added"])
+        deleted = int(info["deleted"])
+        if ranges:
+            shown = ",".join(ranges[:max_hunks_per_file])
+            if len(ranges) > max_hunks_per_file:
+                shown += f",+{len(ranges) - max_hunks_per_file}h"
+            formatted.append(f"{path}:{shown} (+{added}/-{deleted})")
+        else:
+            formatted.append(path)
+    return formatted
 
 
 def _collect_git_events(
@@ -304,10 +389,11 @@ def _collect_git_events(
             for ln in lines[1:]
             if ln.strip() and not _is_redacted_path(ln.strip())
         ]
-        if len(touched) > 12:
-            details = tuple(touched[:12]) + (f"... (+{len(touched) - 12} more files)",)
+        located = _format_commit_location_diffs(repo_dir, short_sha, touched)
+        if len(located) > 12:
+            details = tuple(located[:12]) + (f"... (+{len(located) - 12} more files)",)
         else:
-            details = tuple(touched)
+            details = tuple(located)
         events.append(
             ChangelogEvent(
                 id=event_id,

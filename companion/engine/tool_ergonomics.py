@@ -89,6 +89,10 @@ _SEMANTIC_REFUSAL_MARKERS: tuple[str, ...] = (
     "read-only reference block",
     "hard-blocked",
     "cannot create, archive, or rewrite",
+    "outside allowlisted scaffold roots",
+    "path is denied by scaffold policy",
+    "denied scaffold path",
+    "symlink escapes repository root",
 )
 
 _VALIDATION_MARKERS: tuple[str, ...] = (
@@ -424,6 +428,83 @@ def annotate_tool_result(
         else:
             out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
             out["result_line"] = f"SUCCEEDED (READ-ONLY): fetched webpage ({len(text)} chars)"
+        return out
+
+    if tool_name == "list_scaffold_files":
+        cnt = int(out.get("returned") or len(out.get("files") or []))
+        if cnt == 0:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: list_scaffold_files matched 0 files"
+        elif out.get("truncated"):
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY, TRUNCATED [{out.get('cap_reason')}]): "
+                f"listed {cnt}/{out.get('total_matching', cnt)} file(s)"
+            )
+        else:
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = f"SUCCEEDED (READ-ONLY): listed {cnt} scaffold file(s)"
+        return out
+
+    if tool_name == "read_scaffold_span":
+        ret_lines = int(out.get("returned_lines") or 0)
+        if ret_lines == 0:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = (
+                f"RAN BUT FOUND NOTHING / NO-OP: {out.get('path', '')} returned 0 lines "
+                f"(total_lines={out.get('total_lines', 0)})"
+            )
+        elif out.get("truncated"):
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY, TRUNCATED [{out.get('cap_reason')}]): "
+                f"read {ret_lines}/{out.get('requested_lines', ret_lines)} requested line(s) "
+                f"of {out.get('path', '')} (total_lines={out.get('total_lines', 0)})"
+            )
+        else:
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): read {out.get('path', '')} "
+                f"L{out.get('start_line', 1)}-L{out.get('end_line', 0)}/{out.get('total_lines', 0)}"
+            )
+        return out
+
+    if tool_name == "lookup_scaffold_symbol":
+        cnt = int(out.get("returned") or len(out.get("matches") or []))
+        if cnt == 0:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = (
+                f"RAN BUT FOUND NOTHING / NO-OP: symbol {out.get('symbol_name', '')!r} not found"
+            )
+        else:
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): found {cnt} definition(s) for {out.get('symbol_name', '')!r}"
+            )
+        return out
+
+    if tool_name == "list_env_var_names":
+        cnt = int(out.get("count") or len(out.get("variables") or []))
+        out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+        out["result_line"] = f"SUCCEEDED (READ-ONLY): listed {cnt} env var name(s) (values redacted)"
+        return out
+
+    if tool_name == "read_telemetry_summary":
+        stream = str(out.get("stream") or "")
+        out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+        out["result_line"] = (
+            f"SUCCEEDED (READ-ONLY): summarized {stream!r} telemetry "
+            f"(recent={out.get('recent_returned', 0)})"
+        )
+        return out
+
+    if tool_name == "verify_plan_citations":
+        out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+        out["result_line"] = (
+            f"SUCCEEDED (READ-ONLY): verified {out.get('checked', 0)} citation(s) "
+            f"(ok={out.get('ok_count', 0)}, drifted={out.get('drifted_count', 0)}, "
+            f"missing={out.get('missing_count', 0)}, denied={out.get('denied_count', 0)})"
+        )
         return out
 
     out["outcome_state"] = "SUCCEEDED (READ-ONLY)"

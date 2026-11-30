@@ -801,11 +801,13 @@ class TestTurnLoopOrchestrator:
         assert "measured_at_utc: 2026-11-22T07:48:43Z" in ctx_r1
         assert ctx_r1 == ctx_r2
         assert (
-            "active_tools (18): consider_diary, file_design_objection, "
-            "file_suggestion, list_sessions, load_block, manage_threads, read_changelog, "
-            "read_design_objections, read_diary, read_logs, read_session_turns, "
-            "read_suggestions, review_shelf_proposal, search_archive, self_reflect, "
-            "update_emotions, update_person_notes, web_search"
+            "active_tools (24): consider_diary, file_design_objection, "
+            "file_suggestion, list_env_var_names, list_scaffold_files, list_sessions, "
+            "load_block, lookup_scaffold_symbol, manage_threads, read_changelog, "
+            "read_design_objections, read_diary, read_logs, read_scaffold_span, "
+            "read_session_turns, read_suggestions, read_telemetry_summary, "
+            "review_shelf_proposal, search_archive, self_reflect, "
+            "update_emotions, update_person_notes, verify_plan_citations, web_search"
             in ctx_r1
         )
         assert "fetch_webpage" not in ctx_r1
