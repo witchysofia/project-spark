@@ -123,9 +123,20 @@ urlpatterns = [
         name="promote_guest",
     ),
     path("reflection/run/", views.run_reflection_view, name="run_reflection"),
+    path("reflection/tune/", views.run_tune_view, name="run_tune"),
     path("reflection/dreamcycle/", views.run_dreamcycle_view, name="run_dreamcycle"),
     path("reflection/idle-thoughts/", views.run_idle_thoughts_view, name="run_idle_thoughts"),
     path("reflection/reach-out/", views.run_reachout_view, name="run_reachout"),
+    path(
+        "reflection/scheduled-knocks/<str:knock_id>/cancel/",
+        views.cancel_scheduled_knock_view,
+        name="cancel_scheduled_knock",
+    ),
+    path(
+        "reflection/presence-override/",
+        views.set_presence_override_view,
+        name="set_presence_override",
+    ),
     path(
         "reflection/security/toggle-scanner/",
         views.toggle_injection_scanner_view,

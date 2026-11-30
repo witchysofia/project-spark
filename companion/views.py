@@ -16,11 +16,13 @@ Security & Privacy Boundaries:
 
 from __future__ import annotations
 
+import datetime as dt
 import html
 import json
 import time
 from collections.abc import Iterator
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from django.contrib.auth import get_user_model, login as django_login
 from django.contrib.auth.decorators import login_required
@@ -65,7 +67,10 @@ from companion.config import (
     load_companion_config,
     load_models_config,
 )
-from companion.engine.dreamcycle import run_dreamcycle
+try:
+    from companion.engine.tune import run_tune
+except ImportError:  # Fallback during parallel Phase 07b execution before 07a lands
+    from companion.engine.dreamcycle import run_dreamcycle as run_tune
 from companion.engine.idle_thoughts import run_idle_thoughts
 from companion.engine.pulse import get_pulse_status
 from companion.engine.reachout import (
@@ -102,12 +107,15 @@ from companion.guards.db import (
     create_session,
     create_turn,
     delete_session,
+    get_last_completed_turn_ts,
     get_last_settled_emotion,
+    get_meta,
     get_session,
     get_turn,
     list_session_turns,
     list_sessions,
     open_turns_db,
+    set_meta,
     update_session_title,
 )
 from companion.guards.host_idle import get_host_idle_seconds, record_primary_web_activity
@@ -163,7 +171,26 @@ from companion.memory.suggestions import (
     summarize_suggestion_triage,
 )
 from companion.memory.threads import list_active_threads
+from companion.memory.scheduled_knocks import (
+    MAX_PENDING_SCHEDULED_KNOCKS,
+    cancel_scheduled_knock,
+    load_scheduled_knocks,
+)
 from companion.security.untrusted import load_security_config, set_injection_scanner_enabled
+
+META_HOST_PRESENCE_OVERRIDE = "host_presence_override"
+VALID_PRESENCE_OVERRIDES: frozenset[str] = frozenset(
+    {"available", "asleep", "do_not_disturb"}
+)
+ACTIVE_CONVERSATION_GAP_SECONDS: float = 1800.0
+
+
+def _get_host_presence_override(turns_con: Any) -> str:
+    """Read current-state-only the primary host presence override (zero stored history; defaults to 'available')."""
+    raw = str(get_meta(turns_con, META_HOST_PRESENCE_OVERRIDE) or "").strip().lower()
+    if raw in VALID_PRESENCE_OVERRIDES:
+        return raw
+    return "available"
 
 
 def _login_guest_context(
@@ -303,6 +330,20 @@ def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
         p for p in all_proposals if p.get("status") not in ("applied", "withdrawn")
     ]
     unread_reachouts = get_unread_reachout_sessions()
+    pending_scheduled_knocks = sorted(
+        load_scheduled_knocks(status="pending"),
+        key=lambda k: float(k.get("scheduled_for_ts") or 0.0),
+    )
+    scheduled_knocks_sig = "|".join(
+        f"{k.get('knock_id', '')}:{k.get('scheduled_for_utc', '')}:{k.get('status', '')}"
+        for k in pending_scheduled_knocks
+    )
+    presence_override = "available"
+    pcon = open_turns_db()
+    try:
+        presence_override = _get_host_presence_override(pcon)
+    finally:
+        pcon.close()
     pulse_rows = []
     try:
         pulse_rows = get_pulse_status()
@@ -363,6 +404,9 @@ def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
             "pending_shelf_proposals_count": len(active_proposals),
             "unread_reachout_sessions": unread_reachouts,
             "unread_reachout_count": len(unread_reachouts),
+            "pending_scheduled_knocks_count": len(pending_scheduled_knocks),
+            "scheduled_knocks_sig": scheduled_knocks_sig,
+            "presence_override": presence_override,
             "shelf_token_estimate": shelf.token_estimate,
             "shelf_token_cap": shelf.token_cap,
             "shelf_over_cap": shelf.over_cap,
@@ -1713,13 +1757,57 @@ def _reflection_drawer_context(
     error: str = "",
     outcomes: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    companion_cfg = load_companion_config()
+    now_epoch = time.time()
     con = open_turns_db()
     try:
         unreflected_count = count_unreflected_turns(con)
         unrecorded_diary_count = count_unrecorded_turns(con)
         unanswered_reachout_count = get_unanswered_reachout_count(con)
+        last_user_turn_ts = get_last_completed_turn_ts(con, session_id=None, role="user")
+        presence_override = _get_host_presence_override(con)
     finally:
         con.close()
+
+    try:
+        local_tz = ZoneInfo(companion_cfg.timezone)
+    except Exception:
+        local_tz = dt.timezone.utc
+
+    raw_pending_knocks = sorted(
+        load_scheduled_knocks(status="pending"),
+        key=lambda k: float(k.get("scheduled_for_ts") or 0.0),
+    )
+    scheduled_knocks_view: list[dict[str, Any]] = []
+    in_active_chat_gap = bool(
+        last_user_turn_ts is not None
+        and (now_epoch - float(last_user_turn_ts)) < ACTIVE_CONVERSATION_GAP_SECONDS
+    )
+    for rec in raw_pending_knocks:
+        sched_ts = float(rec.get("scheduled_for_ts") or 0.0)
+        remaining_s = max(0, int(round(sched_ts - now_epoch)))
+        queued_for_gap = sched_ts <= now_epoch and in_active_chat_gap
+        local_str = (
+            dt.datetime.fromtimestamp(sched_ts, tz=local_tz).strftime("%Y-%m-%d %H:%M %Z")
+            if sched_ts > 0
+            else ""
+        )
+        if remaining_s >= 3600:
+            countdown_label = f"in {remaining_s // 3600}h {(remaining_s % 3600) // 60}m"
+        elif remaining_s > 0:
+            countdown_label = f"in {max(1, remaining_s // 60)}m"
+        elif queued_for_gap:
+            countdown_label = "queued: waiting for conversation gap"
+        else:
+            countdown_label = "due now"
+        scheduled_knocks_view.append(
+            {
+                **rec,
+                "local_time_label": local_str,
+                "countdown_label": countdown_label,
+                "queued_for_gap": queued_for_gap,
+            }
+        )
 
     pulse_info = None
     pulse_modules: list[dict[str, Any]] = []
@@ -1755,6 +1843,9 @@ def _reflection_drawer_context(
         "carryover_items": carryover_items,
         "carryover_cap": MAX_CARRYOVER_ITEMS,
         "active_threads": active_threads,
+        "scheduled_knocks": scheduled_knocks_view,
+        "scheduled_knocks_cap": MAX_PENDING_SCHEDULED_KNOCKS,
+        "presence_override": presence_override,
         "reachout_config": ro_cfg,
         "unanswered_reachout_count": unanswered_reachout_count,
         "host_idle_minutes": int(idle_s // 60) if idle_s is not None else None,
@@ -1829,13 +1920,13 @@ def run_reflection_view(request: HttpRequest) -> HttpResponse:
 @login_required
 @require_primary_user
 @require_POST
-def run_dreamcycle_view(request: HttpRequest) -> HttpResponse:
+def run_tune_view(request: HttpRequest) -> HttpResponse:
     companion_cfg = load_companion_config()
     notice = ""
     error = ""
     outcomes: list[dict[str, Any]] = []
     try:
-        res = run_dreamcycle(
+        res = run_tune(
             trigger="user_prompt",
             explicit_user_tier="premium",
             force=True,
@@ -1843,8 +1934,8 @@ def run_dreamcycle_view(request: HttpRequest) -> HttpResponse:
         )
         outcomes = [
             {
-                "action": f"dreamcycle:{op.get('operation', 'update')}",
-                "status": "updated" if op.get("mode") == "autonomous" else "drafted",
+                "action": f"tune:{op.get('operation', 'update')}",
+                "status": "updated" if op.get("mode") in ("autonomous", "carryover") else "drafted",
                 "change_id": op.get("change_id"),
                 "draft_id": op.get("draft_id"),
             }
@@ -1852,17 +1943,17 @@ def run_dreamcycle_view(request: HttpRequest) -> HttpResponse:
         ]
         if res.reason == "consolidated":
             notice = (
-                f"{companion_cfg.name} ran Dreamcycle and applied/drafted "
-                f"{len(res.operations_drafted)} consolidation operation(s) "
+                f"{companion_cfg.name} ran Tune and applied/drafted "
+                f"{len(res.operations_drafted)} hygiene operation(s) "
                 f"({res.llm_calls} call(s), chip={res.chip_id})."
             )
         elif res.reason == "silence":
             notice = (
-                f"{companion_cfg.name} ran Dreamcycle and chose SILENCE "
+                f"{companion_cfg.name} ran Tune and chose SILENCE "
                 f"({res.llm_calls} call(s)): {res.skip_reason}"
             )
         else:
-            notice = f"Dreamcycle skipped ({res.reason}): {res.skip_reason}"
+            notice = f"Tune skipped ({res.reason}): {res.skip_reason}"
     except Exception as exc:
         error = str(exc)
 
@@ -1870,6 +1961,65 @@ def run_dreamcycle_view(request: HttpRequest) -> HttpResponse:
         request,
         "companion/partials/_drawer_reflection.html",
         _reflection_drawer_context(notice=notice, error=error, outcomes=outcomes),
+    )
+
+
+# Backwards-compatible alias for `/reflection/dreamcycle/` URL.
+run_dreamcycle_view = run_tune_view
+
+
+@login_required
+@require_primary_user
+@require_POST
+def cancel_scheduled_knock_view(request: HttpRequest, knock_id: str) -> HttpResponse:
+    notice = ""
+    error = ""
+    cancel_reason = (
+        request.POST.get("cancel_reason") or "Cancelled by the primary host from Self-Reflection drawer."
+    ).strip()
+    try:
+        rec = cancel_scheduled_knock(knock_id, cancel_reason=cancel_reason)
+        notice = f"Cancelled scheduled knock {rec['knock_id']} ({rec['scheduled_for_utc']})."
+    except (KeyError, ValueError) as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        _reflection_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def set_presence_override_view(request: HttpRequest) -> HttpResponse:
+    """Set the primary host's explicit presence override (current-state-only in meta; ZERO history log)."""
+    notice = ""
+    error = ""
+    raw_state = (request.POST.get("presence_state") or "").strip().lower()
+    if raw_state not in VALID_PRESENCE_OVERRIDES:
+        error = (
+            f"Invalid presence state {raw_state!r}; expected one of "
+            f"{', '.join(sorted(VALID_PRESENCE_OVERRIDES))}."
+        )
+    else:
+        con = open_turns_db()
+        try:
+            set_meta(con, META_HOST_PRESENCE_OVERRIDE, raw_state)
+        finally:
+            con.close()
+        labels = {
+            "available": "Available (I'm back — normal knock evaluation)",
+            "asleep": "Asleep (overrides live input signal; pauses knocks)",
+            "do_not_disturb": "Do Not Disturb (overrides live input signal; pauses knocks)",
+        }
+        notice = f"Presence override updated to: {labels[raw_state]} (current state only; no history stored)."
+
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        _reflection_drawer_context(notice=notice, error=error),
     )
 
 

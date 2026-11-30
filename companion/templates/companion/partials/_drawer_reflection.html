@@ -6,8 +6,8 @@
 <p style="margin: 0; font-size: 0.78rem; color: var(--text-muted);">
   Four input-split offline passes: <code>self_reflection</code> (new turns),
   <code>idle_thoughts</code> (carryover &amp; open threads, zero transcript),
-  <code>dreamcycle</code> (aged shelf &amp; diary manifest consolidation), and
-  <code>reach_out</code> (soft-escalating knock with verified grounds &amp; citations; pauses when host PC idle &gt; 3h).
+  <code>tune</code> (aged shelf mechanical hygiene &amp; pointer audit, anti-smoothing), and
+  <code>reach_out</code> (soft-escalating &amp; self-scheduled knocks with verified grounds &amp; citations).
 </p>
 
 <div class="diary-meta-row">
@@ -120,6 +120,63 @@
 </div>
 {% endif %}
 
+<div class="card" style="margin-top: 4px;">
+  <div class="section-label">Presence Override (Current State Only &middot; No History)</div>
+  <div style="font-size: 0.72rem; color: var(--text-faint); margin-bottom: 4px;">
+    Explicit state overrides live host input signals. Only the current state is stored; zero activity history is logged.
+  </div>
+  <div style="display: flex; flex-wrap: wrap; gap: 4px;">
+    <form method="post" action="{% url 'companion:set_presence_override' %}" hx-post="{% url 'companion:set_presence_override' %}" hx-target="#drawer-content" hx-swap="innerHTML">
+      {% csrf_token %}
+      <input type="hidden" name="presence_state" value="available">
+      <button type="submit" class="btn btn-small {% if presence_override == 'available' or not presence_override %}btn-primary{% endif %}">Available (I&#39;m Back)</button>
+    </form>
+    <form method="post" action="{% url 'companion:set_presence_override' %}" hx-post="{% url 'companion:set_presence_override' %}" hx-target="#drawer-content" hx-swap="innerHTML">
+      {% csrf_token %}
+      <input type="hidden" name="presence_state" value="asleep">
+      <button type="submit" class="btn btn-small {% if presence_override == 'asleep' %}btn-primary{% endif %}">Asleep</button>
+    </form>
+    <form method="post" action="{% url 'companion:set_presence_override' %}" hx-post="{% url 'companion:set_presence_override' %}" hx-target="#drawer-content" hx-swap="innerHTML">
+      {% csrf_token %}
+      <input type="hidden" name="presence_state" value="do_not_disturb">
+      <button type="submit" class="btn btn-small {% if presence_override == 'do_not_disturb' %}btn-primary{% endif %}">Do Not Disturb</button>
+    </form>
+  </div>
+</div>
+
+<div class="card" style="margin-top: 4px;">
+  <div class="section-label">Pending Scheduled Knocks ({{ scheduled_knocks|length }}/{{ scheduled_knocks_cap|default:3 }})</div>
+  {% if scheduled_knocks %}
+  {% for sk in scheduled_knocks %}
+  <div style="font-size: 0.76rem; color: var(--text-main); border-top: 1px solid var(--border-dim); padding-top: 5px; margin-top: 4px;">
+    <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px;">
+      <span>
+        <code>{{ sk.knock_id }}</code>
+        <span style="color: var(--text-muted);">{{ sk.local_time_label }}</span>
+        <span style="color: var(--text-faint); font-size: 0.7rem;">({{ sk.scheduled_for_utc }})</span>
+      </span>
+      <span class="badge {% if sk.queued_for_gap %}is-warn{% else %}has-items{% endif %}">{{ sk.countdown_label }}</span>
+    </div>
+    <div style="font-size: 0.74rem; color: var(--text-muted); margin: 3px 0;">{{ sk.rationale }}</div>
+    <form
+      method="post"
+      action="{% url 'companion:cancel_scheduled_knock' sk.knock_id %}"
+      hx-post="{% url 'companion:cancel_scheduled_knock' sk.knock_id %}"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+      style="margin: 0;"
+    >
+      {% csrf_token %}
+      <input type="hidden" name="cancel_reason" value="Cancelled by the primary host from Self-Reflection drawer.">
+      <button type="submit" class="btn btn-small">Cancel</button>
+    </form>
+  </div>
+  {% endfor %}
+  {% else %}
+  <div style="font-size: 0.74rem; color: var(--text-faint);">No pending self-scheduled knocks.</div>
+  {% endif %}
+</div>
+
 <div style="display: flex; flex-wrap: wrap; gap: 6px;">
   <form
     method="post"
@@ -143,13 +200,13 @@
   </form>
   <form
     method="post"
-    action="{% url 'companion:run_dreamcycle' %}"
-    hx-post="{% url 'companion:run_dreamcycle' %}"
+    action="{% url 'companion:run_tune' %}"
+    hx-post="{% url 'companion:run_tune' %}"
     hx-target="#drawer-content"
     hx-swap="innerHTML"
   >
     {% csrf_token %}
-    <button type="submit" class="btn btn-small">Dreamcycle</button>
+    <button type="submit" class="btn btn-small">Tune</button>
   </form>
   <form
     method="post"
@@ -196,8 +253,15 @@
       <span style="font-family: var(--font-mono); font-size: 0.74rem; color: var(--text-main);">
         {{ ro.grounds_type }} ({{ ro.trigger }})
       </span>
-      <span class="badge {% if ro.replied %}pulse-badge-green{% else %}has-items{% endif %}">
-        {% if ro.replied %}replied{% else %}waiting{% endif %}
+      <span style="display: inline-flex; align-items: center; gap: 4px;">
+        {% if ro.trigger == 'scheduled' or ro.knock_origin == 'scheduled' or ro.scheduled_knock_id %}
+        <span class="badge has-items">scheduled</span>
+        {% else %}
+        <span class="badge">pulse</span>
+        {% endif %}
+        <span class="badge {% if ro.replied %}pulse-badge-green{% else %}has-items{% endif %}">
+          {% if ro.replied %}replied{% else %}waiting{% endif %}
+        </span>
       </span>
     </div>
     <div style="font-size: 0.74rem; color: var(--text-muted);">{{ ro.grounds_summary }}</div>

@@ -33,6 +33,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from companion.auth import (
     TRUST_EPHEMERAL,
@@ -129,6 +130,7 @@ from companion.memory.carryover import (
     load_carryover_items,
     render_carryover_pad_for_prompt,
 )
+from companion.memory.chip_profile import render_one_shot_chip_profile_notice
 from companion.memory.changelog import (
     READ_CHANGELOG_TOOL_SCHEMA,
     get_unseen_changelog_events,
@@ -206,6 +208,12 @@ from companion.memory.mistakes import (
 from companion.memory.threads import (
     MANAGE_THREADS_TOOL_SCHEMA,
     make_manage_threads_tool_handler,
+)
+from companion.memory.scheduled_knocks import (
+    MAX_PENDING_SCHEDULED_KNOCKS,
+    SCHEDULE_KNOCK_TOOL_SCHEMA,
+    load_scheduled_knocks,
+    make_schedule_knock_tool_handler,
 )
 from companion.tools.scaffold_read import (
     SCAFFOLD_TOOL_SCHEMAS,
@@ -675,6 +683,9 @@ def _build_runtime_inventory(
     drafts_dir: str | Path | None = None,
     suggestions_dir: str | Path | None = None,
     carryover_path: str | Path | None = None,
+    scheduled_knocks_path: str | Path | None = None,
+    stats_dir: str | Path | None = None,
+    timezone_name: str = "UTC",
     outbound_cfg_path: str | Path | None = None,
     include_tool_help: bool = True,
     native_thinking_debug: bool = False,
@@ -738,6 +749,28 @@ def _build_runtime_inventory(
             lines.append(f"carryover_pad: {pad_items}/{MAX_CARRYOVER_ITEMS}")
         except Exception:
             lines.append("carryover_pad: unavailable")
+        try:
+            pending_knocks = sorted(
+                load_scheduled_knocks(knocks_path=scheduled_knocks_path, status="pending"),
+                key=lambda k: float(k.get("scheduled_for_ts") or 0.0),
+            )
+            if pending_knocks:
+                next_ts = float(pending_knocks[0].get("scheduled_for_ts") or 0.0)
+                try:
+                    tz = ZoneInfo(timezone_name)
+                except Exception:
+                    tz = dt.timezone.utc
+                next_local = dt.datetime.fromtimestamp(next_ts, tz=tz).strftime(
+                    "%Y-%m-%d %H:%M %Z"
+                )
+                lines.append(
+                    f"pending_scheduled_knocks: {len(pending_knocks)}/{MAX_PENDING_SCHEDULED_KNOCKS} "
+                    f"(next: {next_local})"
+                )
+            else:
+                lines.append(f"pending_scheduled_knocks: 0/{MAX_PENDING_SCHEDULED_KNOCKS}")
+        except Exception:
+            lines.append("pending_scheduled_knocks: unavailable")
         lines.append(
             f"native_thinking_debug: {'on' if native_thinking_debug else 'off'}"
         )
@@ -789,6 +822,17 @@ def _build_runtime_inventory(
     lines.append(f"outbound_enabled: {out_str}")
     vision_tag = "vision" if supports_vision else "text-only"
     lines.append(f"active_chip: {chip_id} ({model}, {vision_tag})")
+    if speaker.is_primary and turns_con is not None:
+        try:
+            chip_profile_notice = render_one_shot_chip_profile_notice(
+                turns_con,
+                stats_dir=stats_dir,
+                mark_seen=True,
+            )
+            if chip_profile_notice:
+                lines.append(chip_profile_notice)
+        except Exception:
+            pass
     mode_bits: list[str] = []
     if max_tokens is not None:
         mode_bits.append(f"max_tokens={max_tokens}")
@@ -994,6 +1038,7 @@ def _make_default_tool_handlers(
     stats_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
     repo_dir: str | Path | None = None,
+    scheduled_knocks_path: str | Path | None = None,
     turn_id: str = "",
     url_allowlist: UrlProvenanceAllowlist | None = None,
     security_cfg: SecurityConfig | None = None,
@@ -1156,6 +1201,16 @@ def _make_default_tool_handlers(
             shelf_dir=shelf_dir,
             backups_dir=backups_dir,
             changes_dir=changes_dir,
+            now_fn=now_fn,
+        )
+
+        schemas.append(SCHEDULE_KNOCK_TOOL_SCHEMA)
+        handlers["schedule_knock"] = make_schedule_knock_tool_handler(
+            is_primary=True,
+            knocks_path=scheduled_knocks_path,
+            turns_db_path=turns_db_path,
+            library_dir=library_dir,
+            companion_cfg_path=companion_cfg_path,
             now_fn=now_fn,
         )
 
@@ -1528,6 +1583,7 @@ def run_turn(
     stats_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
     changelog_path: str | Path | None = None,
+    scheduled_knocks_path: str | Path | None = None,
     repo_dir: str | Path | None = None,
     companion_cfg_path: str | Path | None = None,
     outbound_cfg_path: str | Path | None = None,
@@ -1592,6 +1648,10 @@ def run_turn(
     effective_carryover_path: str | Path | None = None
     if base_data_dir is not None:
         effective_carryover_path = base_data_dir / "carryover.json"
+
+    effective_scheduled_knocks_path: str | Path | None = scheduled_knocks_path
+    if effective_scheduled_knocks_path is None and base_data_dir is not None:
+        effective_scheduled_knocks_path = base_data_dir / "scheduled_knocks.json"
 
     effective_backups_dir: str | Path | None = backups_dir
     if effective_backups_dir is None and base_data_dir is not None:
@@ -1822,6 +1882,7 @@ def run_turn(
             stats_dir=effective_stats_dir,
             switches_dir=effective_switches_dir,
             repo_dir=repo_dir,
+            scheduled_knocks_path=effective_scheduled_knocks_path,
             turn_id=turn_id,
         )
         if extra_tool_schemas:
@@ -1877,6 +1938,9 @@ def run_turn(
             drafts_dir=effective_drafts_dir,
             suggestions_dir=effective_suggestions_dir,
             carryover_path=effective_carryover_path,
+            scheduled_knocks_path=effective_scheduled_knocks_path,
+            stats_dir=effective_stats_dir,
+            timezone_name=companion_cfg.timezone,
             outbound_cfg_path=outbound_cfg_path,
             include_tool_help=False,
             native_thinking_debug=effective_thinking_debug,

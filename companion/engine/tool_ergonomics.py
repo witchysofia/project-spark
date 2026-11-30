@@ -55,6 +55,12 @@ COMPLEX_TOOL_HELP: dict[str, str] = {
         '`update_triggers` requires `mistake_id`, `trigger_type` (+ `behavioral_triggers` if behavioral); '
         '`correct_mistake` requires `mistake_id`, `correction_text`; `archive_mistake` requires `mistake_id`, `reason`.'
     ),
+    "schedule_knock": (
+        "- `schedule_knock`: pass `action` (`list|schedule|reschedule|cancel`).\n"
+        '  `schedule` requires EITHER `target_time_iso` OR `in_duration` (not both) + non-empty `rationale` '
+        "(optional `anchor_turn_id`/`anchor_session_id`/`anchor_thread_id`).\n"
+        '  `reschedule` requires `knock_id` + new time; `cancel` requires `knock_id` + `cancel_reason`.'
+    ),
 }
 
 
@@ -174,6 +180,10 @@ def _write_summary(tool_name: str, result: dict[str, Any]) -> str:
         return f"wrote diary entry for {date_val} ({result.get('turns_recorded', 0)} turns)".strip()
     if tool_name == "self_reflect":
         return f"completed self_reflection with actions={list(result.get('chosen_actions') or [])}".strip()
+    if tool_name == "schedule_knock":
+        st = str(result.get("status") or "updated")
+        kid = str(result.get("knock_id") or "")
+        return f"schedule_knock {st} {kid}".strip()
     return f"{tool_name} wrote changes"
 
 
@@ -315,6 +325,24 @@ def annotate_tool_result(
         else:
             out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
             out["result_line"] = f"SUCCEEDED (READ-ONLY): inspected shelf proposal {out.get('proposal_id', '')}"
+        return out
+
+    if tool_name == "schedule_knock":
+        action = str((args or {}).get("action") or "").strip().lower()
+        if action in ("schedule", "cancel", "reschedule"):
+            out["outcome_state"] = "SUCCEEDED AND WROTE"
+            out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+        else:
+            raw_knocks = out.get("pending_knocks") or []
+            cnt = int(out["count"]) if out.get("count") is not None else len(raw_knocks)
+            if cnt == 0:
+                out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+                out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: 0 pending scheduled knocks"
+            else:
+                out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+                out["result_line"] = (
+                    f"SUCCEEDED (READ-ONLY): listed {cnt} pending scheduled knock(s)"
+                )
         return out
 
     # Read-only lookup tools
