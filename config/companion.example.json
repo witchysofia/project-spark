@@ -6,5 +6,11 @@
   "timezone": "UTC",
   "portrait_scale": 1,
   "shelf_token_cap": 5000,
-  "max_cue_autoload": 2
+  "max_cue_autoload": 2,
+  "associative_recall_mode": "shadow",
+  "associative_min_cosine": 0.62,
+  "associative_max_stm": 2,
+  "associative_max_ltm": 3,
+  "associative_max_tokens": 500,
+  "guest_readable_human_profile": false
 }

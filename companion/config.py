@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -17,6 +17,10 @@ from companion.guards.chip_policy import (
 SUPPORTED_PROVIDERS: frozenset[str] = frozenset(
     {"openai_compatible", "anthropic", "gemini"}
 )
+SUPPORTED_EMBEDDING_PROVIDERS: frozenset[str] = frozenset(
+    {"gemini", "openai_compatible", "fastembed", "lexical_fallback"}
+)
+VALID_ASSOCIATIVE_MODES: frozenset[str] = frozenset({"off", "shadow", "active"})
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -87,6 +91,12 @@ class CompanionSettings:
     primary_username: str = "host"
     primary_display_name: str = "Host"
     max_cue_autoload: int = 2
+    associative_recall_mode: str = "shadow"
+    associative_min_cosine: float = 0.62
+    associative_max_stm: int = 2
+    associative_max_ltm: int = 3
+    associative_max_tokens: int = 500
+    guest_readable_human_profile: bool = False
 
     @property
     def has_chosen_name(self) -> bool:
@@ -133,10 +143,27 @@ PREMIUM_CAPABLE_BACKGROUND_JOBS: frozenset[str] = frozenset(
 
 
 @dataclass(frozen=True)
+class EmbeddingConfig:
+    enabled: bool = False
+    provider: str = "lexical_fallback"
+    model: str = "gemini-embedding-2"
+    endpoint: str = "https://generativelanguage.googleapis.com/v1beta/models"
+    api_key_env: str = "GEMINI_API_KEY"
+    dimensions: int = 768
+    timeout_seconds: float = 15.0
+
+    def resolve_api_key(self) -> str:
+        if not self.api_key_env:
+            return ""
+        return os.environ.get(self.api_key_env, "")
+
+
+@dataclass(frozen=True)
 class ModelsConfig:
     default_chat_tier: str
     background_jobs: dict[str, str]
     tiers: dict[str, ModelTierConfig]
+    embeddings: EmbeddingConfig = field(default_factory=EmbeddingConfig)
 
     def get_tier(self, tier_id: str) -> ModelTierConfig:
         if tier_id not in self.tiers:
@@ -231,6 +258,44 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     ):
         raise ConfigError("companion.json 'max_cue_autoload' must be a non-negative integer")
 
+    assoc_mode_raw = raw.get("associative_recall_mode", "shadow")
+    if (
+        not isinstance(assoc_mode_raw, str)
+        or assoc_mode_raw.strip().lower() not in VALID_ASSOCIATIVE_MODES
+    ):
+        raise ConfigError(
+            f"companion.json 'associative_recall_mode' must be one of {sorted(VALID_ASSOCIATIVE_MODES)}"
+        )
+    assoc_mode = assoc_mode_raw.strip().lower()
+
+    assoc_min_cos = raw.get("associative_min_cosine", 0.62)
+    if (
+        not isinstance(assoc_min_cos, (int, float))
+        or isinstance(assoc_min_cos, bool)
+        or not (0.0 <= float(assoc_min_cos) <= 1.0)
+    ):
+        raise ConfigError("companion.json 'associative_min_cosine' must be a float in [0.0, 1.0]")
+
+    assoc_max_stm = raw.get("associative_max_stm", 2)
+    if not isinstance(assoc_max_stm, int) or isinstance(assoc_max_stm, bool) or assoc_max_stm < 0:
+        raise ConfigError("companion.json 'associative_max_stm' must be a non-negative integer")
+
+    assoc_max_ltm = raw.get("associative_max_ltm", 3)
+    if not isinstance(assoc_max_ltm, int) or isinstance(assoc_max_ltm, bool) or assoc_max_ltm < 0:
+        raise ConfigError("companion.json 'associative_max_ltm' must be a non-negative integer")
+
+    assoc_max_tokens = raw.get("associative_max_tokens", 500)
+    if (
+        not isinstance(assoc_max_tokens, int)
+        or isinstance(assoc_max_tokens, bool)
+        or assoc_max_tokens < 0
+    ):
+        raise ConfigError("companion.json 'associative_max_tokens' must be a non-negative integer")
+
+    guest_readable_human = raw.get("guest_readable_human_profile", False)
+    if not isinstance(guest_readable_human, bool):
+        raise ConfigError("companion.json 'guest_readable_human_profile' must be a boolean")
+
     return CompanionSettings(
         name=name.strip(),
         last_name=last_name.strip(),
@@ -240,6 +305,12 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         primary_username=primary_username.strip().lower(),
         primary_display_name=primary_display_name.strip(),
         max_cue_autoload=max_cue_autoload,
+        associative_recall_mode=assoc_mode,
+        associative_min_cosine=float(assoc_min_cos),
+        associative_max_stm=assoc_max_stm,
+        associative_max_ltm=assoc_max_ltm,
+        associative_max_tokens=assoc_max_tokens,
+        guest_readable_human_profile=guest_readable_human,
     )
 
 
@@ -345,8 +416,66 @@ def load_models_config(cfg_path: str | Path | None = None) -> ModelsConfig:
     for job_name, chip_val in raw_bg.items():
         background_jobs[str(job_name)] = chip_val
 
+    raw_emb = raw.get("embeddings")
+    if raw_emb is None:
+        embeddings_cfg = EmbeddingConfig()
+    else:
+        if not isinstance(raw_emb, dict):
+            raise ConfigError("models.json 'embeddings' must be a JSON object")
+        emb_enabled = raw_emb.get("enabled", True)
+        if not isinstance(emb_enabled, bool):
+            raise ConfigError("models.json 'embeddings.enabled' must be a boolean")
+        emb_provider = raw_emb.get("provider", "gemini")
+        if not isinstance(emb_provider, str) or emb_provider not in SUPPORTED_EMBEDDING_PROVIDERS:
+            raise ConfigError(
+                f"models.json 'embeddings.provider' invalid ({emb_provider!r}); "
+                f"expected one of {sorted(SUPPORTED_EMBEDDING_PROVIDERS)}"
+            )
+        emb_model = raw_emb.get("model", "gemini-embedding-2")
+        if not isinstance(emb_model, str) or not emb_model.strip():
+            raise ConfigError("models.json 'embeddings.model' must be a non-empty string")
+        emb_endpoint = raw_emb.get(
+            "endpoint",
+            "https://generativelanguage.googleapis.com/v1beta/models",
+        )
+        if not isinstance(emb_endpoint, str):
+            raise ConfigError("models.json 'embeddings.endpoint' must be a string")
+        if emb_enabled and emb_provider in ("gemini", "openai_compatible") and not emb_endpoint.strip():
+            raise ConfigError(
+                f"models.json 'embeddings.endpoint' must be non-empty for provider {emb_provider!r}"
+            )
+        emb_api_key_env = raw_emb.get("api_key_env", "GEMINI_API_KEY")
+        if not isinstance(emb_api_key_env, str):
+            raise ConfigError("models.json 'embeddings.api_key_env' must be a string")
+        emb_dims = raw_emb.get("dimensions", 768)
+        if (
+            not isinstance(emb_dims, int)
+            or isinstance(emb_dims, bool)
+            or not (128 <= emb_dims <= 3072)
+        ):
+            raise ConfigError(
+                f"models.json 'embeddings.dimensions' must be an integer in 128..3072 (got {emb_dims!r})"
+            )
+        emb_timeout = raw_emb.get("timeout_seconds", 15.0)
+        if (
+            not isinstance(emb_timeout, (int, float))
+            or isinstance(emb_timeout, bool)
+            or float(emb_timeout) <= 0.0
+        ):
+            raise ConfigError("models.json 'embeddings.timeout_seconds' must be a positive number")
+        embeddings_cfg = EmbeddingConfig(
+            enabled=emb_enabled,
+            provider=emb_provider,
+            model=emb_model.strip(),
+            endpoint=emb_endpoint.strip(),
+            api_key_env=emb_api_key_env.strip(),
+            dimensions=emb_dims,
+            timeout_seconds=float(emb_timeout),
+        )
+
     return ModelsConfig(
         default_chat_tier=default_chat_tier,
         background_jobs=background_jobs,
         tiers=tiers,
+        embeddings=embeddings_cfg,
     )

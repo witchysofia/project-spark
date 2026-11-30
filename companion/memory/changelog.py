@@ -136,12 +136,26 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
                     "context_window_tokens": entry.get("context_window_tokens"),
                     "instruction_style": entry.get("instruction_style", "standard"),
                 }
+        emb_summary: dict[str, Any] = {}
+        raw_emb = raw.get("embeddings")
+        if isinstance(raw_emb, dict):
+            # Strictly non-secret fields only — NEVER log resolved API key values!
+            emb_summary = {
+                "enabled": bool(raw_emb.get("enabled", False)),
+                "provider": raw_emb.get("provider"),
+                "model": raw_emb.get("model"),
+                "endpoint": raw_emb.get("endpoint"),
+                "api_key_env": raw_emb.get("api_key_env", ""),
+                "dimensions": raw_emb.get("dimensions", 768),
+                "timeout_seconds": raw_emb.get("timeout_seconds", 15.0),
+            }
         return {
             "default_chat_tier": raw.get("default_chat_tier"),
             "background_jobs": dict(raw.get("background_jobs") or {})
             if isinstance(raw.get("background_jobs"), dict)
             else {},
             "tiers": tiers_summary,
+            "embeddings": emb_summary,
         }
     if filename == "companion.json":
         return {
@@ -152,6 +166,13 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "timezone": raw.get("timezone", "UTC"),
             "portrait_scale": raw.get("portrait_scale", 1),
             "shelf_token_cap": raw.get("shelf_token_cap", 4500),
+            "max_cue_autoload": raw.get("max_cue_autoload", 2),
+            "associative_recall_mode": raw.get("associative_recall_mode", "shadow"),
+            "associative_min_cosine": raw.get("associative_min_cosine", 0.62),
+            "associative_max_stm": raw.get("associative_max_stm", 2),
+            "associative_max_ltm": raw.get("associative_max_ltm", 3),
+            "associative_max_tokens": raw.get("associative_max_tokens", 500),
+            "guest_readable_human_profile": bool(raw.get("guest_readable_human_profile", False)),
         }
     if filename == "outbound.json":
         return {"enabled": bool(raw.get("enabled", False))}

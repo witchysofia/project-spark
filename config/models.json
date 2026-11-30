@@ -66,5 +66,14 @@
       "strip_empty_required": false,
       "instruction_style": "standard"
     }
+  },
+  "embeddings": {
+    "enabled": true,
+    "provider": "gemini",
+    "model": "gemini-embedding-2",
+    "endpoint": "https://generativelanguage.googleapis.com/v1beta/models",
+    "api_key_env": "GEMINI_API_KEY",
+    "dimensions": 768,
+    "timeout_seconds": 15.0
   }
 }
