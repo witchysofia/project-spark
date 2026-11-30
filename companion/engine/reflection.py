@@ -1056,11 +1056,23 @@ def _build_compact_memory_overview(
             lines.append(f"- people/{uname}: (no card yet; auditable by @{uname})")
 
     open_obj = len(list_design_objections(status="open", objections_dir=objections_dir))
-    open_sug = len(list_suggestions(status="open", suggestions_dir=suggestions_dir))
+    open_sug_list = list_suggestions(status="open", suggestions_dir=suggestions_dir)
+    open_sug = len(open_sug_list)
     denied_list = list_drafts(drafts_dir=drafts_dir, status="denied_justified")
     flagged_list = list_autonomous_changes(changes_dir=changes_dir, awaiting_azoth_only=True)
     lines.append(f"- open_design_objections: {open_obj}")
     lines.append(f"- open_suggestions: {open_sug}")
+    if open_sug_list:
+        cls_counts: dict[str, int] = {}
+        pref_counts: dict[str, int] = {}
+        for s_item in open_sug_list:
+            c_lbl = s_item.get("class") or "unclassified"
+            p_lbl = s_item.get("participation_preference") or "unclassified"
+            cls_counts[c_lbl] = cls_counts.get(c_lbl, 0) + 1
+            pref_counts[p_lbl] = pref_counts.get(p_lbl, 0) + 1
+        cls_str = ", ".join(f"{k}={v}" for k, v in sorted(cls_counts.items()))
+        pref_str = ", ".join(f"{k}={v}" for k, v in sorted(pref_counts.items()))
+        lines.append(f"  * open_suggestions_triage: class({cls_str}); preference({pref_str})")
     lines.append(f"- justified_denied_drafts_awaiting_your_review: {len(denied_list)}")
     for dd in denied_list[:5]:
         lines.append(
@@ -1186,9 +1198,15 @@ def _execute_suggestion_action(
     sys_prompt = (
         shelf_text
         + "\n\n=== SELF-REFLECTION ACTION: FILE SUGGESTION ===\n"
-        "Craft one constructive feature or workflow suggestion for the host to review. "
+        "Craft one constructive feature or workflow suggestion for the primary host to review. "
+        "Classify it honestly (`defect` | `improvement` | `unsure`), declare your "
+        "`participation_preference` (`wants_review` | `trusts_judgment`), and give a "
+        "concise 1-line `triage_reason` (NEVER a 1-to-10 numeric score). "
         "Do NOT include `<shadow>...</shadow>` tags or prose outside the JSON. Return ONLY JSON:\n"
-        '{"title": "...", "suggestion": "...", "rationale": "..."}'
+        '{"title": "...", "suggestion": "...", "rationale": "...", '
+        '"class": "defect|improvement|unsure", '
+        '"participation_preference": "wants_review|trusts_judgment", '
+        '"triage_reason": "one short falsifiable line"}'
     )
     return _complete_and_apply_json_action(
         action_name="suggestion",
@@ -1202,12 +1220,21 @@ def _execute_suggestion_action(
                 "status": "filed",
                 "suggestion_id": rec["suggestion_id"],
                 "title": rec["title"],
+                "class": rec["class"],
+                "participation_preference": rec["participation_preference"],
             }
         )(
             file_suggestion(
                 title=str(obj.get("title") or ""),
                 suggestion=str(obj.get("suggestion") or ""),
                 rationale=str(obj.get("rationale") or ""),
+                suggestion_class=str(
+                    obj.get("class") or obj.get("suggestion_class") or "improvement"
+                ),
+                participation_preference=str(
+                    obj.get("participation_preference") or "wants_review"
+                ),
+                triage_reason=str(obj.get("triage_reason") or ""),
                 suggestions_dir=suggestions_dir,
             )
         ),

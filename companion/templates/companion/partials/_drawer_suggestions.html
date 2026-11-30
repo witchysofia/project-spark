@@ -4,10 +4,73 @@
 </div>
 
 <p style="margin: 0; font-size: 0.8rem; color: var(--text-muted);">
-  Constructive feature and workflow ideas crafted by the digital being in
-  <code>data/suggestions/</code>. Respond with a short note so he can read your
-  decision back via <code>read_suggestions</code>.
+  Constructive ideas crafted by the digital being in <code>data/suggestions/</code>,
+  tagged by class (<code>defect</code> / <code>improvement</code> / <code>unsure</code>),
+  participation preference (<code>wants_review</code> / <code>trusts_judgment</code>),
+  and a 1-line triage reason (no 1–10 priority scores).
 </p>
+
+{% if triage_summary %}
+<div class="card" style="padding: 8px 10px; font-size: 0.78rem;">
+  <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
+    <strong>Triage calibration:</strong>
+    <span class="badge">classified: {{ triage_summary.classified_count }}/{{ triage_summary.total_suggestions }}</span>
+    {% if triage_summary.overall_wants_review_rate is not None %}
+      <span class="badge">wants_review: {% widthratio triage_summary.overall_wants_review_rate 1 100 %}%</span>
+    {% endif %}
+    {% if triage_summary.overall_preference_held_rate is not None %}
+      <span class="badge">pref held: {% widthratio triage_summary.overall_preference_held_rate 1 100 %}%</span>
+    {% endif %}
+    {% if triage_summary.legacy_unclassified_count %}
+      <span class="badge">legacy: {{ triage_summary.legacy_unclassified_count }}</span>
+    {% endif %}
+  </div>
+  <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px;">
+    <button
+      type="button"
+      class="btn btn-small {% if not active_class_filter and not active_pref_filter %}btn-primary{% endif %}"
+      hx-get="{% url 'companion:drawer_suggestions' %}"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+    >All</button>
+    <button
+      type="button"
+      class="btn btn-small {% if active_class_filter == 'defect' %}btn-primary{% endif %}"
+      hx-get="{% url 'companion:drawer_suggestions' %}?class=defect"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+    >Defect ({{ triage_summary.by_class.defect.open }})</button>
+    <button
+      type="button"
+      class="btn btn-small {% if active_class_filter == 'improvement' %}btn-primary{% endif %}"
+      hx-get="{% url 'companion:drawer_suggestions' %}?class=improvement"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+    >Improvement ({{ triage_summary.by_class.improvement.open }})</button>
+    <button
+      type="button"
+      class="btn btn-small {% if active_class_filter == 'unsure' %}btn-primary{% endif %}"
+      hx-get="{% url 'companion:drawer_suggestions' %}?class=unsure"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+    >Unsure ({{ triage_summary.by_class.unsure.open }})</button>
+    <button
+      type="button"
+      class="btn btn-small {% if active_pref_filter == 'wants_review' %}btn-primary{% endif %}"
+      hx-get="{% url 'companion:drawer_suggestions' %}?pref=wants_review"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+    >Wants review</button>
+    <button
+      type="button"
+      class="btn btn-small {% if active_pref_filter == 'trusts_judgment' %}btn-primary{% endif %}"
+      hx-get="{% url 'companion:drawer_suggestions' %}?pref=trusts_judgment"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+    >Trusts judgment</button>
+  </div>
+</div>
+{% endif %}
 
 {% if notice %}
 <div class="notice-ok">{{ notice }}</div>
@@ -19,7 +82,22 @@
 {% if open_suggestions %}
   {% for sug in open_suggestions %}
   <div class="card">
-    <div class="card-title">{{ sug.title }} ({{ sug.created_at_utc }})</div>
+    <div class="card-title" style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
+      <span>{{ sug.title }} ({{ sug.created_at_utc }})</span>
+      {% if sug.class %}
+        <span class="badge {% if sug.class == 'defect' %}is-warn{% elif sug.class == 'improvement' %}has-items{% endif %}">{{ sug.class }}</span>
+      {% else %}
+        <span class="badge">legacy</span>
+      {% endif %}
+      {% if sug.participation_preference %}
+        <span class="badge {% if sug.participation_preference == 'wants_review' %}has-items{% endif %}">{{ sug.participation_preference }}</span>
+      {% endif %}
+    </div>
+    {% if sug.triage_reason %}
+    <div style="font-size: 0.8rem; margin-bottom: 4px;">
+      <strong>Triage:</strong> {{ sug.triage_reason }}
+    </div>
+    {% endif %}
     <div style="font-size: 0.85rem;">{{ sug.suggestion }}</div>
     {% if sug.rationale %}
     <div style="font-size: 0.8rem; color: var(--text-muted);">
@@ -39,9 +117,24 @@
         name="response_text"
         class="composer-input"
         rows="2"
-        placeholder="Write your response so he can read it back..."
+        placeholder="Write your response so they can read it back..."
         required
       ></textarea>
+      <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
+        <select name="preference_held" class="tier-select" aria-label="Did participation preference hold?">
+          <option value="">Preference held? (optional)</option>
+          <option value="true">Yes — preference held</option>
+          <option value="false">No — diverged from preference</option>
+        </select>
+        <input
+          type="text"
+          name="outcome_note"
+          class="composer-input"
+          style="flex: 1; min-width: 160px;"
+          maxlength="400"
+          placeholder="Optional 1-line outcome note..."
+        />
+      </div>
       <div class="card-actions">
         <button type="submit" name="status" value="acknowledged" class="btn btn-small">
           Acknowledge
@@ -58,7 +151,7 @@
   {% endfor %}
 {% else %}
 <p style="color: var(--text-muted); font-size: 0.85rem;">
-  No open suggestions right now.
+  No open suggestions matching this filter right now.
 </p>
 {% endif %}
 
@@ -66,9 +159,28 @@
 <h3 class="section-label" style="margin-top: 10px;">Responded</h3>
   {% for sug in responded_suggestions %}
   <div class="card">
-    <div class="card-title">{{ sug.title }} [{{ sug.status }}]</div>
+    <div class="card-title" style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
+      <span>{{ sug.title }} [{{ sug.status }}]</span>
+      {% if sug.class %}
+        <span class="badge {% if sug.class == 'defect' %}is-warn{% endif %}">{{ sug.class }}</span>
+      {% endif %}
+      {% if sug.participation_preference %}
+        <span class="badge">{{ sug.participation_preference }}</span>
+      {% endif %}
+      {% if sug.preference_held is True %}
+        <span class="badge has-items">pref held</span>
+      {% elif sug.preference_held is False %}
+        <span class="badge is-warn">pref diverged</span>
+      {% endif %}
+    </div>
+    {% if sug.triage_reason %}
+    <div style="font-size: 0.78rem; color: var(--text-muted);"><strong>Triage:</strong> {{ sug.triage_reason }}</div>
+    {% endif %}
     <div style="font-size: 0.82rem; color: var(--text-muted);">{{ sug.suggestion }}</div>
     <div style="font-size: 0.82rem;"><strong>Your response:</strong> {{ sug.sofia_response }}</div>
+    {% if sug.outcome_note %}
+    <div style="font-size: 0.78rem; color: var(--text-muted);"><strong>Outcome note:</strong> {{ sug.outcome_note }}</div>
+    {% endif %}
   </div>
   {% endfor %}
 {% endif %}

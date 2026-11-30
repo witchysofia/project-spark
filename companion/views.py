@@ -136,7 +136,13 @@ from companion.memory.shelf_proposals import (
     withdraw_shelf_proposal,
 )
 from companion.memory.stats import summarize_decision_stats
-from companion.memory.suggestions import list_suggestions, respond_to_suggestion
+from companion.memory.suggestions import (
+    VALID_PARTICIPATION_PREFS,
+    VALID_SUGGESTION_CLASSES,
+    list_suggestions,
+    respond_to_suggestion,
+    summarize_suggestion_triage,
+)
 from companion.memory.threads import list_active_threads
 
 
@@ -1503,21 +1509,50 @@ def respond_objection_view(request: HttpRequest, objection_id: str) -> HttpRespo
     )
 
 
+def _suggestions_drawer_context(
+    *,
+    class_filter: str = "",
+    pref_filter: str = "",
+    notice: str = "",
+    error: str = "",
+) -> dict[str, Any]:
+    clean_cls = class_filter if class_filter in VALID_SUGGESTION_CLASSES else ""
+    clean_pref = pref_filter if pref_filter in VALID_PARTICIPATION_PREFS else ""
+    return {
+        "open_suggestions": list_suggestions(
+            status="open",
+            suggestion_class=clean_cls or None,
+            participation_preference=clean_pref or None,
+        ),
+        "responded_suggestions": [
+            s
+            for s in list_suggestions(
+                suggestion_class=clean_cls or None,
+                participation_preference=clean_pref or None,
+            )
+            if s.get("status") != "open"
+        ][:15],
+        "triage_summary": summarize_suggestion_triage(),
+        "active_class_filter": clean_cls,
+        "active_pref_filter": clean_pref,
+        "notice": notice,
+        "error": error,
+    }
+
+
 @login_required
 @require_primary_user
 @require_GET
 def drawer_suggestions_view(request: HttpRequest) -> HttpResponse:
+    class_filter = (request.GET.get("class") or "").strip().lower()
+    pref_filter = (request.GET.get("pref") or "").strip().lower()
     return render(
         request,
         "companion/partials/_drawer_suggestions.html",
-        {
-            "open_suggestions": list_suggestions(status="open"),
-            "responded_suggestions": [
-                s for s in list_suggestions() if s.get("status") != "open"
-            ][:15],
-            "notice": "",
-            "error": "",
-        },
+        _suggestions_drawer_context(
+            class_filter=class_filter,
+            pref_filter=pref_filter,
+        ),
     )
 
 
@@ -1529,11 +1564,20 @@ def respond_suggestion_view(request: HttpRequest, suggestion_id: str) -> HttpRes
     error = ""
     status = (request.POST.get("status") or "acknowledged").strip()
     response_text = (request.POST.get("response_text") or "").strip()
+    raw_held = (request.POST.get("preference_held") or "").strip().lower()
+    preference_held: bool | None = None
+    if raw_held == "true":
+        preference_held = True
+    elif raw_held == "false":
+        preference_held = False
+    outcome_note = (request.POST.get("outcome_note") or "").strip()
     try:
         res = respond_to_suggestion(
             suggestion_id,
             status=status,
             response_text=response_text,
+            preference_held=preference_held,
+            outcome_note=outcome_note,
         )
         notice = f"Suggestion {res['suggestion_id']} marked {res['status']}."
     except (FileNotFoundError, ValueError) as exc:
@@ -1542,14 +1586,7 @@ def respond_suggestion_view(request: HttpRequest, suggestion_id: str) -> HttpRes
     return render(
         request,
         "companion/partials/_drawer_suggestions.html",
-        {
-            "open_suggestions": list_suggestions(status="open"),
-            "responded_suggestions": [
-                s for s in list_suggestions() if s.get("status") != "open"
-            ][:15],
-            "notice": notice,
-            "error": error,
-        },
+        _suggestions_drawer_context(notice=notice, error=error),
     )
 
 
