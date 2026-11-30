@@ -82,6 +82,8 @@ from companion.engine.reachout import (
     reset_reachout_schedule_on_user_message,
     run_reachout_knock,
 )
+from companion.engine.dream import run_biological_sleep
+from companion.engine.permanence import run_permanence_cycle
 from companion.engine.reflection import run_self_reflection
 from companion.engine.session_titles import maybe_spawn_session_title_thread
 from companion.engine.sse import format_sse_event
@@ -120,9 +122,15 @@ from companion.guards.db import (
 )
 from companion.guards.host_idle import get_host_idle_seconds, record_primary_web_activity
 from companion.guards.killswitch import outbound_enabled
+from companion.guards.workload_budgets import is_workload_switched_off
 from companion.llm.client import LLMClient
 from companion.logging_store import log_companion_event
+from companion.memory.dream_endorsement import list_dream_candidates
 from companion.memory.emotion_telemetry import format_emotion_display
+from companion.memory.library import load_library_block
+from companion.memory.reading_log import list_share_worthy_readings, mark_reading_human_reviewed
+from companion.memory.vector_store import open_vectors_db
+from companion.tools.browser_session import BrowserSessionManager, read_browser_status_summary
 from companion.memory.attachments import (
     AttachmentValidationError,
     MAX_ATTACHMENTS_PER_TURN,
@@ -398,6 +406,13 @@ def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
         + "|".join(f"{f.filename}:{len(f.content)}" for f in shelf.files)
         + (f"||prop:{shelf_proposals_sig}" if shelf_proposals_sig else "")
     )
+    pending_dreams = list_dream_candidates(status="awaiting_waking_endorsement")
+    dream_candidates_sig = "|".join(
+        sorted(
+            f"{d.get('dream_id', '')}:{d.get('status', '')}"
+            for d in pending_dreams
+        )
+    )
 
     payload.update(
         {
@@ -408,6 +423,7 @@ def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
             "open_objection_count": len(open_objections),
             "open_suggestion_count": len(open_suggestions),
             "pending_shelf_proposals_count": len(active_proposals),
+            "pending_dream_candidates_count": len(pending_dreams),
             "unread_reachout_sessions": unread_reachouts,
             "unread_reachout_count": len(unread_reachouts),
             "pending_scheduled_knocks_count": len(pending_scheduled_knocks),
@@ -423,6 +439,7 @@ def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
             "diary_sig": diary_sig,
             "shelf_sig": shelf_sig,
             "shelf_proposals_sig": shelf_proposals_sig,
+            "dream_candidates_sig": dream_candidates_sig,
             "thinking_count": thinking_meta["count"],
             "thinking_streaming": thinking_meta["streaming"],
             "thinking_sig": thinking_meta["sig"],
@@ -1759,6 +1776,79 @@ def respond_suggestion_view(request: HttpRequest, suggestion_id: str) -> HttpRes
     )
 
 
+def _read_vector_health_summary() -> dict[str, Any]:
+    """Read-only Vector Health summary for the primary host's Reflection drawer (0 LLM calls, zero diary prose)."""
+    summary: dict[str, Any] = {
+        "available": False,
+        "stm_count": 0,
+        "active_ltm_count": 0,
+        "contradiction_links": 0,
+        "aged_contradictions_14d": 0,
+        "last_nrem": None,
+    }
+    try:
+        vcon = open_vectors_db(readonly=True)
+        try:
+            summary["available"] = True
+            summary["stm_count"] = int(vcon.execute("SELECT COUNT(*) FROM stm_memories").fetchone()[0])
+            summary["active_ltm_count"] = int(
+                vcon.execute("SELECT COUNT(*) FROM ltm_memories WHERE status = 'active'").fetchone()[0]
+            )
+            summary["contradiction_links"] = int(
+                vcon.execute(
+                    "SELECT COUNT(*) FROM ltm_links WHERE link_type = 'contradicts'"
+                ).fetchone()[0]
+            )
+            cutoff_14d = (
+                dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=14)
+            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            summary["aged_contradictions_14d"] = int(
+                vcon.execute(
+                    "SELECT COUNT(*) FROM ltm_links l "
+                    "JOIN ltm_memories a ON l.src_id = a.id "
+                    "JOIN ltm_memories b ON l.dst_id = b.id "
+                    "WHERE l.link_type = 'contradicts' AND a.status = 'active' "
+                    "  AND b.status = 'active' AND l.created_at_utc <= ?",
+                    (cutoff_14d,),
+                ).fetchone()[0]
+            )
+            run_row = vcon.execute(
+                "SELECT started_at_utc, stm_processed, ltm_created, links_upserted, detail_json "
+                "FROM consolidation_runs WHERE stage = 'nrem' "
+                "ORDER BY started_at_utc DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+            if run_row is not None:
+                detail_obj = {}
+                try:
+                    detail_obj = json.loads(str(run_row["detail_json"] or "{}"))
+                except ValueError:
+                    detail_obj = {}
+                summary["last_nrem"] = {
+                    "created_at_utc": run_row["started_at_utc"],
+                    "clusters_evaluated": int(detail_obj.get("clusters_evaluated", 0) or 0),
+                    "promoted_count": int(run_row["ltm_created"] or 0),
+                    "contradictions_linked": int(run_row["links_upserted"] or 0),
+                    "stm_pruned": int(detail_obj.get("stm_pruned", 0) or 0),
+                }
+        finally:
+            vcon.close()
+    except Exception:
+        pass
+    return summary
+
+
+def _read_recent_reading_entries(limit: int = 12) -> list[dict[str, Any]]:
+    try:
+        blk = load_library_block("reading_log")
+        if blk is None:
+            return []
+        rows = [c.to_dict() for c in blk.claims if c.status == "active"]
+        rows.sort(key=lambda d: str(d.get("timestamp_utc") or ""), reverse=True)
+        return rows[: max(0, int(limit))]
+    except Exception:
+        return []
+
+
 def _reflection_drawer_context(
     *,
     notice: str = "",
@@ -1864,6 +1954,14 @@ def _reflection_drawer_context(
         "scanner_enabled": bool(
             security_cfg is not None and security_cfg.injection_scanner.enabled
         ),
+        "dream_candidates": list_dream_candidates(status="awaiting_waking_endorsement"),
+        "vector_health": _read_vector_health_summary(),
+        "browser_status": read_browser_status_summary(),
+        "recent_readings": _read_recent_reading_entries(limit=12),
+        "permanence_switched_off": is_workload_switched_off("permanence"),
+        "dream_nrem_switched_off": is_workload_switched_off("dream_nrem"),
+        "dream_rem_switched_off": is_workload_switched_off("dream_rem"),
+        "mailbox_switched_off": is_workload_switched_off("mailbox"),
         "decision_stats": summarize_decision_stats(),
         "outcomes": outcomes or [],
         "notice": notice,
@@ -2393,4 +2491,121 @@ def record_mailbox_delivery_view(request: HttpRequest, letter_id: str) -> HttpRe
         request,
         "companion/partials/_drawer_mailbox.html",
         _mailbox_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def run_dream_view(request: HttpRequest) -> HttpResponse:
+    companion_cfg = load_companion_config()
+    notice = ""
+    error = ""
+    try:
+        res = run_biological_sleep(
+            trigger="user_prompt",
+            explicit_user_tier="premium",
+            force=True,
+            client=get_llm_client(),
+        )
+        if res.ran:
+            n_prom = res.nrem.ltm_promoted if res.nrem else 0
+            n_pruned = res.nrem.stm_pruned if res.nrem else 0
+            r_cnt = len(res.rem.candidates_written) if res.rem else 0
+            notice = (
+                f"{companion_cfg.effective_name} ran Biological Sleep (5B): NREM +{n_prom} LTM "
+                f"(pruned {n_pruned} STM), REM quarantined {r_cnt} candidate(s) awaiting "
+                f"waking companion endorsement ({res.llm_calls} call(s), chip={res.chip_id})."
+            )
+        else:
+            notice = f"Biological Sleep skipped ({res.reason})."
+    except Exception as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        _reflection_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def run_permanence_view(request: HttpRequest) -> HttpResponse:
+    companion_cfg = load_companion_config()
+    notice = ""
+    error = ""
+    try:
+        res = run_permanence_cycle(
+            trigger="user_prompt",
+            force=True,
+            client=get_llm_client(),
+        )
+        if res.ran and res.recorded_ids:
+            notice = (
+                f"{companion_cfg.effective_name} ran Permanence Cycle ({res.activity_chosen}): "
+                f"+{len(res.recorded_ids)} reading entry(s) stamped unattended/unreviewed "
+                f"({res.llm_calls} call(s), chip={res.chip_id})."
+            )
+        elif res.ran:
+            notice = (
+                f"{companion_cfg.effective_name} ran Permanence Cycle and chose SILENCE "
+                f"({res.llm_calls} call(s)): {res.skip_reason}"
+            )
+        else:
+            notice = f"Permanence Cycle skipped ({res.reason}): {res.skip_reason}"
+    except Exception as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        _reflection_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def close_browser_session_view(request: HttpRequest) -> HttpResponse:
+    notice = ""
+    error = ""
+    try:
+        mgr = BrowserSessionManager()
+        try:
+            mgr.session_control(action="stop")
+        finally:
+            mgr.close()
+        notice = "Closed active headed browser session and released browser:session lock."
+    except Exception as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        _reflection_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def mark_reading_reviewed_view(request: HttpRequest, claim_id: str) -> HttpResponse:
+    """Flip `human_reviewed=True` on a reading_log entry, promoting it into the waking URL allowlist."""
+    notice = ""
+    error = ""
+    try:
+        updated = mark_reading_human_reviewed(claim_id)
+        notice = (
+            f"Marked reading {updated.get('claim_id', claim_id)} as human-reviewed "
+            "(now permitted in waking URL provenance allowlist)."
+        )
+    except (FileNotFoundError, KeyError, PermissionError, ValueError) as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        _reflection_drawer_context(notice=notice, error=error),
     )

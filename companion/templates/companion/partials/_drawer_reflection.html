@@ -218,6 +218,131 @@
     {% csrf_token %}
     <button type="submit" class="btn btn-small">Offer Reach-Out Knock</button>
   </form>
+  <form
+    method="post"
+    action="{% url 'companion:run_dream' %}"
+    hx-post="{% url 'companion:run_dream' %}"
+    hx-target="#drawer-content"
+    hx-swap="innerHTML"
+  >
+    {% csrf_token %}
+    <button type="submit" class="btn btn-small">Biological Sleep (5B)</button>
+  </form>
+  <form
+    method="post"
+    action="{% url 'companion:run_permanence' %}"
+    hx-post="{% url 'companion:run_permanence' %}"
+    hx-target="#drawer-content"
+    hx-swap="innerHTML"
+  >
+    {% csrf_token %}
+    <button type="submit" class="btn btn-small">Permanence Cycle (5C)</button>
+  </form>
+</div>
+
+<div class="card" id="dream-candidates-card" style="margin-top: 8px;">
+  <div class="section-label">Dream Candidates (Read-Only &mdash; Waking Companion Endorses)</div>
+  <p style="margin: 2px 0 6px 0; font-size: 0.72rem; color: var(--text-faint);">
+    Quarantined overnight REM syntheses in <code>data/dreams/</code> (+7d expiry).
+    Only the waking companion may endorse, reject, or ignore candidates via <code>review_dream_candidates</code>
+    or <code>self_reflection</code> (no human endorse button by design).
+  </p>
+  {% if dream_candidates %}
+    {% for drm in dream_candidates %}
+    <div style="font-size: 0.76rem; color: var(--text-main); border-top: 1px solid var(--border-dim); padding-top: 4px; margin-top: 4px;">
+      <code>{{ drm.dream_id }}</code>
+      <span class="badge">{{ drm.suggested_destination|default:"carryover" }}</span>
+      <span style="color: var(--text-faint); font-size: 0.7rem;">expires {{ drm.expires_at_utc }}</span><br>
+      <strong>{{ drm.title }}</strong><br>
+      <span>{{ drm.synthesis }}</span>
+    </div>
+    {% endfor %}
+  {% else %}
+    <div style="font-size: 0.74rem; color: var(--text-muted);">No quarantined dream candidates awaiting waking endorsement.</div>
+  {% endif %}
+</div>
+
+<div class="card" id="vector-health-card" style="margin-top: 8px;">
+  <div class="section-label">Vector Health (5A/5B Read-Only)</div>
+  {% if vector_health and vector_health.available %}
+  <div class="diary-meta-row">
+    <span>STM / Active LTM rows:</span>
+    <span class="badge">{{ vector_health.stm_count }} STM | {{ vector_health.active_ltm_count }} LTM</span>
+  </div>
+  <div class="diary-meta-row">
+    <span>Contradiction links (all / &ge;14d):</span>
+    <span class="badge {% if vector_health.aged_contradictions_14d > 0 %}has-items{% endif %}">{{ vector_health.contradiction_links }} / {{ vector_health.aged_contradictions_14d }}</span>
+  </div>
+  {% if vector_health.last_nrem %}
+  <div style="font-size: 0.72rem; color: var(--text-faint); margin-top: 4px;">
+    Last NREM ({{ vector_health.last_nrem.created_at_utc }}):
+    {{ vector_health.last_nrem.clusters_evaluated }} cluster(s),
+    +{{ vector_health.last_nrem.promoted_count }} LTM,
+    {{ vector_health.last_nrem.contradictions_linked }} contradiction(s),
+    {{ vector_health.last_nrem.stm_pruned }} STM pruned.
+  </div>
+  {% endif %}
+  {% else %}
+  <div style="font-size: 0.74rem; color: var(--text-muted);">Vector store not initialized yet.</div>
+  {% endif %}
+</div>
+
+<div class="card" id="outward-inquiry-browser-card" style="margin-top: 8px;">
+  <div class="section-label">Outward Inquiry &amp; Browser (5C)</div>
+  <div class="diary-meta-row">
+    <span>Browser session:</span>
+    <span class="badge {% if browser_status and browser_status.is_open %}has-items{% endif %}">
+      {% if browser_status and browser_status.is_open %}open ({{ browser_status.tab_count|default:0 }} tab(s)){% else %}closed{% endif %}
+    </span>
+  </div>
+  {% if browser_status and browser_status.is_open %}
+  <form
+    method="post"
+    action="{% url 'companion:close_browser_session' %}"
+    hx-post="{% url 'companion:close_browser_session' %}"
+    hx-target="#drawer-content"
+    hx-swap="innerHTML"
+    style="margin-top: 4px;"
+  >
+    {% csrf_token %}
+    <button type="submit" class="btn btn-small">Close Browser Session</button>
+  </form>
+  {% endif %}
+  {% if recent_readings %}
+  <div style="margin-top: 6px; font-size: 0.74rem;">
+    {% for rd in recent_readings %}
+    <div style="border-top: 1px solid var(--border-dim); padding-top: 4px; margin-top: 4px;">
+      <code>{{ rd.claim_id|default:rd.id }}</code>
+      {% if rd.origin == "permanence_unattended" or rd.origin == "unattended_permanence" %}
+      {% if not rd.human_reviewed %}
+      <span class="badge is-warn">found unattended &middot; unreviewed</span>
+      {% else %}
+      <span class="badge pulse-badge-green">human-reviewed</span>
+      {% endif %}
+      {% elif rd.human_reviewed %}
+      <span class="badge pulse-badge-green">human-reviewed</span>
+      {% endif %}
+      <br>
+      <a href="{{ rd.source_url }}" target="_blank" rel="noopener noreferrer">{{ rd.title|default:rd.source_url }}</a>
+      {% if not rd.human_reviewed %}
+      <form
+        method="post"
+        action="{% url 'companion:mark_reading_reviewed' rd.claim_id|default:rd.id %}"
+        hx-post="{% url 'companion:mark_reading_reviewed' rd.claim_id|default:rd.id %}"
+        hx-target="#drawer-content"
+        hx-swap="innerHTML"
+        style="margin-top: 3px;"
+      >
+        {% csrf_token %}
+        <button type="submit" class="btn btn-small">Mark Human-Reviewed</button>
+      </form>
+      {% endif %}
+    </div>
+    {% endfor %}
+  </div>
+  {% else %}
+  <div style="font-size: 0.74rem; color: var(--text-muted); margin-top: 4px;">No reading ledger entries yet.</div>
+  {% endif %}
 </div>
 
 {% if notice %}
