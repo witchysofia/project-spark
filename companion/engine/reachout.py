@@ -49,6 +49,7 @@ from companion.config import (
     ModelsConfig,
     get_config_dir,
     get_data_dir,
+    infer_data_dir_from_turns_db,
     load_companion_config,
     load_models_config,
 )
@@ -82,7 +83,15 @@ from companion.guards.db import (
     set_meta,
 )
 from companion.guards.dedupe import action_key, claim_once
+from companion.guards.engine_policy import (
+    assert_engine_tool_allowlist,
+    validate_write_sink_payload,
+)
 from companion.guards.host_idle import get_host_idle_seconds
+from companion.guards.workload_budgets import (
+    check_workload_budget,
+    record_workload_usage,
+)
 from companion.llm.classifier import classify_emotion
 from companion.llm.client import CompletionResult, LLMClient, is_abnormal_finish_reason
 from companion.logging_store import log_companion_event
@@ -438,9 +447,10 @@ def reset_reachout_schedule_on_user_message(
     cfg = load_reachout_config(reachout_cfg_path)
     next_ts, _label = roll_next_reachout_ts(now, cfg=cfg, unanswered_count=0, rng=rng)
 
+    base_data_dir = infer_data_dir_from_turns_db(turns_db_path)
     effective_stats = stats_dir
-    if effective_stats is None and turns_db_path is not None:
-        effective_stats = Path(turns_db_path).parent / "stats"
+    if effective_stats is None and base_data_dir is not None:
+        effective_stats = base_data_dir / "stats"
 
     con = open_turns_db(turns_db_path)
     try:
@@ -574,6 +584,10 @@ def _run_reachout_completion(
         ),
     }
 
+    # Exact-match engine tool allowlist enforcement regardless of trigger (Invariant #3).
+    assert_engine_tool_allowlist("reach_out", [str(s["name"]) for s in schemas])
+    assert_engine_tool_allowlist("reach_out", list(handlers.keys()))
+
     messages: list[dict[str, Any]] = [{"role": "user", "content": user_content}]
     seen_tools: dict[tuple[str, str], bool] = {}
     total_pt = 0
@@ -652,6 +666,7 @@ def _run_reachout_completion(
             prompt_tokens=total_pt,
             completion_tokens=total_ct,
             finish_reason=last_res.finish_reason,
+            cache_read_tokens=last_res.cache_read_tokens,
         ),
         llm_calls,
     )
@@ -758,6 +773,7 @@ def _apply_thread_closures(
     raw_closures: Any,
     *,
     library_dir: str | Path | None,
+    shelf_dir: str | Path | None = None,
     archive_dir: str | Path | None,
     backups_dir: str | Path | None,
     changes_dir: str | Path | None,
@@ -772,7 +788,14 @@ def _apply_thread_closures(
         th_id = str(item.get("thread_id") or "").strip()
         res = str(item.get("resolution") or "dead").strip().lower()
         reason = str(item.get("reason") or "").strip()
-        if not th_id or not reason:
+        sink_ok, _sink_err = validate_write_sink_payload(
+            "reach_out",
+            "close_thread",
+            {"thread_id": th_id, "resolution": res, "reason": reason},
+            library_dir=library_dir,
+            shelf_dir=shelf_dir,
+        )
+        if not sink_ok:
             continue
         try:
             out = close_thread(
@@ -819,6 +842,7 @@ def run_reachout_knock(
     carryover_path: str | Path | None = None,
     stats_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
+    switches_dir: str | Path | None = None,
     companion_cfg_path: str | Path | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
     idle_seconds_fn: Callable[[], float | None] | None = None,
@@ -836,7 +860,7 @@ def run_reachout_knock(
     now_utc = clock_fn()
     now_epoch = now_utc.timestamp()
 
-    base_data_dir = Path(turns_db_path).parent if turns_db_path is not None else None
+    base_data_dir = infer_data_dir_from_turns_db(turns_db_path)
     effective_stats_dir = (
         Path(stats_dir)
         if stats_dir is not None
@@ -867,6 +891,16 @@ def run_reachout_knock(
         if changes_dir is not None
         else (base_data_dir / "changes" if base_data_dir is not None else None)
     )
+    effective_diary_dir = (
+        Path(diary_dir)
+        if diary_dir is not None
+        else (base_data_dir / "diary" if base_data_dir is not None else None)
+    )
+    effective_switches_dir = (
+        Path(switches_dir)
+        if switches_dir is not None
+        else (base_data_dir / "switches" if base_data_dir is not None else None)
+    )
 
     if not ro_cfg.enabled and not force:
         return ReachoutResult(
@@ -874,6 +908,48 @@ def run_reachout_knock(
             reason="disabled",
             decision="none",
             skip_reason="reachout.json enabled=false",
+            session_id=None,
+            turn_id=None,
+            grounds_type="",
+            grounds_summary="",
+            citations=(),
+            closed_threads=(),
+            llm_calls=0,
+            chip_id=tier.chip_id,
+            model=tier.model,
+            endpoint=tier.endpoint,
+            prompt_tokens=0,
+            completion_tokens=0,
+        )
+
+    # A0-4: Check `reach_out.OFF` switch and daily/monthly token ceilings BEFORE any LLM call.
+    budget_check = check_workload_budget(
+        "reach_out",
+        stats_dir=effective_stats_dir,
+        switches_dir=effective_switches_dir,
+        now_utc=now_utc,
+    )
+    if not budget_check.allowed:
+        halt_reason = "switched_off" if budget_check.switched_off else "budget_exhausted"
+        record_decision_event(
+            kind="reach_out",
+            trigger=trigger,
+            chip_id=tier.chip_id,
+            model=tier.model,
+            offered_actions=[],
+            chosen_actions=[],
+            reason=halt_reason,
+            skip_reason=budget_check.reason,
+            llm_calls=0,
+            turns_considered=0,
+            stats_dir=effective_stats_dir,
+            now_utc=now_utc,
+        )
+        return ReachoutResult(
+            ran=False,
+            reason=halt_reason,
+            decision="none",
+            skip_reason=budget_check.reason,
             session_id=None,
             turn_id=None,
             grounds_type="",
@@ -1144,9 +1220,19 @@ def run_reachout_knock(
             turns_db_path=turns_db_path,
             library_dir=library_dir,
             archive_dir=effective_archive_dir,
-            diary_dir=diary_dir,
+            diary_dir=effective_diary_dir,
             primary_username=primary_user,
             now_fn=clock_fn,
+        )
+        record_workload_usage(
+            "reach_out",
+            input_tokens=res.prompt_tokens,
+            output_tokens=res.completion_tokens,
+            cached_tokens=int(res.cache_read_tokens or 0),
+            is_retry=False,
+            stats_dir=effective_stats_dir,
+            logs_dir=effective_logs_dir,
+            now_utc=now_utc,
         )
 
         ro_tick_prefix = "pulse_reach_out" if trigger == "pulse" else "reachout"
@@ -1185,6 +1271,7 @@ def run_reachout_knock(
         closed_threads = _apply_thread_closures(
             obj.get("close_threads"),
             library_dir=library_dir,
+            shelf_dir=shelf_dir,
             archive_dir=effective_archive_dir,
             backups_dir=effective_backups_dir,
             changes_dir=effective_changes_dir,
@@ -1586,6 +1673,22 @@ def run_reachout_knock(
             settled_emotion = classification.emotion
             settled_emotion_reason = f"Fallback classifier used ({inline_err or 'missing_emotion_tag'})."
             settled_emotion_source = "fallback"
+
+        sink_ok, sink_err = validate_write_sink_payload(
+            "reach_out",
+            "reach_out_delivery",
+            {
+                "grounds_type": grounds_type,
+                "grounds_summary": grounds_summary,
+                "message": visible_msg,
+                "citations": verified_citations,
+                "session_id": target_sid,
+            },
+            library_dir=library_dir,
+            shelf_dir=shelf_dir,
+        )
+        if not sink_ok:
+            raise ValueError(f"reach_out_delivery sink validation refused: {sink_err}")
 
         initiative_payload = {
             "kind": "reach_out",
