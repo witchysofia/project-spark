@@ -99,6 +99,7 @@ from companion.guards.db import (
 )
 from companion.guards.dedupe import action_key, claim_once
 from companion.guards.killswitch import outbound_enabled
+from companion.guards.workload_budgets import is_workload_switched_off
 from companion.llm.classifier import classify_emotion
 from companion.llm.client import LLMClient, LLMError, ToolCall
 from companion.llm.errors import ERROR_CONTEXT_EXCEEDED, classify_exception
@@ -168,6 +169,10 @@ from companion.memory.people import (
     person_profile_exists,
 )
 from companion.memory.promotion import list_drafts, resolve_drafts_dir
+from companion.memory.reading_log import (
+    RECORD_READING_TOOL_SCHEMA,
+    make_record_reading_tool_handler,
+)
 from companion.memory.router import (
     LIST_SESSIONS_TOOL_SCHEMA,
     READ_SESSION_TURNS_TOOL_SCHEMA,
@@ -236,6 +241,23 @@ from companion.security.untrusted import (
     fence_external_data,
     load_security_config,
     sanitize_untrusted_text,
+)
+from companion.tools.browser_session import (
+    BROWSER_TOOL_SCHEMAS,
+    BrowserSessionManager,
+    load_browser_config,
+    make_browser_tool_handlers,
+    read_browser_status_summary,
+    resolve_browser_config_path,
+)
+from companion.memory.dream_endorsement import (
+    REVIEW_DREAM_CANDIDATES_TOOL_SCHEMA,
+    list_dream_candidates,
+    make_review_dream_candidates_tool_handler,
+)
+from companion.tools.mailbox_tools import (
+    MAILBOX_TOOL_SCHEMAS,
+    make_mailbox_tool_handlers,
 )
 from companion.tools.web_search import (
     FETCH_WEBPAGE_TOOL_SCHEMA,
@@ -307,21 +329,22 @@ def _build_turn_url_allowlist(
     if current_user_prompt:
         allowlist.add_text(current_user_prompt, is_direct_user_prompt=True)
 
-    # Optional human-reviewed bookmarks store (`data/bookmarks.json`).
+    # Optional human-reviewed bookmarks stores (`data/bookmarks.json` & `data/browser_bookmarks.json`).
     if data_dir is not None:
-        bookmarks_path = data_dir / "bookmarks.json"
-        if bookmarks_path.is_file():
-            try:
-                raw_bm = json.loads(bookmarks_path.read_text(encoding="utf-8"))
-                entries = (
-                    raw_bm.get("entries")
-                    if isinstance(raw_bm, dict)
-                    else (raw_bm if isinstance(raw_bm, list) else [])
-                )
-                if isinstance(entries, list):
-                    allowlist.add_reviewed_entries(entries)
-            except (OSError, ValueError):
-                pass
+        for bm_filename in ("bookmarks.json", "browser_bookmarks.json"):
+            bookmarks_path = data_dir / bm_filename
+            if bookmarks_path.is_file():
+                try:
+                    raw_bm = json.loads(bookmarks_path.read_text(encoding="utf-8"))
+                    entries = (
+                        (raw_bm.get("bookmarks") if bm_filename == "browser_bookmarks.json" else None)
+                        or (raw_bm.get("entries") if isinstance(raw_bm, dict) else None)
+                        or (raw_bm if isinstance(raw_bm, list) else [])
+                    )
+                    if isinstance(entries, list):
+                        allowlist.add_reviewed_entries(entries)
+                except (OSError, ValueError):
+                    pass
 
     # Optional `reading_log` library block (entries explicitly marked `human_reviewed: true`).
     try:
@@ -333,7 +356,15 @@ def _build_turn_url_allowlist(
             if isinstance(raw_rl, dict):
                 raw_claims = raw_rl.get("claims") or raw_rl.get("entries") or []
                 if isinstance(raw_claims, list):
-                    allowlist.add_reviewed_entries(raw_claims)
+                    normalized_claims = [
+                        {
+                            "url": c.get("url") or c.get("source_url") or "",
+                            "human_reviewed": c.get("human_reviewed"),
+                        }
+                        for c in raw_claims
+                        if isinstance(c, dict)
+                    ]
+                    allowlist.add_reviewed_entries(normalized_claims)
     except (OSError, ValueError):
         pass
 
@@ -692,6 +723,11 @@ def _build_runtime_inventory(
     stats_dir: str | Path | None = None,
     timezone_name: str = "UTC",
     outbound_cfg_path: str | Path | None = None,
+    browser_cfg_path: str | Path | None = None,
+    browser_state_path: str | Path | None = None,
+    browser_bookmarks_path: str | Path | None = None,
+    browser_state_dir: str | Path | None = None,
+    dreams_dir: str | Path | None = None,
     attention_clip_line: str = "",
     include_tool_help: bool = True,
     native_thinking_debug: bool = False,
@@ -755,6 +791,56 @@ def _build_runtime_inventory(
             lines.append(f"carryover_pad: {pad_items}/{MAX_CARRYOVER_ITEMS}")
         except Exception:
             lines.append("carryover_pad: unavailable")
+        try:
+            eff_b_state_path = (
+                Path(browser_state_path)
+                if browser_state_path is not None
+                else (
+                    Path(browser_state_dir) / "browser_state.json"
+                    if browser_state_dir is not None
+                    else None
+                )
+            )
+            eff_b_bookmarks_path = (
+                Path(browser_bookmarks_path)
+                if browser_bookmarks_path is not None
+                else (
+                    Path(browser_state_dir) / "browser_bookmarks.json"
+                    if browser_state_dir is not None
+                    else None
+                )
+            )
+            b_summary = read_browser_status_summary(
+                cfg_path=browser_cfg_path,
+                state_path=eff_b_state_path,
+                bookmarks_path=eff_b_bookmarks_path,
+            )
+            if b_summary.get("session_open") or b_summary.get("is_open"):
+                tab_n = int(b_summary.get("tab_count") or 0)
+                active_title = str(b_summary.get("active_title") or "").strip()[:80]
+                if active_title:
+                    lines.append(
+                        f'browser_status: open ({tab_n} tab(s); active: "{active_title}")'
+                    )
+                else:
+                    lines.append(f"browser_status: open ({tab_n} tab(s))")
+            else:
+                lines.append("browser_status: closed")
+        except Exception:
+            lines.append("browser_status: closed")
+        try:
+            pending_drm = len(
+                list_dream_candidates(
+                    status="awaiting_waking_endorsement",
+                    dreams_dir=dreams_dir,
+                    now_utc=utc_dt,
+                )
+            )
+            lines.append(f"pending_dream_candidates: {pending_drm}")
+        except Exception:
+            lines.append("pending_dream_candidates: unavailable")
+        # Peer mailbox invariant (`sug_04a4ade597fe` Clauses 1 & 4):
+        # STRICTLY ZERO mailbox unread counter, badge, preview, or letter count here!
         try:
             pending_knocks = sorted(
                 load_scheduled_knocks(knocks_path=scheduled_knocks_path, status="pending"),
@@ -1047,8 +1133,18 @@ def _make_default_tool_handlers(
     switches_dir: str | Path | None = None,
     repo_dir: str | Path | None = None,
     scheduled_knocks_path: str | Path | None = None,
+    vectors_db_path: str | Path | None = None,
+    browser_cfg_path: str | Path | None = None,
+    browser_backend: Any = None,
+    browser_state_path: str | Path | None = None,
+    browser_bookmarks_path: str | Path | None = None,
+    browser_state_dir: str | Path | None = None,
+    mailbox_dir: str | Path | None = None,
+    dreams_dir: str | Path | None = None,
+    carryover_path: str | Path | None = None,
     turn_id: str = "",
     url_allowlist: UrlProvenanceAllowlist | None = None,
+    turn_taint: TurnTaintState | None = None,
     security_cfg: SecurityConfig | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Callable[[dict[str, Any]], dict[str, Any]]]]:
     def _handle_load_block(args: dict[str, Any]) -> dict[str, Any]:
@@ -1242,6 +1338,183 @@ def _make_default_tool_handlers(
         )
         schemas.extend(SCAFFOLD_TOOL_SCHEMAS)
         handlers.update(scaffold_handlers)
+
+        # Waking headed browser (14 tools) + `record_reading` — PRIMARY ONLY (HARD-BLOCKED on guests)!
+        try:
+            browser_cfg = load_browser_config(browser_cfg_path)
+        except Exception:
+            browser_cfg = None
+        allow_in_waking_chat = True
+        try:
+            b_cfg_file = resolve_browser_config_path(browser_cfg_path)
+            if b_cfg_file.is_file():
+                raw_b_cfg = json.loads(b_cfg_file.read_text(encoding="utf-8"))
+                if isinstance(raw_b_cfg, dict) and "allow_in_waking_chat" in raw_b_cfg:
+                    allow_in_waking_chat = bool(raw_b_cfg["allow_in_waking_chat"])
+        except Exception:
+            pass
+        if (
+            browser_cfg is not None
+            and browser_cfg.enabled
+            and allow_in_waking_chat
+        ):
+            eff_b_state_path = (
+                Path(browser_state_path)
+                if browser_state_path is not None
+                else (
+                    Path(browser_state_dir) / "browser_state.json"
+                    if browser_state_dir is not None
+                    else None
+                )
+            )
+            eff_b_bookmarks_path = (
+                Path(browser_bookmarks_path)
+                if browser_bookmarks_path is not None
+                else (
+                    Path(browser_state_dir) / "browser_bookmarks.json"
+                    if browser_state_dir is not None
+                    else None
+                )
+            )
+            browser_mgr = BrowserSessionManager(
+                cfg=browser_cfg,
+                backend=browser_backend,
+                locks_db_path=locks_db_path,
+                state_path=eff_b_state_path,
+                bookmarks_path=eff_b_bookmarks_path,
+                resolve_dns=False if browser_backend is not None else None,
+            )
+            raw_browser_handlers = make_browser_tool_handlers(
+                manager=browser_mgr,
+                is_primary=True,
+                origin="waking_chat",
+            )
+            _tainting_browser_tools = frozenset(
+                {
+                    "browser_navigate",
+                    "browser_read_page",
+                    "browser_screenshot",
+                    "browser_open_link",
+                    "browser_search",
+                    "browser_find_in_page",
+                }
+            )
+            _url_checked_browser_tools = frozenset(
+                {"browser_navigate", "browser_new_tab", "browser_open_link"}
+            )
+            for b_schema in BROWSER_TOOL_SCHEMAS:
+                b_name = str(b_schema["name"])
+                base_fn = raw_browser_handlers[b_name]
+
+                def _make_browser_wrapper(
+                    fn: Callable[[dict[str, Any]], dict[str, Any]],
+                    tool_id: str,
+                ) -> Callable[[dict[str, Any]], dict[str, Any]]:
+                    def _wrapped(args: dict[str, Any]) -> dict[str, Any]:
+                        req_url = str((args or {}).get("url") or "").strip()
+                        if (
+                            tool_id in _url_checked_browser_tools
+                            and req_url
+                            and url_allowlist is not None
+                        ):
+                            ok_url, url_reason = url_allowlist.check_url(req_url)
+                            if not ok_url:
+                                return {
+                                    "status": "refused",
+                                    "tool": tool_id,
+                                    "ok": False,
+                                    "url": req_url,
+                                    "error": f"url provenance blocked: {url_reason}",
+                                    "error_kind": "semantic_refusal",
+                                }
+                        res = fn(args)
+                        if isinstance(res, dict) and res.get("ok") is not False:
+                            if url_allowlist is not None:
+                                dom_urls = [
+                                    str(lk.get("href") or "").strip()
+                                    for lk in (res.get("links") or [])
+                                    if isinstance(lk, dict) and lk.get("href")
+                                ]
+                                if dom_urls:
+                                    url_allowlist.add_urls(
+                                        dom_urls, is_direct_user_prompt=False
+                                    )
+                            should_taint = (
+                                tool_id in _tainting_browser_tools
+                                or (tool_id == "browser_new_tab" and bool(req_url))
+                            )
+                            if (
+                                should_taint
+                                and turn_taint is not None
+                                and res.get("status") != "refused"
+                            ):
+                                turn_taint.mark_tainted(str(res.get("url") or tool_id))
+                        return res
+
+                    return _wrapped
+
+                schemas.append(b_schema)
+                handlers[b_name] = _make_browser_wrapper(base_fn, b_name)
+
+            schemas.append(RECORD_READING_TOOL_SCHEMA)
+            handlers["record_reading"] = make_record_reading_tool_handler(
+                origin="waking_chat",
+                library_dir=library_dir,
+                archive_dir=archive_dir,
+                backups_dir=backups_dir,
+                changes_dir=changes_dir,
+                vectors_db_path=vectors_db_path,
+                now_fn=now_fn,
+            )
+
+        # Peer Mailbox (4 tools) — PRIMARY ONLY, gated by `mailbox.OFF`.
+        # Security invariant (A0-5a): URLs inside mailbox letters are NEVER added
+        # to `url_allowlist`, and opening a letter taints live house writes for the turn!
+        if not is_workload_switched_off("mailbox", switches_dir=switches_dir):
+            raw_mailbox_handlers = make_mailbox_tool_handlers(
+                is_primary=True,
+                mailbox_dir=mailbox_dir,
+                now_fn=now_fn,
+            )
+            for m_schema in MAILBOX_TOOL_SCHEMAS:
+                m_name = str(m_schema["name"])
+                m_fn = raw_mailbox_handlers[m_name]
+
+                def _make_mailbox_wrapper(
+                    fn: Callable[[dict[str, Any]], dict[str, Any]],
+                    tool_id: str,
+                ) -> Callable[[dict[str, Any]], dict[str, Any]]:
+                    def _wrapped(args: dict[str, Any]) -> dict[str, Any]:
+                        res = fn(args)
+                        # NEVER feed letter URLs into `url_allowlist`!
+                        # Taint live house writes when opening untrusted external correspondence.
+                        if (
+                            tool_id == "mailbox_open_letter"
+                            and turn_taint is not None
+                            and isinstance(res, dict)
+                            and res.get("status") not in ("error", "refused")
+                            and res.get("ok") is not False
+                            and res.get("found") is not False
+                        ):
+                            turn_taint.mark_tainted("mailbox_open_letter")
+                        return res
+
+                    return _wrapped
+
+                schemas.append(m_schema)
+                handlers[m_name] = _make_mailbox_wrapper(m_fn, m_name)
+
+        schemas.append(REVIEW_DREAM_CANDIDATES_TOOL_SCHEMA)
+        handlers["review_dream_candidates"] = make_review_dream_candidates_tool_handler(
+            dreams_dir=dreams_dir,
+            vectors_db_path=vectors_db_path,
+            library_dir=library_dir,
+            carryover_path=carryover_path,
+            archive_dir=archive_dir,
+            backups_dir=backups_dir,
+            changes_dir=changes_dir,
+            now_fn=now_fn,
+        )
 
     def _wrap_web_fetch_with_scanner(
         base_handler: Callable[[dict[str, Any]], dict[str, Any]],
@@ -1464,19 +1737,23 @@ def _execute_tool_call(
         }
 
     # Defense-in-depth always-on URL provenance check (runs even if extra_tool_handlers
-    # replaced `fetch_webpage`).
-    if tc.name == "fetch_webpage" and url_allowlist is not None:
+    # replaced `fetch_webpage` or browser navigation tools).
+    _browser_url_tools = frozenset({"browser_navigate", "browser_new_tab", "browser_open_link"})
+    if url_allowlist is not None and (
+        tc.name == "fetch_webpage" or tc.name in _browser_url_tools
+    ):
         req_url = str(tc.arguments.get("url") or "").strip()
-        ok_url, url_reason = url_allowlist.check_url(req_url)
-        if not ok_url:
-            return {
-                "status": "refused",
-                "tool": tc.name,
-                "ok": False,
-                "url": req_url,
-                "error": f"url provenance blocked: {url_reason}",
-                "error_kind": "semantic_refusal",
-            }
+        if tc.name == "fetch_webpage" or req_url:
+            ok_url, url_reason = url_allowlist.check_url(req_url)
+            if not ok_url:
+                return {
+                    "status": "refused",
+                    "tool": tc.name,
+                    "ok": False,
+                    "url": req_url,
+                    "error": f"url provenance blocked: {url_reason}",
+                    "error_kind": "semantic_refusal",
+                }
 
     # Voice-laundering taint write guard (runs AFTER extra_tool_handlers merge):
     # - Hard-blocks direct live mutation tools on web-tainted turns (zero receipts).
@@ -1561,6 +1838,43 @@ def _execute_tool_call(
                     or "fetch_webpage"
                 ).strip()
                 taint_state.mark_tainted(src_u)
+        elif tc.name == "mailbox_open_letter":
+            if (
+                taint_state is not None
+                and result.get("status") not in ("error", "refused")
+                and result.get("ok") is not False
+                and result.get("found") is not False
+            ):
+                taint_state.mark_tainted("mailbox_open_letter")
+        elif tc.name.startswith("browser_") and result.get("ok") is not False:
+            if url_allowlist is not None:
+                dom_urls = [
+                    str(lk.get("href") or "").strip()
+                    for lk in (result.get("links") or [])
+                    if isinstance(lk, dict) and lk.get("href")
+                ]
+                if dom_urls:
+                    url_allowlist.add_urls(dom_urls, is_direct_user_prompt=False)
+            if (
+                taint_state is not None
+                and result.get("status") != "refused"
+                and (
+                    tc.name
+                    in (
+                        "browser_navigate",
+                        "browser_read_page",
+                        "browser_screenshot",
+                        "browser_open_link",
+                        "browser_search",
+                        "browser_find_in_page",
+                    )
+                    or (
+                        tc.name == "browser_new_tab"
+                        and bool(str(tc.arguments.get("url") or "").strip())
+                    )
+                )
+            ):
+                taint_state.mark_tainted(str(result.get("url") or tc.name))
 
     return result
 
@@ -1597,6 +1911,13 @@ def run_turn(
     outbound_cfg_path: str | Path | None = None,
     web_search_cfg_path: str | Path | None = None,
     web_search_http_client: Any = None,
+    browser_cfg_path: str | Path | None = None,
+    browser_backend: Any = None,
+    browser_state_path: str | Path | None = None,
+    browser_bookmarks_path: str | Path | None = None,
+    browser_state_dir: str | Path | None = None,
+    mailbox_dir: str | Path | None = None,
+    dreams_dir: str | Path | None = None,
     vectors_db_path: str | Path | None = None,
     embedding_client: Any = None,
     security_cfg_path: str | Path | None = None,
@@ -1659,6 +1980,10 @@ def run_turn(
     if base_data_dir is not None:
         effective_carryover_path = base_data_dir / "carryover.json"
 
+    effective_dreams_dir: str | Path | None = dreams_dir
+    if effective_dreams_dir is None and base_data_dir is not None:
+        effective_dreams_dir = base_data_dir / "dreams"
+
     effective_scheduled_knocks_path: str | Path | None = scheduled_knocks_path
     if effective_scheduled_knocks_path is None and base_data_dir is not None:
         effective_scheduled_knocks_path = base_data_dir / "scheduled_knocks.json"
@@ -1686,6 +2011,28 @@ def run_turn(
     effective_vectors_db_path: str | Path | None = vectors_db_path
     if effective_vectors_db_path is None and turns_db_path is not None:
         effective_vectors_db_path = Path(turns_db_path).parent / "memory_vectors.sqlite"
+
+    effective_archive_dir: str | Path | None = archive_dir
+    if effective_archive_dir is None and base_data_dir is not None:
+        effective_archive_dir = base_data_dir / "archive"
+
+    effective_mailbox_dir: str | Path | None = mailbox_dir
+    if effective_mailbox_dir is None and base_data_dir is not None:
+        effective_mailbox_dir = base_data_dir / "mailbox"
+
+    effective_browser_state_path: str | Path | None = browser_state_path
+    if effective_browser_state_path is None:
+        if browser_state_dir is not None:
+            effective_browser_state_path = Path(browser_state_dir) / "browser_state.json"
+        elif base_data_dir is not None:
+            effective_browser_state_path = base_data_dir / "browser_state.json"
+
+    effective_browser_bookmarks_path: str | Path | None = browser_bookmarks_path
+    if effective_browser_bookmarks_path is None:
+        if browser_state_dir is not None:
+            effective_browser_bookmarks_path = Path(browser_state_dir) / "browser_bookmarks.json"
+        elif base_data_dir is not None:
+            effective_browser_bookmarks_path = base_data_dir / "browser_bookmarks.json"
 
     try:
         if not arm_once(locks_con, lock_key, stale_after_s=lock_stale_after_s):
@@ -1928,7 +2275,7 @@ def run_turn(
             drafts_dir=effective_drafts_dir,
             turns_db_path=turns_db_path,
             locks_db_path=locks_db_path,
-            archive_dir=archive_dir,
+            archive_dir=effective_archive_dir,
             backups_dir=effective_backups_dir,
             changes_dir=effective_changes_dir,
             shelf_proposals_dir=effective_shelf_proposals_dir,
@@ -1941,7 +2288,16 @@ def run_turn(
             companion_cfg_path=companion_cfg_path,
             web_search_cfg_path=web_search_cfg_path,
             web_search_http_client=web_search_http_client,
+            browser_cfg_path=browser_cfg_path,
+            browser_backend=browser_backend,
+            browser_state_path=effective_browser_state_path,
+            browser_bookmarks_path=effective_browser_bookmarks_path,
+            browser_state_dir=browser_state_dir,
+            mailbox_dir=effective_mailbox_dir,
+            dreams_dir=effective_dreams_dir,
+            carryover_path=effective_carryover_path,
             url_allowlist=url_allowlist,
+            turn_taint=taint_state,
             security_cfg=security_cfg,
             client=llm,
             models_cfg=cfg,
@@ -1950,6 +2306,7 @@ def run_turn(
             switches_dir=effective_switches_dir,
             repo_dir=repo_dir,
             scheduled_knocks_path=effective_scheduled_knocks_path,
+            vectors_db_path=effective_vectors_db_path,
             turn_id=turn_id,
         )
         if extra_tool_schemas:
@@ -2009,6 +2366,11 @@ def run_turn(
             stats_dir=effective_stats_dir,
             timezone_name=companion_cfg.timezone,
             outbound_cfg_path=outbound_cfg_path,
+            browser_cfg_path=browser_cfg_path,
+            browser_state_path=effective_browser_state_path,
+            browser_bookmarks_path=effective_browser_bookmarks_path,
+            browser_state_dir=browser_state_dir,
+            dreams_dir=effective_dreams_dir,
             attention_clip_line=attention_clip_line,
             include_tool_help=False,
             native_thinking_debug=effective_thinking_debug,

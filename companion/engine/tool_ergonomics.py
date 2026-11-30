@@ -61,6 +61,20 @@ COMPLEX_TOOL_HELP: dict[str, str] = {
         "(optional `anchor_turn_id`/`anchor_session_id`/`anchor_thread_id`).\n"
         '  `reschedule` requires `knock_id` + new time; `cancel` requires `knock_id` + `cancel_reason`.'
     ),
+    "record_reading": (
+        "- `record_reading`: pass `source_url`, `title`, `summary` (2-3 factual sentences), "
+        "optional `activity_kind`, `companion_take`, `share_worthy` (bool), and `topic`."
+    ),
+    "mailbox_queue_letter": (
+        "- `mailbox_queue_letter`: pass `body` (plain text), optional `subject` (empty string "
+        "`''` is valid), and optional `recipient` (default `'peer'`). Queues the letter for the "
+        "primary host's explicit carry-or-refuse gate; never sends directly."
+    ),
+    "review_dream_candidates": (
+        "- `review_dream_candidates`: pass `action` (`list|endorse|reject|ignore`). "
+        "For `endorse|reject|ignore`, pass `dream_id`, optional `destination` "
+        "(`carryover` or the companion-owned Tier 2 block), `edited_text`, and `note`."
+    ),
 }
 
 
@@ -184,6 +198,24 @@ def _write_summary(tool_name: str, result: dict[str, Any]) -> str:
         st = str(result.get("status") or "updated")
         kid = str(result.get("knock_id") or "")
         return f"schedule_knock {st} {kid}".strip()
+    if tool_name == "record_reading":
+        rid = result.get("entry_id") or result.get("claim_id") or result.get("id") or ""
+        return f"recorded reading {rid} ({result.get('source_url', '')})".strip()
+    if tool_name == "browser_bookmark":
+        bm = result.get("bookmark") if isinstance(result.get("bookmark"), dict) else {}
+        if bm or result.get("status") == "bookmarked":
+            bm_id = bm.get("bookmark_id") or result.get("bookmark_id") or ""
+            bm_url = bm.get("url") or result.get("url") or ""
+            return f"saved browser bookmark {bm_id} ({bm_url})".strip()
+        if "removed" in result:
+            return f"removed {result.get('removed', 0)} browser bookmark(s)".strip()
+        return "updated browser bookmarks"
+    if tool_name == "mailbox_queue_letter":
+        return f"queued outbound letter {result.get('letter_id', '')} awaiting the primary host's approval (not sent)".strip()
+    if tool_name == "mailbox_withdraw_letter":
+        return f"withdrew queued letter {result.get('letter_id', '')} with plain statement".strip()
+    if tool_name == "review_dream_candidates":
+        return f"resolved dream candidate {result.get('dream_id', '')} ({result.get('status', 'resolved')})".strip()
     return f"{tool_name} wrote changes"
 
 
@@ -558,6 +590,151 @@ def annotate_tool_result(
             f"(ok={out.get('ok_count', 0)}, drifted={out.get('drifted_count', 0)}, "
             f"missing={out.get('missing_count', 0)}, denied={out.get('denied_count', 0)})"
         )
+        return out
+
+    if tool_name == "record_reading":
+        if status in ("duplicate_skipped", "duplicate", "no_op", "unchanged"):
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: reading entry already recorded"
+        else:
+            out["outcome_state"] = "SUCCEEDED AND WROTE"
+            out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+        return out
+
+    if tool_name == "browser_bookmark":
+        action = str((args or {}).get("action") or "").strip().lower()
+        if action == "add" or status == "bookmarked" or "bookmark" in out:
+            out["outcome_state"] = "SUCCEEDED AND WROTE"
+            out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+        elif action == "remove" or "removed" in out:
+            removed_n = int(out.get("removed") or 0)
+            if removed_n == 0:
+                out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+                out["result_line"] = (
+                    "RAN BUT FOUND NOTHING / NO-OP: browser_bookmark matched 0 bookmarks to remove"
+                )
+            else:
+                out["outcome_state"] = "SUCCEEDED AND WROTE"
+                out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+        else:
+            items = out.get("bookmarks") or []
+            cnt = int(out["count"]) if out.get("count") is not None else len(items)
+            if cnt == 0:
+                out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+                out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: browser_bookmark returned 0 bookmarks"
+            else:
+                out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+                out["result_line"] = f"SUCCEEDED (READ-ONLY): browser_bookmark returned {cnt} item(s)"
+        return out
+
+    if tool_name in ("browser_list_tabs", "browser_history"):
+        items = out.get("tabs") if tool_name == "browser_list_tabs" else out.get("history")
+        cnt = int(out["count"]) if out.get("count") is not None else len(items or [])
+        if cnt == 0:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = f"RAN BUT FOUND NOTHING / NO-OP: {tool_name} returned 0 items"
+        else:
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = f"SUCCEEDED (READ-ONLY): {tool_name} returned {cnt} item(s)"
+        return out
+
+    if tool_name == "browser_find_in_page":
+        matches = int(out.get("matches") or len(out.get("excerpts") or []))
+        if matches == 0:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = (
+                f"RAN BUT FOUND NOTHING / NO-OP: browser_find_in_page matched 0 excerpts for {out.get('query', '')!r}"
+            )
+        else:
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = f"SUCCEEDED (READ-ONLY): browser_find_in_page matched {matches} excerpt(s)"
+        return out
+
+    if tool_name in ("browser_read_page", "browser_search"):
+        raw_t = str(out.get("text") or "").strip()
+        if not raw_t:
+            c_str = str(out.get("content") or "").strip()
+            if (
+                c_str.startswith("<external_data ")
+                and c_str.endswith("</external_data>")
+                and "\n" in c_str
+            ):
+                raw_t = c_str.split("\n", 1)[1].rsplit("\n</external_data>", 1)[0].strip()
+            else:
+                raw_t = c_str
+        if not raw_t:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = f"RAN BUT FOUND NOTHING / NO-OP: {tool_name} returned empty page text"
+        else:
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = f"SUCCEEDED (READ-ONLY): {tool_name} read page ({len(raw_t)} chars)"
+        return out
+
+    if tool_name.startswith("browser_"):
+        if status in ("no_active_session", "already_closed", "no_op"):
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = f"RAN BUT FOUND NOTHING / NO-OP: {tool_name} ({status})"
+        else:
+            url_hint = str(out.get("url") or out.get("title") or out.get("tab_id") or status or "").strip()
+            suffix = f" ({url_hint[:80]})" if url_hint else ""
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = f"SUCCEEDED (READ-ONLY): {tool_name} completed{suffix}"
+        return out
+
+    if tool_name == "mailbox_list":
+        if "inbound" in out or "outbox" in out:
+            inbound_rows = out.get("inbound") or []
+            outbox_rows = out.get("outbox") or []
+            if not inbound_rows and not outbox_rows:
+                out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+                out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: mailbox has 0 letters"
+            else:
+                out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+                out["result_line"] = (
+                    f"SUCCEEDED (READ-ONLY): listed {len(inbound_rows)} inbound and "
+                    f"{len(outbox_rows)} outbox letter metadata row(s)"
+                )
+        else:
+            letters = out.get("letters") or []
+            if not letters:
+                out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+                out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: mailbox has 0 letters"
+            else:
+                out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+                out["result_line"] = f"SUCCEEDED (READ-ONLY): listed {len(letters)} letter metadata row(s)"
+        return out
+
+    if tool_name == "mailbox_open_letter":
+        if out.get("found") is False or status == "not_found":
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: letter not found"
+        else:
+            arrived = out.get("arrival_at_utc") or out.get("arrived_at_utc") or ""
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): opened letter {out.get('letter_id', '')} "
+                f"(arrived {arrived})"
+            ).strip()
+        return out
+
+    if tool_name in ("mailbox_queue_letter", "mailbox_withdraw_letter"):
+        out["outcome_state"] = "SUCCEEDED AND WROTE"
+        out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+        return out
+
+    if tool_name == "review_dream_candidates":
+        action = str((args or {}).get("action") or "list").strip().lower()
+        if action in ("endorse", "reject", "ignore"):
+            out["outcome_state"] = "SUCCEEDED AND WROTE"
+            out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+        else:
+            cnt = int(out["count"]) if out.get("count") is not None else len(out.get("candidates") or [])
+            if cnt == 0:
+                out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+                out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: 0 pending dream candidates"
+            else:
+                out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+                out["result_line"] = f"SUCCEEDED (READ-ONLY): listed {cnt} pending dream candidate(s)"
         return out
 
     out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
