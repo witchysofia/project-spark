@@ -194,6 +194,15 @@ from companion.memory.suggestions import (
     make_file_suggestion_tool_handler,
     make_read_suggestions_tool_handler,
 )
+from companion.memory.mistakes import (
+    MANAGE_MISTAKES_TOOL_SCHEMA,
+    MAX_MISTAKE_INDICATIVES_PER_TURN,
+    detect_post_tool_behavioral_triggers,
+    detect_pre_turn_behavioral_triggers,
+    make_manage_mistakes_tool_handler,
+    match_behavioral_mistakes,
+    render_mistake_indicatives_block,
+)
 from companion.memory.threads import (
     MANAGE_THREADS_TOOL_SCHEMA,
     make_manage_threads_tool_handler,
@@ -1150,6 +1159,16 @@ def _make_default_tool_handlers(
             now_fn=now_fn,
         )
 
+        schemas.append(MANAGE_MISTAKES_TOOL_SCHEMA)
+        handlers["manage_mistakes"] = make_manage_mistakes_tool_handler(
+            is_primary=speaker.is_primary,
+            library_dir=library_dir,
+            archive_dir=archive_dir,
+            backups_dir=backups_dir,
+            changes_dir=changes_dir,
+            now_fn=now_fn,
+        )
+
         # Read-only scaffold source inspection, telemetry summary, & citation verifier (`sug_0522f367dc2c`).
         scaffold_handlers = make_scaffold_tool_handlers(
             repo_dir=repo_dir,
@@ -1401,11 +1420,11 @@ def _execute_tool_call(
     # - Carves out `propose_memory_update` to stage `tainted_turn: true` Pending Drafts.
     routed_tainted_draft_reason = ""
     if taint_state is not None and taint_state.web_tainted:
-        is_readonly_thread_list = (
-            tc.name == "manage_threads"
+        is_readonly_list = (
+            tc.name in ("manage_threads", "manage_mistakes")
             and str(tc.arguments.get("action") or "").strip().lower() == "list"
         )
-        if not is_readonly_thread_list:
+        if not is_readonly_list:
             check_args = dict(tc.arguments)
             if (
                 tc.name == "update_person_notes"
@@ -1969,6 +1988,30 @@ def run_turn(
             )
             show_format_reminder = _has_untagged_assistant_messages(messages) or reinstated_rate
 
+        # Deterministic pre-Round-0 Behavioral Mistake Watch (0 LLM calls, Block 3 only — zero Block 1/2 cache bust).
+        loaded_block_ids: set[str] = {item.id.lower() for item in matched_cues if item.loaded}
+        surfaced_mistake_ids: set[str] = set()
+        mistake_watch_block = ""
+        if active_speaker.is_primary and block_filter("mistakes"):
+            pre_triggers = detect_pre_turn_behavioral_triggers(
+                last_user_prompt,
+                available_tool_names=[str(t["name"]) for t in tool_schemas],
+            )
+            if pre_triggers:
+                pre_indicatives = match_behavioral_mistakes(
+                    active_triggers=pre_triggers,
+                    library_dir=library_dir,
+                    already_surfaced_ids=surfaced_mistake_ids,
+                    max_indicatives=MAX_MISTAKE_INDICATIVES_PER_TURN,
+                )
+                if pre_indicatives:
+                    surfaced_mistake_ids.update(ind.mistake_id for ind in pre_indicatives)
+                    mistake_watch_block = render_mistake_indicatives_block(
+                        pre_indicatives,
+                        loaded_block_ids=loaded_block_ids,
+                        stage="pre_turn",
+                    )
+
         # Ontological 4-Block assembly (`A0-2` + `A0-1` instruction_style + `A0-3` trim notice).
         trim_note = (
             f"=== HISTORY WINDOW ===\n"
@@ -1992,6 +2035,7 @@ def run_turn(
             changelog_block=changelog_block,
             matched_cues_block=matched_cues_block,
             inventory_block=inventory_block,
+            mistake_watch_block=mistake_watch_block,
             has_untagged_history=show_format_reminder,
             primary_display_name=companion_cfg.primary_display_name,
             onboarding_notice=onboarding_notice,
@@ -2312,6 +2356,7 @@ def run_turn(
                 if round_raw_assistant_blocks:
                     assistant_tool_msg["raw_assistant_blocks"] = list(round_raw_assistant_blocks)
                 messages.append(assistant_tool_msg)
+                round_annotated_results: list[dict[str, Any]] = []
                 for tc in round_tool_calls:
                     raw_tool_result = _execute_tool_call(
                         tc,
@@ -2332,6 +2377,13 @@ def run_turn(
                         ):
                             taint_state.mark_tainted("security_audit")
                     tool_result = annotate_tool_result(tc.name, tc.arguments, raw_tool_result)
+                    round_annotated_results.append({**tool_result, "tool_name": tc.name})
+                    if tc.name == "load_block" and raw_tool_result.get("found") is True:
+                        loaded_bid = str(
+                            raw_tool_result.get("block_id") or tc.arguments.get("block_id") or ""
+                        ).strip().lower()
+                        if loaded_bid:
+                            loaded_block_ids.add(loaded_bid)
                     if tool_result.get("outcome_state") == "FAILED / UNEXPECTED":
                         err_kind = str(tool_result.get("error_kind") or "semantic_refusal")
                         raw_err = str(tool_result.get("error") or tool_result.get("detail") or "")
@@ -2415,6 +2467,29 @@ def run_turn(
                                 ),
                             }
                         )
+                if (
+                    active_speaker.is_primary
+                    and block_filter("mistakes")
+                    and len(surfaced_mistake_ids) < MAX_MISTAKE_INDICATIVES_PER_TURN
+                ):
+                    post_triggers = detect_post_tool_behavioral_triggers(round_annotated_results)
+                    if post_triggers:
+                        remaining_slots = MAX_MISTAKE_INDICATIVES_PER_TURN - len(surfaced_mistake_ids)
+                        post_indicatives = match_behavioral_mistakes(
+                            active_triggers=post_triggers,
+                            library_dir=library_dir,
+                            already_surfaced_ids=surfaced_mistake_ids,
+                            max_indicatives=remaining_slots,
+                        )
+                        if post_indicatives:
+                            surfaced_mistake_ids.update(ind.mistake_id for ind in post_indicatives)
+                            post_watch_text = render_mistake_indicatives_block(
+                                post_indicatives,
+                                loaded_block_ids=loaded_block_ids,
+                                stage="post_tool",
+                            )
+                            if post_watch_text:
+                                messages.append({"role": "user", "content": post_watch_text})
                 round_index += 1
                 continue
 

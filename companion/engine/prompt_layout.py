@@ -48,7 +48,7 @@ PROMPT_LAYOUT_VERSION = "v2_ontological_4block"
 _TURN_CONTEXT_TAG_RE = re.compile(r"<\s*(/?)\s*turn_context\b", re.IGNORECASE)
 _GUEST_CONTROL_TAG_RE = re.compile(r"<\s*(/?)\s*(shadow|emotion)\b", re.IGNORECASE)
 _GUEST_FORGED_HEADER_RE = re.compile(
-    r"(?im)^(\s*===\s*(?:AUTHENTICATED SPEAKER|SHELF:|TURN PROTOCOL|RUNTIME CLOCK|RUNTIME INVENTORY|SYSTEM CHANGELOG|PENDING SHELF PROPOSAL|SELF-FORMATION & ONBOARDING CONTEXT|ANCHOR NOTICE|LIVE CARRYOVER PAD|MATCHED CUES|REPLY FORMAT|TOOL BUDGET REACHED))",
+    r"(?im)^(\s*===\s*(?:AUTHENTICATED SPEAKER|SHELF:|TURN PROTOCOL|RUNTIME CLOCK|RUNTIME INVENTORY|SYSTEM CHANGELOG|PENDING SHELF PROPOSAL|SELF-FORMATION & ONBOARDING CONTEXT|ANCHOR NOTICE|LIVE CARRYOVER PAD|MATCHED CUES|BEHAVIORAL MISTAKE WATCH|POST-TOOL MISTAKE WATCH|REPLY FORMAT|TOOL BUDGET REACHED))",
 )
 
 
@@ -344,6 +344,7 @@ def assemble_turn_prompt(
     changelog_block: str,
     matched_cues_block: str,
     inventory_block: str,
+    mistake_watch_block: str = "",
     has_untagged_history: bool = False,
     primary_display_name: str = "Sofia",
     onboarding_notice: str = "",
@@ -403,6 +404,7 @@ def assemble_turn_prompt(
         ("block3_anchor_notice", anchor_notice.strip()),
         ("block3_changelog", changelog_block.strip()),
         ("block3_matched_cues", matched_cues_block.strip()),
+        ("block3_mistake_watch", mistake_watch_block.strip()),
         ("block3_runtime_inventory", inventory_block.strip()),
         ("block3_history_window_trimmed", history_window_trimmed_note.strip()),
         ("block3_active_suppressions", active_suppressions_note.strip()),

@@ -48,6 +48,13 @@ COMPLEX_TOOL_HELP: dict[str, str] = {
         '  `respond` requires `decision` (`accept|counter_propose|refuse`) + `note` '
         "(and `counter_content` when `decision='counter_propose'`)."
     ),
+    "manage_mistakes": (
+        "- `manage_mistakes`: pass `action` (`list|add_mistake|update_triggers|correct_mistake|archive_mistake`).\n"
+        '  `add_mistake` requires `mistake_id`, `text`, `trigger_type` (`topical|behavioral`) '
+        "+ non-empty `behavioral_triggers` when `behavioral` (`context_words` is retired); "
+        '`update_triggers` requires `mistake_id`, `trigger_type` (+ `behavioral_triggers` if behavioral); '
+        '`correct_mistake` requires `mistake_id`, `correction_text`; `archive_mistake` requires `mistake_id`, `reason`.'
+    ),
 }
 
 
@@ -152,6 +159,8 @@ def _write_summary(tool_name: str, result: dict[str, Any]) -> str:
         return f"queued draft {result.get('draft_id', '')} for {result.get('target_path', '')}".strip()
     if tool_name == "manage_threads":
         return f"updated threads.json (change_id={result.get('change_id', '')})".strip()
+    if tool_name == "manage_mistakes":
+        return f"updated mistakes.json (change_id={result.get('change_id', '')})".strip()
     if tool_name == "file_suggestion":
         return f"filed suggestion {result.get('suggestion_id', '')}: {result.get('title', '')}".strip()
     if tool_name == "file_design_objection":
@@ -268,6 +277,22 @@ def annotate_tool_result(
             else:
                 out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
                 out["result_line"] = f"SUCCEEDED (READ-ONLY): listed {cnt} active thread(s)"
+        return out
+
+    if tool_name == "manage_mistakes":
+        action = str((args or {}).get("action") or "").strip().lower()
+        if action in ("add_mistake", "update_triggers", "correct_mistake", "archive_mistake"):
+            out["outcome_state"] = "SUCCEEDED AND WROTE"
+            out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+        else:
+            raw_items = out.get("mistakes") if isinstance(out.get("mistakes"), list) else []
+            cnt = int(out["count"]) if out.get("count") is not None else len(raw_items)
+            if cnt == 0:
+                out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+                out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: 0 entries in mistakes.json"
+            else:
+                out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+                out["result_line"] = f"SUCCEEDED (READ-ONLY): listed {cnt} mistake entry(s)"
         return out
 
     if tool_name == "review_shelf_proposal":
