@@ -48,6 +48,8 @@ from companion.memory.library import (
     VALID_ENTRY_SCHEMAS,
     VALID_EVIDENCE,
     VALID_MISTAKE_TRIGGER_TYPES,
+    VALID_READING_ACTIVITY_KINDS,
+    VALID_READING_ORIGINS,
     is_valid_block_id,
     load_library_block,
     parse_library_block,
@@ -66,6 +68,7 @@ MAX_ACTIVE_WANTS = 20
 MAX_ACTIVE_QUESTIONS = 20
 MAX_ACTIVE_REGRETS = 20
 MAX_ACTIVE_CHANGES = 25
+MAX_ACTIVE_READING_ENTRIES = 30
 MAX_ACTIVE_CUSTOM_CLAIMS = 30
 
 BLOCK_ACTIVE_CAPS: dict[str, int] = {
@@ -77,6 +80,7 @@ BLOCK_ACTIVE_CAPS: dict[str, int] = {
     "questions": MAX_ACTIVE_QUESTIONS,
     "regrets": MAX_ACTIVE_REGRETS,
     "changes": MAX_ACTIVE_CHANGES,
+    "reading_log": MAX_ACTIVE_READING_ENTRIES,
 }
 
 # Hard privacy wall (`sug_d6436f555d7f` clause 5): fears stay strictly inside the
@@ -137,6 +141,8 @@ def resolve_target_entry_schema(
         return requested
     if block_id == "beliefs":
         return "belief"
+    if block_id == "reading_log":
+        return "reading"
     return DEFAULT_ENTRY_SCHEMA
 
 
@@ -190,6 +196,51 @@ def validate_belief_entry_payload(
     if raw_topic is not None:
         if not isinstance(raw_topic, str) or not TOPIC_SLUG_RE.fullmatch(raw_topic.strip()):
             raise ValueError(f"belief entry has invalid 'topic' slug {raw_topic!r}")
+
+
+def validate_reading_entry_payload(
+    entry: dict[str, Any],
+    *,
+    block_id: str,
+) -> None:
+    """Validate a reading ledger entry (`entry_schema='reading'`, enforcing `evidence='READ'`)."""
+    if not isinstance(entry, dict):
+        raise ValueError("reading entry payload requires a 'claim' object")
+    if entry.get("evidence") != "READ":
+        raise ValueError(
+            f"reading entry in {block_id!r} MUST have evidence='READ', got {entry.get('evidence')!r}"
+        )
+    if not isinstance(entry.get("id"), str) or not entry["id"].strip():
+        raise ValueError("reading entry requires a non-empty 'id'")
+    if not isinstance(entry.get("text"), str) or not entry["text"].strip():
+        raise ValueError("reading entry requires non-empty 'text' summary")
+    kind = str(entry.get("activity_kind") or "").strip().lower()
+    if kind not in VALID_READING_ACTIVITY_KINDS:
+        raise ValueError(
+            f"reading entry has invalid 'activity_kind' {kind!r}; "
+            f"expected one of {sorted(VALID_READING_ACTIVITY_KINDS)}"
+        )
+    url = str(entry.get("source_url") or "").strip()
+    if not (url.startswith("http://") or url.startswith("https://")):
+        raise ValueError("reading entry requires an http:// or https:// 'source_url'")
+    if not isinstance(entry.get("title"), str) or not entry["title"].strip():
+        raise ValueError("reading entry requires non-empty 'title'")
+    if not isinstance(entry.get("timestamp_utc"), str) or not entry["timestamp_utc"].strip():
+        raise ValueError("reading entry requires non-empty 'timestamp_utc'")
+    origin = str(entry.get("origin") or "waking_chat").strip().lower()
+    if origin not in VALID_READING_ORIGINS:
+        raise ValueError(
+            f"reading entry has invalid 'origin' {origin!r}; "
+            f"expected one of {sorted(VALID_READING_ORIGINS)}"
+        )
+    if not isinstance(entry.get("human_reviewed", False), bool):
+        raise ValueError("reading entry 'human_reviewed' must be a boolean")
+    if not isinstance(entry.get("share_worthy", False), bool):
+        raise ValueError("reading entry 'share_worthy' must be a boolean")
+    raw_topic = entry.get("topic")
+    if raw_topic is not None:
+        if not isinstance(raw_topic, str) or not TOPIC_SLUG_RE.fullmatch(raw_topic.strip()):
+            raise ValueError(f"reading entry has invalid 'topic' slug {raw_topic!r}")
 
 
 def resolve_drafts_dir(drafts_dir: str | Path | None = None) -> Path:
@@ -478,6 +529,22 @@ def _validate_payload(
         raise ValueError(
             f"unsupported belief library operation {operation!r}; "
             "expected 'upsert_claim', 'add_reaffirmation', or 'archive_claim'"
+        )
+
+    if entry_schema == "reading":
+        if operation == "upsert_claim":
+            claim = payload.get("claim")
+            if not isinstance(claim, dict):
+                raise ValueError("reading upsert_claim payload requires a 'claim' object")
+            validate_reading_entry_payload(claim, block_id=block_id)
+            return
+        if operation == "archive_claim":
+            if not isinstance(payload.get("claim_id"), str) or not payload["claim_id"].strip():
+                raise ValueError("archive_claim payload requires 'claim_id'")
+            return
+        raise ValueError(
+            f"unsupported reading library operation {operation!r}; "
+            "expected 'upsert_claim' or 'archive_claim'"
         )
 
     if operation == "add_reaffirmation":

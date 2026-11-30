@@ -1,0 +1,15 @@
+{
+  "enabled": false,
+  "channel": "msedge",
+  "headless": false,
+  "profile_dir": "data/browser_profile",
+  "state_path": "data/browser_state.json",
+  "bookmarks_path": "data/browser_bookmarks.json",
+  "max_open_tabs": 12,
+  "default_search_url": "https://html.duckduckgo.com/html/?q={query}",
+  "navigation_timeout_ms": 20000,
+  "max_page_chars": 12000,
+  "challenge_backoff_minutes": 30,
+  "dns_cache_ttl_seconds": 60,
+  "allow_guests": false
+}

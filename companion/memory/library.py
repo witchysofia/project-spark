@@ -21,7 +21,24 @@ VALID_EVIDENCE: frozenset[str] = frozenset({"TOLD", "READ", "MEASURED"})
 VALID_STATUSES: frozenset[str] = frozenset({"active", "corrected"})
 VALID_MISTAKE_TRIGGER_TYPES: frozenset[str] = frozenset({"topical", "behavioral"})
 DEFAULT_ENTRY_SCHEMA = "claim"
-VALID_ENTRY_SCHEMAS: frozenset[str] = frozenset({DEFAULT_ENTRY_SCHEMA, "belief"})
+VALID_ENTRY_SCHEMAS: frozenset[str] = frozenset({DEFAULT_ENTRY_SCHEMA, "belief", "reading"})
+VALID_READING_ACTIVITY_KINDS: frozenset[str] = frozenset(
+    {
+        "article",
+        "feed",
+        "book",
+        "essay",
+        "paper",
+        "documentation",
+        "thread",
+        "reference",
+        "music_text",
+        "other",
+    }
+)
+VALID_READING_ORIGINS: frozenset[str] = frozenset(
+    {"waking_chat", "permanence_unattended", "human_shared", "browser_session"}
+)
 BLOCK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 PERSON_USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
 PERSON_BLOCK_ID_RE = re.compile(r"^people/[a-z0-9][a-z0-9_.-]{0,47}$")
@@ -71,6 +88,16 @@ class Claim:
     # Mistake trigger-split fields (`sug_3886cb5d4ea9` / Phase 06b; strictly NO `context_words`).
     trigger_type: str | None = None
     behavioral_triggers: tuple[str, ...] = ()
+    # Reading ledger (`entry_schema="reading"`) + V9 taint provenance fields.
+    activity_kind: str | None = None
+    source_url: str | None = None
+    title: str | None = None
+    companion_take: str = ""
+    share_worthy: bool = False
+    timestamp_utc: str | None = None
+    shared_in_reachout_at: str | None = None
+    origin: str = "waking_chat"
+    human_reviewed: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         if self.entry_schema == "belief":
@@ -84,6 +111,32 @@ class Claim:
             }
             if self.reaffirmed_on:
                 data["reaffirmed_on"] = list(self.reaffirmed_on)
+            if self.topic is not None:
+                data["topic"] = self.topic
+            if self.source_refs:
+                data["source_refs"] = list(self.source_refs)
+            if self.correction is not None:
+                data["correction"] = self.correction.to_dict()
+            return data
+
+        if self.entry_schema == "reading":
+            data = {
+                "id": self.id,
+                "text": self.text,
+                "evidence": "READ",
+                "status": self.status,
+                "activity_kind": self.activity_kind or "article",
+                "source_url": self.source_url or "",
+                "title": self.title or "",
+                "companion_take": self.companion_take or "",
+                "share_worthy": bool(self.share_worthy),
+                "timestamp_utc": self.timestamp_utc or "",
+                "shared_in_reachout_at": self.shared_in_reachout_at,
+                "origin": self.origin or "waking_chat",
+                "human_reviewed": bool(self.human_reviewed),
+            }
+            if self.date is not None:
+                data["date"] = self.date
             if self.topic is not None:
                 data["topic"] = self.topic
             if self.source_refs:
@@ -406,6 +459,93 @@ def parse_library_block(
             )
             continue
 
+        if entry_schema == "reading":
+            evidence = item.get("evidence")
+            if evidence != "READ":
+                raise LibraryValidationError(
+                    f"block {block_id!r} reading entry {cid!r} MUST have evidence='READ', got {evidence!r}"
+                )
+            status = item.get("status", "active")
+            if status not in VALID_STATUSES:
+                raise LibraryValidationError(
+                    f"block {block_id!r} reading entry {cid!r} invalid status {status!r}"
+                )
+            activity_kind = str(item.get("activity_kind") or "").strip().lower()
+            if activity_kind not in VALID_READING_ACTIVITY_KINDS:
+                raise LibraryValidationError(
+                    f"block {block_id!r} reading entry {cid!r} invalid activity_kind {activity_kind!r}; "
+                    f"expected one of {sorted(VALID_READING_ACTIVITY_KINDS)}"
+                )
+            source_url = str(item.get("source_url") or "").strip()
+            if not (source_url.startswith("http://") or source_url.startswith("https://")):
+                raise LibraryValidationError(
+                    f"block {block_id!r} reading entry {cid!r} requires an http(s) 'source_url'"
+                )
+            title = str(item.get("title") or "").strip()
+            if not title:
+                raise LibraryValidationError(
+                    f"block {block_id!r} reading entry {cid!r} requires a non-empty 'title'"
+                )
+            companion_take = item.get("companion_take", "")
+            if not isinstance(companion_take, str):
+                raise LibraryValidationError(
+                    f"block {block_id!r} reading entry {cid!r} 'companion_take' must be a string"
+                )
+            share_worthy = item.get("share_worthy", False)
+            if not isinstance(share_worthy, bool):
+                raise LibraryValidationError(
+                    f"block {block_id!r} reading entry {cid!r} 'share_worthy' must be a boolean"
+                )
+            timestamp_utc = str(item.get("timestamp_utc") or "").strip()
+            if not timestamp_utc:
+                raise LibraryValidationError(
+                    f"block {block_id!r} reading entry {cid!r} requires non-empty 'timestamp_utc'"
+                )
+            raw_shared_at = item.get("shared_in_reachout_at")
+            shared_at_val: str | None = None
+            if raw_shared_at is not None and str(raw_shared_at).strip():
+                shared_at_val = str(raw_shared_at).strip()
+            origin = str(item.get("origin") or "waking_chat").strip().lower()
+            if origin not in VALID_READING_ORIGINS:
+                raise LibraryValidationError(
+                    f"block {block_id!r} reading entry {cid!r} invalid origin {origin!r}; "
+                    f"expected one of {sorted(VALID_READING_ORIGINS)}"
+                )
+            human_reviewed = item.get("human_reviewed", False)
+            if not isinstance(human_reviewed, bool):
+                raise LibraryValidationError(
+                    f"block {block_id!r} reading entry {cid!r} 'human_reviewed' must be a boolean"
+                )
+            raw_date = item.get("date")
+            date_val_r: str | None = (
+                _parse_iso_date(raw_date, label=f"block {block_id!r} reading {cid!r} 'date'")
+                if raw_date is not None
+                else timestamp_utc[:10]
+            )
+            claims.append(
+                Claim(
+                    id=cid,
+                    text=text.strip(),
+                    evidence="READ",
+                    status=status,
+                    correction=None,
+                    date=date_val_r,
+                    topic=topic_val,
+                    source_refs=refs_val,
+                    entry_schema="reading",
+                    activity_kind=activity_kind,
+                    source_url=source_url,
+                    title=title,
+                    companion_take=companion_take.strip(),
+                    share_worthy=share_worthy,
+                    timestamp_utc=timestamp_utc,
+                    shared_in_reachout_at=shared_at_val,
+                    origin=origin,
+                    human_reviewed=human_reviewed,
+                )
+            )
+            continue
+
         evidence = item.get("evidence")
         if evidence not in VALID_EVIDENCE:
             raise LibraryValidationError(
@@ -657,6 +797,21 @@ def _format_claim_meta(claim: Claim) -> str:
             parts.append("refs:" + ",".join(claim.source_refs))
         return " | ".join(parts)
 
+    if claim.entry_schema == "reading":
+        parts = [
+            claim.id,
+            "READ",
+            claim.activity_kind or "article",
+            claim.timestamp_utc or (claim.date or ""),
+            f"origin:{claim.origin}",
+            f"reviewed:{'yes' if claim.human_reviewed else 'no'}",
+        ]
+        if claim.share_worthy:
+            parts.append("share_worthy")
+        if claim.shared_in_reachout_at:
+            parts.append(f"shared:{claim.shared_in_reachout_at}")
+        return " | ".join(p for p in parts if p)
+
     parts = [claim.id, str(claim.evidence or ""), claim.status]
     if claim.date:
         parts.append(claim.date)
@@ -721,6 +876,12 @@ def render_block_for_context(block: LibraryBlock) -> str:
             key=lambda c: (c.chosen_on is not None, c.chosen_on or ""),
             reverse=True,
         )
+    elif block.entry_schema == "reading":
+        active_claims = sorted(
+            active_claims,
+            key=lambda c: (c.timestamp_utc is not None, c.timestamp_utc or c.date or ""),
+            reverse=True,
+        )
     elif any(c.date for c in active_claims):
         active_claims = sorted(
             active_claims,
@@ -729,10 +890,24 @@ def render_block_for_context(block: LibraryBlock) -> str:
         )
 
     if active_claims:
-        lines.append("Current Beliefs:" if block.entry_schema == "belief" else "Current Claims:")
+        if block.entry_schema == "belief":
+            header = "Current Beliefs:"
+        elif block.entry_schema == "reading":
+            header = "Recent Readings:"
+        else:
+            header = "Current Claims:"
+        lines.append(header)
         for claim in active_claims:
-            lines.append(f"- [{_format_claim_meta(claim)}] {claim.text}")
-            _append_structured_claim_details(lines, claim)
+            if claim.entry_schema == "reading":
+                lines.append(
+                    f"- [{_format_claim_meta(claim)}] {claim.title} ({claim.source_url})"
+                )
+                lines.append(f"  Summary: {claim.text}")
+                if claim.companion_take:
+                    lines.append(f"  Take: {claim.companion_take}")
+            else:
+                lines.append(f"- [{_format_claim_meta(claim)}] {claim.text}")
+                _append_structured_claim_details(lines, claim)
 
     if superseded_claims:
         lines.append("Superseded (historical):")

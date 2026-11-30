@@ -56,6 +56,7 @@ from companion.memory.promotion import (
     resolve_archive_dir,
     resolve_backups_dir,
     resolve_target_entry_schema,
+    validate_reading_entry_payload,
 )
 
 # Sofia-authored reference Tier 2 blocks: ALWAYS pre-approved in Pending Drafts.
@@ -74,6 +75,7 @@ AZOTH_AUTONOMOUS_CORE_BLOCKS: frozenset[str] = frozenset(
         "questions",
         "regrets",
         "changes",
+        "reading_log",
     }
 )
 COMPANION_AUTONOMOUS_CORE_BLOCKS: frozenset[str] = AZOTH_AUTONOMOUS_CORE_BLOCKS
@@ -407,19 +409,28 @@ def _prepare_autonomous_library_change(
             raise ValueError("claim requires a non-empty 'id'")
         if not text:
             raise ValueError("claim requires non-empty 'text'")
-        if evidence not in VALID_EVIDENCE:
-            raise ValueError(f"claim 'evidence' must be one of {sorted(VALID_EVIDENCE)}")
+        if entry_schema == "reading":
+            new_claim = dict(claim)
+            new_claim["id"] = claim_id
+            new_claim["text"] = text
+            new_claim.setdefault("status", "active")
+            if not new_claim.get("date"):
+                new_claim["date"] = today_iso
+            validate_reading_entry_payload(new_claim, block_id=norm_block)
+        else:
+            if evidence not in VALID_EVIDENCE:
+                raise ValueError(f"claim 'evidence' must be one of {sorted(VALID_EVIDENCE)}")
 
-        new_claim = dict(claim)
-        new_claim["id"] = claim_id
-        new_claim["text"] = text
-        new_claim["evidence"] = evidence
-        new_claim.setdefault("status", "active")
-        if not new_claim.get("date"):
-            new_claim["date"] = today_iso
-        if norm_block == "threads":
-            new_claim["user"] = validate_thread_user(new_claim.get("user"))
-        _validate_claim_date_and_topic(new_claim, block_id=norm_block)
+            new_claim = dict(claim)
+            new_claim["id"] = claim_id
+            new_claim["text"] = text
+            new_claim["evidence"] = evidence
+            new_claim.setdefault("status", "active")
+            if not new_claim.get("date"):
+                new_claim["date"] = today_iso
+            if norm_block == "threads":
+                new_claim["user"] = validate_thread_user(new_claim.get("user"))
+            _validate_claim_date_and_topic(new_claim, block_id=norm_block)
 
         existing_idx = next((i for i, ex in enumerate(claims) if ex["id"] == claim_id), None)
         if existing_idx is not None:

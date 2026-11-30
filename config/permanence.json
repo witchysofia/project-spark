@@ -1,0 +1,12 @@
+{
+  "enabled": false,
+  "dead_feed_retire_after_days": 60,
+  "max_cycles_per_day": 2,
+  "max_searches_per_cycle": 2,
+  "max_fetches_per_cycle": 2,
+  "outward_reachout_cooldown_hours": 36,
+  "feed_poll_timeout_seconds": 15,
+  "reading_shelf_path": "data/reading_shelf.json",
+  "feed_cursors_path": "data/feed_cursors.json",
+  "feeds": []
+}

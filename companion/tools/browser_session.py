@@ -1,0 +1,1219 @@
+"""Persistent Headed Browser Session Manager & 14 Compact Read-Only Browser Tools.
+
+Security, Honesty, & Architecture Invariants:
+- Hard fail-closed config (`config/browser.json`, default `enabled: false`, `channel: "msedge"`,
+  `headless: false`, `max_open_tabs: 12`, `allow_guests: false`).
+- Single dedicated lazy `BrowserWorkerThread` (`queue.Queue` + `Future` + `atexit`) so
+  Playwright's sync API always runs on its owning thread.
+- Strict read-only observer: `context.route("**/*", ...)` aborts `POST/PUT/PATCH/DELETE` on
+  `document|xhr|fetch`, `accept_downloads=False`, and validates every URL via
+  `validate_public_http_url` with a `60s` positive DNS cache (negative results NEVER cached).
+- Honest Clause V challenge/paywall detection (ZERO CAPTCHA bypass): sets a `30m`
+  `browser_domain:<host>` operational lease in `locks.sqlite -> suppressions` and stops.
+- Computed-style hidden DOM filter (`display:none`, `visibility:hidden`, `opacity:0`,
+  `fontSize:0px`, `aria-hidden="true"`) merged with `A0-5a` `sanitize_untrusted_text`
+  counters and escaped `<external_data source="browser" ...>` fencing.
+- Bookmarks (`data/browser_bookmarks.json`) record V9 taint fields `origin` + `human_reviewed`.
+- Full `FakeBrowserBackend` for 100% deterministic offline CI testing.
+"""
+
+from __future__ import annotations
+
+import atexit
+import base64
+import concurrent.futures
+import datetime as dt
+import json
+import os
+import queue
+import re
+import threading
+import time
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+from urllib.parse import quote_plus, urlparse
+
+from companion.config import get_base_dir, get_config_dir
+from companion.guards.chip_policy import ConfigError
+from companion.guards.db import (
+    get_active_suppression,
+    open_locks_db,
+    set_suppression_lease,
+)
+from companion.security.untrusted import (
+    SanitizeReport,
+    fence_external_data,
+    sanitize_untrusted_text,
+)
+from companion.tools.web_search import validate_public_http_url
+
+BLOCKED_MUTATING_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+BLOCKED_MUTATING_RESOURCE_TYPES: frozenset[str] = frozenset({"document", "xhr", "fetch"})
+
+_CHALLENGE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "cloudflare_turnstile",
+        re.compile(r"(?:just a moment\.\.\.|cf-turnstile|challenges\.cloudflare\.com)", re.I),
+    ),
+    (
+        "human_verification",
+        re.compile(
+            r"(?:verify you are human|are you a robot|unusual traffic from your computer)",
+            re.I,
+        ),
+    ),
+    (
+        "captcha",
+        re.compile(r"(?:recaptcha|hcaptcha|g-recaptcha|captcha-challenge)", re.I),
+    ),
+    (
+        "paywall",
+        re.compile(
+            r"(?:subscribe to continue reading|already a subscriber\? sign in|members-only story|create a free account to keep reading)",
+            re.I,
+        ),
+    ),
+)
+
+# Executed inside Playwright page.evaluate() to drop CSS/ARIA hidden DOM nodes and count them.
+_PLAYWRIGHT_VISIBLE_TEXT_JS = """
+() => {
+  let hiddenNodes = 0;
+  let hiddenChars = 0;
+  const skipTags = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'SVG', 'IFRAME', 'TEMPLATE']);
+  function isHidden(el) {
+    if (!el || el.nodeType !== 1) return false;
+    if (el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('hidden')) return true;
+    const cs = window.getComputedStyle(el);
+    if (!cs) return false;
+    if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity || '1') === 0) return true;
+    if (cs.fontSize === '0px') return true;
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0 && cs.overflow === 'hidden') return true;
+    return false;
+  }
+  const chunks = [];
+  function walk(node) {
+    if (!node) return;
+    if (node.nodeType === 3) {
+      const t = (node.nodeValue || '').trim();
+      if (t) chunks.push(t);
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    if (skipTags.has(node.tagName)) return;
+    if (isHidden(node)) {
+      hiddenNodes += 1;
+      hiddenChars += (node.innerText || node.textContent || '').trim().length;
+      return;
+    }
+    for (const child of node.childNodes) walk(child);
+  }
+  walk(document.body || document.documentElement);
+  const links = Array.from(document.querySelectorAll('a[href]')).slice(0, 60).map((a, idx) => ({
+    index: idx + 1,
+    text: (a.innerText || a.textContent || '').trim().slice(0, 120),
+    href: a.href || ''
+  })).filter(x => x.href.startsWith('http://') || x.href.startsWith('https://'));
+  return {
+    title: document.title || '',
+    url: window.location.href || '',
+    text: chunks.join('\\n'),
+    hidden_stripped_nodes: hiddenNodes,
+    hidden_stripped_chars: hiddenChars,
+    links: links
+  };
+}
+"""
+
+
+@dataclass(frozen=True)
+class BrowserConfig:
+    enabled: bool = False
+    channel: str = "msedge"
+    headless: bool = False
+    profile_dir: str = "data/browser_profile"
+    state_path: str = "data/browser_state.json"
+    bookmarks_path: str = "data/browser_bookmarks.json"
+    max_open_tabs: int = 12
+    default_search_url: str = "https://html.duckduckgo.com/html/?q={query}"
+    navigation_timeout_ms: int = 20000
+    max_page_chars: int = 12000
+    challenge_backoff_minutes: int = 30
+    dns_cache_ttl_seconds: int = 60
+    allow_guests: bool = False
+
+
+def resolve_browser_config_path(cfg_path: str | Path | None = None) -> Path:
+    if cfg_path is not None:
+        return Path(cfg_path)
+    return get_config_dir() / "browser.json"
+
+
+def load_browser_config(cfg_path: str | Path | None = None) -> BrowserConfig:
+    path = resolve_browser_config_path(cfg_path)
+    if not path.is_file():
+        return BrowserConfig(enabled=False)
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"failed to load browser config {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError(f"browser config must be a JSON object: {path}")
+
+    max_tabs = int(raw.get("max_open_tabs", 12))
+    if max_tabs < 1 or max_tabs > 30:
+        raise ConfigError("browser.json 'max_open_tabs' must be between 1 and 30")
+    backoff_min = int(raw.get("challenge_backoff_minutes", 30))
+    if backoff_min < 1:
+        raise ConfigError("browser.json 'challenge_backoff_minutes' must be >= 1")
+    return BrowserConfig(
+        enabled=bool(raw.get("enabled", False)),
+        channel=str(raw.get("channel") or "msedge").strip(),
+        headless=bool(raw.get("headless", False)),
+        profile_dir=str(raw.get("profile_dir") or "data/browser_profile"),
+        state_path=str(raw.get("state_path") or "data/browser_state.json"),
+        bookmarks_path=str(raw.get("bookmarks_path") or "data/browser_bookmarks.json"),
+        max_open_tabs=max_tabs,
+        default_search_url=str(
+            raw.get("default_search_url") or "https://html.duckduckgo.com/html/?q={query}"
+        ),
+        navigation_timeout_ms=max(1000, int(raw.get("navigation_timeout_ms", 20000))),
+        max_page_chars=max(500, int(raw.get("max_page_chars", 12000))),
+        challenge_backoff_minutes=backoff_min,
+        dns_cache_ttl_seconds=max(5, int(raw.get("dns_cache_ttl_seconds", 60))),
+        allow_guests=bool(raw.get("allow_guests", False)),
+    )
+
+
+def _resolve_repo_relative(rel_or_abs: str | Path) -> Path:
+    p = Path(rel_or_abs)
+    return p if p.is_absolute() else (get_base_dir() / p)
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+
+
+class _PublicDnsCache:
+    """60s positive-only SSRF validation cache (failures are NEVER cached)."""
+
+    def __init__(self, *, ttl_s: float = 60.0, resolve_dns: bool = True) -> None:
+        self._ttl_s = float(ttl_s)
+        self._resolve_dns = bool(resolve_dns)
+        self._lock = threading.Lock()
+        self._cache: dict[str, float] = {}
+
+    def validate(self, url: str, *, now: float | None = None) -> str:
+        ts = time.monotonic() if now is None else float(now)
+        parsed = urlparse((url or "").strip())
+        if parsed.scheme not in ("http", "https"):
+            raise ValueError(f"only http:// and https:// URLs are permitted (got {parsed.scheme!r})")
+        host = (parsed.hostname or "").strip().lower()
+        if not host:
+            raise ValueError("url missing hostname")
+        with self._lock:
+            expiry = self._cache.get(host, 0.0)
+            if expiry > ts:
+                # Re-run non-DNS static validation (scheme/IP literal/localhost) cheaply
+                return validate_public_http_url(url, resolve_dns=False)
+        cleaned = validate_public_http_url(url, resolve_dns=self._resolve_dns)
+        with self._lock:
+            self._cache[host] = ts + self._ttl_s
+        return cleaned
+
+
+def detect_challenge_or_paywall(
+    *,
+    url: str,
+    status_code: int,
+    title: str,
+    text: str,
+) -> str | None:
+    """Honest Clause V detection of CAPTCHAs, anti-bot challenges, or hard paywalls."""
+    sample = f"{title}\n{text[:3000]}"
+    for kind, pattern in _CHALLENGE_PATTERNS:
+        if pattern.search(sample):
+            return kind
+    if int(status_code or 0) in (401, 402, 403) and (
+        "cloudflare" in sample.lower()
+        or "access denied" in sample.lower()
+        or "subscribe" in sample.lower()
+    ):
+        return f"http_{status_code}_gate"
+    _ = url
+    return None
+
+
+class BrowserBackend(Protocol):
+    """Protocol implemented by `PlaywrightBrowserBackend` and CI `FakeBrowserBackend`."""
+
+    @property
+    def is_running(self) -> bool: ...
+
+    def start(self) -> None: ...
+    def stop(self) -> None: ...
+    def list_tabs(self) -> list[dict[str, Any]]: ...
+    def new_tab(self, url: str = "") -> dict[str, Any]: ...
+    def switch_tab(self, tab_id: str) -> dict[str, Any]: ...
+    def close_tab(self, tab_id: str) -> dict[str, Any]: ...
+    def navigate(self, url: str) -> dict[str, Any]: ...
+    def read_page(self) -> dict[str, Any]: ...
+    def scroll(self, direction: str = "down", amount: int = 800) -> dict[str, Any]: ...
+    def find_in_page(self, query: str) -> dict[str, Any]: ...
+    def screenshot_png(self) -> bytes: ...
+    def history(self, limit: int = 20) -> list[dict[str, Any]]: ...
+
+
+@dataclass
+class _FakeTab:
+    tab_id: str
+    url: str = "about:blank"
+    title: str = "New Tab"
+    text: str = ""
+    status_code: int = 200
+    hidden_stripped_nodes: int = 0
+    hidden_stripped_chars: int = 0
+    links: list[dict[str, Any]] = field(default_factory=list)
+    scroll_y: int = 0
+
+
+class FakeBrowserBackend:
+    """100% deterministic in-memory BrowserBackend for CI (zero real browser or network)."""
+
+    def __init__(
+        self,
+        *,
+        pages: dict[str, dict[str, Any]] | None = None,
+        max_open_tabs: int = 12,
+    ) -> None:
+        self._pages: dict[str, dict[str, Any]] = dict(pages or {})
+        self._max_open_tabs = int(max_open_tabs)
+        self._running = False
+        self._tabs: dict[str, _FakeTab] = {}
+        self._active_tab_id: str = ""
+        self._history: list[dict[str, Any]] = []
+        self._tab_seq = 0
+        self.blocked_requests: list[tuple[str, str, str]] = []
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    def register_page(self, url: str, page_spec: dict[str, Any]) -> None:
+        self._pages[url] = dict(page_spec)
+
+    def simulate_route_check(self, method: str, resource_type: str, url: str) -> bool:
+        """Mirror Playwright's `context.route` read-only guard for deterministic unit testing."""
+        if (
+            method.upper() in BLOCKED_MUTATING_METHODS
+            and resource_type.lower() in BLOCKED_MUTATING_RESOURCE_TYPES
+        ):
+            self.blocked_requests.append((method.upper(), resource_type.lower(), url))
+            return False
+        return True
+
+    def start(self) -> None:
+        self._running = True
+        if not self._tabs:
+            self.new_tab("")
+
+    def stop(self) -> None:
+        self._running = False
+        self._tabs.clear()
+        self._active_tab_id = ""
+
+    def _ensure_running(self) -> None:
+        if not self._running:
+            self.start()
+
+    def _active_tab(self) -> _FakeTab:
+        self._ensure_running()
+        if self._active_tab_id not in self._tabs:
+            self.new_tab("")
+        return self._tabs[self._active_tab_id]
+
+    def list_tabs(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "tab_id": t.tab_id,
+                "url": t.url,
+                "title": t.title,
+                "active": t.tab_id == self._active_tab_id,
+            }
+            for t in self._tabs.values()
+        ]
+
+    def new_tab(self, url: str = "") -> dict[str, Any]:
+        if not self._running:
+            self._running = True
+        if len(self._tabs) >= self._max_open_tabs:
+            raise ValueError(f"max_open_tabs ({self._max_open_tabs}) reached; close a tab first")
+        self._tab_seq += 1
+        tid = f"tab_{self._tab_seq}"
+        self._tabs[tid] = _FakeTab(tab_id=tid)
+        self._active_tab_id = tid
+        if url:
+            return self.navigate(url)
+        return {"tab_id": tid, "url": "about:blank", "title": "New Tab", "status_code": 200}
+
+    def switch_tab(self, tab_id: str) -> dict[str, Any]:
+        if tab_id not in self._tabs:
+            raise KeyError(f"tab not found: {tab_id!r}")
+        self._active_tab_id = tab_id
+        t = self._tabs[tab_id]
+        return {"tab_id": t.tab_id, "url": t.url, "title": t.title}
+
+    def close_tab(self, tab_id: str) -> dict[str, Any]:
+        if tab_id not in self._tabs:
+            raise KeyError(f"tab not found: {tab_id!r}")
+        del self._tabs[tab_id]
+        if self._active_tab_id == tab_id:
+            self._active_tab_id = next(iter(self._tabs.keys()), "")
+        return {"closed_tab_id": tab_id, "remaining_tabs": len(self._tabs)}
+
+    def navigate(self, url: str) -> dict[str, Any]:
+        tab = self._active_tab()
+        spec = self._pages.get(url) or {
+            "title": f"Page {url}",
+            "text": f"Default fake page content for {url}.",
+            "status_code": 200,
+            "links": [],
+            "hidden_stripped_nodes": 0,
+            "hidden_stripped_chars": 0,
+        }
+        tab.url = str(spec.get("final_url") or url)
+        tab.title = str(spec.get("title") or "")
+        tab.text = str(spec.get("text") or "")
+        tab.status_code = int(spec.get("status_code", 200))
+        tab.hidden_stripped_nodes = int(spec.get("hidden_stripped_nodes", 0))
+        tab.hidden_stripped_chars = int(spec.get("hidden_stripped_chars", 0))
+        tab.links = list(spec.get("links") or [])
+        tab.scroll_y = 0
+        self._history.append(
+            {
+                "url": tab.url,
+                "title": tab.title,
+                "visited_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+        )
+        return {
+            "tab_id": tab.tab_id,
+            "url": tab.url,
+            "title": tab.title,
+            "status_code": tab.status_code,
+        }
+
+    def read_page(self) -> dict[str, Any]:
+        tab = self._active_tab()
+        return {
+            "tab_id": tab.tab_id,
+            "url": tab.url,
+            "title": tab.title,
+            "status_code": tab.status_code,
+            "text": tab.text,
+            "hidden_stripped_nodes": tab.hidden_stripped_nodes,
+            "hidden_stripped_chars": tab.hidden_stripped_chars,
+            "links": list(tab.links),
+        }
+
+    def scroll(self, direction: str = "down", amount: int = 800) -> dict[str, Any]:
+        tab = self._active_tab()
+        delta = abs(int(amount))
+        if (direction or "down").strip().lower() == "up":
+            tab.scroll_y = max(0, tab.scroll_y - delta)
+        else:
+            tab.scroll_y += delta
+        return {"tab_id": tab.tab_id, "scroll_y": tab.scroll_y, "direction": direction}
+
+    def find_in_page(self, query: str) -> dict[str, Any]:
+        tab = self._active_tab()
+        q = (query or "").strip()
+        if not q:
+            return {"query": "", "matches": 0, "excerpts": []}
+        excerpts: list[str] = []
+        lower_text = tab.text.lower()
+        lower_q = q.lower()
+        pos = 0
+        while len(excerpts) < 10:
+            idx = lower_text.find(lower_q, pos)
+            if idx < 0:
+                break
+            start = max(0, idx - 60)
+            end = min(len(tab.text), idx + len(q) + 60)
+            excerpts.append(tab.text[start:end].strip())
+            pos = idx + len(q)
+        return {"query": q, "matches": len(excerpts), "excerpts": excerpts}
+
+    def screenshot_png(self) -> bytes:
+        # Minimal valid 1x1 transparent PNG bytes for CI tests
+        return base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        )
+
+    def history(self, limit: int = 20) -> list[dict[str, Any]]:
+        return list(self._history[-max(1, int(limit)) :])
+
+
+class PlaywrightBrowserBackend:
+    """Real Playwright persistent headed browser backend (runs strictly inside `BrowserWorkerThread`)."""
+
+    def __init__(self, cfg: BrowserConfig, dns_cache: _PublicDnsCache) -> None:
+        self._cfg = cfg
+        self._dns_cache = dns_cache
+        self._pw: Any = None
+        self._context: Any = None
+        self._tabs: dict[str, Any] = {}
+        self._tab_seq = 0
+        self._active_tab_id: str = ""
+        self._history: list[dict[str, Any]] = []
+        self._last_status: dict[str, int] = {}
+
+    @property
+    def is_running(self) -> bool:
+        return self._context is not None
+
+    def _route_guard(self, route: Any) -> None:
+        req = route.request
+        method = str(req.method or "GET").upper()
+        rtype = str(req.resource_type or "").lower()
+        url = str(req.url or "")
+        if method in BLOCKED_MUTATING_METHODS and rtype in BLOCKED_MUTATING_RESOURCE_TYPES:
+            route.abort("blockedbyclient")
+            return
+        if url.startswith("http://") or url.startswith("https://"):
+            try:
+                self._dns_cache.validate(url)
+            except (ValueError, PermissionError):
+                route.abort("blockedbyclient")
+                return
+        route.continue_()
+
+    def start(self) -> None:
+        if self._context is not None:
+            return
+        from playwright.sync_api import sync_playwright
+
+        profile_path = _resolve_repo_relative(self._cfg.profile_dir)
+        profile_path.mkdir(parents=True, exist_ok=True)
+        self._pw = sync_playwright().start()
+        launch_kwargs: dict[str, Any] = {
+            "user_data_dir": str(profile_path),
+            "headless": self._cfg.headless,
+            "accept_downloads": False,
+        }
+        if self._cfg.channel:
+            launch_kwargs["channel"] = self._cfg.channel
+        self._context = self._pw.chromium.launch_persistent_context(**launch_kwargs)
+        self._context.route("**/*", self._route_guard)
+        self._tabs.clear()
+        for page in list(self._context.pages):
+            self._tab_seq += 1
+            tid = f"tab_{self._tab_seq}"
+            self._tabs[tid] = page
+            self._active_tab_id = tid
+        if not self._tabs:
+            self.new_tab("")
+
+    def stop(self) -> None:
+        if self._context is not None:
+            try:
+                self._context.close()
+            except Exception:
+                pass
+            self._context = None
+        if self._pw is not None:
+            try:
+                self._pw.stop()
+            except Exception:
+                pass
+            self._pw = None
+        self._tabs.clear()
+        self._active_tab_id = ""
+
+    def _active_page(self) -> Any:
+        if not self.is_running:
+            self.start()
+        if self._active_tab_id not in self._tabs or self._tabs[self._active_tab_id].is_closed():
+            self.new_tab("")
+        return self._tabs[self._active_tab_id]
+
+    def list_tabs(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for tid, page in list(self._tabs.items()):
+            if page.is_closed():
+                del self._tabs[tid]
+                continue
+            out.append(
+                {
+                    "tab_id": tid,
+                    "url": str(page.url or ""),
+                    "title": str(page.title() or ""),
+                    "active": tid == self._active_tab_id,
+                }
+            )
+        return out
+
+    def new_tab(self, url: str = "") -> dict[str, Any]:
+        if not self.is_running:
+            self.start()
+        if len(self._tabs) >= self._cfg.max_open_tabs:
+            raise ValueError(f"max_open_tabs ({self._cfg.max_open_tabs}) reached; close a tab first")
+        page = self._context.new_page()
+        self._tab_seq += 1
+        tid = f"tab_{self._tab_seq}"
+        self._tabs[tid] = page
+        self._active_tab_id = tid
+        if url:
+            return self.navigate(url)
+        return {"tab_id": tid, "url": str(page.url or "about:blank"), "title": "", "status_code": 200}
+
+    def switch_tab(self, tab_id: str) -> dict[str, Any]:
+        if tab_id not in self._tabs or self._tabs[tab_id].is_closed():
+            raise KeyError(f"tab not found: {tab_id!r}")
+        self._active_tab_id = tab_id
+        page = self._tabs[tab_id]
+        page.bring_to_front()
+        return {"tab_id": tab_id, "url": str(page.url or ""), "title": str(page.title() or "")}
+
+    def close_tab(self, tab_id: str) -> dict[str, Any]:
+        if tab_id not in self._tabs:
+            raise KeyError(f"tab not found: {tab_id!r}")
+        page = self._tabs.pop(tab_id)
+        if not page.is_closed():
+            page.close()
+        if self._active_tab_id == tab_id:
+            self._active_tab_id = next(iter(self._tabs.keys()), "")
+        return {"closed_tab_id": tab_id, "remaining_tabs": len(self._tabs)}
+
+    def navigate(self, url: str) -> dict[str, Any]:
+        page = self._active_page()
+        resp = page.goto(url, wait_until="domcontentloaded", timeout=self._cfg.navigation_timeout_ms)
+        status = int(resp.status) if resp is not None else 200
+        self._last_status[self._active_tab_id] = status
+        final_url = str(page.url or url)
+        title = str(page.title() or "")
+        self._history.append(
+            {
+                "url": final_url,
+                "title": title,
+                "visited_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+        )
+        return {"tab_id": self._active_tab_id, "url": final_url, "title": title, "status_code": status}
+
+    def read_page(self) -> dict[str, Any]:
+        page = self._active_page()
+        data = page.evaluate(_PLAYWRIGHT_VISIBLE_TEXT_JS)
+        return {
+            "tab_id": self._active_tab_id,
+            "url": str(data.get("url") or page.url or ""),
+            "title": str(data.get("title") or ""),
+            "status_code": int(self._last_status.get(self._active_tab_id, 200)),
+            "text": str(data.get("text") or ""),
+            "hidden_stripped_nodes": int(data.get("hidden_stripped_nodes") or 0),
+            "hidden_stripped_chars": int(data.get("hidden_stripped_chars") or 0),
+            "links": list(data.get("links") or []),
+        }
+
+    def scroll(self, direction: str = "down", amount: int = 800) -> dict[str, Any]:
+        page = self._active_page()
+        delta = abs(int(amount))
+        if (direction or "down").strip().lower() == "up":
+            delta = -delta
+        new_y = page.evaluate(f"() => {{ window.scrollBy(0, {delta}); return Math.round(window.scrollY); }}")
+        return {"tab_id": self._active_tab_id, "scroll_y": int(new_y or 0), "direction": direction}
+
+    def find_in_page(self, query: str) -> dict[str, Any]:
+        page_data = self.read_page()
+        q = (query or "").strip()
+        if not q:
+            return {"query": "", "matches": 0, "excerpts": []}
+        text = page_data["text"]
+        lower_t = text.lower()
+        lower_q = q.lower()
+        excerpts: list[str] = []
+        pos = 0
+        while len(excerpts) < 10:
+            idx = lower_t.find(lower_q, pos)
+            if idx < 0:
+                break
+            excerpts.append(text[max(0, idx - 60) : min(len(text), idx + len(q) + 60)].strip())
+            pos = idx + len(q)
+        return {"query": q, "matches": len(excerpts), "excerpts": excerpts}
+
+    def screenshot_png(self) -> bytes:
+        page = self._active_page()
+        return bytes(page.screenshot(type="png"))
+
+    def history(self, limit: int = 20) -> list[dict[str, Any]]:
+        return list(self._history[-max(1, int(limit)) :])
+
+
+class BrowserWorkerThread:
+    """Lazy daemon thread serializing all browser backend operations via `queue.Queue` + `Future`."""
+
+    def __init__(self, backend_factory: Callable[[], BrowserBackend]) -> None:
+        self._backend_factory = backend_factory
+        self._backend: BrowserBackend | None = None
+        self._queue: queue.Queue[
+            tuple[Callable[[BrowserBackend], Any] | None, concurrent.futures.Future[Any] | None]
+        ] = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._closed = False
+        atexit.register(self.close)
+
+    def _ensure_started(self) -> None:
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("BrowserWorkerThread is closed")
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name="companion-browser-worker",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def _run_loop(self) -> None:
+        try:
+            self._backend = self._backend_factory()
+            while True:
+                fn, fut = self._queue.get()
+                if fn is None:
+                    if fut is not None and not fut.done():
+                        fut.set_result(None)
+                    break
+                try:
+                    result = fn(self._backend)
+                    if fut is not None and not fut.done():
+                        fut.set_result(result)
+                except Exception as exc:
+                    if fut is not None and not fut.done():
+                        fut.set_exception(exc)
+        finally:
+            if self._backend is not None:
+                try:
+                    self._backend.stop()
+                except Exception:
+                    pass
+                self._backend = None
+
+    def submit(self, fn: Callable[[BrowserBackend], Any], *, timeout: float = 30.0) -> Any:
+        self._ensure_started()
+        fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+        self._queue.put((fn, fut))
+        return fut.result(timeout=timeout)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            t = self._thread
+        if t is not None and t.is_alive():
+            fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+            self._queue.put((None, fut))
+            try:
+                fut.result(timeout=5.0)
+            except Exception:
+                pass
+            t.join(timeout=2.0)
+
+
+class BrowserSessionManager:
+    """High-level read-only browser session controller with SSRF, leases, fencing, and bookmarks."""
+
+    def __init__(
+        self,
+        *,
+        cfg: BrowserConfig | None = None,
+        cfg_path: str | Path | None = None,
+        backend: BrowserBackend | None = None,
+        locks_db_path: str | Path | None = None,
+        state_path: str | Path | None = None,
+        bookmarks_path: str | Path | None = None,
+        resolve_dns: bool | None = None,
+    ) -> None:
+        self.cfg = cfg if cfg is not None else load_browser_config(cfg_path)
+        self._locks_db_path = locks_db_path
+        self._state_path = (
+            Path(state_path)
+            if state_path is not None
+            else _resolve_repo_relative(self.cfg.state_path)
+        )
+        self._bookmarks_path = (
+            Path(bookmarks_path)
+            if bookmarks_path is not None
+            else _resolve_repo_relative(self.cfg.bookmarks_path)
+        )
+        effective_resolve_dns = (backend is None) if resolve_dns is None else bool(resolve_dns)
+        self._dns_cache = _PublicDnsCache(
+            ttl_s=float(self.cfg.dns_cache_ttl_seconds),
+            resolve_dns=effective_resolve_dns,
+        )
+        self._worker = BrowserWorkerThread(
+            (lambda: backend)
+            if backend is not None
+            else (lambda: PlaywrightBrowserBackend(self.cfg, self._dns_cache))
+        )
+
+    def close(self) -> None:
+        self._worker.close()
+
+    def _require_enabled(self) -> None:
+        if not self.cfg.enabled:
+            raise PermissionError("browser_session is disabled in config/browser.json")
+
+    def _persist_state(self, tabs: list[dict[str, Any]], *, session_open: bool) -> None:
+        _atomic_write_json(
+            self._state_path,
+            {
+                "session_open": session_open,
+                "tab_count": len(tabs),
+                "tabs": tabs,
+                "updated_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            },
+        )
+
+    def _check_domain_suppression(self, host: str) -> dict[str, Any] | None:
+        lcon = open_locks_db(self._locks_db_path)
+        try:
+            return get_active_suppression(lcon, f"browser_domain:{host}")
+        finally:
+            lcon.close()
+
+    def _set_domain_challenge_lease(self, host: str, kind: str) -> dict[str, Any]:
+        lcon = open_locks_db(self._locks_db_path)
+        try:
+            return set_suppression_lease(
+                lcon,
+                f"browser_domain:{host}",
+                duration_s=float(self.cfg.challenge_backoff_minutes) * 60.0,
+                reason=f"honest_challenge_or_paywall:{kind}",
+                source_layer="browser_session",
+                mode="backoff",
+            )
+        finally:
+            lcon.close()
+
+    def _validate_and_check_lease(self, url: str) -> tuple[str, str, dict[str, Any] | None]:
+        clean_url = self._dns_cache.validate(url)
+        host = (urlparse(clean_url).hostname or "").strip().lower()
+        lease = self._check_domain_suppression(host)
+        return clean_url, host, lease
+
+    def _fence_page_snapshot(self, snap: dict[str, Any]) -> dict[str, Any]:
+        url = str(snap.get("url") or "")
+        host = (urlparse(url).hostname or "").strip().lower()
+        status_code = int(snap.get("status_code", 200))
+        title = str(snap.get("title") or "")
+        raw_text = str(snap.get("text") or "")
+
+        challenge_kind = detect_challenge_or_paywall(
+            url=url,
+            status_code=status_code,
+            title=title,
+            text=raw_text,
+        )
+        if challenge_kind is not None:
+            if host:
+                self._set_domain_challenge_lease(host, challenge_kind)
+            return {
+                "ok": False,
+                "status": "challenge_or_paywall_detected",
+                "challenge_kind": challenge_kind,
+                "domain": host,
+                "backoff_minutes": self.cfg.challenge_backoff_minutes,
+                "url": url,
+                "title": title,
+                "error": (
+                    f"Stopped honestly at {challenge_kind} on {host or url} "
+                    f"(never bypassing anti-bot/paywall gates; domain paused for "
+                    f"{self.cfg.challenge_backoff_minutes}m)."
+                ),
+            }
+
+        san = sanitize_untrusted_text(raw_text)
+        merged_report = SanitizeReport(
+            text=san.text,
+            invisible_unicode_stripped=san.invisible_unicode_stripped,
+            anomalous_zero_width_flagged=san.anomalous_zero_width_flagged,
+            hidden_stripped_nodes=san.hidden_stripped_nodes + int(snap.get("hidden_stripped_nodes") or 0),
+            hidden_stripped_chars=san.hidden_stripped_chars + int(snap.get("hidden_stripped_chars") or 0),
+        )
+        truncated = len(merged_report.text) > self.cfg.max_page_chars
+        excerpt = merged_report.text[: self.cfg.max_page_chars] + (
+            "\n...[truncated]" if truncated else ""
+        )
+        fenced = fence_external_data(
+            excerpt,
+            source="browser",
+            url=url,
+            provenance="READ",
+            report=merged_report,
+        )
+        return {
+            "ok": True,
+            "tab_id": snap.get("tab_id", ""),
+            "url": url,
+            "title": title,
+            "status_code": status_code,
+            "evidence": "READ",
+            "truncated": truncated,
+            "hidden_stripped_nodes": merged_report.hidden_stripped_nodes,
+            "hidden_stripped_chars": merged_report.hidden_stripped_chars,
+            "content": fenced,
+            "links": list(snap.get("links") or [])[:40],
+        }
+
+    # --- 14 Compact Browser Operations ---
+
+    def session_control(self, action: str = "status") -> dict[str, Any]:
+        act = (action or "status").strip().lower()
+        if act == "status":
+            running = bool(self._worker.submit(lambda b: b.is_running))
+            tabs = self._worker.submit(lambda b: b.list_tabs()) if running else []
+            return {
+                "ok": True,
+                "enabled": self.cfg.enabled,
+                "running": running,
+                "tab_count": len(tabs),
+                "max_open_tabs": self.cfg.max_open_tabs,
+                "channel": self.cfg.channel,
+                "headless": self.cfg.headless,
+            }
+        if act == "start":
+            self._require_enabled()
+            self._worker.submit(lambda b: b.start())
+            tabs = self._worker.submit(lambda b: b.list_tabs())
+            self._persist_state(tabs, session_open=True)
+            return {"ok": True, "status": "started", "tabs": tabs}
+        if act == "stop":
+            self._worker.submit(lambda b: b.stop())
+            self._persist_state([], session_open=False)
+            return {"ok": True, "status": "stopped", "tabs": []}
+        return {"ok": False, "error": f"invalid action {action!r}; expected 'status', 'start', or 'stop'"}
+
+    def list_tabs(self) -> dict[str, Any]:
+        self._require_enabled()
+        tabs = self._worker.submit(lambda b: b.list_tabs())
+        self._persist_state(tabs, session_open=bool(tabs))
+        return {"ok": True, "tabs": tabs, "count": len(tabs), "max_open_tabs": self.cfg.max_open_tabs}
+
+    def new_tab(self, url: str = "") -> dict[str, Any]:
+        self._require_enabled()
+        clean_url = ""
+        if (url or "").strip():
+            clean_url, host, lease = self._validate_and_check_lease(url)
+            if lease is not None:
+                return {
+                    "ok": False,
+                    "status": "domain_suppressed",
+                    "domain": host,
+                    "remaining_s": round(float(lease.get("remaining_s", 0.0)), 1),
+                    "error": f"Domain {host!r} is paused ({lease.get('reason')}).",
+                }
+        res = self._worker.submit(lambda b: b.new_tab(clean_url))
+        tabs = self._worker.submit(lambda b: b.list_tabs())
+        self._persist_state(tabs, session_open=True)
+        return {"ok": True, **res}
+
+    def switch_tab(self, tab_id: str) -> dict[str, Any]:
+        self._require_enabled()
+        res = self._worker.submit(lambda b: b.switch_tab(tab_id))
+        tabs = self._worker.submit(lambda b: b.list_tabs())
+        self._persist_state(tabs, session_open=True)
+        return {"ok": True, **res}
+
+    def close_tab(self, tab_id: str) -> dict[str, Any]:
+        self._require_enabled()
+        res = self._worker.submit(lambda b: b.close_tab(tab_id))
+        tabs = self._worker.submit(lambda b: b.list_tabs())
+        self._persist_state(tabs, session_open=bool(tabs))
+        return {"ok": True, **res}
+
+    def navigate(self, url: str) -> dict[str, Any]:
+        self._require_enabled()
+        clean_url, host, lease = self._validate_and_check_lease(url)
+        if lease is not None:
+            return {
+                "ok": False,
+                "status": "domain_suppressed",
+                "domain": host,
+                "remaining_s": round(float(lease.get("remaining_s", 0.0)), 1),
+                "error": f"Domain {host!r} is paused ({lease.get('reason')}).",
+            }
+        nav = self._worker.submit(lambda b: b.navigate(clean_url))
+        snap = self._worker.submit(lambda b: b.read_page())
+        tabs = self._worker.submit(lambda b: b.list_tabs())
+        self._persist_state(tabs, session_open=True)
+        fenced_check = self._fence_page_snapshot(snap)
+        if not fenced_check.get("ok"):
+            return fenced_check
+        return {"ok": True, **nav}
+
+    def search(self, query: str) -> dict[str, Any]:
+        self._require_enabled()
+        q = (query or "").strip()
+        if not q:
+            return {"ok": False, "error": "search query must be non-empty"}
+        search_url = self.cfg.default_search_url.replace("{query}", quote_plus(q))
+        nav = self.navigate(search_url)
+        if not nav.get("ok"):
+            return nav
+        return self.read_page()
+
+    def open_link(self, *, index: int | None = None, url: str = "") -> dict[str, Any]:
+        self._require_enabled()
+        target_url = (url or "").strip()
+        if not target_url and index is not None:
+            snap = self._worker.submit(lambda b: b.read_page())
+            links = list(snap.get("links") or [])
+            idx = int(index)
+            match = next((lk for lk in links if int(lk.get("index", -1)) == idx), None)
+            if match is None:
+                return {"ok": False, "error": f"link index {idx} not found on current page"}
+            target_url = str(match.get("href") or "")
+        if not target_url:
+            return {"ok": False, "error": "open_link requires either a valid link index or url"}
+        return self.navigate(target_url)
+
+    def history(self, limit: int = 20) -> dict[str, Any]:
+        self._require_enabled()
+        items = self._worker.submit(lambda b: b.history(limit=limit))
+        return {"ok": True, "history": items, "count": len(items)}
+
+    def read_page(self) -> dict[str, Any]:
+        self._require_enabled()
+        snap = self._worker.submit(lambda b: b.read_page())
+        return self._fence_page_snapshot(snap)
+
+    def scroll(self, direction: str = "down", amount: int = 800) -> dict[str, Any]:
+        self._require_enabled()
+        res = self._worker.submit(lambda b: b.scroll(direction=direction, amount=amount))
+        return {"ok": True, **res}
+
+    def find_in_page(self, query: str) -> dict[str, Any]:
+        self._require_enabled()
+        raw = self._worker.submit(lambda b: b.find_in_page(query))
+        fenced_excerpts = [
+            fence_external_data(
+                sanitize_untrusted_text(ex).text,
+                source="browser_find",
+                provenance="READ",
+            )
+            for ex in raw.get("excerpts", [])
+        ]
+        return {
+            "ok": True,
+            "query": raw.get("query", ""),
+            "matches": int(raw.get("matches", 0)),
+            "excerpts": fenced_excerpts,
+        }
+
+    def screenshot(self) -> dict[str, Any]:
+        self._require_enabled()
+        png_bytes = self._worker.submit(lambda b: b.screenshot_png())
+        return {
+            "ok": True,
+            "mime_type": "image/png",
+            "byte_len": len(png_bytes),
+            "data_b64": base64.b64encode(png_bytes).decode("ascii"),
+        }
+
+    def bookmark(
+        self,
+        *,
+        action: str = "list",
+        url: str = "",
+        title: str = "",
+        note: str = "",
+        origin: str = "waking_chat",
+        human_reviewed: bool = False,
+    ) -> dict[str, Any]:
+        """Manage `data/browser_bookmarks.json` with V9 taint fields (`origin`, `human_reviewed`)."""
+        items: list[dict[str, Any]] = []
+        if self._bookmarks_path.is_file():
+            try:
+                raw = json.loads(self._bookmarks_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("bookmarks"), list):
+                    items = list(raw["bookmarks"])
+            except (OSError, ValueError):
+                items = []
+
+        act = (action or "list").strip().lower()
+        if act == "list":
+            return {"ok": True, "bookmarks": items, "count": len(items)}
+        if act == "add":
+            clean_url = self._dns_cache.validate(url)
+            clean_title = (title or clean_url).strip()
+            clean_origin = (origin or "waking_chat").strip().lower()
+            rec = {
+                "bookmark_id": f"bm_{uuid.uuid4().hex[:10]}",
+                "url": clean_url,
+                "title": clean_title,
+                "note": (note or "").strip(),
+                "origin": clean_origin,
+                "human_reviewed": bool(human_reviewed),
+                "created_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+            items.append(rec)
+            _atomic_write_json(self._bookmarks_path, {"bookmarks": items})
+            return {"ok": True, "status": "bookmarked", "bookmark": rec}
+        if act == "remove":
+            target = (url or "").strip()
+            before = len(items)
+            items = [b for b in items if b.get("url") != target and b.get("bookmark_id") != target]
+            _atomic_write_json(self._bookmarks_path, {"bookmarks": items})
+            return {"ok": True, "removed": before - len(items), "count": len(items)}
+        return {"ok": False, "error": f"invalid bookmark action {action!r}; expected 'list', 'add', or 'remove'"}
+
+
+def read_browser_status_summary(
+    *,
+    cfg_path: str | Path | None = None,
+    state_path: str | Path | None = None,
+    bookmarks_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Return a privacy-safe status summary without launching Playwright."""
+    cfg = load_browser_config(cfg_path)
+    st_path = Path(state_path) if state_path is not None else _resolve_repo_relative(cfg.state_path)
+    bm_path = (
+        Path(bookmarks_path)
+        if bookmarks_path is not None
+        else _resolve_repo_relative(cfg.bookmarks_path)
+    )
+    session_open = False
+    tab_count = 0
+    if st_path.is_file():
+        try:
+            st = json.loads(st_path.read_text(encoding="utf-8"))
+            session_open = bool(st.get("session_open", False))
+            tab_count = int(st.get("tab_count", 0))
+        except (OSError, ValueError):
+            pass
+    bookmark_count = 0
+    if bm_path.is_file():
+        try:
+            bm = json.loads(bm_path.read_text(encoding="utf-8"))
+            bookmark_count = len(bm.get("bookmarks") or [])
+        except (OSError, ValueError):
+            pass
+    return {
+        "enabled": cfg.enabled,
+        "channel": cfg.channel,
+        "headless": cfg.headless,
+        "session_open": session_open,
+        "tab_count": tab_count,
+        "max_open_tabs": cfg.max_open_tabs,
+        "bookmark_count": bookmark_count,
+    }
+
+
+BROWSER_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {"name": "browser_list_tabs", "description": "List open read-only browser tabs.", "parameters": {"type": "object", "properties": {}}},
+    {"name": "browser_new_tab", "description": "Open a new read-only browser tab (max 12).", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}}},
+    {"name": "browser_switch_tab", "description": "Switch active browser tab by tab_id.", "parameters": {"type": "object", "properties": {"tab_id": {"type": "string"}}, "required": ["tab_id"]}},
+    {"name": "browser_close_tab", "description": "Close an open browser tab by tab_id.", "parameters": {"type": "object", "properties": {"tab_id": {"type": "string"}}, "required": ["tab_id"]}},
+    {"name": "browser_navigate", "description": "Navigate active read-only tab to a public http(s) URL.", "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}},
+    {"name": "browser_search", "description": "Search the web in the active read-only browser tab.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+    {"name": "browser_open_link", "description": "Open a link from the current page by numeric index or public URL.", "parameters": {"type": "object", "properties": {"index": {"type": "integer"}, "url": {"type": "string"}}}},
+    {"name": "browser_history", "description": "List recent visited URLs in this browser session.", "parameters": {"type": "object", "properties": {"limit": {"type": "integer"}}}},
+    {"name": "browser_read_page", "description": "Read visible fenced text and links from the active tab (hidden DOM stripped, READ provenance).", "parameters": {"type": "object", "properties": {}}},
+    {"name": "browser_scroll", "description": "Scroll the active tab up or down.", "parameters": {"type": "object", "properties": {"direction": {"type": "string", "enum": ["down", "up"]}, "amount": {"type": "integer"}}}},
+    {"name": "browser_find_in_page", "description": "Find text matches in the active browser tab.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+    {"name": "browser_screenshot", "description": "Capture a PNG screenshot of the active browser viewport.", "parameters": {"type": "object", "properties": {}}},
+    {
+        "name": "browser_bookmark",
+        "description": "List, add, or remove bookmarks in data/browser_bookmarks.json (tracked with origin & human_reviewed).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "add", "remove"]},
+                "url": {"type": "string"},
+                "title": {"type": "string"},
+                "note": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "browser_session_control",
+        "description": "Check status, start, or stop the persistent headed browser session.",
+        "parameters": {
+            "type": "object",
+            "properties": {"action": {"type": "string", "enum": ["status", "start", "stop"]}},
+        },
+    },
+]
+
+
+def make_browser_tool_handlers(
+    manager: BrowserSessionManager,
+    *,
+    is_primary: bool = True,
+    origin: str = "waking_chat",
+) -> dict[str, Callable[[dict[str, Any]], dict[str, Any]]]:
+    """Bind all 14 compact browser tool handlers (hard-refusing non-primary guest sessions)."""
+    if not is_primary:
+        raise PermissionError("Headed browser tools are strictly forbidden on guest sessions.")
+
+    def _safe(fn: Callable[[dict[str, Any]], dict[str, Any]]) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def _wrapped(args: dict[str, Any]) -> dict[str, Any]:
+            try:
+                return fn(args)
+            except (PermissionError, ValueError, KeyError, RuntimeError) as exc:
+                return {"ok": False, "error": str(exc)}
+
+        return _wrapped
+
+    return {
+        "browser_list_tabs": _safe(lambda _a: manager.list_tabs()),
+        "browser_new_tab": _safe(lambda a: manager.new_tab(str(a.get("url") or ""))),
+        "browser_switch_tab": _safe(lambda a: manager.switch_tab(str(a.get("tab_id") or ""))),
+        "browser_close_tab": _safe(lambda a: manager.close_tab(str(a.get("tab_id") or ""))),
+        "browser_navigate": _safe(lambda a: manager.navigate(str(a.get("url") or ""))),
+        "browser_search": _safe(lambda a: manager.search(str(a.get("query") or ""))),
+        "browser_open_link": _safe(
+            lambda a: manager.open_link(
+                index=int(a["index"]) if a.get("index") is not None else None,
+                url=str(a.get("url") or ""),
+            )
+        ),
+        "browser_history": _safe(lambda a: manager.history(limit=int(a.get("limit", 20)))),
+        "browser_read_page": _safe(lambda _a: manager.read_page()),
+        "browser_scroll": _safe(
+            lambda a: manager.scroll(
+                direction=str(a.get("direction") or "down"),
+                amount=int(a.get("amount", 800)),
+            )
+        ),
+        "browser_find_in_page": _safe(lambda a: manager.find_in_page(str(a.get("query") or ""))),
+        "browser_screenshot": _safe(lambda _a: manager.screenshot()),
+        "browser_bookmark": _safe(
+            lambda a: manager.bookmark(
+                action=str(a.get("action") or "list"),
+                url=str(a.get("url") or ""),
+                title=str(a.get("title") or ""),
+                note=str(a.get("note") or ""),
+                origin=origin,
+                human_reviewed=False,
+            )
+        ),
+        "browser_session_control": _safe(
+            lambda a: manager.session_control(action=str(a.get("action") or "status"))
+        ),
+    }
