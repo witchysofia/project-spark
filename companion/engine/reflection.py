@@ -30,13 +30,14 @@ import contextvars
 import datetime as dt
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from companion.config import (
     ModelsConfig,
+    infer_data_dir_from_turns_db,
     load_companion_config,
     load_models_config,
 )
@@ -65,6 +66,15 @@ from companion.guards.db import (
     set_meta,
 )
 from companion.guards.dedupe import action_key, claim_once
+from companion.guards.engine_policy import (
+    assert_engine_tool_allowlist,
+    is_account_trusted_for_reflection,
+    validate_write_sink_payload,
+)
+from companion.guards.workload_budgets import (
+    check_workload_budget,
+    record_workload_usage,
+)
 from companion.llm.client import CompletionResult, LLMClient, is_abnormal_finish_reason
 from companion.logging_store import (
     READ_LOGS_TOOL_SCHEMA,
@@ -83,6 +93,7 @@ from companion.memory.diary import (
     _build_backlog_status_section,
     _format_compressed_older_digest,
     _format_unrecorded_transcript,
+    _resolve_non_primary_trust_tier,
     consider_diary_entry,
     make_read_diary_tool_handler,
 )
@@ -162,8 +173,13 @@ AUTO_REFLECTION_HARD_FLOOR_SECONDS: float = 300.0
 
 REFLECTION_LOCK_KEY = "reflection:run"
 _META_LAST_CHECK_TS = "reflection_last_check_ts"
+_META_LAST_AUTONOMOUS_DIGEST_TS = "reflection_last_autonomous_digest_ts"
 _META_LAST_AUTO_CHECK_TS = "reflection_last_auto_check_ts"
 _META_LAST_AUTO_UNREFLECTED = "reflection_last_auto_unreflected"
+
+# Symmetric H3 blast-radius quarantine: blocked whenever a batch contains untrusted
+# non-primary turns (ephemeral guests OR permanent users lacking dated opt-in).
+_H3_QUARANTINED_ACTIONS: frozenset[str] = frozenset({"emotions", "cue_index", "reach_out"})
 
 
 _TRIAGE_SYSTEM_SUFFIX = (
@@ -380,6 +396,8 @@ def _build_reflection_readonly_tools(
             suggestions_dir=suggestions_dir
         ),
     }
+    assert_engine_tool_allowlist("self_reflection", [s["name"] for s in schemas])
+    assert_engine_tool_allowlist("self_reflection", list(handlers.keys()))
     return schemas, handlers
 
 
@@ -1136,6 +1154,28 @@ def _build_triage_prompt(
     return system_prompt, [{"role": "user", "content": "\n\n".join(sections)}]
 
 
+def _assert_reflection_sink_valid(
+    sink_name: str,
+    payload: dict[str, Any],
+    *,
+    library_dir: str | Path | None = None,
+    shelf_dir: str | Path | None = None,
+) -> None:
+    """Run unified pre-commit dry-run validation; raise PermissionError or ValueError on rejection."""
+    ok, err = validate_write_sink_payload(
+        "self_reflection",
+        sink_name,
+        payload,
+        library_dir=library_dir,
+        shelf_dir=shelf_dir,
+    )
+    if not ok:
+        low = err.lower()
+        if any(tok in low for tok in ("not permitted", "hard-blocked", "cannot", "refused", "permission")):
+            raise PermissionError(err)
+        raise ValueError(err)
+
+
 def _execute_objection_action(
     *,
     llm: LLMClient,
@@ -1156,27 +1196,35 @@ def _execute_objection_action(
         "or prose outside the JSON. Return ONLY JSON:\n"
         '{"target": "...", "objection": "...", "proposed_change": "..."}'
     )
+
+    def _apply(obj: dict[str, Any]) -> dict[str, Any]:
+        target_v = str(obj.get("target") or "")
+        objection_v = str(obj.get("objection") or "")
+        proposed_v = str(obj.get("proposed_change") or "")
+        _assert_reflection_sink_valid(
+            "objection",
+            {"target": target_v, "objection": objection_v, "proposed_change": proposed_v},
+        )
+        rec = file_design_objection(
+            target=target_v,
+            objection=objection_v,
+            proposed_change=proposed_v,
+            objections_dir=objections_dir,
+        )
+        return {
+            "action": "objection",
+            "status": "filed",
+            "objection_id": rec["objection_id"],
+            "target": rec["target"],
+        }
+
     return _complete_and_apply_json_action(
         action_name="objection",
         llm=llm,
         tier=tier,
         system_prompt=sys_prompt,
         user_content=f"Intent: {intent_note}\n\n{context_text}",
-        apply_fn=lambda obj: (
-            lambda rec: {
-                "action": "objection",
-                "status": "filed",
-                "objection_id": rec["objection_id"],
-                "target": rec["target"],
-            }
-        )(
-            file_design_objection(
-                target=str(obj.get("target") or ""),
-                objection=str(obj.get("objection") or ""),
-                proposed_change=str(obj.get("proposed_change") or ""),
-                objections_dir=objections_dir,
-            )
-        ),
+        apply_fn=_apply,
         logs_dir=logs_dir,
         tool_schemas=tool_schemas,
         tool_handlers=tool_handlers,
@@ -1208,36 +1256,44 @@ def _execute_suggestion_action(
         '"participation_preference": "wants_review|trusts_judgment", '
         '"triage_reason": "one short falsifiable line"}'
     )
+
+    def _apply(obj: dict[str, Any]) -> dict[str, Any]:
+        title_v = str(obj.get("title") or "")
+        suggestion_v = str(obj.get("suggestion") or "")
+        rationale_v = str(obj.get("rationale") or "")
+        _assert_reflection_sink_valid(
+            "suggestion",
+            {"title": title_v, "suggestion": suggestion_v, "rationale": rationale_v},
+        )
+        rec = file_suggestion(
+            title=title_v,
+            suggestion=suggestion_v,
+            rationale=rationale_v,
+            suggestion_class=str(
+                obj.get("class") or obj.get("suggestion_class") or "improvement"
+            ),
+            participation_preference=str(
+                obj.get("participation_preference") or "wants_review"
+            ),
+            triage_reason=str(obj.get("triage_reason") or ""),
+            suggestions_dir=suggestions_dir,
+        )
+        return {
+            "action": "suggestion",
+            "status": "filed",
+            "suggestion_id": rec["suggestion_id"],
+            "title": rec["title"],
+            "class": rec["class"],
+            "participation_preference": rec["participation_preference"],
+        }
+
     return _complete_and_apply_json_action(
         action_name="suggestion",
         llm=llm,
         tier=tier,
         system_prompt=sys_prompt,
         user_content=f"Intent: {intent_note}\n\n{context_text}",
-        apply_fn=lambda obj: (
-            lambda rec: {
-                "action": "suggestion",
-                "status": "filed",
-                "suggestion_id": rec["suggestion_id"],
-                "title": rec["title"],
-                "class": rec["class"],
-                "participation_preference": rec["participation_preference"],
-            }
-        )(
-            file_suggestion(
-                title=str(obj.get("title") or ""),
-                suggestion=str(obj.get("suggestion") or ""),
-                rationale=str(obj.get("rationale") or ""),
-                suggestion_class=str(
-                    obj.get("class") or obj.get("suggestion_class") or "improvement"
-                ),
-                participation_preference=str(
-                    obj.get("participation_preference") or "wants_review"
-                ),
-                triage_reason=str(obj.get("triage_reason") or ""),
-                suggestions_dir=suggestions_dir,
-            )
-        ),
+        apply_fn=_apply,
         logs_dir=logs_dir,
         tool_schemas=tool_schemas,
         tool_handlers=tool_handlers,
@@ -1323,10 +1379,27 @@ def _execute_library_draft_action(
             payload = {**payload, "claim": claim_obj}
 
         if block_id == "threads" and operation == "close_thread":
+            tid = str(payload.get("thread_id") or payload.get("claim_id") or "").strip()
+            resolution = str(payload.get("resolution") or "resolved").strip().lower()
+            reason_v = str(payload.get("reason") or rationale).strip()
+            if resolution not in ("resolved", "dead", "superseded"):
+                raise ValueError(
+                    "close_thread 'resolution' must be one of ['dead', 'resolved', 'superseded']"
+                )
+            _assert_reflection_sink_valid(
+                "autonomous_library",
+                {
+                    "block_id": "threads",
+                    "operation": "archive_claim",
+                    "payload": {"claim_id": tid, "reason": reason_v},
+                    "rationale": rationale,
+                },
+                library_dir=library_dir,
+            )
             applied = close_thread(
-                thread_id=str(payload.get("thread_id") or payload.get("claim_id") or ""),
-                resolution=str(payload.get("resolution") or "resolved"),
-                reason=str(payload.get("reason") or rationale),
+                thread_id=tid,
+                resolution=resolution,
+                reason=reason_v,
                 source="self_reflection",
                 library_dir=library_dir,
                 archive_dir=archive_dir,
@@ -1335,6 +1408,16 @@ def _execute_library_draft_action(
                 now_utc=now_utc,
             )
         else:
+            _assert_reflection_sink_valid(
+                "autonomous_library",
+                {
+                    "block_id": block_id,
+                    "operation": operation,
+                    "payload": payload,
+                    "rationale": rationale,
+                },
+                library_dir=library_dir,
+            )
             applied = apply_autonomous_library_change(
                 block_id=block_id,
                 operation=operation,
@@ -1442,6 +1525,16 @@ def _execute_library_block_action(
                 reaff_payload = dict(payload)
                 if not reaff_payload.get("date"):
                     reaff_payload["date"] = today_iso
+                _assert_reflection_sink_valid(
+                    "autonomous_library",
+                    {
+                        "block_id": block_id,
+                        "operation": "add_reaffirmation",
+                        "payload": reaff_payload,
+                        "rationale": rationale,
+                    },
+                    library_dir=library_dir,
+                )
                 applied = apply_autonomous_library_change(
                     block_id=block_id,
                     operation="add_reaffirmation",
@@ -1462,6 +1555,16 @@ def _execute_library_block_action(
                     "target_path": applied["target_path"],
                 }
             if operation == "upsert_claim":
+                _assert_reflection_sink_valid(
+                    "belief_draft",
+                    {
+                        "target": f"data/library/{block_id}.json",
+                        "operation": "upsert_claim",
+                        "payload": payload,
+                        "rationale": rationale,
+                    },
+                    library_dir=library_dir,
+                )
                 draft = propose_memory_update(
                     target=f"data/library/{block_id}.json",
                     operation="upsert_claim",
@@ -1490,6 +1593,16 @@ def _execute_library_block_action(
             claim_obj.setdefault("status", "active")
             payload = {**payload, "claim": claim_obj}
 
+        _assert_reflection_sink_valid(
+            "autonomous_library",
+            {
+                "block_id": block_id,
+                "operation": operation,
+                "payload": payload,
+                "rationale": rationale,
+            },
+            library_dir=library_dir,
+        )
         applied = apply_autonomous_library_change(
             block_id=block_id,
             operation=operation,
@@ -1565,12 +1678,24 @@ def _execute_cue_index_action(
         operation = str(obj.get("operation") or "").strip()
         payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
         rationale = str(obj.get("rationale") or intent_note or "Self-reflection update to cue_index.md.").strip()
+        _assert_reflection_sink_valid(
+            "cue_index_draft",
+            {
+                "target": "data/shelf/cue_index.md",
+                "operation": operation,
+                "payload": payload,
+                "rationale": rationale,
+            },
+            library_dir=library_dir,
+            shelf_dir=shelf_dir,
+        )
         draft = propose_memory_update(
             target="data/shelf/cue_index.md",
             operation=operation,
             payload=payload,
             rationale=rationale,
             drafts_dir=drafts_dir,
+            library_dir=library_dir,
             shelf_dir=shelf_dir,
         )
         return {
@@ -1613,13 +1738,20 @@ def _execute_people_notes_action(
     backups_dir: str | Path | None = None,
     changes_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
+    quarantined_non_primary: bool = False,
+    untrusted_non_primary: list[str] | None = None,
     tool_schemas: list[dict[str, Any]] | None = None,
     tool_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
 ) -> tuple[dict[str, Any], int, int]:
-    known_people: list[str] = list(speakers_in_batch)
+    prim_clean = (primary_username or "").strip().lower()
+    known_people: list[str] = [
+        u for u in speakers_in_batch if not (quarantined_non_primary and u == prim_clean)
+    ]
     for b in list_library_blocks(library_dir=library_dir, include_people=True):
         if is_valid_person_block_id(b.id):
             uname = b.id.split("/", 1)[1]
+            if quarantined_non_primary and uname == prim_clean:
+                continue
             if uname not in known_people:
                 known_people.append(uname)
 
@@ -1631,35 +1763,78 @@ def _execute_people_notes_action(
         else:
             card_blocks.append(f"LIBRARY BLOCK: people/{uname} (no card yet)")
 
+    quarantine_notice = ""
+    if quarantined_non_primary:
+        untrusted_str = ", ".join(f"@{u}" for u in (untrusted_non_primary or []))
+        quarantine_notice = (
+            f"\n[H3 BLAST-RADIUS QUARANTINE ACTIVE: This batch contains untrusted non-primary "
+            f"turns ({untrusted_str or 'non-primary'}). Updates targeting `people/{prim_clean}` "
+            "are HARD-BLOCKED in this cycle; you may ONLY update non-primary `people/<user>` cards.]\n"
+        )
+
     sys_prompt = (
         shelf_text
         + "\n\n=== SELF-REFLECTION ACTION: UPDATE PERSON NOTES ===\n"
-        "Non-destructively append (`add_claim`) or supersede (`correct_claim`) ONE note "
-        "in `data/library/people/<slug>.json`. You may update a card for a speaker in these "
-        f"messages OR create/update a card for a non-user person mentioned in conversation "
-        f"so second-hand info is already organized if {primary_display_name} "
-        "creates an account for them later. Mark second-hand info as `evidence: \"TOLD\"` "
-        "(noting who shared it). Cards are auditable by that person on request and readable "
-        f"by {primary_display_name}; write only observations you stand behind. Silent overwrites are refused. "
-        "For `add_claim`, `payload` MUST wrap a nested `claim` object! "
+        "Non-destructively append (`add_claim`), supersede (`correct_claim`), or retire "
+        "(`archive_claim`, requiring a non-empty `reason` — archived cleanly to "
+        "`data/archive/people_<slug>_archive.json`) ONE note in `data/library/people/<slug>.json`. "
+        "You may update a card for a speaker in these messages OR create/update a card for a "
+        "non-user person mentioned in conversation (such as `lucas` or `peer`) so second-hand "
+        f"info is already organized if {primary_display_name} creates an account for them later. Mark second-hand "
+        "info as `evidence: \"TOLD\"` (noting who shared it). Cards are auditable by that person "
+        f"on request and readable by {primary_display_name}; write only observations you stand behind. Silent "
+        "overwrites are refused. For `add_claim`, `payload` MUST wrap a nested `claim` object! "
+        f"{quarantine_notice}"
         "Do NOT include `<shadow>...</shadow>` tags or prose outside the JSON. Return ONLY JSON:\n"
         '- add_claim: {"username": "<lowercase_slug>", "display_name": "<optional>", '
         '"operation": "add_claim", "payload": {"claim": {"id": "<unique-slug>", '
         '"text": "...", "evidence": "TOLD|READ|MEASURED", "date": "YYYY-MM-DD"}}}\n'
         '- correct_claim: {"username": "<lowercase_slug>", "operation": "correct_claim", '
-        '"payload": {"claim_id": "<existing-id>", "correction_text": "...", "authoritative": true}}'
+        '"payload": {"claim_id": "<existing-id>", "correction_text": "...", "authoritative": true}}\n'
+        '- archive_claim: {"username": "<lowercase_slug>", "operation": "archive_claim", '
+        '"payload": {"claim_id": "<existing-id>", "reason": "<non-empty reason>"}}'
     )
 
     def _apply(obj: dict[str, Any]) -> dict[str, Any]:
         target_user = str(obj.get("username") or "").strip().lower()
         if not target_user or not is_valid_person_username(target_user):
-            target_user = speakers_in_batch[0] if speakers_in_batch else primary_username
+            fallback_candidates = [
+                u for u in speakers_in_batch if not (quarantined_non_primary and u == prim_clean)
+            ]
+            target_user = fallback_candidates[0] if fallback_candidates else prim_clean
+
+        if quarantined_non_primary and target_user == prim_clean:
+            raise PermissionError(
+                f"H3 reflection quarantine: batch contains untrusted non-primary speaker(s) "
+                f"{untrusted_non_primary or []}; updates to people/{prim_clean} are hard-blocked "
+                "while people/<user> remains permitted"
+            )
+
         operation = str(obj.get("operation") or "").strip()
-        if operation not in ("add_claim", "correct_claim"):
+        if operation not in ("add_claim", "correct_claim", "archive_claim"):
             raise ValueError(
-                "self-reflection people_notes only permits non-destructive 'add_claim' or 'correct_claim'"
+                "self-reflection people_notes only permits 'add_claim', 'correct_claim', "
+                "or 'archive_claim'"
             )
         payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+        if operation == "archive_claim":
+            arch_reason = str(payload.get("reason") or "").strip()
+            if not arch_reason:
+                raise ValueError(
+                    "self-reflection people_notes 'archive_claim' requires a non-empty 'reason'"
+                )
+
+        _assert_reflection_sink_valid(
+            "people_notes",
+            {
+                "username": target_user,
+                "operation": operation,
+                "payload": payload,
+                "rationale": intent_note or f"Self-reflection people_notes {operation}",
+            },
+            library_dir=library_dir,
+        )
+
         custom_display = str(obj.get("display_name") or "").strip()
         out = update_person_notes(
             username=target_user,
@@ -1667,22 +1842,29 @@ def _execute_people_notes_action(
             payload=payload,
             display_name=(
                 primary_display_name
-                if target_user == primary_username
+                if target_user == prim_clean
                 else (custom_display or target_user)
             ),
-            is_primary_target=(target_user == primary_username),
+            is_primary_target=(target_user == prim_clean),
             source="self_reflection",
             library_dir=library_dir,
             archive_dir=archive_dir,
             backups_dir=backups_dir,
             changes_dir=changes_dir,
         )
-        return {
+        diff_obj = out.get("diff") if isinstance(out.get("diff"), dict) else {}
+        result_out: dict[str, Any] = {
             "action": "people_notes",
             "status": "updated",
+            "operation": operation,
             "block_id": out["block_id"],
-            "diff": out["diff"],
+            "diff": diff_obj,
         }
+        if operation == "archive_claim":
+            result_out["archived_to"] = out.get("archived_to") or diff_obj.get("archived_to")
+            result_out["evicted_id"] = diff_obj.get("evicted_id") or diff_obj.get("claim_id")
+            result_out["evicted_text"] = diff_obj.get("evicted_text") or diff_obj.get("before")
+        return result_out
 
     return _complete_and_apply_json_action(
         action_name="people_notes",
@@ -1733,11 +1915,20 @@ def _execute_emotions_action(
     )
 
     def _apply(obj: dict[str, Any]) -> dict[str, Any]:
+        op_v = str(obj.get("operation") or "")
+        lbl_v = str(obj.get("label") or "")
+        desc_v = str(obj.get("description") or "")
+        rat_v = str(obj.get("rationale") or intent_note or "Self-reflection update to emotions.md.")
+        _assert_reflection_sink_valid(
+            "emotions",
+            {"operation": op_v, "label": lbl_v, "description": desc_v, "rationale": rat_v},
+            shelf_dir=shelf_dir,
+        )
         out = update_emotions_shelf(
-            operation=str(obj.get("operation") or ""),
-            label=str(obj.get("label") or ""),
-            description=str(obj.get("description") or ""),
-            rationale=str(obj.get("rationale") or intent_note or "Self-reflection update to emotions.md."),
+            operation=op_v,
+            label=lbl_v,
+            description=desc_v,
+            rationale=rat_v,
             source="self_reflection",
             shelf_dir=shelf_dir,
             backups_dir=backups_dir,
@@ -1837,6 +2028,10 @@ def _execute_denied_drafts_action(
         if not did or not dec or not note:
             continue
         try:
+            _assert_reflection_sink_valid(
+                "denied_draft_response",
+                {"draft_id": did, "decision": dec, "companion_note": note},
+            )
             out = respond_to_denied_draft(
                 did,
                 decision=dec,
@@ -1938,6 +2133,11 @@ def _execute_flagged_changes_action(
         if not cid or not dec or not note:
             continue
         try:
+            _assert_reflection_sink_valid(
+                "flagged_change_response",
+                {"change_id": cid, "decision": dec, "azoth_note": note},
+                library_dir=library_dir,
+            )
             out = respond_to_flagged_change(
                 cid,
                 decision=dec,
@@ -1988,6 +2188,9 @@ def run_self_reflection(
     suggestions_dir: str | Path | None = None,
     stats_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
+    switches_dir: str | Path | None = None,
+    optins_path: str | Path | None = None,
+    speaker_trust_tiers: Mapping[str, str] | None = None,
     companion_cfg_path: str | Path | None = None,
     verbatim_window: int = REFLECTION_VERBATIM_WINDOW,
     cooldown_seconds: float = AUTO_REFLECTION_COOLDOWN_SECONDS,
@@ -2052,7 +2255,7 @@ def run_self_reflection(
             )
         lock_acquired = True
 
-        base_data_dir = Path(turns_db_path).parent if turns_db_path is not None else None
+        base_data_dir = infer_data_dir_from_turns_db(turns_db_path)
         effective_changes_dir = (
             Path(changes_dir)
             if changes_dir is not None
@@ -2067,6 +2270,16 @@ def run_self_reflection(
             Path(archive_dir)
             if archive_dir is not None
             else (base_data_dir / "archive" if base_data_dir is not None else None)
+        )
+        effective_switches_dir = (
+            Path(switches_dir)
+            if switches_dir is not None
+            else (base_data_dir / "switches" if base_data_dir is not None else None)
+        )
+        effective_optins_path = (
+            Path(optins_path)
+            if optins_path is not None
+            else (base_data_dir / "trusted_reflection_optins.json" if base_data_dir is not None else None)
         )
 
         unreflected = list_unreflected_turns(turns_con, limit=None)
@@ -2128,20 +2341,78 @@ def run_self_reflection(
             older_turns = []
             recent_turns = unreflected
 
+        prim_clean = companion_cfg.primary_username.strip().lower()
         speakers_in_batch = list(
             dict.fromkeys(
-                (str(r.get("owner_username") or "").strip().lower() or companion_cfg.primary_username)
+                (str(r.get("owner_username") or "").strip().lower() or prim_clean)
                 for r in unreflected
             )
         )
         if not speakers_in_batch:
-            speakers_in_batch = [companion_cfg.primary_username]
+            speakers_in_batch = [prim_clean]
 
-        raw_prev_reflection_ts = get_meta(turns_con, _META_LAST_CHECK_TS)
+        # Symmetric H3 blast-radius quarantine: any non-primary speaker lacking a dated
+        # trusted_for_reflection opt-in (and ALL ephemeral_guest speakers) quarantines
+        # the primary host-scoped sinks (`people/host`, `emotions`, `cue_index`, `reach_out`).
+        non_primary_speakers = [u for u in speakers_in_batch if u and u != prim_clean]
+        untrusted_non_primary: list[str] = []
+        for uname in non_primary_speakers:
+            sample_row = next(
+                (r for r in unreflected if str(r.get("owner_username") or "").strip().lower() == uname),
+                None,
+            )
+            tier_label = _resolve_non_primary_trust_tier(
+                uname, sample_row, trust_tiers=speaker_trust_tiers
+            )
+            if tier_label == "ephemeral_guest" or not is_account_trusted_for_reflection(
+                uname, optins_path=effective_optins_path
+            ):
+                untrusted_non_primary.append(uname)
+        quarantined_non_primary = bool(untrusted_non_primary)
+
+        # A5: read dedicated autonomous-digest cursor (fallback to _META_LAST_CHECK_TS once).
+        raw_prev_digest_ts = get_meta(turns_con, _META_LAST_AUTONOMOUS_DIGEST_TS)
+        if raw_prev_digest_ts is None:
+            raw_prev_digest_ts = get_meta(turns_con, _META_LAST_CHECK_TS)
         try:
-            prev_reflection_ts = float(raw_prev_reflection_ts) if raw_prev_reflection_ts is not None else 0.0
+            prev_reflection_ts = float(raw_prev_digest_ts) if raw_prev_digest_ts is not None else 0.0
         except ValueError:
             prev_reflection_ts = 0.0
+
+        effective_stats_dir: str | Path | None = (
+            Path(stats_dir)
+            if stats_dir is not None
+            else (base_data_dir / "stats" if base_data_dir is not None else None)
+        )
+        effective_logs_dir: str | Path | None = (
+            Path(logs_dir)
+            if logs_dir is not None
+            else (base_data_dir / "logs" if base_data_dir is not None else None)
+        )
+
+        # Phase 02d/03c: enforce WorkloadBudget("self_reflection") + self_reflection.OFF pre-flight.
+        budget_chk = check_workload_budget(
+            "self_reflection",
+            stats_dir=effective_stats_dir,
+            switches_dir=effective_switches_dir,
+            now_utc=now_utc,
+        )
+        if not budget_chk.allowed:
+            return SelfReflectionResult(
+                ran=False,
+                reason="switched_off" if budget_chk.switched_off else "budget_exhausted",
+                chosen_actions=(),
+                action_outcomes=(),
+                turns_reviewed=0,
+                diary_wrote=False,
+                chip_id=tier.chip_id,
+                model=tier.model,
+                endpoint=tier.endpoint,
+                prompt_tokens=0,
+                completion_tokens=0,
+                skip_reason=budget_chk.reason,
+                llm_calls=0,
+            )
 
         overview_text = _build_compact_memory_overview(
             shelf_dir=shelf_dir,
@@ -2153,6 +2424,15 @@ def run_self_reflection(
             speakers_in_batch=speakers_in_batch,
             autonomous_since_ts=prev_reflection_ts,
         )
+        if quarantined_non_primary:
+            overview_text = (
+                overview_text
+                + "\n\n=== H3 NON-PRIMARY REFLECTION QUARANTINE ACTIVE ===\n"
+                + f"Untrusted non-primary speaker(s) in batch: {', '.join('@' + u for u in untrusted_non_primary)}.\n"
+                + f"Hard-blocked actions/targets this cycle: `emotions`, `cue_index`, `reach_out`, and `people/{prim_clean}`.\n"
+                + "Permitted: `people/<user>` notes for non-primary speakers and origin-marked `diary` entries."
+            )
+
         if diary_unrecorded_count > 0:
             diary_backlog_text = _build_backlog_status_section(
                 total_unrecorded=diary_unrecorded_count,
@@ -2173,6 +2453,7 @@ def run_self_reflection(
             companion_name=shelf.companion_name,
             primary_username=companion_cfg.primary_username,
             primary_display_name=companion_cfg.primary_display_name,
+            speaker_trust_tiers=speaker_trust_tiers,
         )
         verbatim_transcript = (
             _format_unrecorded_transcript(
@@ -2180,23 +2461,16 @@ def run_self_reflection(
                 companion_name=shelf.companion_name,
                 primary_username=companion_cfg.primary_username,
                 primary_display_name=companion_cfg.primary_display_name,
+                speaker_trust_tiers=speaker_trust_tiers,
             )
             if recent_turns
             else ""
         )
 
-        effective_stats_dir: str | Path | None = stats_dir
-        if effective_stats_dir is None and turns_db_path is not None:
-            effective_stats_dir = Path(turns_db_path).parent / "stats"
-
-        effective_logs_dir: str | Path | None = logs_dir
-        if effective_logs_dir is None and turns_db_path is not None:
-            effective_logs_dir = Path(turns_db_path).parent / "logs"
-
         ro_schemas, ro_handlers = _build_reflection_readonly_tools(
             turns_db_path=turns_db_path,
             library_dir=library_dir,
-            archive_dir=archive_dir,
+            archive_dir=effective_archive_dir,
             diary_dir=diary_dir,
             objections_dir=objections_dir,
             suggestions_dir=suggestions_dir,
@@ -2230,6 +2504,15 @@ def run_self_reflection(
             tool_schemas=ro_schemas,
             tool_handlers=ro_handlers,
             scope="reflection:triage",
+        )
+        record_workload_usage(
+            "self_reflection",
+            input_tokens=triage_res.prompt_tokens,
+            output_tokens=triage_res.completion_tokens,
+            cached_tokens=int(getattr(triage_res, "cache_read_tokens", 0) or 0),
+            stats_dir=effective_stats_dir,
+            logs_dir=effective_logs_dir,
+            now_utc=now_utc,
         )
         triage_retried = False
         triage_llm_calls = 1 + int(getattr(triage_res, "tool_rounds", 0))
@@ -2277,6 +2560,16 @@ def run_self_reflection(
                 )
                 triage_retried = True
                 triage_llm_calls += 1
+                record_workload_usage(
+                    "self_reflection",
+                    input_tokens=retry_res.prompt_tokens,
+                    output_tokens=retry_res.completion_tokens,
+                    cached_tokens=int(getattr(retry_res, "cache_read_tokens", 0) or 0),
+                    is_retry=True,
+                    stats_dir=effective_stats_dir,
+                    logs_dir=effective_logs_dir,
+                    now_utc=now_utc,
+                )
                 triage_res = CompletionResult(
                     content=retry_res.content,
                     tool_calls=retry_res.tool_calls,
@@ -2406,26 +2699,47 @@ def run_self_reflection(
         if trigger != "user_prompt":
             set_meta(turns_con, _META_LAST_AUTO_CHECK_TS, str(now_epoch))
 
+        effective_allow_reach_out = bool(allow_reach_out) and not quarantined_non_primary
         offered_actions = [
             a
             for a in REFLECTION_ACTIONS
             if (a != "diary" or diary_unrecorded_count > 0)
             and (a != "denied_drafts" or bool(denied_drafts))
             and (a != "flagged_changes" or bool(flagged_changes))
-            and (a != "reach_out" or allow_reach_out)
+            and (a != "reach_out" or effective_allow_reach_out)
+            and (not quarantined_non_primary or a not in _H3_QUARANTINED_ACTIONS)
         ]
-        chosen, intent_notes = parse_triage_selection(
+        raw_chosen, intent_notes = parse_triage_selection(
             triage_res.content,
             diary_available=(diary_unrecorded_count > 0),
             denied_drafts_available=bool(denied_drafts),
             flagged_changes_available=bool(flagged_changes),
             reach_out_available=allow_reach_out,
         )
+        quarantined_outcomes: list[dict[str, Any]] = []
+        chosen: list[str] = []
+        for act in raw_chosen:
+            if quarantined_non_primary and act in _H3_QUARANTINED_ACTIONS:
+                quarantined_outcomes.append(
+                    {
+                        "action": act,
+                        "status": "quarantined_h3",
+                        "error": (
+                            f"H3 reflection quarantine: action {act!r} hard-blocked because batch "
+                            f"contains untrusted non-primary speaker(s) {untrusted_non_primary}"
+                        ),
+                    }
+                )
+            else:
+                chosen.append(act)
+
         requested_load_blocks = parse_triage_load_blocks(triage_res.content)
         reviewed_ids = [str(r["turn_id"]) for r in unreflected]
 
         if not chosen:
             reviewed_cnt = mark_turns_reflection_reviewed(turns_con, reviewed_ids)
+            # A5: advance autonomous-digest cursor only once triage finishes cleanly (declined_all).
+            set_meta(turns_con, _META_LAST_AUTONOMOUS_DIGEST_TS, str(now_epoch))
             if trigger != "user_prompt":
                 set_meta(turns_con, _META_LAST_AUTO_UNREFLECTED, "0")
             record_decision_event(
@@ -2469,7 +2783,7 @@ def run_self_reflection(
                 ran=True,
                 reason="declined_all",
                 chosen_actions=(),
-                action_outcomes=(),
+                action_outcomes=tuple(quarantined_outcomes),
                 turns_reviewed=reviewed_cnt,
                 diary_wrote=False,
                 chip_id=triage_res.chip_id,
@@ -2507,7 +2821,7 @@ def run_self_reflection(
         )
         today_iso = (entry_date or now_utc.date()).isoformat()
 
-        outcomes: list[dict[str, Any]] = []
+        outcomes: list[dict[str, Any]] = list(quarantined_outcomes)
         diary_wrote = False
         newly_created_block_ids: list[str] = []
 
@@ -2523,9 +2837,21 @@ def run_self_reflection(
         )
         for action in ordered_chosen:
             note = intent_notes.get(action, "")
+            if quarantined_non_primary and action in _H3_QUARANTINED_ACTIONS:
+                outcomes.append(
+                    {
+                        "action": action,
+                        "status": "quarantined_h3",
+                        "error": (
+                            f"H3 reflection quarantine: action {action!r} hard-blocked for "
+                            f"untrusted non-primary speaker(s) {untrusted_non_primary}"
+                        ),
+                    }
+                )
+                continue
             if action == "diary":
-                # Release turns_con lock window cleanly? SQLite WAL allows concurrent readers,
-                # and `consider_diary_entry` acquires `diary:consider` (not `reflection:run`).
+                # SQLite WAL allows concurrent readers, and `consider_diary_entry` acquires
+                # `diary:consider` (not `reflection:run`).
                 dres = consider_diary_entry(
                     trigger="user_prompt" if explicit_user_tier is not None else "self_tool",
                     chip_override=chip_override,
@@ -2538,14 +2864,17 @@ def run_self_reflection(
                     locks_db_path=locks_db_path,
                     shelf_dir=shelf_dir,
                     library_dir=library_dir,
-                    archive_dir=archive_dir,
+                    archive_dir=effective_archive_dir,
                     diary_dir=diary_dir,
                     stats_dir=effective_stats_dir,
+                    logs_dir=effective_logs_dir,
+                    switches_dir=effective_switches_dir,
                     companion_cfg_path=companion_cfg_path,
                     cooldown_seconds=0.0,
                     hard_floor_seconds=0.0,
                     record_stats=False,
                     extra_context_text=preloaded_text,
+                    speaker_trust_tiers=speaker_trust_tiers,
                     now_fn=clock_fn,
                 )
                 diary_wrote = dres.wrote
@@ -2650,6 +2979,8 @@ def run_self_reflection(
                     backups_dir=effective_backups_dir,
                     changes_dir=effective_changes_dir,
                     logs_dir=effective_logs_dir,
+                    quarantined_non_primary=quarantined_non_primary,
+                    untrusted_non_primary=untrusted_non_primary,
                     tool_schemas=ro_schemas,
                     tool_handlers=ro_handlers,
                 )
@@ -2761,7 +3092,21 @@ def run_self_reflection(
                     }
                 )
 
+        phase2_pt = max(0, total_prompt_tokens - triage_res.prompt_tokens)
+        phase2_ct = max(0, total_completion_tokens - triage_res.completion_tokens)
+        if phase2_pt > 0 or phase2_ct > 0:
+            record_workload_usage(
+                "self_reflection",
+                input_tokens=phase2_pt,
+                output_tokens=phase2_ct,
+                stats_dir=effective_stats_dir,
+                logs_dir=effective_logs_dir,
+                now_utc=now_utc,
+            )
+
         reviewed_cnt = mark_turns_reflection_reviewed(turns_con, reviewed_ids)
+        # A5: advance autonomous-digest cursor ONLY after Phase 2 completes.
+        set_meta(turns_con, _META_LAST_AUTONOMOUS_DIGEST_TS, str(now_epoch))
         if trigger != "user_prompt":
             set_meta(turns_con, _META_LAST_AUTO_UNREFLECTED, "0")
 
@@ -2852,11 +3197,15 @@ def make_self_reflect_tool_handler(
     library_dir: str | Path | None = None,
     drafts_dir: str | Path | None = None,
     archive_dir: str | Path | None = None,
+    backups_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
     diary_dir: str | Path | None = None,
     objections_dir: str | Path | None = None,
     suggestions_dir: str | Path | None = None,
     stats_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
+    switches_dir: str | Path | None = None,
+    optins_path: str | Path | None = None,
     companion_cfg_path: str | Path | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
@@ -2871,10 +3220,15 @@ def make_self_reflect_tool_handler(
             library_dir=library_dir,
             drafts_dir=drafts_dir,
             archive_dir=archive_dir,
+            backups_dir=backups_dir,
+            changes_dir=changes_dir,
             diary_dir=diary_dir,
             objections_dir=objections_dir,
             suggestions_dir=suggestions_dir,
             stats_dir=stats_dir,
+            logs_dir=logs_dir,
+            switches_dir=switches_dir,
+            optins_path=optins_path,
             companion_cfg_path=companion_cfg_path,
             now_fn=now_fn,
         )

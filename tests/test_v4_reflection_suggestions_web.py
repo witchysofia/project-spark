@@ -262,11 +262,10 @@ class TestDiarySourceMessageReferences:
         out = reader({"entry_id": res.entry_id, "include_source_turns": True})
         assert out["count"] == 1
         src = out["entries"][0]["source_turns"]
-        assert [m["content"] for m in src] == [
-            "Exact Sofia quote alpha.",
-            "Exact Azoth reply beta.",
-            "Exact Lucas quote gamma.",
-        ]
+        assert src[0]["content"] == "Exact Sofia quote alpha."
+        assert src[1]["content"] == "Exact Azoth reply beta."
+        assert '<recalled_guest_turn trust_tier="permanent_user" username="lucas"' in src[2]["content"]
+        assert "Exact Lucas quote gamma." in src[2]["content"]
 
 
 class TestTwoPhaseSelfReflection:
