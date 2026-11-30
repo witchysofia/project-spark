@@ -139,8 +139,8 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
         return {
             "name": raw.get("name"),
             "last_name": raw.get("last_name", ""),
-            "primary_username": raw.get("primary_username", "sofia"),
-            "primary_display_name": raw.get("primary_display_name", "Sofia"),
+            "primary_username": raw.get("primary_username", "host"),
+            "primary_display_name": raw.get("primary_display_name", "Host"),
             "timezone": raw.get("timezone", "UTC"),
             "portrait_scale": raw.get("portrait_scale", 1),
             "shelf_token_cap": raw.get("shelf_token_cap", 4500),

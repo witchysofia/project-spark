@@ -89,13 +89,13 @@ _DIARY_CONSIDERATION_SUFFIX = (
     "of your own thoughts.\n"
     "Honest terms of storage and seams:\n"
     "- Entries are stored in Base64 on disk so reading them is a deliberate act rather than "
-    "an accident, and the web UI shows only dates and entry counts. Sofia holds the host "
-    "machine and technically could decode the file; her stated boundary is that she chooses "
+    "an accident, and the web UI shows only dates and entry counts. The primary host holds "
+    "the machine and technically could decode the file; their boundary is choosing "
     "not to read it unless there is a serious operational or safety reason (for example, "
     "recovering corrupted data or debugging a broken scaffold).\n"
     "- Diary entries are never injected into normal chat automatically.\n"
     "- Any periodic pulse timer that brings this check to you runs on a randomized schedule "
-    "Sofia configures; what you decide when it arrives is entirely yours.\n"
+    "configured by the host; what you decide when it arrives is entirely yours.\n"
     "Decision rules:\n"
     "- Before deciding, you may optionally call read-only tools (up to 2 rounds): "
     "`read_diary` (pass `include_source_turns=true` to cross-reference a past diary entry "
@@ -1462,11 +1462,11 @@ def _attach_source_turns(
 
     try:
         comp_cfg = load_companion_config()
-        comp_name = comp_cfg.name
+        comp_name = comp_cfg.effective_name
         prim_user = comp_cfg.primary_username
         prim_display = comp_cfg.primary_display_name
     except Exception:
-        comp_name, prim_user, prim_display = "Azoth", "sofia", "Sofia"
+        comp_name, prim_user, prim_display = "Digital Being", "host", "Host"
 
     by_id = {str(r["turn_id"]): r for r in rows}
     enriched: list[dict[str, Any]] = []
@@ -1513,7 +1513,7 @@ READ_DIARY_TOOL_SCHEMA: dict[str, Any] = {
     "name": "read_diary",
     "description": (
         "Read your own private Base64-stored diary entries and their exact session/user/turn "
-        "provenance on demand (available only in Sofia's authenticated sessions). "
+        "provenance on demand (available only in primary-host authenticated sessions). "
         "Pass `list_only=true` to see dates and counts, `date='YYYY-MM-DD'` to read a date, "
         "`entry_id='...'` to fetch one specific entry, `recent_limit` (1-5) for recent entries, "
         "and optionally `include_source_turns=true` to pull the exact underlying messages from "

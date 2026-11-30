@@ -1202,7 +1202,7 @@ def respond_to_denied_draft(
 PROPOSE_MEMORY_UPDATE_TOOL_SCHEMA: dict[str, Any] = {
     "name": "propose_memory_update",
     "description": (
-        "Draft a proposed memory update into data/drafts/ for Sofia's explicit "
+        "Draft a proposed memory update into data/drafts/ for the host's explicit "
         "approval. May target existing or new `data/library/<block_id>.json` files "
         "(using upsert_claim/correct_claim/archive_claim; for belief-schema blocks like "
         "`data/library/beliefs.json`, use upsert_claim/add_reaffirmation/archive_claim with "

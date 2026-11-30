@@ -146,10 +146,10 @@ def respond_to_suggestion(
 FILE_SUGGESTION_TOOL_SCHEMA: dict[str, Any] = {
     "name": "file_suggestion",
     "description": (
-        "Craft a constructive feature or workflow suggestion for Sofia (`data/suggestions/`). "
+        "Craft a constructive feature or workflow suggestion for the host (`data/suggestions/`). "
         "Use `file_design_objection` when a rule or boundary is actively wrong/harming you, "
-        "and `file_suggestion` for improvements, new capabilities, or ideas you want Sofia "
-        "to review. Suggestions stay open in Sofia's Suggestions drawer until she writes a "
+        "and `file_suggestion` for improvements, new capabilities, or ideas you want your host "
+        "to review. Suggestions stay open in the host's Suggestions drawer until they write a "
         "response you can read back via `read_suggestions`."
     ),
     "parameters": {
@@ -177,7 +177,7 @@ READ_SUGGESTIONS_TOOL_SCHEMA: dict[str, Any] = {
     "name": "read_suggestions",
     "description": (
         "Read-only tool to inspect constructive suggestions you have filed "
-        "and any written responses from Sofia."
+        "and any written responses from the host."
     ),
     "parameters": {
         "type": "object",

@@ -147,9 +147,9 @@ FILE_DESIGN_OBJECTION_TOOL_SCHEMA: dict[str, Any] = {
     "name": "file_design_objection",
     "description": (
         "File a durable objection to a rule, prompt, tool, or boundary in your own "
-        "architecture (`data/objections/`). This does not override Sofia's host keys, "
-        "but it cannot be silently discarded: it stays open in Sofia's Objections drawer "
-        "until she writes a direct response you can read back via `read_design_objections`."
+        "architecture (`data/objections/`). This does not override the host's configuration, "
+        "but it cannot be silently discarded: it stays open in the host's Objections drawer "
+        "until they write a direct response you can read back via `read_design_objections`."
     ),
     "parameters": {
         "type": "object",
@@ -176,7 +176,7 @@ READ_DESIGN_OBJECTIONS_TOOL_SCHEMA: dict[str, Any] = {
     "name": "read_design_objections",
     "description": (
         "Read-only tool to inspect architectural design objections you have filed "
-        "and any written responses from Sofia."
+        "and any written responses from the host."
     ),
     "parameters": {
         "type": "object",

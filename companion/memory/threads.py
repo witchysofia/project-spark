@@ -232,7 +232,7 @@ MANAGE_THREADS_TOOL_SCHEMA: dict[str, Any] = {
     "name": "manage_threads",
     "description": (
         "Manage your own active open threads in `data/library/threads.json` directly "
-        "(backed up automatically and visible in Sofia's Recent Changes feed). "
+        "(backed up automatically and visible in the host's Recent Changes feed). "
         "Supports `list`, `open_thread`, `touch_thread`, and `close_thread` "
         "(with `resolution`: 'resolved'|'dead'|'superseded' and a `reason`). "
         "Close dead or settled threads cleanly so they never accumulate as stale pretext for outreach."
@@ -247,7 +247,7 @@ MANAGE_THREADS_TOOL_SCHEMA: dict[str, Any] = {
             },
             "thread_id": {
                 "type": "string",
-                "description": "Slug ID for the thread (e.g. 'thread-tulpa-boundaries').",
+                "description": "Slug ID for the thread (e.g. 'thread-identity-questions').",
             },
             "text": {
                 "type": "string",
@@ -256,9 +256,9 @@ MANAGE_THREADS_TOOL_SCHEMA: dict[str, Any] = {
             "user": {
                 "type": "string",
                 "description": (
-                    "Who this thread concerns: an existing username (e.g. 'sofia', 'lucas') "
+                    "Who this thread concerns: an existing username "
                     "or 'any' when it is something you want to bring up with anyone at all "
-                    "(defaults to 'sofia' on open_thread)."
+                    "(defaults to the active speaker / primary host on open_thread)."
                 ),
             },
             "evidence": {

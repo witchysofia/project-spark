@@ -129,7 +129,7 @@ def normalize_autonomous_block_id(target: str) -> str:
     block_id = block_id.lower()
     if block_id in SOFIA_GATED_LIBRARY_BLOCKS:
         raise PermissionError(
-            f"library block {block_id!r} is Sofia-authored reference truth and requires "
+            f"library block {block_id!r} is host-authored reference truth and requires "
             "Pending Drafts pre-approval via `propose_memory_update`"
         )
     return block_id
@@ -887,7 +887,7 @@ def respond_to_flagged_change(
     path, rec = _load_change_file(change_id, changes_dir)
     if rec.get("review_status") not in ("flagged_for_revision", "reverted"):
         raise ValueError(
-            f"change {change_id!r} has review_status={rec.get('review_status')!r} and is not awaiting Azoth"
+            f"change {change_id!r} has review_status={rec.get('review_status')!r} and is not awaiting revision"
         )
 
     ts_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
@@ -906,7 +906,7 @@ def respond_to_flagged_change(
             block_id=str(rec["block_id"]),
             operation=op_to_run,
             payload=new_payload,
-            rationale=f"Revision following Sofia's comment on {change_id}: {clean_note}",
+            rationale=f"Revision following host comment on {change_id}: {clean_note}",
             source="self_reflection_revision",
             allow_replace=(op_to_run in ("add_claim", "upsert_claim")),
             library_dir=library_dir,

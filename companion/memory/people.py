@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from companion.auth import SpeakerIdentity, normalize_username
-from companion.config import get_data_dir
+from companion.config import get_data_dir, load_companion_config
 from companion.memory.library import (
     VALID_EVIDENCE,
     is_valid_person_username,
@@ -47,8 +47,27 @@ from companion.memory.library import (
 
 CARD_VISIBILITY_NOTICE = (
     "Visibility: Auditable by @{username} on request (including if an account for @{username} "
-    "is created later) and readable by Sofia (host). Write only observations you are willing to stand behind."
+    "is created later) and readable by the primary host. Write only observations you are willing to stand behind."
 )
+
+
+def format_card_visibility_notice(
+    username: str,
+    *,
+    primary_display_name: str | None = None,
+) -> str:
+    """Render auditable visibility notice using configured host display name."""
+    host = (primary_display_name or "").strip()
+    if not host:
+        try:
+            host = load_companion_config().primary_display_name
+        except Exception:
+            host = "Host"
+    host_phrase = "the primary host" if host.lower() == "host" else f"{host} (host)"
+    return (
+        f"Visibility: Auditable by @{username} on request (including if an account for @{username} "
+        f"is created later) and readable by {host_phrase}. Write only observations you are willing to stand behind."
+    )
 
 MAX_ACTIVE_PERSON_CLAIMS: int = 30
 
@@ -181,7 +200,7 @@ def update_person_notes(
         raise PermissionError(f"path traversal refused for person notes: {username!r}")
 
     existing_block = load_library_block(block_id, library_dir=lib_dir)
-    visibility_line = CARD_VISIBILITY_NOTICE.format(username=cleaned_user)
+    visibility_line = format_card_visibility_notice(cleaned_user)
     if existing_block is not None:
         raw_block = existing_block.to_dict()
         # Ensure legacy cards also carry the explicit visibility terms in their header.
@@ -189,9 +208,12 @@ def update_person_notes(
             raw_block["summary"] = f"{raw_block['summary'].rstrip()} {visibility_line}"
     else:
         label = display_name.strip() or cleaned_user
-        default_summary = (
-            f"Azoth's own notes about {label} (@{cleaned_user}). {visibility_line}"
-        )
+        try:
+            comp_cfg = load_companion_config()
+            owner_prefix = f"{comp_cfg.name}'s own notes" if comp_cfg.has_chosen_name else "Notes"
+        except Exception:
+            owner_prefix = "Notes"
+        default_summary = f"{owner_prefix} about {label} (@{cleaned_user}). {visibility_line}"
         raw_block = {
             "id": block_id,
             "summary": str(payload.get("summary") or default_summary),
@@ -409,11 +431,11 @@ UPDATE_PERSON_NOTES_TOOL_SCHEMA: dict[str, Any] = {
     "name": "update_person_notes",
     "description": (
         "Non-destructively append, supersede, or archive your own notes about a person "
-        "in `data/library/people/<username>.json` (including `people/sofia.json`, "
-        "`people/<guest>.json`, or on Sofia's turns, non-user people she mentions such as "
-        "`lucas` or `collette` so second-hand context is already ready if an account is "
-        "created for them later—mark second-hand facts as TOLD and note who shared them). "
-        "Cards are AUDITABLE by that person on request and readable by Sofia (host)—write "
+        "in `data/library/people/<username>.json` (including the primary host's card, "
+        "`people/<guest>.json`, or on primary-host turns, non-user people mentioned "
+        "so second-hand context is already organized if an account is created for them "
+        "later—mark second-hand facts as TOLD and note who shared them). "
+        "Cards are AUDITABLE by that person on request and readable by the primary host—write "
         "only observations you stand behind. Silent overwrites are refused: use `add_claim`, "
         "`correct_claim`, or `archive_claim`. Never modifies `human.json` or shelf files."
     ),
@@ -423,10 +445,10 @@ UPDATE_PERSON_NOTES_TOOL_SCHEMA: dict[str, Any] = {
             "username": {
                 "type": "string",
                 "description": (
-                    "Target lowercase person slug (e.g. 'sofia', 'lucas', 'collette'). "
+                    "Target lowercase person slug (e.g. a user account or mentioned person). "
                     "In guest sessions this is strictly locked to the current authenticated "
-                    "speaker; in Sofia's sessions it defaults to Sofia's username or may "
-                    "name another person she mentions."
+                    "speaker; in primary-host sessions it defaults to the host's username or "
+                    "may name another person mentioned."
                 ),
             },
             "operation": {

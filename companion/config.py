@@ -72,8 +72,8 @@ class CompanionSettings:
     shelf_token_cap: int
     last_name: str = ""
     timezone: str = "UTC"
-    primary_username: str = "sofia"
-    primary_display_name: str = "Sofia"
+    primary_username: str = "host"
+    primary_display_name: str = "Host"
     max_cue_autoload: int = 2
 
     @property
@@ -198,11 +198,11 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     if not isinstance(shelf_token_cap, int) or isinstance(shelf_token_cap, bool) or shelf_token_cap < 100:
         raise ConfigError("companion.json 'shelf_token_cap' must be an integer >= 100")
 
-    primary_username = raw.get("primary_username", "sofia")
+    primary_username = raw.get("primary_username", "host")
     if not isinstance(primary_username, str) or not primary_username.strip():
         raise ConfigError("companion.json 'primary_username' must be a non-empty string")
 
-    primary_display_name = raw.get("primary_display_name", "Sofia")
+    primary_display_name = raw.get("primary_display_name", "Host")
     if not isinstance(primary_display_name, str) or not primary_display_name.strip():
         raise ConfigError("companion.json 'primary_display_name' must be a non-empty string")
 
