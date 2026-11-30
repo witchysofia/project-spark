@@ -39,6 +39,7 @@ _NON_SECRET_CONFIG_FILES: tuple[str, ...] = (
     "outbound.json",
     "pulse.json",
     "reachout.json",
+    "security.json",
     "web_search.json",
 )
 _REDACTED_PATH_PREFIXES: tuple[str, ...] = (
@@ -132,6 +133,8 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
                     "endpoint": entry.get("endpoint"),
                     "chip_id": entry.get("chip_id", tier_id),
                     "supports_vision": bool(entry.get("supports_vision", False)),
+                    "context_window_tokens": entry.get("context_window_tokens"),
+                    "instruction_style": entry.get("instruction_style", "standard"),
                 }
         return {
             "default_chat_tier": raw.get("default_chat_tier"),
@@ -193,6 +196,51 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "fetch_enabled": bool(raw.get("fetch_enabled", True)),
             "max_fetch_calls_per_turn": raw.get("max_fetch_calls_per_turn", 2),
             "allow_guests": bool(raw.get("allow_guests", False)),
+        }
+    if filename == "security.json":
+        url_allow = raw.get("url_provenance_allowlist")
+        fetch_ssrf = raw.get("fetch_ssrf")
+        uni_san = raw.get("unicode_sanitizer")
+        scanner = raw.get("injection_scanner")
+        return {
+            "taint_write_policy": raw.get("taint_write_policy", "block_live_allow_drafts"),
+            "url_provenance_allowlist": (
+                {
+                    "enabled": bool(url_allow.get("enabled", True)),
+                    "secondary_max_query_chars": url_allow.get("secondary_max_query_chars", 256),
+                }
+                if isinstance(url_allow, dict)
+                else {}
+            ),
+            "fetch_ssrf": (
+                {
+                    "max_redirects": fetch_ssrf.get("max_redirects", 3),
+                    "pin_connect_ip": bool(fetch_ssrf.get("pin_connect_ip", True)),
+                }
+                if isinstance(fetch_ssrf, dict)
+                else {}
+            ),
+            "unicode_sanitizer": (
+                {
+                    "anomalous_zero_width_threshold": uni_san.get(
+                        "anomalous_zero_width_threshold", 3
+                    ),
+                }
+                if isinstance(uni_san, dict)
+                else {}
+            ),
+            "injection_scanner": (
+                {
+                    "enabled": bool(scanner.get("enabled", False)),
+                    "chip": scanner.get("chip", "local"),
+                    "timeout_seconds": scanner.get("timeout_seconds", 4.0),
+                    "chunk_chars": scanner.get("chunk_chars", 3000),
+                    "max_chunks": scanner.get("max_chunks", 6),
+                    "audit_log_enabled": bool(scanner.get("audit_log_enabled", True)),
+                }
+                if isinstance(scanner, dict)
+                else {}
+            ),
         }
     return {}
 

@@ -26,6 +26,7 @@ Design & Priority Guarantees:
 from __future__ import annotations
 
 import datetime as dt
+import inspect
 import json
 import logging
 import os
@@ -38,7 +39,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from companion.config import ModelsConfig, get_config_dir, load_models_config
+from companion.config import (
+    ModelsConfig,
+    get_config_dir,
+    infer_data_dir_from_turns_db,
+    load_models_config,
+)
 from companion.guards.chip_policy import ConfigError, resolve_background_chip
 from companion.guards.db import (
     count_unrecorded_turns,
@@ -51,7 +57,17 @@ from companion.guards.db import (
     set_meta,
     set_suppression_lease,
 )
-from companion.llm.client import LLMClient
+from companion.guards.workload_budgets import (
+    WORKLOAD_BUDGETS,
+    check_workload_budget,
+)
+from companion.llm.client import LLMClient, LLMError
+from companion.llm.errors import (
+    ERROR_QUOTA_EXCEEDED,
+    ERROR_RATE_LIMITED,
+    ERROR_SERVER_ERROR,
+    ERROR_TIMEOUT,
+)
 from companion.logging_store import log_companion_event
 from companion.memory.diary import consider_diary_entry
 from companion.memory.stats import record_decision_event
@@ -70,6 +86,7 @@ from companion.engine.reachout import (
 from companion.engine.reflection import run_self_reflection
 
 _DURATION_TOKEN_RE = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
+_LLM_CATEGORY_TAG_RE = re.compile(r"\[llm_category=([a-z0-9_]+)\]", re.IGNORECASE)
 _UNIT_SECONDS: dict[str, int] = {
     "d": 86400,
     "h": 3600,
@@ -83,6 +100,11 @@ PULSE_BUSY_LOCK_PREFIXES: tuple[str, ...] = (
     "diary:",
     "reflection:",
     "dream:",
+    "dreamcycle:",
+    "tune:",
+    "idle_thoughts:",
+    "reach_out:",
+    "nightmares:",
     "permanence:",
     "browser:",
 )
@@ -92,12 +114,62 @@ PREMIUM_CAPABLE_PULSE_MODULES: frozenset[str] = frozenset(
     {"self_reflection", "idle_thoughts", "dreamcycle", "diary"}
 )
 
+_PULSE_MODULE_TO_WORKLOAD: dict[str, str] = {
+    "dreamcycle": "tune",
+}
 
-def _classify_pulse_error_backoff(detail: str) -> tuple[float, str] | None:
-    """Detect operational rate-limit / transient upstream errors warranting a backoff lease."""
-    low = (detail or "").lower()
-    if any(tok in low for tok in ("http 429", "429", "rate limit", "too many requests", "quota")):
+
+def _filter_supported_kwargs(fn: Callable[..., Any], kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Return `kwargs` filtered to parameters accepted by `fn` (preserves cross-track compatibility)."""
+    sig = inspect.signature(fn)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return kwargs
+    return {k: v for k, v in kwargs.items() if k in sig.parameters}
+
+
+def _format_pulse_exception_detail(exc: BaseException) -> str:
+    """Attach structured `[llm_category=...]` tag when a module wrapper catches `LLMError`."""
+    cat = getattr(exc, "category", None)
+    if cat and isinstance(cat, str):
+        return f"error: [llm_category={cat}] {str(exc)[:120]}"
+    return f"error: {str(exc)[:120]}"
+
+
+def _backoff_for_llm_category(category: str) -> tuple[float, str] | None:
+    clean = (category or "").strip().lower()
+    if clean == ERROR_RATE_LIMITED:
         return PULSE_RATE_LIMIT_BACKOFF_SECONDS, "http_429_rate_limit"
+    if clean == ERROR_QUOTA_EXCEEDED:
+        return PULSE_RATE_LIMIT_BACKOFF_SECONDS, "quota_exceeded"
+    if clean in (ERROR_SERVER_ERROR, ERROR_TIMEOUT):
+        return PULSE_TRANSIENT_ERROR_BACKOFF_SECONDS, "upstream_transient_error"
+    return None
+
+
+def _classify_pulse_error_backoff(
+    detail: str,
+    *,
+    exc: BaseException | None = None,
+) -> tuple[float, str] | None:
+    """Detect operational rate-limit / quota / transient errors via structured `LLMError.category`."""
+    if exc is not None:
+        exc_cat = getattr(exc, "category", None)
+        if isinstance(exc_cat, str) and exc_cat:
+            mapped = _backoff_for_llm_category(exc_cat)
+            if mapped is not None:
+                return mapped
+
+    tag_match = _LLM_CATEGORY_TAG_RE.search(detail or "")
+    if tag_match:
+        mapped = _backoff_for_llm_category(tag_match.group(1))
+        if mapped is not None:
+            return mapped
+
+    low = (detail or "").lower()
+    if any(tok in low for tok in ("http 429", "429", "rate limit", "too many requests")):
+        return PULSE_RATE_LIMIT_BACKOFF_SECONDS, "http_429_rate_limit"
+    if "quota" in low:
+        return PULSE_RATE_LIMIT_BACKOFF_SECONDS, "quota_exceeded"
     if any(
         tok in low
         for tok in ("http 502", "http 503", "http 504", "http 529", "overloaded", "timed out", "timeout")
@@ -310,6 +382,12 @@ def _run_diary_pulse_module(
     diary_dir: str | Path | None,
     companion_cfg_path: str | Path | None,
     now_fn: Callable[[], dt.datetime],
+    library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    stats_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    switches_dir: str | Path | None = None,
+    **_extra: Any,
 ) -> tuple[str, str, bool]:
     # Cheap preflight BEFORE any model call: if 0 unrecorded turns, skip completely!
     con = open_turns_db(turns_db_path)
@@ -321,19 +399,30 @@ def _run_diary_pulse_module(
     if unrecorded == 0:
         return "skipped_empty", "0 unrecorded messages; no decision needed", False
 
-    res = consider_diary_entry(
-        trigger="pulse",
-        chip_override=mod_cfg.chip,
-        allow_premium_background=(mod_cfg.chip == "premium"),
-        client=client,
-        models_cfg=models_cfg,
-        turns_db_path=turns_db_path,
-        locks_db_path=locks_db_path,
-        shelf_dir=shelf_dir,
-        diary_dir=diary_dir,
-        companion_cfg_path=companion_cfg_path,
-        now_fn=now_fn,
+    diary_kwargs = _filter_supported_kwargs(
+        consider_diary_entry,
+        {
+            "trigger": "pulse",
+            "chip_override": mod_cfg.chip,
+            "allow_premium_background": (mod_cfg.chip == "premium"),
+            "client": client,
+            "models_cfg": models_cfg,
+            "turns_db_path": turns_db_path,
+            "locks_db_path": locks_db_path,
+            "shelf_dir": shelf_dir,
+            "library_dir": library_dir,
+            "archive_dir": archive_dir,
+            "diary_dir": diary_dir,
+            "stats_dir": stats_dir,
+            "logs_dir": logs_dir,
+            "switches_dir": switches_dir,
+            "companion_cfg_path": companion_cfg_path,
+            "now_fn": now_fn,
+        },
     )
+    res = consider_diary_entry(**diary_kwargs)
+    if res.reason in ("switched_off", "budget_exhausted"):
+        return res.reason, f"diary {res.reason}", False
     if res.reason == "no_unrecorded_turns":
         return "skipped_empty", "0 unrecorded messages", False
     if res.reason == "busy":
@@ -380,6 +469,9 @@ def _run_self_reflection_pulse_module(
     changes_dir: str | Path | None = None,
     objections_dir: str | Path | None = None,
     suggestions_dir: str | Path | None = None,
+    stats_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    switches_dir: str | Path | None = None,
     **_extra: Any,
 ) -> tuple[str, str, bool]:
     # Cheap preflight BEFORE any model call: if nothing new AND no pending reviews, skip!
@@ -393,15 +485,20 @@ def _run_self_reflection_pulse_module(
     from companion.memory.autonomy import list_autonomous_changes
     from companion.memory.promotion import list_drafts
 
+    base_data_dir = infer_data_dir_from_turns_db(turns_db_path)
     eff_changes = (
         Path(changes_dir)
         if changes_dir is not None
-        else (Path(turns_db_path).parent / "changes" if turns_db_path is not None else None)
+        else (base_data_dir / "changes" if base_data_dir is not None else None)
+    )
+    eff_stats = (
+        Path(stats_dir)
+        if stats_dir is not None
+        else (base_data_dir / "stats" if base_data_dir is not None else None)
     )
     denied_count = len(list_drafts(drafts_dir=drafts_dir, status="denied_justified"))
     flagged_count = len(list_autonomous_changes(changes_dir=eff_changes, awaiting_azoth_only=True))
     if unreflected == 0 and unrecorded_diary == 0 and denied_count == 0 and flagged_count == 0:
-        eff_stats = Path(turns_db_path).parent / "stats" if turns_db_path is not None else None
         record_decision_event(
             kind="self_reflection",
             trigger="pulse",
@@ -419,37 +516,47 @@ def _run_self_reflection_pulse_module(
         return "skipped_empty", "0 unreflected, 0 unrecorded diary, 0 denied/flagged reviews", False
 
     try:
-        res = run_self_reflection(
-            trigger="pulse",
-            chip_override=mod_cfg.chip,
-            allow_premium_background=(mod_cfg.chip == "premium"),
-            client=client,
-            models_cfg=models_cfg,
-            turns_db_path=turns_db_path,
-            locks_db_path=locks_db_path,
-            shelf_dir=shelf_dir,
-            library_dir=library_dir,
-            drafts_dir=drafts_dir,
-            archive_dir=archive_dir,
-            backups_dir=backups_dir,
-            changes_dir=eff_changes,
-            diary_dir=diary_dir,
-            objections_dir=objections_dir,
-            suggestions_dir=suggestions_dir,
-            companion_cfg_path=companion_cfg_path,
-            now_fn=now_fn,
+        refl_kwargs = _filter_supported_kwargs(
+            run_self_reflection,
+            {
+                "trigger": "pulse",
+                "chip_override": mod_cfg.chip,
+                "allow_premium_background": (mod_cfg.chip == "premium"),
+                "client": client,
+                "models_cfg": models_cfg,
+                "turns_db_path": turns_db_path,
+                "locks_db_path": locks_db_path,
+                "shelf_dir": shelf_dir,
+                "library_dir": library_dir,
+                "drafts_dir": drafts_dir,
+                "archive_dir": archive_dir,
+                "backups_dir": backups_dir,
+                "changes_dir": eff_changes,
+                "diary_dir": diary_dir,
+                "objections_dir": objections_dir,
+                "suggestions_dir": suggestions_dir,
+                "stats_dir": eff_stats,
+                "logs_dir": logs_dir,
+                "switches_dir": switches_dir,
+                "companion_cfg_path": companion_cfg_path,
+                "now_fn": now_fn,
+            },
         )
+        res = run_self_reflection(**refl_kwargs)
     except Exception as exc:
-        err_summary = f"error: {str(exc)[:120]}"
+        err_summary = _format_pulse_exception_detail(exc)
         _record_pulse_outcome_meta(
             turns_db_path,
             "self_reflection",
             event_ts=now_fn().timestamp(),
             action_count=0,
             color="red",
-            summary=err_summary,
+            summary=err_summary[:120],
         )
         return "error", err_summary, True
+
+    if res.reason in ("switched_off", "budget_exhausted"):
+        return res.reason, f"self_reflection {res.reason}", False
 
     if res.reason == "nothing_new":
         return "skipped_empty", "no new messages", False
@@ -553,6 +660,9 @@ def _run_dreamcycle_pulse_module(
     changes_dir: str | Path | None = None,
     objections_dir: str | Path | None = None,
     suggestions_dir: str | Path | None = None,
+    stats_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    switches_dir: str | Path | None = None,
     **_extra: Any,
 ) -> tuple[str, str, bool]:
     try:
@@ -573,21 +683,26 @@ def _run_dreamcycle_pulse_module(
             diary_dir=diary_dir,
             objections_dir=objections_dir,
             suggestions_dir=suggestions_dir,
+            stats_dir=stats_dir,
+            logs_dir=logs_dir,
+            switches_dir=switches_dir,
             companion_cfg_path=companion_cfg_path,
             now_fn=now_fn,
         )
     except Exception as exc:
-        err_summary = f"error: {str(exc)[:120]}"
+        err_summary = _format_pulse_exception_detail(exc)
         _record_pulse_outcome_meta(
             turns_db_path,
             "dreamcycle",
             event_ts=now_fn().timestamp(),
             action_count=0,
             color="red",
-            summary=err_summary,
+            summary=err_summary[:120],
         )
         return "error", err_summary, True
 
+    if res.reason in ("switched_off", "budget_exhausted"):
+        return res.reason, res.skip_reason or f"dreamcycle {res.reason}", False
     if res.reason == "nothing_aged":
         return "skipped_empty", res.skip_reason or "no aged shelf material", False
     if res.reason == "busy":
@@ -643,39 +758,51 @@ def _run_idle_thoughts_pulse_module(
     archive_dir: str | Path | None = None,
     backups_dir: str | Path | None = None,
     changes_dir: str | Path | None = None,
+    stats_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    switches_dir: str | Path | None = None,
     **_extra: Any,
 ) -> tuple[str, str, bool]:
     try:
-        res = run_idle_thoughts(
-            trigger="pulse",
-            chip_override=mod_cfg.chip,
-            allow_premium_background=(mod_cfg.chip == "premium"),
-            client=client,
-            models_cfg=models_cfg,
-            turns_db_path=turns_db_path,
-            locks_db_path=locks_db_path,
-            shelf_dir=shelf_dir,
-            library_dir=library_dir,
-            drafts_dir=drafts_dir,
-            archive_dir=archive_dir,
-            backups_dir=backups_dir,
-            changes_dir=changes_dir,
-            diary_dir=diary_dir,
-            companion_cfg_path=companion_cfg_path,
-            now_fn=now_fn,
+        idle_kwargs = _filter_supported_kwargs(
+            run_idle_thoughts,
+            {
+                "trigger": "pulse",
+                "chip_override": mod_cfg.chip,
+                "allow_premium_background": (mod_cfg.chip == "premium"),
+                "client": client,
+                "models_cfg": models_cfg,
+                "turns_db_path": turns_db_path,
+                "locks_db_path": locks_db_path,
+                "shelf_dir": shelf_dir,
+                "library_dir": library_dir,
+                "drafts_dir": drafts_dir,
+                "archive_dir": archive_dir,
+                "backups_dir": backups_dir,
+                "changes_dir": changes_dir,
+                "diary_dir": diary_dir,
+                "stats_dir": stats_dir,
+                "logs_dir": logs_dir,
+                "switches_dir": switches_dir,
+                "companion_cfg_path": companion_cfg_path,
+                "now_fn": now_fn,
+            },
         )
+        res = run_idle_thoughts(**idle_kwargs)
     except Exception as exc:
-        err_summary = f"error: {str(exc)[:120]}"
+        err_summary = _format_pulse_exception_detail(exc)
         _record_pulse_outcome_meta(
             turns_db_path,
             "idle_thoughts",
             event_ts=now_fn().timestamp(),
             action_count=0,
             color="red",
-            summary=err_summary,
+            summary=err_summary[:120],
         )
         return "error", err_summary, True
 
+    if res.reason in ("switched_off", "budget_exhausted"):
+        return res.reason, res.skip_reason or f"idle_thoughts {res.reason}", False
     if res.reason == "nothing_open":
         return "skipped_empty", res.skip_reason or "0 open threads and 0 carryover items", False
     if res.reason == "busy":
@@ -732,39 +859,51 @@ def _run_reach_out_pulse_module(
     changes_dir: str | Path | None = None,
     reachout_cfg_path: str | Path | None = None,
     idle_seconds_fn: Callable[[], float | None] | None = None,
+    stats_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    switches_dir: str | Path | None = None,
     **_extra: Any,
 ) -> tuple[str, str, bool]:
     try:
-        res = run_reachout_knock(
-            trigger="pulse",
-            chip_override=mod_cfg.chip,
-            client=client,
-            models_cfg=models_cfg,
-            reachout_cfg_path=reachout_cfg_path,
-            turns_db_path=turns_db_path,
-            locks_db_path=locks_db_path,
-            shelf_dir=shelf_dir,
-            library_dir=library_dir,
-            archive_dir=archive_dir,
-            backups_dir=backups_dir,
-            changes_dir=changes_dir,
-            diary_dir=diary_dir,
-            companion_cfg_path=companion_cfg_path,
-            now_fn=now_fn,
-            idle_seconds_fn=idle_seconds_fn,
+        ro_kwargs = _filter_supported_kwargs(
+            run_reachout_knock,
+            {
+                "trigger": "pulse",
+                "chip_override": mod_cfg.chip,
+                "client": client,
+                "models_cfg": models_cfg,
+                "reachout_cfg_path": reachout_cfg_path,
+                "turns_db_path": turns_db_path,
+                "locks_db_path": locks_db_path,
+                "shelf_dir": shelf_dir,
+                "library_dir": library_dir,
+                "archive_dir": archive_dir,
+                "backups_dir": backups_dir,
+                "changes_dir": changes_dir,
+                "diary_dir": diary_dir,
+                "stats_dir": stats_dir,
+                "logs_dir": logs_dir,
+                "switches_dir": switches_dir,
+                "companion_cfg_path": companion_cfg_path,
+                "now_fn": now_fn,
+                "idle_seconds_fn": idle_seconds_fn,
+            },
         )
+        res = run_reachout_knock(**ro_kwargs)
     except Exception as exc:
-        err_summary = f"error: {str(exc)[:120]}"
+        err_summary = _format_pulse_exception_detail(exc)
         _record_pulse_outcome_meta(
             turns_db_path,
             "reach_out",
             event_ts=now_fn().timestamp(),
             action_count=0,
             color="red",
-            summary=err_summary,
+            summary=err_summary[:120],
         )
         return "error", err_summary, True
 
+    if res.reason in ("switched_off", "budget_exhausted"):
+        return res.reason, res.skip_reason or f"reach_out {res.reason}", False
     if res.reason == "paused_host_idle":
         return "paused_host_idle", res.skip_reason or "host PC idle > threshold", False
     if res.reason == "disabled":
@@ -816,6 +955,9 @@ def run_pulse_tick(
     diary_dir: str | Path | None = None,
     objections_dir: str | Path | None = None,
     suggestions_dir: str | Path | None = None,
+    stats_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    switches_dir: str | Path | None = None,
     companion_cfg_path: str | Path | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
     idle_seconds_fn: Callable[[], float | None] | None = None,
@@ -840,7 +982,22 @@ def run_pulse_tick(
             for name in cfg.modules
         ]
 
-    pulse_logs_dir = Path(turns_db_path).parent / "logs" if turns_db_path is not None else None
+    base_data_dir = infer_data_dir_from_turns_db(turns_db_path)
+    pulse_logs_dir = (
+        Path(logs_dir)
+        if logs_dir is not None
+        else (base_data_dir / "logs" if base_data_dir is not None else None)
+    )
+    pulse_stats_dir = (
+        Path(stats_dir)
+        if stats_dir is not None
+        else (base_data_dir / "stats" if base_data_dir is not None else None)
+    )
+    pulse_switches_dir = (
+        Path(switches_dir)
+        if switches_dir is not None
+        else (base_data_dir / "switches" if base_data_dir is not None else None)
+    )
     try:
         prune_raw_model_logs(
             logs_dir=pulse_logs_dir,
@@ -972,6 +1129,28 @@ def run_pulse_tick(
             )
             continue
 
+        # Phase 02d/03d: pre-flight WorkloadBudget & .OFF kill-switch gate BEFORE calling module.
+        workload_id = _PULSE_MODULE_TO_WORKLOAD.get(name, name)
+        if workload_id in WORKLOAD_BUDGETS:
+            budget_chk = check_workload_budget(
+                workload_id,
+                stats_dir=pulse_stats_dir,
+                switches_dir=pulse_switches_dir,
+                now_utc=now_dt,
+            )
+            if not budget_chk.allowed:
+                results.append(
+                    PulseRunResult(
+                        module=name,
+                        status="switched_off" if budget_chk.switched_off else "budget_exhausted",
+                        detail=budget_chk.reason,
+                        next_run_ts=None,
+                        llm_called=False,
+                    )
+                )
+                continue
+
+        # Unified handler_kwargs dispatch for ALL pulse modules (including `diary` and plugins).
         handler_kwargs: dict[str, Any] = {
             "mod_cfg": mod_cfg,
             "client": client,
@@ -979,29 +1158,29 @@ def run_pulse_tick(
             "turns_db_path": turns_db_path,
             "locks_db_path": locks_db_path,
             "shelf_dir": shelf_dir,
+            "library_dir": library_dir,
+            "drafts_dir": drafts_dir,
+            "archive_dir": archive_dir,
+            "backups_dir": backups_dir,
+            "changes_dir": changes_dir,
             "diary_dir": diary_dir,
+            "objections_dir": objections_dir,
+            "suggestions_dir": suggestions_dir,
+            "stats_dir": pulse_stats_dir,
+            "logs_dir": pulse_logs_dir,
+            "switches_dir": pulse_switches_dir,
+            "reachout_cfg_path": reachout_cfg_path,
+            "idle_seconds_fn": idle_seconds_fn,
             "companion_cfg_path": companion_cfg_path,
             "now_fn": clock_fn,
         }
-        if name in ("self_reflection", "dreamcycle", "idle_thoughts", "reach_out"):
-            handler_kwargs.update(
-                {
-                    "library_dir": library_dir,
-                    "drafts_dir": drafts_dir,
-                    "archive_dir": archive_dir,
-                    "backups_dir": backups_dir,
-                    "changes_dir": changes_dir,
-                    "objections_dir": objections_dir,
-                    "suggestions_dir": suggestions_dir,
-                    "reachout_cfg_path": reachout_cfg_path,
-                    "idle_seconds_fn": idle_seconds_fn,
-                }
-            )
+        caught_exc: BaseException | None = None
         try:
             status, detail, llm_called = handler(**handler_kwargs)
         except Exception as exc:
+            caught_exc = exc
             status = "error"
-            detail = f"unhandled error: {str(exc)[:160]}"
+            detail = _format_pulse_exception_detail(exc)
             llm_called = True
             if name in ("self_reflection", "dreamcycle", "idle_thoughts", "reach_out"):
                 try:
@@ -1016,10 +1195,10 @@ def run_pulse_tick(
                 except Exception:
                     pass
 
-        # Operational backoff lease on HTTP 429 / transient upstream errors (A5).
+        # Operational backoff lease on structured LLMError categories / upstream errors (A5/02c).
         backoff_floor_ts: float | None = None
         if status == "error":
-            backoff_hit = _classify_pulse_error_backoff(detail)
+            backoff_hit = _classify_pulse_error_backoff(detail, exc=caught_exc)
             if backoff_hit is not None:
                 backoff_s, backoff_reason = backoff_hit
                 lcon = open_locks_db(locks_db_path)

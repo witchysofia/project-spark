@@ -30,7 +30,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from companion.config import ModelsConfig, load_companion_config, load_models_config
+from companion.config import (
+    ModelsConfig,
+    infer_data_dir_from_turns_db,
+    load_companion_config,
+    load_models_config,
+)
 from companion.engine.clock import RETRIEVED_RECORDS_CLOCK_CLAUSE, build_clock_block
 from companion.engine.raw_model_logs import (
     check_stored_text_integrity,
@@ -54,6 +59,14 @@ from companion.guards.db import (
     set_meta,
 )
 from companion.guards.dedupe import action_key, claim_once
+from companion.guards.engine_policy import (
+    assert_engine_tool_allowlist,
+    validate_write_sink_payload,
+)
+from companion.guards.workload_budgets import (
+    check_workload_budget,
+    record_workload_usage,
+)
 from companion.llm.client import CompletionResult, LLMClient, is_abnormal_finish_reason
 from companion.logging_store import log_companion_event
 from companion.memory.autonomy import (
@@ -103,7 +116,7 @@ SPOTLIGHT_TIER2_QUOTA_EVERY_N = 5
 @dataclass(frozen=True)
 class DreamcycleResult:
     ran: bool
-    reason: str  # "consolidated" | "silence" | "nothing_aged" | "busy"
+    reason: str  # "consolidated" | "silence" | "nothing_aged" | "busy" | "switched_off" | "budget_exhausted"
     decision: str  # "consolidate" | "silence" | "none"
     skip_reason: str
     operations_drafted: tuple[dict[str, Any], ...]
@@ -575,6 +588,8 @@ def _run_dreamcycle_completion(
             library_dir=library_dir,
         ),
     }
+    assert_engine_tool_allowlist("dreamcycle", [s["name"] for s in schemas])
+    assert_engine_tool_allowlist("dreamcycle", list(handlers.keys()))
 
     messages: list[dict[str, Any]] = [{"role": "user", "content": user_content}]
     seen_tools: dict[tuple[str, str], bool] = {}
@@ -695,6 +710,7 @@ def run_dreamcycle(
     suggestions_dir: str | Path | None = None,
     stats_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
+    switches_dir: str | Path | None = None,
     companion_cfg_path: str | Path | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
     rng: random.Random | None = None,
@@ -715,7 +731,12 @@ def run_dreamcycle(
     now_utc = clock_fn()
     now_epoch = now_utc.timestamp()
 
-    base_data_dir = Path(turns_db_path).parent if turns_db_path is not None else None
+    base_data_dir = infer_data_dir_from_turns_db(turns_db_path)
+    effective_switches_dir = (
+        Path(switches_dir)
+        if switches_dir is not None
+        else (base_data_dir / "switches" if base_data_dir is not None else None)
+    )
     effective_stats_dir = (
         Path(stats_dir)
         if stats_dir is not None
@@ -880,6 +901,28 @@ def run_dreamcycle(
             "`consolidate` with 1..4 `operations`, or `silence` with `skip_reason`)."
         )
 
+        # Phase 02d/03d: enforce WorkloadBudget("tune") + tune.OFF BEFORE any LLM call.
+        budget_chk = check_workload_budget(
+            "tune",
+            stats_dir=effective_stats_dir,
+            switches_dir=effective_switches_dir,
+            now_utc=now_utc,
+        )
+        if not budget_chk.allowed:
+            return DreamcycleResult(
+                ran=False,
+                reason="switched_off" if budget_chk.switched_off else "budget_exhausted",
+                decision="none",
+                skip_reason=budget_chk.reason,
+                operations_drafted=(),
+                llm_calls=0,
+                chip_id=tier.chip_id,
+                model=tier.model,
+                endpoint=tier.endpoint,
+                prompt_tokens=0,
+                completion_tokens=0,
+            )
+
         llm = client if client is not None else LLMClient()
         res, llm_calls = _run_dreamcycle_completion(
             llm=llm,
@@ -891,6 +934,16 @@ def run_dreamcycle(
             archive_dir=effective_archive_dir,
             diary_dir=effective_diary_dir,
             now_fn=clock_fn,
+        )
+        record_workload_usage(
+            "tune",
+            input_tokens=res.prompt_tokens,
+            output_tokens=res.completion_tokens,
+            cached_tokens=int(getattr(res, "cache_read_tokens", 0) or 0),
+            stats_dir=effective_stats_dir,
+            logs_dir=effective_logs_dir,
+            switches_dir=effective_switches_dir,
+            now_utc=now_utc,
         )
 
         tick_prefix = "pulse_dreamcycle" if trigger == "pulse" else "dream"
@@ -943,6 +996,17 @@ def run_dreamcycle(
                             ],
                         )
                         llm_calls += 1
+                        record_workload_usage(
+                            "tune",
+                            input_tokens=retry_res.prompt_tokens,
+                            output_tokens=retry_res.completion_tokens,
+                            cached_tokens=int(getattr(retry_res, "cache_read_tokens", 0) or 0),
+                            is_retry=True,
+                            stats_dir=effective_stats_dir,
+                            logs_dir=effective_logs_dir,
+                            switches_dir=effective_switches_dir,
+                            now_utc=now_utc,
+                        )
                         res = CompletionResult(
                             content=retry_res.content,
                             tool_calls=retry_res.tool_calls,
@@ -1147,6 +1211,28 @@ def run_dreamcycle(
 
                     if is_carryover_op:
                         carry_text = str(payload.get("text") or spotlight_tension or "").strip()
+                        sink_ok, sink_err = validate_write_sink_payload(
+                            "dreamcycle",
+                            "carryover",
+                            {"operation": "add", "text": carry_text},
+                            library_dir=library_dir,
+                            shelf_dir=shelf_dir,
+                        )
+                        if not sink_ok:
+                            if len(carry_text) > MAX_CARRYOVER_TEXT_CHARS:
+                                c_exc = CarryoverLengthError(carry_text, MAX_CARRYOVER_TEXT_CHARS)
+                                failed_carryover_drafts.append(
+                                    {
+                                        "text": c_exc.draft_text,
+                                        "actual_chars": c_exc.actual_chars,
+                                        "max_chars": c_exc.max_chars,
+                                        "overrun_chars": c_exc.overrun_chars,
+                                        "thought_id": str(payload.get("thought_id") or "").strip(),
+                                        "source_thread_id": str(payload.get("source_thread_id") or "").strip(),
+                                    }
+                                )
+                                raise c_exc
+                            raise ValueError(sink_err)
                         try:
                             carry_out = add_carryover_thought(
                                 carry_text,
@@ -1182,7 +1268,7 @@ def run_dreamcycle(
                         )
                         continue
 
-                    # Explicitly refuse mutations to read-only Sofia reference blocks.
+                    # Explicitly refuse mutations to read-only primary host reference blocks.
                     if any(
                         norm_lower in (ref, f"data/library/{ref}.json", f"library/{ref}.json")
                         for ref in SOFIA_GATED_LIBRARY_BLOCKS
@@ -1197,10 +1283,22 @@ def run_dreamcycle(
                         )
 
                     if operation == "close_thread":
+                        tid = str(payload.get("thread_id") or payload.get("claim_id") or "").strip()
+                        resolution = str(payload.get("resolution") or "resolved").strip().lower()
+                        reason_v = str(payload.get("reason") or rationale).strip()
+                        sink_ok, sink_err = validate_write_sink_payload(
+                            "dreamcycle",
+                            "close_thread",
+                            {"thread_id": tid, "resolution": resolution, "reason": reason_v},
+                            library_dir=library_dir,
+                            shelf_dir=shelf_dir,
+                        )
+                        if not sink_ok:
+                            raise ValueError(sink_err)
                         closed = close_thread(
-                            thread_id=str(payload.get("thread_id") or payload.get("claim_id") or ""),
-                            resolution=str(payload.get("resolution") or "resolved"),
-                            reason=str(payload.get("reason") or rationale),
+                            thread_id=tid,
+                            resolution=resolution,
+                            reason=reason_v,
                             source="dreamcycle",
                             library_dir=library_dir,
                             archive_dir=effective_archive_dir,
@@ -1232,6 +1330,22 @@ def run_dreamcycle(
                         )
                         if target_schema == "belief" and operation == "upsert_claim":
                             # New beliefs from dreamcycle go to Pending Drafts; live belief rewrites are hard-blocked.
+                            sink_ok, sink_err = validate_write_sink_payload(
+                                "dreamcycle",
+                                "belief_draft",
+                                {
+                                    "target": target,
+                                    "operation": operation,
+                                    "payload": payload,
+                                    "rationale": rationale,
+                                },
+                                library_dir=library_dir,
+                                shelf_dir=shelf_dir,
+                            )
+                            if not sink_ok:
+                                if any(k in sink_err.lower() for k in ("hard-blocked", "cannot", "not permitted")):
+                                    raise PermissionError(sink_err)
+                                raise ValueError(sink_err)
                             draft = propose_memory_update(
                                 target=target,
                                 operation=operation,
@@ -1239,6 +1353,7 @@ def run_dreamcycle(
                                 rationale=rationale,
                                 drafts_dir=drafts_dir,
                                 library_dir=library_dir,
+                                shelf_dir=shelf_dir,
                                 caller_source="dreamcycle",
                             )
                             if origin == "spotlight":
@@ -1253,6 +1368,24 @@ def run_dreamcycle(
                                 }
                             )
                             continue
+                        # Pre-commit dry-run validation closes `correct_claim requires 'correction_text'`
+                        # and belief/cap seams BEFORE writing any backup or live file.
+                        sink_ok, sink_err = validate_write_sink_payload(
+                            "dreamcycle",
+                            "autonomous_library",
+                            {
+                                "block_id": target,
+                                "operation": operation,
+                                "payload": payload,
+                                "rationale": rationale,
+                            },
+                            library_dir=library_dir,
+                            shelf_dir=shelf_dir,
+                        )
+                        if not sink_ok:
+                            if any(k in sink_err.lower() for k in ("hard-blocked", "cannot", "not permitted", "refused")):
+                                raise PermissionError(sink_err)
+                            raise ValueError(sink_err)
                         applied = apply_autonomous_library_change(
                             block_id=target,
                             operation=operation,
@@ -1282,7 +1415,23 @@ def run_dreamcycle(
                             entry_op["evicted_text"] = applied["evicted_text"]
                         drafted_ops.append(entry_op)
                     else:
-                        # cue_index.md stays strictly pre-approved in Pending Drafts.
+                        # cue_index.md stays strictly pre-approved in Pending Drafts (with shelf_dir forwarded!).
+                        sink_ok, sink_err = validate_write_sink_payload(
+                            "dreamcycle",
+                            "cue_index_draft",
+                            {
+                                "target": target,
+                                "operation": operation,
+                                "payload": payload,
+                                "rationale": rationale,
+                            },
+                            library_dir=library_dir,
+                            shelf_dir=shelf_dir,
+                        )
+                        if not sink_ok:
+                            if any(k in sink_err.lower() for k in ("hard-blocked", "cannot", "not permitted", "refused")):
+                                raise PermissionError(sink_err)
+                            raise ValueError(sink_err)
                         draft = propose_memory_update(
                             target=target,
                             operation=operation,
@@ -1290,6 +1439,7 @@ def run_dreamcycle(
                             rationale=rationale,
                             drafts_dir=drafts_dir,
                             library_dir=library_dir,
+                            shelf_dir=shelf_dir,
                             caller_source="dreamcycle",
                         )
                         drafted_ops.append(
@@ -1339,6 +1489,17 @@ def run_dreamcycle(
                             ],
                         )
                         llm_calls += 1
+                        record_workload_usage(
+                            "tune",
+                            input_tokens=retry_res.prompt_tokens,
+                            output_tokens=retry_res.completion_tokens,
+                            cached_tokens=int(getattr(retry_res, "cache_read_tokens", 0) or 0),
+                            is_retry=True,
+                            stats_dir=effective_stats_dir,
+                            logs_dir=effective_logs_dir,
+                            switches_dir=effective_switches_dir,
+                            now_utc=now_utc,
+                        )
                         res = CompletionResult(
                             content=retry_res.content,
                             tool_calls=retry_res.tool_calls,
