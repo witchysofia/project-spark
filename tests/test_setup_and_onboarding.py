@@ -250,3 +250,62 @@ class TestSetupCompanionAndOnboarding:
         monkeypatch.setattr("companion.setup.get_base_dir", lambda: ws)
         with pytest.raises(CommandError, match="Refusing setup"):
             call_command("setup_companion")
+
+    def test_person_card_and_tool_schemas_avoid_hardcoded_names(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from django.conf import settings
+        from companion.memory.diary import READ_DIARY_TOOL_SCHEMA
+        from companion.memory.library import load_library_block
+        from companion.memory.objections import FILE_DESIGN_OBJECTION_TOOL_SCHEMA
+        from companion.memory.people import UPDATE_PERSON_NOTES_TOOL_SCHEMA, update_person_notes
+        from companion.memory.promotion import PROPOSE_MEMORY_UPDATE_TOOL_SCHEMA
+        from companion.memory.suggestions import FILE_SUGGESTION_TOOL_SCHEMA
+        from companion.memory.threads import MANAGE_THREADS_TOOL_SCHEMA
+
+        for schema in (
+            UPDATE_PERSON_NOTES_TOOL_SCHEMA,
+            MANAGE_THREADS_TOOL_SCHEMA,
+            PROPOSE_MEMORY_UPDATE_TOOL_SCHEMA,
+            FILE_DESIGN_OBJECTION_TOOL_SCHEMA,
+            FILE_SUGGESTION_TOOL_SCHEMA,
+            READ_DIARY_TOOL_SCHEMA,
+        ):
+            blob = json.dumps(schema).lower()
+            assert "azoth" not in blob
+            assert "sofia" not in blob
+
+        cfg_dir = tmp_path / "cfg"
+        cfg_dir.mkdir()
+        (cfg_dir / "companion.json").write_text(
+            json.dumps(
+                {
+                    "name": "",
+                    "last_name": "",
+                    "primary_username": "alex",
+                    "primary_display_name": "Alex",
+                    "timezone": "UTC",
+                    "portrait_scale": 1,
+                    "shelf_token_cap": 5000,
+                    "max_cue_autoload": 2,
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(settings, "COMPANION_CONFIG_DIR", cfg_dir)
+
+        lib_dir = tmp_path / "library"
+        update_person_notes(
+            username="alex",
+            display_name="Alex",
+            is_primary_target=True,
+            operation="add_claim",
+            payload={"claim": {"id": "a1", "text": "Met Alex on day one.", "evidence": "TOLD"}},
+            library_dir=lib_dir,
+        )
+        blk = load_library_block("people/alex", library_dir=lib_dir)
+        assert blk is not None
+        assert "azoth" not in blk.summary.lower()
+        assert "sofia" not in blk.summary.lower()
+        assert blk.summary.startswith("Notes about Alex (@alex).")
+        assert "readable by Alex (host)" in blk.summary

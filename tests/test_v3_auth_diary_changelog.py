@@ -1040,7 +1040,7 @@ class TestColletteRefinementsAndPulseEngine:
         # Honest privacy & seam framing in system prompt
         sys_prompt = c_user.complete_calls[0]["system_prompt"]
         assert "technically could decode" in sys_prompt
-        assert "randomized schedule Sofia configures" in sys_prompt
+        assert "randomized schedule configured by the host" in sys_prompt
 
         # Legible declining cost & compression status in user message
         user_msg = c_user.complete_calls[0]["messages"][0]["content"]
