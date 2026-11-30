@@ -113,6 +113,11 @@ from companion.memory.attachments import (
     load_attachment_base64,
     parse_attachments_json,
 )
+from companion.memory.associative import (
+    AssociativeRecallResult,
+    post_turn_associative_update,
+    recall_associative_memories,
+)
 from companion.memory.cache_telemetry import (
     build_prompt_segments,
     record_cache_telemetry_event,
@@ -687,6 +692,7 @@ def _build_runtime_inventory(
     stats_dir: str | Path | None = None,
     timezone_name: str = "UTC",
     outbound_cfg_path: str | Path | None = None,
+    attention_clip_line: str = "",
     include_tool_help: bool = True,
     native_thinking_debug: bool = False,
 ) -> str:
@@ -840,6 +846,8 @@ def _build_runtime_inventory(
         mode_bits.append(f"max_tool_rounds={max_tool_rounds}")
     mode_suffix = f" ({', '.join(mode_bits)})" if mode_bits else ""
     lines.append(f"turn_mode: {turn_mode}{mode_suffix}")
+    if (attention_clip_line or "").strip():
+        lines.append(attention_clip_line.strip())
     if include_tool_help:
         help_block = build_conditional_tool_help_block(tool_names)
         if help_block:
@@ -1589,6 +1597,8 @@ def run_turn(
     outbound_cfg_path: str | Path | None = None,
     web_search_cfg_path: str | Path | None = None,
     web_search_http_client: Any = None,
+    vectors_db_path: str | Path | None = None,
+    embedding_client: Any = None,
     security_cfg_path: str | Path | None = None,
     extra_tool_schemas: list[dict[str, Any]] | None = None,
     extra_tool_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
@@ -1672,6 +1682,10 @@ def run_turn(
     effective_drafts_dir: str | Path | None = drafts_dir
     if effective_drafts_dir is None and base_data_dir is not None:
         effective_drafts_dir = base_data_dir / "drafts"
+
+    effective_vectors_db_path: str | Path | None = vectors_db_path
+    if effective_vectors_db_path is None and turns_db_path is not None:
+        effective_vectors_db_path = Path(turns_db_path).parent / "memory_vectors.sqlite"
 
     try:
         if not arm_once(locks_con, lock_key, stale_after_s=lock_stale_after_s):
@@ -1816,6 +1830,11 @@ def run_turn(
             max_auto_load=companion_cfg.max_cue_autoload,
         )
 
+        carryover_items_list = (
+            load_carryover_items(effective_carryover_path)
+            if active_speaker.is_primary
+            else []
+        )
         carryover_block = (
             render_carryover_pad_for_prompt(effective_carryover_path)
             if active_speaker.is_primary
@@ -1842,6 +1861,54 @@ def run_turn(
         )
 
         session_turn_index = len(completed_assistant_before)
+
+        # Pre-turn associative recall (non-fatal; returns "" in "off"/"shadow" modes).
+        associative_recall_result: AssociativeRecallResult | None = None
+        associative_recall_block = ""
+        attention_clip_line = ""
+        last_user_turn_id: str | None = None
+        for r in reversed(selected_turns):
+            if r.get("role") == "user" and r.get("status") == "done":
+                last_user_turn_id = str(r.get("turn_id") or "") or None
+                break
+        prior_assistant_text = (
+            str(completed_assistant_before[-1].get("content") or "")
+            if completed_assistant_before
+            else ""
+        )
+        trailing_user_images = (
+            list(messages[-1].get("images") or [])
+            if messages and messages[-1].get("role") == "user"
+            else []
+        )
+        try:
+            associative_recall_result = recall_associative_memories(
+                user_prompt=last_user_prompt,
+                speaker=active_speaker,
+                turn_id=turn_id,
+                session_id=session_id,
+                prior_assistant_reply=prior_assistant_text,
+                user_images=trailing_user_images,
+                exclude_turn_ids=[str(r["turn_id"]) for r in selected_turns if r.get("turn_id")],
+                exclude_block_ids=[item.id for item in matched_cues if item.loaded],
+                companion_cfg=companion_cfg,
+                vectors_db_path=effective_vectors_db_path,
+                embedding_client=embedding_client,
+                logs_dir=effective_logs_dir,
+                now_utc=turn_now_utc,
+            )
+            associative_recall_block = associative_recall_result.rendered_block
+            if associative_recall_result.mode == "active":
+                attention_clip_line = associative_recall_result.clip_stats.render_inventory_line()
+        except Exception as exc:
+            log_companion_event(
+                category="memory",
+                level="warning",
+                message=f"[{turn_id}] Associative recall failed non-fatally: {exc}",
+                detail={"turn_id": turn_id, "error": str(exc)},
+                logs_dir=effective_logs_dir,
+                now_utc=turn_now_utc,
+            )
 
         # A0-5a: Always-on URL provenance allowlist + per-turn voice-laundering taint tracker.
         security_cfg = load_security_config(security_cfg_path)
@@ -1942,6 +2009,7 @@ def run_turn(
             stats_dir=effective_stats_dir,
             timezone_name=companion_cfg.timezone,
             outbound_cfg_path=outbound_cfg_path,
+            attention_clip_line=attention_clip_line,
             include_tool_help=False,
             native_thinking_debug=effective_thinking_debug,
         )
@@ -2098,6 +2166,7 @@ def run_turn(
             anchor_notice=anchor_notice,
             changelog_block=changelog_block,
             matched_cues_block=matched_cues_block,
+            associative_recall_block=associative_recall_block,
             inventory_block=inventory_block,
             mistake_watch_block=mistake_watch_block,
             has_untagged_history=show_format_reminder,
@@ -2856,6 +2925,43 @@ def run_turn(
         # Only mark changelog events seen after the turn completes cleanly.
         if unseen_changelog_ids:
             mark_changelog_events_seen(turns_con, unseen_changelog_ids)
+
+        # Non-fatal post-turn STM indexing, spaced LTP, LTM sync, & workspace utilization metrics.
+        try:
+            executed_tool_names = sorted({k[0] for k in seen_tools.keys() if k})
+            post_turn_associative_update(
+                turns_con=turns_con,
+                session_id=session_id,
+                user_turn_id=last_user_turn_id,
+                assistant_turn_id=turn_id,
+                speaker=active_speaker,
+                recall_result=associative_recall_result,
+                executed_tool_names=executed_tool_names,
+                carryover_block=carryover_block,
+                carryover_count=len(carryover_items_list),
+                matched_cues_block=matched_cues_block,
+                cue_autoload_count=sum(1 for item in matched_cues if item.loaded),
+                companion_cfg=companion_cfg,
+                vectors_db_path=effective_vectors_db_path,
+                library_dir=library_dir,
+                attachments_dir=effective_attachments_dir,
+                stats_dir=effective_stats_dir,
+                switches_dir=effective_switches_dir,
+                logs_dir=effective_logs_dir,
+                embedding_client=embedding_client,
+                llm_client=llm,
+                models_cfg=cfg,
+                now_utc=clock_fn(),
+            )
+        except Exception as exc:
+            log_companion_event(
+                category="memory",
+                level="warning",
+                message=f"[{turn_id}] Post-turn associative update failed non-fatally: {exc}",
+                detail={"turn_id": turn_id, "error": str(exc)},
+                logs_dir=effective_logs_dir,
+                now_utc=clock_fn(),
+            )
 
         yield TurnEvent("portrait", {"state": settled_emotion})
         yield TurnEvent(
