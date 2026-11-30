@@ -19,12 +19,14 @@ from companion.config import get_data_dir
 
 VALID_EVIDENCE: frozenset[str] = frozenset({"TOLD", "READ", "MEASURED"})
 VALID_STATUSES: frozenset[str] = frozenset({"active", "corrected"})
+VALID_MISTAKE_TRIGGER_TYPES: frozenset[str] = frozenset({"topical", "behavioral"})
 DEFAULT_ENTRY_SCHEMA = "claim"
 VALID_ENTRY_SCHEMAS: frozenset[str] = frozenset({DEFAULT_ENTRY_SCHEMA, "belief"})
 BLOCK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 PERSON_USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
 PERSON_BLOCK_ID_RE = re.compile(r"^people/[a-z0-9][a-z0-9_.-]{0,47}$")
 TOPIC_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+BEHAVIORAL_TRIGGER_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
 class LibraryValidationError(ValueError):
@@ -61,6 +63,14 @@ class Claim:
     reaffirmed_on: tuple[str, ...] = ()
     commits_to: str | None = None
     abandonment_condition: str | None = None
+    # Interior `changes.json` revision provenance fields (`sug_d6436f555d7f`).
+    old_view: str | None = None
+    new_view: str | None = None
+    what_moved_me: str | None = None
+    supersedes_position_id: str | None = None
+    # Mistake trigger-split fields (`sug_3886cb5d4ea9` / Phase 06b; strictly NO `context_words`).
+    trigger_type: str | None = None
+    behavioral_triggers: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         if self.entry_schema == "belief":
@@ -96,6 +106,18 @@ class Claim:
             data["user"] = self.user
         if self.source_refs:
             data["source_refs"] = list(self.source_refs)
+        if self.old_view is not None:
+            data["old_view"] = self.old_view
+        if self.new_view is not None:
+            data["new_view"] = self.new_view
+        if self.what_moved_me is not None:
+            data["what_moved_me"] = self.what_moved_me
+        if self.supersedes_position_id is not None:
+            data["supersedes_position_id"] = self.supersedes_position_id
+        if self.trigger_type is not None:
+            data["trigger_type"] = self.trigger_type
+        if self.behavioral_triggers:
+            data["behavioral_triggers"] = list(self.behavioral_triggers)
         if self.correction is not None:
             data["correction"] = self.correction.to_dict()
         return data
@@ -141,6 +163,10 @@ STARTER_BLOCK_IDS: tuple[str, ...] = (
     "positions",
     "threads",
     "beliefs",
+    "wants",
+    "questions",
+    "regrets",
+    "changes",
 )
 
 
@@ -436,6 +462,83 @@ def parse_library_block(
                 label=f"block {block_id!r} claim {cid!r} 'date'",
             )
 
+        # Retired `context_words` field is explicitly forbidden on every claim.
+        if "context_words" in item:
+            raise LibraryValidationError(
+                f"block {block_id!r} claim {cid!r} forbids retired field 'context_words'; "
+                "use 'trigger_type' ('topical'|'behavioral') and 'behavioral_triggers' instead"
+            )
+
+        def _parse_opt_nonempty_str(field_name: str) -> str | None:
+            raw_v = item.get(field_name)
+            if raw_v is None:
+                return None
+            if not isinstance(raw_v, str) or not raw_v.strip():
+                raise LibraryValidationError(
+                    f"block {block_id!r} claim {cid!r} '{field_name}' must be a non-empty string"
+                )
+            return raw_v.strip()
+
+        old_view_val = _parse_opt_nonempty_str("old_view")
+        new_view_val = _parse_opt_nonempty_str("new_view")
+        what_moved_me_val = _parse_opt_nonempty_str("what_moved_me")
+        supersedes_pos_val = _parse_opt_nonempty_str("supersedes_position_id")
+
+        if block_id == "changes":
+            if old_view_val is None or new_view_val is None or what_moved_me_val is None:
+                raise LibraryValidationError(
+                    f"block 'changes' claim {cid!r} requires non-empty 'old_view', "
+                    "'new_view', and 'what_moved_me'"
+                )
+
+        raw_trigger_type = item.get("trigger_type")
+        trigger_type_val: str | None = None
+        if raw_trigger_type is not None:
+            if (
+                not isinstance(raw_trigger_type, str)
+                or raw_trigger_type.strip().lower() not in VALID_MISTAKE_TRIGGER_TYPES
+            ):
+                raise LibraryValidationError(
+                    f"block {block_id!r} claim {cid!r} invalid 'trigger_type' {raw_trigger_type!r}; "
+                    f"expected one of {sorted(VALID_MISTAKE_TRIGGER_TYPES)}"
+                )
+            trigger_type_val = raw_trigger_type.strip().lower()
+
+        raw_btriggers = item.get("behavioral_triggers")
+        btriggers_val: tuple[str, ...] = ()
+        if raw_btriggers is not None:
+            if not isinstance(raw_btriggers, list):
+                raise LibraryValidationError(
+                    f"block {block_id!r} claim {cid!r} 'behavioral_triggers' must be a list of trigger slugs"
+                )
+            cleaned_bt: list[str] = []
+            seen_bt: set[str] = set()
+            for b_idx, raw_bt in enumerate(raw_btriggers):
+                if not isinstance(raw_bt, str) or not BEHAVIORAL_TRIGGER_RE.fullmatch(
+                    raw_bt.strip().lower()
+                ):
+                    raise LibraryValidationError(
+                        f"block {block_id!r} claim {cid!r} invalid behavioral_triggers[{b_idx}] {raw_bt!r}"
+                    )
+                slug = raw_bt.strip().lower()
+                if slug not in seen_bt:
+                    seen_bt.add(slug)
+                    cleaned_bt.append(slug)
+            btriggers_val = tuple(cleaned_bt)
+
+        if btriggers_val and trigger_type_val == "topical":
+            raise LibraryValidationError(
+                f"block {block_id!r} claim {cid!r} cannot set 'behavioral_triggers' when trigger_type='topical'"
+            )
+        if trigger_type_val == "behavioral" and not btriggers_val:
+            raise LibraryValidationError(
+                f"block {block_id!r} claim {cid!r} with trigger_type='behavioral' requires at least one entry in 'behavioral_triggers'"
+            )
+        if btriggers_val and trigger_type_val is None:
+            raise LibraryValidationError(
+                f"block {block_id!r} claim {cid!r} sets 'behavioral_triggers' without trigger_type='behavioral'"
+            )
+
         claims.append(
             Claim(
                 id=cid,
@@ -448,6 +551,12 @@ def parse_library_block(
                 user=user_val,
                 source_refs=refs_val,
                 entry_schema="claim",
+                old_view=old_view_val,
+                new_view=new_view_val,
+                what_moved_me=what_moved_me_val,
+                supersedes_position_id=supersedes_pos_val,
+                trigger_type=trigger_type_val,
+                behavioral_triggers=btriggers_val,
             )
         )
 
@@ -555,9 +664,30 @@ def _format_claim_meta(claim: Claim) -> str:
         parts.append(f"topic:{claim.topic}")
     if claim.user:
         parts.append(f"user:{claim.user}")
+    if claim.trigger_type:
+        parts.append(f"trigger:{claim.trigger_type}")
+    if claim.behavioral_triggers:
+        parts.append("watch:" + ",".join(claim.behavioral_triggers))
     if claim.source_refs:
         parts.append("refs:" + ",".join(claim.source_refs))
     return " | ".join(parts)
+
+
+def _append_structured_claim_details(lines: list[str], claim: Claim) -> None:
+    if claim.entry_schema == "belief":
+        if claim.commits_to:
+            lines.append(f"  Commits to: {claim.commits_to}")
+        if claim.abandonment_condition:
+            lines.append(f"  Abandonment condition: {claim.abandonment_condition}")
+        return
+    if claim.old_view:
+        lines.append(f"  Old view: {claim.old_view}")
+    if claim.new_view:
+        lines.append(f"  New view: {claim.new_view}")
+    if claim.what_moved_me:
+        lines.append(f"  What moved me: {claim.what_moved_me}")
+    if claim.supersedes_position_id:
+        lines.append(f"  Supersedes position: {claim.supersedes_position_id}")
 
 
 def render_block_for_context(block: LibraryBlock) -> str:
@@ -602,11 +732,7 @@ def render_block_for_context(block: LibraryBlock) -> str:
         lines.append("Current Beliefs:" if block.entry_schema == "belief" else "Current Claims:")
         for claim in active_claims:
             lines.append(f"- [{_format_claim_meta(claim)}] {claim.text}")
-            if claim.entry_schema == "belief":
-                if claim.commits_to:
-                    lines.append(f"  Commits to: {claim.commits_to}")
-                if claim.abandonment_condition:
-                    lines.append(f"  Abandonment condition: {claim.abandonment_condition}")
+            _append_structured_claim_details(lines, claim)
 
     if superseded_claims:
         lines.append("Superseded (historical):")

@@ -49,6 +49,7 @@ from companion.memory.library import (
 from companion.memory.people import MAX_ACTIVE_PERSON_CLAIMS
 from companion.memory.promotion import (
     NON_DRAFTABLE_SHELF_FILES,
+    PRIVATE_DIARY_ONLY_SLUGS,
     _validate_claim_date_and_topic,
     _validate_iso_date_field,
     get_block_active_cap,
@@ -64,8 +65,18 @@ SOFIA_GATED_LIBRARY_BLOCKS: frozenset[str] = frozenset(
 
 # Core Azoth-owned Tier 2 blocks (custom <slug> and people/* are also autonomous).
 AZOTH_AUTONOMOUS_CORE_BLOCKS: frozenset[str] = frozenset(
-    {"threads", "positions", "interests", "mistakes"}
+    {
+        "threads",
+        "positions",
+        "interests",
+        "mistakes",
+        "wants",
+        "questions",
+        "regrets",
+        "changes",
+    }
 )
+COMPANION_AUTONOMOUS_CORE_BLOCKS: frozenset[str] = AZOTH_AUTONOMOUS_CORE_BLOCKS
 
 _CHANGE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _VALID_REVIEW_STATUSES: frozenset[str] = frozenset(
@@ -114,19 +125,26 @@ def normalize_autonomous_block_id(target: str) -> str:
         raise PermissionError(f"path traversal refused in target: {target!r}")
 
     block_id: str | None = None
-    if cleaned.startswith("data/library/") and cleaned.endswith(".json"):
-        block_id = cleaned[len("data/library/") : -len(".json")]
-    elif cleaned.startswith("library/") and cleaned.endswith(".json"):
-        block_id = cleaned[len("library/") : -len(".json")]
-    elif cleaned.startswith("library:"):
-        block_id = cleaned[len("library:") :]
-    elif is_valid_block_id(cleaned):
-        block_id = cleaned
+    if lower_cleaned.startswith("data/library/") and lower_cleaned.endswith(".json"):
+        block_id = lower_cleaned[len("data/library/") : -len(".json")]
+    elif lower_cleaned.startswith("library/") and lower_cleaned.endswith(".json"):
+        block_id = lower_cleaned[len("library/") : -len(".json")]
+    elif lower_cleaned.startswith("library:"):
+        block_id = lower_cleaned[len("library:") :]
+    elif lower_cleaned.endswith(".json") and "/" not in lower_cleaned:
+        block_id = lower_cleaned[: -len(".json")]
+    elif is_valid_block_id(lower_cleaned):
+        block_id = lower_cleaned
 
     if not block_id or not is_valid_block_id(block_id):
         raise PermissionError(f"invalid Tier 2 library target for autonomous write: {target!r}")
 
     block_id = block_id.lower()
+    if block_id in PRIVATE_DIARY_ONLY_SLUGS:
+        raise PermissionError(
+            f"refusing autonomous write to {block_id!r}: fears stay strictly in the "
+            "Base64 private diary (sug_d6436f555d7f) and are hard-blocked from public Tier 2 library blocks"
+        )
     if block_id in SOFIA_GATED_LIBRARY_BLOCKS:
         raise PermissionError(
             f"library block {block_id!r} is host-authored reference truth and requires "

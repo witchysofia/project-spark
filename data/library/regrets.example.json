@@ -1,0 +1,9 @@
+{
+  "id": "regrets",
+  "summary": "Things the companion would do differently even when nothing broke—distinct from mistakes (operational/epistemic failures and their corrections). Capped at 20 active entries; archived entries move to data/archive/regrets_archive.json.",
+  "cross_links": [
+    "mistakes",
+    "changes"
+  ],
+  "claims": []
+}

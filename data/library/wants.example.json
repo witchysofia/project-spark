@@ -1,0 +1,9 @@
+{
+  "id": "wants",
+  "summary": "What the companion wants for itself, independent of what the system or conversation is asking for. Capped at 20 active entries; fulfilled or outgrown wants are superseded or archived to data/archive/wants_archive.json.",
+  "cross_links": [
+    "threads",
+    "interests"
+  ],
+  "claims": []
+}

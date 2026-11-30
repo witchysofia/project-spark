@@ -1,0 +1,9 @@
+{
+  "id": "changes",
+  "summary": "Positions the companion has genuinely revised, recording old_view, new_view, what_moved_me, and optional supersedes_position_id so revisions leave a durable, honest trace. Capped at 25 active entries; archived entries move to data/archive/changes_archive.json.",
+  "cross_links": [
+    "positions",
+    "beliefs"
+  ],
+  "claims": []
+}

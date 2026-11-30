@@ -42,10 +42,12 @@ from companion.auth import validate_thread_user
 from companion.config import get_data_dir
 from companion.guards.db import open_ops_db, run_operation
 from companion.memory.library import (
+    BEHAVIORAL_TRIGGER_RE,
     DEFAULT_ENTRY_SCHEMA,
     TOPIC_SLUG_RE,
     VALID_ENTRY_SCHEMAS,
     VALID_EVIDENCE,
+    VALID_MISTAKE_TRIGGER_TYPES,
     is_valid_block_id,
     load_library_block,
     parse_library_block,
@@ -60,6 +62,10 @@ MAX_ACTIVE_POSITIONS = 30
 MAX_ACTIVE_THREADS = 15
 MAX_ACTIVE_INTERESTS = 25
 MAX_ACTIVE_MISTAKES = 25
+MAX_ACTIVE_WANTS = 20
+MAX_ACTIVE_QUESTIONS = 20
+MAX_ACTIVE_REGRETS = 20
+MAX_ACTIVE_CHANGES = 25
 MAX_ACTIVE_CUSTOM_CLAIMS = 30
 
 BLOCK_ACTIVE_CAPS: dict[str, int] = {
@@ -67,7 +73,15 @@ BLOCK_ACTIVE_CAPS: dict[str, int] = {
     "threads": MAX_ACTIVE_THREADS,
     "interests": MAX_ACTIVE_INTERESTS,
     "mistakes": MAX_ACTIVE_MISTAKES,
+    "wants": MAX_ACTIVE_WANTS,
+    "questions": MAX_ACTIVE_QUESTIONS,
+    "regrets": MAX_ACTIVE_REGRETS,
+    "changes": MAX_ACTIVE_CHANGES,
 }
+
+# Hard privacy wall (`sug_d6436f555d7f` clause 5): fears stay strictly inside the
+# Base64 private diary and are NEVER created as a public Tier 2 library block.
+PRIVATE_DIARY_ONLY_SLUGS: frozenset[str] = frozenset({"fears", "fear", "private_fears"})
 
 
 def get_block_active_cap(block_id: str) -> int:
@@ -251,14 +265,22 @@ def validate_draft_target(
         return "cue_index", "cue_index", "data/shelf/cue_index.md"
 
     block_id: str | None = None
-    if cleaned.startswith("data/library/") and cleaned.endswith(".json"):
-        block_id = cleaned[len("data/library/") : -len(".json")]
-    elif cleaned.startswith("library/") and cleaned.endswith(".json"):
-        block_id = cleaned[len("library/") : -len(".json")]
-    elif cleaned.startswith("library:"):
-        block_id = cleaned[len("library:") :]
-    elif is_valid_block_id(cleaned):
-        block_id = cleaned
+    if lower_cleaned.startswith("data/library/") and lower_cleaned.endswith(".json"):
+        block_id = lower_cleaned[len("data/library/") : -len(".json")]
+    elif lower_cleaned.startswith("library/") and lower_cleaned.endswith(".json"):
+        block_id = lower_cleaned[len("library/") : -len(".json")]
+    elif lower_cleaned.startswith("library:"):
+        block_id = lower_cleaned[len("library:") :]
+    elif lower_cleaned.endswith(".json") and "/" not in lower_cleaned:
+        block_id = lower_cleaned[: -len(".json")]
+    elif is_valid_block_id(lower_cleaned):
+        block_id = lower_cleaned
+
+    if block_id is not None and block_id in PRIVATE_DIARY_ONLY_SLUGS:
+        raise PermissionError(
+            f"refusing automated write to {block_id!r}: fears stay strictly in the "
+            "Base64 private diary (sug_d6436f555d7f) and are hard-blocked from public Tier 2 library blocks"
+        )
 
     if block_id is not None and is_valid_block_id(block_id):
         norm_bid = block_id.lower()
@@ -290,6 +312,12 @@ def _validate_claim_date_and_topic(
     *,
     block_id: str,
 ) -> None:
+    if "context_words" in claim:
+        raise ValueError(
+            "claim forbids retired field 'context_words'; "
+            "use 'trigger_type' ('topical'|'behavioral') and 'behavioral_triggers' instead"
+        )
+
     raw_date = claim.get("date")
     if block_id == "positions" and raw_date is None:
         raise ValueError("positions.json claims require an ISO 'date' (YYYY-MM-DD)")
@@ -312,6 +340,43 @@ def _validate_claim_date_and_topic(
                 f"topic {raw_topic!r} is reserved for shelf/posture files "
                 f"({sorted(RESERVED_POSITION_TOPICS)}) and cannot be filed in positions.json"
             )
+
+    if block_id == "changes":
+        for req_field in ("old_view", "new_view", "what_moved_me"):
+            val = claim.get(req_field)
+            if not isinstance(val, str) or not val.strip():
+                raise ValueError(
+                    f"changes.json claims require non-empty '{req_field}'"
+                )
+    for opt_str in ("old_view", "new_view", "what_moved_me", "supersedes_position_id"):
+        if claim.get(opt_str) is not None:
+            if not isinstance(claim[opt_str], str) or not claim[opt_str].strip():
+                raise ValueError(f"claim '{opt_str}' must be a non-empty string when provided")
+
+    raw_tt = claim.get("trigger_type")
+    tt_norm: str | None = None
+    if raw_tt is not None:
+        if not isinstance(raw_tt, str) or raw_tt.strip().lower() not in VALID_MISTAKE_TRIGGER_TYPES:
+            raise ValueError(
+                f"claim 'trigger_type' must be one of {sorted(VALID_MISTAKE_TRIGGER_TYPES)}"
+            )
+        tt_norm = raw_tt.strip().lower()
+
+    raw_bt = claim.get("behavioral_triggers")
+    bt_clean: list[str] = []
+    if raw_bt is not None:
+        if not isinstance(raw_bt, list):
+            raise ValueError("claim 'behavioral_triggers' must be a list of trigger slugs")
+        for item in raw_bt:
+            if not isinstance(item, str) or not BEHAVIORAL_TRIGGER_RE.fullmatch(item.strip().lower()):
+                raise ValueError(f"claim has invalid behavioral trigger slug {item!r}")
+            bt_clean.append(item.strip().lower())
+    if bt_clean and tt_norm == "topical":
+        raise ValueError("claim cannot set 'behavioral_triggers' when trigger_type='topical'")
+    if tt_norm == "behavioral" and not bt_clean:
+        raise ValueError("behavioral mistake claims require at least one entry in 'behavioral_triggers'")
+    if bt_clean and tt_norm is None:
+        raise ValueError("claim sets 'behavioral_triggers' without trigger_type='behavioral'")
 
     raw_user = claim.get("user")
     if block_id == "threads" and raw_user is not None:
@@ -356,6 +421,10 @@ def _validate_payload(
                 "expected 'upsert_cue_entry' or 'remove_cues'"
             )
         target_bid = str(payload.get("block_id") or "").strip().lower()
+        if target_bid in PRIVATE_DIARY_ONLY_SLUGS:
+            raise PermissionError(
+                f"refusing cue_index pointer to {target_bid!r}: fears stay strictly in the Base64 private diary"
+            )
         if not target_bid or not is_valid_block_id(target_bid):
             raise ValueError(
                 f"cue_index operation requires a valid 'block_id', got {target_bid!r}"

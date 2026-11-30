@@ -1,0 +1,10 @@
+{
+  "id": "questions",
+  "summary": "Open questions the companion does not have an answer to and cannot close by thinking harder—distinct from threads (active arguments being worked through). Capped at 20 active entries; answered or retired questions move to data/archive/questions_archive.json.",
+  "cross_links": [
+    "threads",
+    "positions",
+    "beliefs"
+  ],
+  "claims": []
+}
