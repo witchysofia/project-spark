@@ -487,6 +487,41 @@ def update_session_title(
         raise
 
 
+def update_session_title_if_matches(
+    con: sqlite3.Connection,
+    session_id: str,
+    expected_title: str,
+    new_title: str,
+) -> bool:
+    """Atomically rename `session_id` to `new_title` ONLY if its title still equals `expected_title`.
+
+    Prevents an async background title thread from clobbering a concurrent manual rename.
+    Returns True if the row was updated, False otherwise.
+    """
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        cur = con.execute(
+            "UPDATE sessions SET title = ? WHERE session_id = ? AND title = ?",
+            (new_title, session_id, expected_title),
+        )
+        con.execute("COMMIT")
+        return cur.rowcount == 1
+    except Exception:
+        if con.in_transaction:
+            con.execute("ROLLBACK")
+        raise
+
+
+def count_completed_assistant_turns(con: sqlite3.Connection, session_id: str) -> int:
+    """Count completed (`status='done'`) assistant turns in `session_id`."""
+    row = con.execute(
+        "SELECT COUNT(*) AS cnt FROM turns "
+        "WHERE session_id = ? AND role = 'assistant' AND status = 'done'",
+        (session_id,),
+    ).fetchone()
+    return int(row["cnt"]) if row is not None else 0
+
+
 def delete_session(con: sqlite3.Connection, session_id: str) -> bool:
     """Atomically delete a session and all its turns (respecting FK order)."""
     con.execute("BEGIN IMMEDIATE")
