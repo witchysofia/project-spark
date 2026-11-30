@@ -2,10 +2,12 @@
 
 Strictly read-only information lookup configured via `config/web_search.json`—
 completely separate from fail-closed outbound messaging (`config/outbound.json`).
-- `web_search`: DuckDuckGo HTML search returning `READ`-tagged titles, URLs, and snippets.
+- `web_search`: Pluggable search (`duckduckgo_html`, `searxng`, `brave`) returning
+  `READ`-tagged titles, URLs, and A0-5a-fenced snippets.
 - `fetch_webpage`: SSRF-protected read-only page fetch that blocks localhost,
   loopback, private, link-local, and non-HTTP(S) URLs, strips scripts/styles,
-  and returns size-capped plain text tagged with `READ` provenance.
+  supports text/JSON/HTML/XHTML and RSS/Atom XML feeds, and returns size-capped
+  text tagged with `READ` provenance.
 """
 
 from __future__ import annotations
@@ -14,6 +16,7 @@ import datetime as dt
 import html
 import ipaddress
 import json
+import os
 import re
 import socket
 from collections.abc import Callable, Iterable
@@ -40,9 +43,25 @@ from companion.security.untrusted import (
     sanitize_untrusted_text,
 )
 
-SUPPORTED_SEARCH_PROVIDERS: frozenset[str] = frozenset({"duckduckgo_html"})
+SUPPORTED_SEARCH_PROVIDERS: frozenset[str] = frozenset(
+    {"duckduckgo_html", "searxng", "brave"}
+)
 DDG_HTML_ENDPOINT = "https://html.duckduckgo.com/html/"
+DEFAULT_BRAVE_SEARCH_ENDPOINT = "https://api.search.brave.com/res/v1/web/search"
+DEFAULT_BRAVE_API_KEY_ENV = "BRAVE_SEARCH_API_KEY"
 _MAX_FETCH_BYTES = 512_000
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+ALLOWED_FETCH_CONTENT_TYPES: tuple[str, ...] = (
+    "text/",
+    "application/json",
+    "application/xhtml",
+    "application/xml",
+    "application/rss+xml",
+    "application/atom+xml",
+    "text/xml",
+    "text/rss+xml",
+)
+_XML_FEED_MEDIA_RE = re.compile(r"^(?:application|text)/[a-z0-9.+-]+\+xml$")
 _REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
 _HTML_VOID_TAGS: frozenset[str] = frozenset(
     {
@@ -84,6 +103,10 @@ class WebSearchConfig:
     max_fetch_calls_per_turn: int = 2
     max_fetch_chars: int = 6000
     allow_guests: bool = False
+    allow_permanent_users: bool = False
+    searxng_base_url: str = ""
+    brave_api_key_env: str = DEFAULT_BRAVE_API_KEY_ENV
+    brave_endpoint: str = DEFAULT_BRAVE_SEARCH_ENDPOINT
 
 
 def resolve_web_search_config_path(cfg_path: str | Path | None = None) -> Path:
@@ -92,6 +115,27 @@ def resolve_web_search_config_path(cfg_path: str | Path | None = None) -> Path:
     from companion.config import resolve_config_with_example
 
     return resolve_config_with_example("web_search.json")
+
+
+def _validate_searxng_base_url(raw_url: str) -> str:
+    """Validate explicit admin-configured `searxng_base_url` (loopback permitted ONLY here)."""
+    cleaned = (raw_url or "").strip().rstrip("/")
+    if not cleaned:
+        raise ConfigError(
+            "web_search.json requires non-empty 'searxng_base_url' when provider='searxng'"
+        )
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https"):
+        raise ConfigError(
+            f"web_search.json 'searxng_base_url' must use http:// or https:// (got {parsed.scheme!r})"
+        )
+    if not parsed.hostname:
+        raise ConfigError("web_search.json 'searxng_base_url' is missing a hostname")
+    if parsed.username or parsed.password:
+        raise ConfigError(
+            "web_search.json 'searxng_base_url' must not embed credentials in the URL"
+        )
+    return cleaned
 
 
 def load_web_search_config(cfg_path: str | Path | None = None) -> WebSearchConfig:
@@ -105,7 +149,7 @@ def load_web_search_config(cfg_path: str | Path | None = None) -> WebSearchConfi
     if not isinstance(raw, dict):
         raise ConfigError(f"web_search config must be a JSON object: {path}")
 
-    provider = str(raw.get("provider") or "duckduckgo_html").strip()
+    provider = str(raw.get("provider") or "duckduckgo_html").strip().lower()
     if provider not in SUPPORTED_SEARCH_PROVIDERS:
         raise ConfigError(
             f"unsupported web_search provider {provider!r}; "
@@ -128,6 +172,26 @@ def load_web_search_config(cfg_path: str | Path | None = None) -> WebSearchConfi
     if max_fetch_chars < 500 or max_fetch_chars > 30000:
         raise ConfigError("web_search.json 'max_fetch_chars' must be between 500 and 30000")
 
+    searxng_base_url = str(raw.get("searxng_base_url") or "").strip().rstrip("/")
+    if provider == "searxng" or searxng_base_url:
+        searxng_base_url = _validate_searxng_base_url(searxng_base_url)
+
+    brave_api_key_env = str(
+        raw.get("brave_api_key_env") or DEFAULT_BRAVE_API_KEY_ENV
+    ).strip()
+    if brave_api_key_env and not _ENV_VAR_NAME_RE.fullmatch(brave_api_key_env):
+        raise ConfigError(
+            "web_search.json 'brave_api_key_env' must be an environment variable name "
+            "(e.g. 'BRAVE_SEARCH_API_KEY'), never a raw API key"
+        )
+
+    brave_endpoint = str(
+        raw.get("brave_endpoint") or DEFAULT_BRAVE_SEARCH_ENDPOINT
+    ).strip()
+    parsed_brave = urlparse(brave_endpoint)
+    if parsed_brave.scheme not in ("http", "https") or not parsed_brave.hostname:
+        raise ConfigError("web_search.json 'brave_endpoint' must be a valid http(s) URL")
+
     return WebSearchConfig(
         enabled=bool(raw.get("enabled", False)),
         provider=provider,
@@ -138,6 +202,10 @@ def load_web_search_config(cfg_path: str | Path | None = None) -> WebSearchConfi
         max_fetch_calls_per_turn=max_fetch_calls,
         max_fetch_chars=max_fetch_chars,
         allow_guests=bool(raw.get("allow_guests", False)),
+        allow_permanent_users=bool(raw.get("allow_permanent_users", False)),
+        searxng_base_url=searxng_base_url,
+        brave_api_key_env=brave_api_key_env or DEFAULT_BRAVE_API_KEY_ENV,
+        brave_endpoint=brave_endpoint,
     )
 
 
@@ -211,6 +279,223 @@ def parse_duckduckgo_html(raw_html: str, *, limit: int = 5) -> list[dict[str, st
     return parser.results[: max(1, int(limit))]
 
 
+def _is_http_url(url: str) -> bool:
+    parsed = urlparse((url or "").strip())
+    return parsed.scheme in ("http", "https") and bool(parsed.hostname)
+
+
+def _search_duckduckgo_html(
+    client: httpx.Client,
+    query: str,
+    *,
+    limit: int,
+) -> tuple[list[dict[str, Any]], str]:
+    headers = {
+        "User-Agent": "Companion-Being/1.0 (read-only search)",
+        "Accept": "text/html,application/xhtml+xml",
+    }
+    resp = client.get(DDG_HTML_ENDPOINT, params={"q": query}, headers=headers)
+    if resp.status_code >= 400:
+        return [], f"search provider returned HTTP {resp.status_code}"
+    return parse_duckduckgo_html(resp.text, limit=limit), ""
+
+
+def _search_searxng(
+    client: httpx.Client,
+    query: str,
+    *,
+    base_url: str,
+    limit: int,
+) -> tuple[list[dict[str, Any]], str]:
+    """Query an admin-configured SearXNG JSON instance (loopback allowed ONLY for configured base_url)."""
+    validated_base = _validate_searxng_base_url(base_url)
+    endpoint = f"{validated_base}/search"
+    headers = {
+        "User-Agent": "Companion-Being/1.0 (read-only search)",
+        "Accept": "application/json",
+    }
+    resp = client.get(
+        endpoint,
+        params={"q": query, "format": "json"},
+        headers=headers,
+    )
+    if resp.status_code >= 400:
+        return [], f"searxng search provider returned HTTP {resp.status_code}"
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        return [], f"searxng returned invalid JSON: {exc}"
+    if not isinstance(payload, dict):
+        return [], "searxng response must be a JSON object"
+    raw_items = payload.get("results")
+    if not isinstance(raw_items, list):
+        return [], ""
+
+    out: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        title = " ".join(str(item.get("title") or "").split())
+        snippet = " ".join(str(item.get("content") or item.get("snippet") or "").split())
+        if not title or not _is_http_url(url):
+            continue
+        row: dict[str, Any] = {
+            "title": title[:300],
+            "url": url,
+            "snippet": snippet[:1200],
+        }
+        pub_date = str(item.get("publishedDate") or "").strip()
+        if pub_date:
+            row["page_age"] = pub_date[:64]
+        out.append(row)
+        if len(out) >= limit:
+            break
+    return out, ""
+
+
+def _search_brave(
+    client: httpx.Client,
+    query: str,
+    *,
+    endpoint: str,
+    api_key_env: str,
+    limit: int,
+) -> tuple[list[dict[str, Any]], str]:
+    """Query Brave Web Search API using `X-Subscription-Token` from environment."""
+    api_key = os.environ.get(api_key_env, "").strip()
+    if not api_key:
+        return (
+            [],
+            f"brave search API key missing in environment variable {api_key_env!r}",
+        )
+    headers = {
+        "User-Agent": "Companion-Being/1.0 (read-only search)",
+        "Accept": "application/json",
+        "X-Subscription-Token": api_key,
+    }
+    try:
+        resp = client.get(
+            endpoint,
+            params={"q": query, "count": limit, "extra_snippets": "true"},
+            headers=headers,
+        )
+    except httpx.HTTPError as exc:
+        safe_err = str(exc).replace(api_key, "[REDACTED]")
+        return [], f"brave search request failed: {safe_err}"
+
+    if resp.status_code >= 400:
+        return [], f"brave search provider returned HTTP {resp.status_code}"
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        return [], f"brave returned invalid JSON: {exc}"
+    if not isinstance(payload, dict):
+        return [], "brave response must be a JSON object"
+    web_obj = payload.get("web")
+    raw_items = web_obj.get("results") if isinstance(web_obj, dict) else []
+    if not isinstance(raw_items, list):
+        return [], ""
+
+    out: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        title = " ".join(str(item.get("title") or "").split())
+        snippet = " ".join(str(item.get("description") or "").split())
+        if not title or not _is_http_url(url):
+            continue
+        row: dict[str, Any] = {
+            "title": title[:300],
+            "url": url,
+            "snippet": snippet[:1200],
+        }
+        raw_extra = item.get("extra_snippets")
+        if isinstance(raw_extra, list):
+            cleaned_extra = [
+                " ".join(str(x).split())[:600]
+                for x in raw_extra[:3]
+                if isinstance(x, str) and x.strip()
+            ]
+            if cleaned_extra:
+                row["extra_snippets"] = cleaned_extra
+        page_age = str(item.get("page_age") or item.get("age") or "").strip()
+        if page_age:
+            row["page_age"] = page_age[:64]
+        out.append(row)
+        if len(out) >= limit:
+            break
+    return out, ""
+
+
+def _fence_search_result_item(
+    item: dict[str, Any],
+    *,
+    anomalous_zero_width_threshold: int,
+) -> tuple[dict[str, Any], int, int, str]:
+    """Apply `A0-5a` sanitization & canonical `<external_data>` fencing across all providers."""
+    url = str(item.get("url") or "").strip()
+    title_rep = sanitize_untrusted_text(
+        str(item.get("title") or ""),
+        anomalous_zero_width_threshold=anomalous_zero_width_threshold,
+    )
+    snip_rep = sanitize_untrusted_text(
+        str(item.get("snippet") or ""),
+        anomalous_zero_width_threshold=anomalous_zero_width_threshold,
+    )
+    uni_stripped = title_rep.invisible_unicode_stripped + snip_rep.invisible_unicode_stripped
+    zw_flagged = title_rep.anomalous_zero_width_flagged + snip_rep.anomalous_zero_width_flagged
+
+    safe_title = escape_untrusted_tags(title_rep.text)
+    safe_snippet = escape_untrusted_tags(snip_rep.text)
+    fenced_snippet = fence_external_data(
+        snip_rep.text,
+        source="web_search",
+        url=url,
+        provenance="READ",
+        report=snip_rep,
+    )
+    out: dict[str, Any] = {
+        "title": safe_title,
+        "url": url,
+        "snippet": safe_snippet,
+        "fenced_snippet": fenced_snippet,
+        "evidence": "READ",
+    }
+    raw_extra = item.get("extra_snippets")
+    if isinstance(raw_extra, list) and raw_extra:
+        fenced_extras: list[str] = []
+        for extra in raw_extra:
+            extra_rep = sanitize_untrusted_text(
+                str(extra),
+                anomalous_zero_width_threshold=anomalous_zero_width_threshold,
+            )
+            uni_stripped += extra_rep.invisible_unicode_stripped
+            zw_flagged += extra_rep.anomalous_zero_width_flagged
+            fenced_extras.append(
+                fence_external_data(
+                    extra_rep.text,
+                    source="web_search",
+                    url=url,
+                    provenance="READ",
+                    report=extra_rep,
+                )
+            )
+        out["extra_snippets"] = fenced_extras
+    if item.get("page_age"):
+        age_rep = sanitize_untrusted_text(
+            str(item["page_age"]),
+            anomalous_zero_width_threshold=anomalous_zero_width_threshold,
+        )
+        uni_stripped += age_rep.invisible_unicode_stripped
+        zw_flagged += age_rep.anomalous_zero_width_flagged
+        out["page_age"] = escape_untrusted_tags(age_rep.text)
+
+    summary_line = f"- {safe_title} ({url}): {safe_snippet}"
+    return out, uni_stripped, zw_flagged, summary_line
+
+
 def run_web_search(
     query: str,
     *,
@@ -219,7 +504,7 @@ def run_web_search(
     http_client: httpx.Client | None = None,
     max_results: int | None = None,
 ) -> dict[str, Any]:
-    """Execute a strictly read-only web search and return `READ`-tagged snippets."""
+    """Execute a strictly read-only web search and return `A0-5a`-fenced `READ` snippets."""
     cleaned_query = (query or "").strip()
     measured_at = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     if not cleaned_query:
@@ -242,11 +527,6 @@ def run_web_search(
         }
 
     limit = max(1, min(effective_cfg.max_results, int(max_results or effective_cfg.max_results)))
-    headers = {
-        "User-Agent": "ProjectV-Being/1.0 (read-only search)",
-        "Accept": "text/html,application/xhtml+xml",
-    }
-
     should_close = http_client is None
     client = (
         http_client
@@ -254,22 +534,36 @@ def run_web_search(
         else httpx.Client(timeout=effective_cfg.timeout_seconds, follow_redirects=True)
     )
     try:
-        resp = client.get(
-            DDG_HTML_ENDPOINT,
-            params={"q": cleaned_query},
-            headers=headers,
-        )
-        if resp.status_code >= 400:
+        if effective_cfg.provider == "duckduckgo_html":
+            raw_results, err = _search_duckduckgo_html(client, cleaned_query, limit=limit)
+        elif effective_cfg.provider == "searxng":
+            raw_results, err = _search_searxng(
+                client,
+                cleaned_query,
+                base_url=effective_cfg.searxng_base_url,
+                limit=limit,
+            )
+        elif effective_cfg.provider == "brave":
+            raw_results, err = _search_brave(
+                client,
+                cleaned_query,
+                endpoint=effective_cfg.brave_endpoint,
+                api_key_env=effective_cfg.brave_api_key_env,
+                limit=limit,
+            )
+        else:
+            raw_results, err = [], f"unsupported search provider {effective_cfg.provider!r}"
+
+        if err:
             return {
                 "ok": False,
                 "query": cleaned_query,
                 "provider": effective_cfg.provider,
-                "error": f"search provider returned HTTP {resp.status_code}",
+                "error": err,
                 "measured_at_utc": measured_at,
                 "results": [],
             }
-        raw_results = parse_duckduckgo_html(resp.text, limit=limit)
-    except httpx.HTTPError as exc:
+    except (httpx.HTTPError, ConfigError) as exc:
         return {
             "ok": False,
             "query": cleaned_query,
@@ -289,39 +583,14 @@ def run_web_search(
     fenced_lines: list[str] = []
 
     for item in raw_results:
-        title_rep = sanitize_untrusted_text(
-            item["title"],
+        fenced_item, uni_s, zw_f, summary_line = _fence_search_result_item(
+            item,
             anomalous_zero_width_threshold=sec_cfg.anomalous_zero_width_threshold,
         )
-        snip_rep = sanitize_untrusted_text(
-            item["snippet"],
-            anomalous_zero_width_threshold=sec_cfg.anomalous_zero_width_threshold,
-        )
-        total_uni_stripped += (
-            title_rep.invisible_unicode_stripped + snip_rep.invisible_unicode_stripped
-        )
-        total_zw_flagged += (
-            title_rep.anomalous_zero_width_flagged + snip_rep.anomalous_zero_width_flagged
-        )
-        safe_title = escape_untrusted_tags(title_rep.text)
-        safe_snippet = escape_untrusted_tags(snip_rep.text)
-        fenced_snippet = fence_external_data(
-            snip_rep.text,
-            source="web_search",
-            url=item["url"],
-            provenance="READ",
-            report=snip_rep,
-        )
-        tagged.append(
-            {
-                "title": safe_title,
-                "url": item["url"],
-                "snippet": safe_snippet,
-                "fenced_snippet": fenced_snippet,
-                "evidence": "READ",
-            }
-        )
-        fenced_lines.append(f"- {safe_title} ({item['url']}): {safe_snippet}")
+        total_uni_stripped += uni_s
+        total_zw_flagged += zw_f
+        tagged.append(fenced_item)
+        fenced_lines.append(summary_line)
 
     combined_report = SanitizeReport(
         text="\n".join(fenced_lines),
@@ -674,6 +943,30 @@ class _PageTextExtractor(HTMLParser):
         return compact
 
 
+def _is_allowed_fetch_content_type(content_type: str) -> bool:
+    """Allow text, JSON, HTML/XHTML, and RSS/Atom/XML feed MIME types; block binary payloads."""
+    raw = (content_type or "").strip().lower()
+    if not raw:
+        return True
+    media_type = raw.split(";", 1)[0].strip()
+    if any(ok_type in media_type for ok_type in ALLOWED_FETCH_CONTENT_TYPES):
+        return True
+    return bool(_XML_FEED_MEDIA_RE.fullmatch(media_type))
+
+
+def _is_xml_feed_content_type(content_type: str) -> bool:
+    media_type = (content_type or "").split(";", 1)[0].strip().lower()
+    if not media_type or "xhtml" in media_type or "html" in media_type:
+        return False
+    return media_type in (
+        "application/rss+xml",
+        "application/atom+xml",
+        "application/xml",
+        "text/xml",
+        "text/rss+xml",
+    ) or bool(_XML_FEED_MEDIA_RE.fullmatch(media_type))
+
+
 def extract_readable_text_with_stats(
     raw_body: str,
     *,
@@ -681,6 +974,9 @@ def extract_readable_text_with_stats(
 ) -> tuple[str, str, int, int]:
     """Return `(title, readable_text, hidden_stripped_nodes, hidden_stripped_chars)`."""
     ctype = (content_type or "").lower()
+    if _is_xml_feed_content_type(ctype):
+        # Preserve RSS/Atom XML structure intact for feed inspection (still A0-5a fenced).
+        return "", (raw_body or "").strip(), 0, 0
     if "html" in ctype or "<html" in (raw_body or "").lower()[:500]:
         parser = _PageTextExtractor()
         parser.feed(raw_body or "")
@@ -765,8 +1061,12 @@ def fetch_webpage(
         min(effective_cfg.max_fetch_chars, int(max_chars or effective_cfg.max_fetch_chars)),
     )
     headers = {
-        "User-Agent": "ProjectV-Being/1.0 (read-only reader)",
-        "Accept": "text/html,text/plain,application/json;q=0.8",
+        "User-Agent": "Companion-Being/1.0 (read-only reader)",
+        "Accept": (
+            "text/html,text/plain,application/json;q=0.9,"
+            "application/rss+xml;q=0.8,application/atom+xml;q=0.8,"
+            "application/xml;q=0.7,text/xml;q=0.7"
+        ),
     }
 
     max_redirects = max(0, int(sec_cfg.max_fetch_redirects))
@@ -836,10 +1136,7 @@ def fetch_webpage(
                 "measured_at_utc": measured_at,
             }
         ctype = str(resp.headers.get("content-type") or "")
-        if ctype and not any(
-            ok_type in ctype.lower()
-            for ok_type in ("text/", "application/json", "application/xhtml", "application/xml")
-        ):
+        if ctype and not _is_allowed_fetch_content_type(ctype):
             return {
                 "ok": False,
                 "url": clean_url,

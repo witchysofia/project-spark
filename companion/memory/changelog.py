@@ -188,6 +188,15 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "chip": raw.get("chip", "cheap"),
         }
     if filename == "web_search.json":
+        from urllib.parse import urlparse
+
+        raw_searx = str(raw.get("searxng_base_url") or "").strip()
+        safe_searx = ""
+        if raw_searx:
+            parsed_sx = urlparse(raw_searx)
+            if parsed_sx.scheme and parsed_sx.hostname:
+                port_part = f":{parsed_sx.port}" if parsed_sx.port else ""
+                safe_searx = f"{parsed_sx.scheme}://{parsed_sx.hostname}{port_part}"
         return {
             "enabled": bool(raw.get("enabled", False)),
             "provider": raw.get("provider", "duckduckgo_html"),
@@ -196,6 +205,9 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "fetch_enabled": bool(raw.get("fetch_enabled", True)),
             "max_fetch_calls_per_turn": raw.get("max_fetch_calls_per_turn", 2),
             "allow_guests": bool(raw.get("allow_guests", False)),
+            "allow_permanent_users": bool(raw.get("allow_permanent_users", False)),
+            "searxng_base_url": safe_searx,
+            "brave_api_key_env": str(raw.get("brave_api_key_env") or "BRAVE_SEARCH_API_KEY"),
         }
     if filename == "security.json":
         url_allow = raw.get("url_provenance_allowlist")
