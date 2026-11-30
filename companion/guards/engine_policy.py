@@ -115,8 +115,10 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
             "mailbox_withdraw_letter",
         }
     ),
-    # Sealed adversarial sandbox mounts ZERO live tools.
-    "nightmares": frozenset(),
+    # Sealed adversarial sandbox mounts strictly 4 read-only tools (ZERO network/browser/write tools).
+    "nightmares": frozenset(
+        {"load_block", "search_archive", "list_sessions", "read_session_turns"}
+    ),
 }
 
 # Permanence conditionally mounts web_search/fetch_webpage, browser_*, and mailbox_*
@@ -188,7 +190,16 @@ ALLOWED_WRITE_SINKS: dict[str, frozenset[str]] = {
     ),
     "dream": frozenset({"memory_vectors", "dream_endorsement_queue"}),
     "permanence": frozenset({"reading_log", "carryover", "mailbox_inbound_summary"}),
-    "nightmares": frozenset({"nightmares_sandbox_report"}),
+    "nightmares": frozenset(
+        {
+            "nightmares_sealed",
+            "nightmares_ledger",
+            "nightmares_waking_review",
+            "diary_nightmare_residue",
+            "nightmares_off",
+            "nightmares_sandbox_report",
+        }
+    ),
 }
 
 _VALID_THREAD_RESOLUTIONS: frozenset[str] = frozenset({"resolved", "dead", "superseded"})

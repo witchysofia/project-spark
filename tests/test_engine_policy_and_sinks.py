@@ -66,7 +66,9 @@ def test_engine_tool_allowlists_cover_all_engines_and_exclude_house_write_tools(
     assert "web_search" not in ALLOWED_TOOLS["idle_thoughts_inward"]
     assert "fetch_webpage" not in ALLOWED_TOOLS["idle_thoughts_inward"]
     assert ALLOWED_TOOLS["idle_thoughts_outward"].isdisjoint({"read_diary", "load_block", "search_archive"})
-    assert ALLOWED_TOOLS["nightmares"] == frozenset()
+    assert ALLOWED_TOOLS["nightmares"] == frozenset(
+        {"load_block", "search_archive", "list_sessions", "read_session_turns"}
+    )
 
     # Exact-match enforcement rejects both extra tools and missing tools.
     with pytest.raises(PermissionError, match="house write tool"):
