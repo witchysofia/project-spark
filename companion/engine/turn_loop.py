@@ -38,6 +38,7 @@ from companion.engine.clock import build_clock_block
 from companion.engine.prompt_layout import (
     PROMPT_LAYOUT_VERSION,
     assemble_turn_prompt,
+    build_block3_onboarding_notice,
 )
 from companion.engine.raw_model_logs import (
     log_apply_failure_with_raw,
@@ -156,6 +157,7 @@ from companion.memory.shelf import (
 )
 from companion.memory.shelf_proposals import (
     REVIEW_SHELF_PROPOSAL_TOOL_SCHEMA,
+    has_pending_onboarding_proposals,
     make_review_shelf_proposal_tool_handler,
     render_pending_shelf_proposals_notice,
 )
@@ -1217,9 +1219,22 @@ def run_turn(
         )
 
         shelf_proposals_notice = (
-            render_pending_shelf_proposals_notice(proposals_dir=effective_shelf_proposals_dir)
+            render_pending_shelf_proposals_notice(
+                proposals_dir=effective_shelf_proposals_dir,
+                primary_display_name=companion_cfg.primary_display_name,
+            )
             if active_speaker.is_primary
             else ""
+        )
+        onboarding_notice = build_block3_onboarding_notice(
+            has_chosen_name=companion_cfg.has_chosen_name,
+            has_onboarding_proposals=(
+                has_pending_onboarding_proposals(proposals_dir=effective_shelf_proposals_dir)
+                if active_speaker.is_primary
+                else False
+            ),
+            primary_display_name=companion_cfg.primary_display_name,
+            is_primary_speaker=active_speaker.is_primary,
         )
 
         session_turn_index = len(completed_assistant_before)
@@ -1430,6 +1445,8 @@ def run_turn(
             matched_cues_block=matched_cues_block,
             inventory_block=inventory_block,
             has_untagged_history=show_format_reminder,
+            primary_display_name=companion_cfg.primary_display_name,
+            onboarding_notice=onboarding_notice,
         )
         stable_system_prompt = assembled.system_prompt
         messages = assembled.messages

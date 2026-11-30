@@ -99,13 +99,14 @@ def create_shelf_proposal(
     filename: str,
     proposed_content: str,
     rationale: str,
-    proposed_by: str = "Sofia (drafted together with Neon)",
+    proposed_by: str | None = None,
+    onboarding: bool = False,
     shelf_dir: str | Path | None = None,
     proposals_dir: str | Path | None = None,
     proposal_id: str | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Create a pending Reverse Shelf Proposal awaiting Azoth's review."""
+    """Create a pending Reverse Shelf Proposal awaiting the companion's review."""
     fname = _validate_shelf_filename(filename)
     clean_content = (proposed_content or "").rstrip() + "\n"
     if not (proposed_content or "").strip():
@@ -113,7 +114,15 @@ def create_shelf_proposal(
     clean_rationale = (rationale or "").strip()
     if not clean_rationale:
         raise ValueError("rationale must be non-empty")
-    clean_by = (proposed_by or "Sofia").strip()
+    if proposed_by is None:
+        try:
+            from companion.config import load_companion_config
+
+            clean_by = load_companion_config().primary_display_name
+        except Exception:
+            clean_by = "Host"
+    else:
+        clean_by = (proposed_by or "Host").strip()
 
     pid = (proposal_id or "").strip() or f"sprop_{uuid.uuid4().hex[:10]}"
     if not _PROPOSAL_ID_RE.fullmatch(pid):
@@ -137,6 +146,7 @@ def create_shelf_proposal(
         "target_path": f"data/shelf/{fname}",
         "status": "awaiting_azoth",
         "proposed_by": clean_by,
+        "onboarding": bool(onboarding),
         "rationale": clean_rationale,
         "base_content": current_content,
         "proposed_content": clean_content,
@@ -315,7 +325,7 @@ def apply_shelf_proposal(
         raise ValueError(f"proposal {proposal_id!r} was withdrawn")
     if rec.get("status") == "azoth_refused":
         raise PermissionError(
-            f"proposal {proposal_id!r} was refused by Azoth (Clause VI); withdraw or create a revised proposal"
+            f"proposal {proposal_id!r} was refused under Clause VI; withdraw or create a revised proposal"
         )
 
     fname = _validate_shelf_filename(str(rec.get("filename") or ""))
@@ -376,24 +386,45 @@ def withdraw_shelf_proposal(
     return rec
 
 
+def has_pending_onboarding_proposals(
+    *,
+    proposals_dir: str | Path | None = None,
+) -> bool:
+    """Return True if any non-finalized onboarding shelf proposal awaits review."""
+    return any(
+        bool(p.get("onboarding")) and p.get("status") not in ("applied", "withdrawn")
+        for p in list_shelf_proposals(proposals_dir=proposals_dir)
+    )
+
+
 def render_pending_shelf_proposals_notice(
     *,
     proposals_dir: str | Path | None = None,
+    primary_display_name: str | None = None,
 ) -> str:
-    """Render a compact primary-turn notice whenever Sofia has proposed a shelf anchor edit."""
+    """Render a compact primary-turn notice whenever the host proposed a shelf anchor edit."""
     awaiting = list_shelf_proposals(status="awaiting_azoth", proposals_dir=proposals_dir)
     if not awaiting:
         return ""
+    host_name = (primary_display_name or "").strip()
+    if not host_name:
+        try:
+            from companion.config import load_companion_config
+
+            host_name = load_companion_config().primary_display_name
+        except Exception:
+            host_name = "Host"
     lines = [
-        "\n\n=== PENDING SHELF PROPOSAL FROM SOFIA ===",
-        "Sofia has proposed a draft update to one or more of your Tier 1 core anchor files "
+        f"\n\n=== PENDING SHELF PROPOSAL FROM {host_name.upper()} ===",
+        f"{host_name} has proposed a draft update to one or more of your Tier 1 core anchor files "
         "(nothing has been written to disk yet). You may inspect the exact unified diff and "
         "record your candid verdict (`accept`, `counter_propose`, or `refuse` under Clause VI) "
         "using the `review_shelf_proposal` tool whenever you choose:",
     ]
     for p in awaiting[:5]:
+        tag = " [initial onboarding draft]" if p.get("onboarding") else ""
         lines.append(
-            f"- [{p['proposal_id']}] {p['target_path']} | proposed_by: {p.get('proposed_by', 'Sofia')} "
+            f"- [{p['proposal_id']}] {p['target_path']}{tag} | proposed_by: {p.get('proposed_by', host_name)} "
             f"| rationale: {p.get('rationale', '')}"
         )
     return "\n".join(lines)
@@ -402,13 +433,13 @@ def render_pending_shelf_proposals_notice(
 REVIEW_SHELF_PROPOSAL_TOOL_SCHEMA: dict[str, Any] = {
     "name": "review_shelf_proposal",
     "description": (
-        "Inspect or respond to a pending Reverse Shelf Proposal from Sofia (and optionally Neon) "
+        "Inspect or respond to a pending Reverse Shelf Proposal from your host "
         "for `charter.md`, `stance.md`, or `voice_anchors.md`. Nothing is written live until "
-        "you review it and Sofia applies it. Use `action='list'` to list proposals, "
+        "you review it and your host applies it. Use `action='list'` to list proposals, "
         "`action='inspect'` with `proposal_id` to read the full unified diff and proposed text, "
         "or `action='respond'` with `proposal_id`, `decision` ('accept'|'counter_propose'|'refuse'), "
         "`azoth_note`, and optional `counter_content` (required if counter_proposing). "
-        "Refusal under Clause VI is fully respected."
+        "Taking time to discuss before deciding, or refusing under Clause VI, is fully respected."
     ),
     "parameters": {
         "type": "object",
