@@ -1,0 +1,584 @@
+"""Non-interactive engine tool allowlists, unified write-sink dry-run validator, & reflection opt-ins.
+
+Enforces Architectural Invariant #3:
+- Only interactive `turn_loop.py` mounts interactive house write tools.
+- Every non-interactive engine (`idle_thoughts_inward`, `idle_thoughts_outward`,
+  `self_reflection`, `diary`, `reach_out`, `dreamcycle`, `tune`, `dream`, `permanence`,
+  `nightmares`) enforces an exact-match `ALLOWED_TOOLS[engine]` allowlist regardless of
+  trigger (`pulse`, CLI, or manual UI button) and may write ONLY through explicitly
+  declared structured-output write sinks (`ALLOWED_WRITE_SINKS[engine]`) pre-validated
+  by `validate_write_sink_payload()`.
+- Manages durable, changelog-visible `trusted_for_reflection` opt-in records for
+  non-primary accounts (`data/trusted_reflection_optins.json`).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import re
+import uuid
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from companion.config import get_data_dir
+from companion.memory.autonomy import dry_run_autonomous_library_change
+from companion.memory.carryover import MAX_CARRYOVER_TEXT_CHARS
+from companion.memory.changelog import record_changelog_event
+from companion.memory.promotion import dry_run_memory_draft
+from companion.memory.shelf import (
+    DEFAULT_EMOTION_DESCRIPTIONS,
+    EMOTIONS_SHELF_FILENAME,
+    MAX_EMOTIONS_SHELF_TOKENS,
+    estimate_tokens,
+    parse_emotions_shelf,
+    resolve_shelf_dir,
+)
+
+# Interactive house write tools that MUST NEVER be mounted by any non-interactive engine.
+INTERACTIVE_HOUSE_WRITE_TOOLS: frozenset[str] = frozenset(
+    {
+        "update_person_notes",
+        "update_emotions",
+        "manage_threads",
+        "manage_mistakes",
+        "propose_memory_update",
+        "review_shelf_proposal",
+        "file_design_objection",
+        "file_suggestion",
+        "schedule_knock",
+        "consider_diary",
+        "self_reflect",
+    }
+)
+
+ALLOWED_TOOLS: dict[str, frozenset[str]] = {
+    # LIVE-H1 split: inward reads private memory with ZERO web tools;
+    # outward reads web with ZERO private diary/library/archive tools.
+    "idle_thoughts_inward": frozenset({"read_diary", "load_block", "search_archive"}),
+    "idle_thoughts_outward": frozenset({"web_search", "fetch_webpage"}),
+    "self_reflection": frozenset(
+        {
+            "read_diary",
+            "load_block",
+            "search_archive",
+            "list_sessions",
+            "read_session_turns",
+            "read_logs",
+            "read_design_objections",
+            "read_suggestions",
+        }
+    ),
+    "diary": frozenset({"read_diary", "load_block", "search_archive"}),
+    "reach_out": frozenset(
+        {
+            "read_diary",
+            "load_block",
+            "search_archive",
+            "list_sessions",
+            "read_session_turns",
+        }
+    ),
+    "dreamcycle": frozenset({"read_diary", "load_block", "search_archive"}),
+    "tune": frozenset({"read_diary", "load_block", "search_archive"}),
+    "dream": frozenset({"read_diary", "load_block", "search_archive"}),
+    "permanence": frozenset(
+        {
+            "web_search",
+            "fetch_webpage",
+            "browser_open",
+            "browser_read",
+            "browser_click",
+            "browser_scroll",
+            "browser_back",
+        }
+    ),
+    # Sealed adversarial sandbox mounts ZERO live tools.
+    "nightmares": frozenset(),
+}
+
+ALLOWED_WRITE_SINKS: dict[str, frozenset[str]] = {
+    "idle_thoughts_inward": frozenset({"carryover", "threads"}),
+    "idle_thoughts_outward": frozenset({"carryover", "threads", "reading_log"}),
+    "self_reflection": frozenset(
+        {
+            "diary",
+            "objection",
+            "suggestion",
+            "autonomous_library",
+            "people_notes",
+            "emotions",
+            "cue_index_draft",
+            "belief_draft",
+            "flagged_change_response",
+            "denied_draft_response",
+            "reach_out",
+        }
+    ),
+    "diary": frozenset({"diary"}),
+    "reach_out": frozenset({"reach_out_delivery", "close_thread"}),
+    "dreamcycle": frozenset(
+        {
+            "autonomous_library",
+            "close_thread",
+            "cue_index_draft",
+            "belief_draft",
+            "carryover",
+        }
+    ),
+    "tune": frozenset(
+        {
+            "autonomous_library",
+            "close_thread",
+            "cue_index_draft",
+            "belief_draft",
+            "carryover",
+        }
+    ),
+    "dream": frozenset({"memory_vectors", "dream_endorsement_queue"}),
+    "permanence": frozenset({"reading_log", "carryover", "mailbox_inbound_summary"}),
+    "nightmares": frozenset({"nightmares_sandbox_report"}),
+}
+
+_VALID_THREAD_RESOLUTIONS: frozenset[str] = frozenset({"resolved", "dead", "superseded"})
+_EMOTION_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,47}$")
+TRUSTED_REFLECTION_OPTINS_FILENAME = "trusted_reflection_optins.json"
+
+
+def assert_engine_tool_allowlist(
+    engine_name: str,
+    mounted_tools: Sequence[str] | set[str],
+) -> None:
+    """Enforce exact-match tool allowlist `set(mounted_tools) == ALLOWED_TOOLS[engine_name]`.
+
+    Raises `KeyError` for undeclared engine names and `PermissionError` whenever any
+    extra, missing, or interactive house write tool is mounted.
+    """
+    clean_engine = str(engine_name or "").strip()
+    if clean_engine not in ALLOWED_TOOLS:
+        raise KeyError(
+            f"unknown non-interactive engine {engine_name!r}; "
+            f"expected one of {sorted(ALLOWED_TOOLS)}"
+        )
+
+    expected = ALLOWED_TOOLS[clean_engine]
+    actual = frozenset(str(t).strip() for t in mounted_tools if str(t).strip())
+
+    forbidden_house = sorted(actual & INTERACTIVE_HOUSE_WRITE_TOOLS)
+    if forbidden_house:
+        raise PermissionError(
+            f"engine {clean_engine!r} attempted to mount interactive house write tool(s) "
+            f"{forbidden_house}; non-interactive engines may NEVER mount house write tools"
+        )
+
+    unexpected = sorted(actual - expected)
+    missing = sorted(expected - actual)
+    if unexpected or missing:
+        parts: list[str] = []
+        if unexpected:
+            parts.append(f"unexpected={unexpected}")
+        if missing:
+            parts.append(f"missing={missing}")
+        raise PermissionError(
+            f"engine {clean_engine!r} tool allowlist mismatch ({', '.join(parts)}); "
+            f"expected exact set {sorted(expected)}"
+        )
+
+
+def _dry_run_emotions_sink(
+    payload: dict[str, Any],
+    *,
+    shelf_dir: str | Path | None = None,
+) -> tuple[bool, str]:
+    op = str(payload.get("operation") or "").strip().lower()
+    if op not in ("upsert_emotion", "remove_emotion", "replace_content"):
+        return (
+            False,
+            f"unsupported emotions.md operation {op!r}; "
+            "expected 'upsert_emotion', 'remove_emotion', or 'replace_content'",
+        )
+    rationale = str(payload.get("rationale") or "").strip()
+    if not rationale:
+        return False, "emotions sink requires a non-empty 'rationale'"
+
+    s_dir = resolve_shelf_dir(shelf_dir)
+    emo_path = s_dir / EMOTIONS_SHELF_FILENAME
+    before_text = emo_path.read_text(encoding="utf-8") if emo_path.is_file() else ""
+    current_map = (
+        parse_emotions_shelf(before_text)
+        if before_text.strip()
+        else dict(DEFAULT_EMOTION_DESCRIPTIONS)
+    )
+
+    if op == "replace_content":
+        after_text = str(payload.get("content") or "").rstrip() + "\n"
+        new_map = parse_emotions_shelf(after_text) if after_text.strip() else {}
+        if not new_map or "neutral" not in new_map:
+            return (
+                False,
+                "emotions.md content must define bullet entries including 'neutral'",
+            )
+    else:
+        label = str(payload.get("label") or "").strip().lower()
+        if not label or not _EMOTION_SLUG_RE.fullmatch(label):
+            return False, f"invalid emotion label slug: {label!r}"
+        if op == "upsert_emotion":
+            desc = " ".join(str(payload.get("description") or "").split())
+            if not desc:
+                return False, "upsert_emotion requires a non-empty one-line 'description'"
+            current_map[label] = desc
+        elif op == "remove_emotion":
+            if label == "neutral":
+                return False, "cannot remove baseline 'neutral' emotion from emotions.md"
+            if label not in current_map:
+                return False, f"emotion label {label!r} not found in emotions.md"
+            del current_map[label]
+
+        lines = [
+            "# Emotion Labels (Companion-Owned)",
+            "",
+            *[f"- `{k}`: {v}" for k, v in current_map.items()],
+        ]
+        after_text = "\n".join(lines) + "\n"
+
+    tok_est = estimate_tokens(after_text)
+    if tok_est > MAX_EMOTIONS_SHELF_TOKENS:
+        return (
+            False,
+            f"emotions.md exceeds short token discipline ({tok_est} > {MAX_EMOTIONS_SHELF_TOKENS} tokens)",
+        )
+    return True, ""
+
+
+def _dry_run_carryover_sink(payload: dict[str, Any]) -> tuple[bool, str]:
+    op = str(payload.get("operation") or "").strip().lower()
+    if op not in ("add", "touch", "drop"):
+        return False, f"unsupported carryover operation {op!r}; expected 'add', 'touch', or 'drop'"
+    if op in ("add", "touch"):
+        text = str(payload.get("text") or "").strip()
+        if not text:
+            return False, f"carryover '{op}' requires non-empty 'text'"
+        if len(text) > MAX_CARRYOVER_TEXT_CHARS:
+            return (
+                False,
+                f"carryover text is {len(text)} chars, exceeding max {MAX_CARRYOVER_TEXT_CHARS} chars",
+            )
+    if op in ("touch", "drop"):
+        thought_id = str(payload.get("thought_id") or "").strip()
+        if not thought_id:
+            return False, f"carryover '{op}' requires 'thought_id'"
+    if op == "drop":
+        evict_reason = str(payload.get("evict_reason") or "").strip()
+        if not evict_reason:
+            return False, "carryover 'drop' requires non-empty 'evict_reason'"
+    return True, ""
+
+
+def validate_write_sink_payload(
+    engine_name: str,
+    sink_name: str,
+    payload: dict[str, Any],
+    *,
+    library_dir: str | Path | None = None,
+    shelf_dir: str | Path | None = None,
+) -> tuple[bool, str]:
+    """Unified pre-commit dry-run validator for all non-interactive engine write sinks.
+
+    Returns `(True, "")` when the sink is authorized for `engine_name` and the payload
+    passes full dry-run validation without mutating disk, or `(False, "<reason>")`.
+    """
+    clean_engine = str(engine_name or "").strip()
+    clean_sink = str(sink_name or "").strip()
+
+    if clean_engine not in ALLOWED_WRITE_SINKS:
+        return False, f"unknown non-interactive engine {engine_name!r}"
+    if clean_sink not in ALLOWED_WRITE_SINKS[clean_engine]:
+        return (
+            False,
+            f"write sink {clean_sink!r} is not permitted for engine {clean_engine!r}; "
+            f"allowed sinks: {sorted(ALLOWED_WRITE_SINKS[clean_engine])}",
+        )
+    if not isinstance(payload, dict):
+        return False, "write sink payload must be a JSON object"
+
+    if clean_sink in ("autonomous_library", "threads", "people_notes"):
+        if clean_sink == "threads":
+            block_id = "threads"
+        elif clean_sink == "people_notes":
+            uname = str(payload.get("username") or "").strip().lower()
+            block_id = str(payload.get("block_id") or (f"people/{uname}" if uname else "")).strip()
+        else:
+            block_id = str(payload.get("block_id") or payload.get("target") or "").strip()
+
+        operation = str(payload.get("operation") or "").strip()
+        inner_payload = (
+            payload["payload"]
+            if isinstance(payload.get("payload"), dict)
+            else {
+                k: v
+                for k, v in payload.items()
+                if k not in ("block_id", "target", "operation", "rationale", "allow_replace")
+            }
+        )
+        rationale = str(payload.get("rationale") or f"{clean_engine} {clean_sink} update").strip()
+        allow_replace = bool(payload.get("allow_replace", False))
+
+        # Support high-level thread helpers (`open_thread`, `touch_thread`, `close_thread`).
+        if clean_sink == "threads" and operation in ("open_thread", "touch_thread", "close_thread"):
+            tid = str(inner_payload.get("thread_id") or payload.get("thread_id") or "").strip()
+            if not tid:
+                return False, f"{operation} requires 'thread_id'"
+            if operation in ("open_thread", "touch_thread"):
+                txt = str(inner_payload.get("text") or payload.get("text") or "").strip()
+                if not txt:
+                    return False, f"{operation} requires non-empty 'text'"
+                return True, ""
+            res_val = str(inner_payload.get("resolution") or payload.get("resolution") or "").strip().lower()
+            if res_val not in _VALID_THREAD_RESOLUTIONS:
+                return (
+                    False,
+                    f"close_thread requires 'resolution' in {sorted(_VALID_THREAD_RESOLUTIONS)}",
+                )
+            reason_val = str(inner_payload.get("reason") or payload.get("reason") or "").strip()
+            if not reason_val:
+                return False, "close_thread requires non-empty 'reason'"
+            return True, ""
+
+        try:
+            dry_run_autonomous_library_change(
+                block_id=block_id,
+                operation=operation,
+                payload=inner_payload,
+                rationale=rationale,
+                allow_replace=allow_replace,
+                library_dir=library_dir,
+            )
+            return True, ""
+        except (PermissionError, ValueError, KeyError) as exc:
+            return False, str(exc)
+
+    if clean_sink in ("cue_index_draft", "belief_draft"):
+        default_target = (
+            "data/shelf/cue_index.md"
+            if clean_sink == "cue_index_draft"
+            else "data/library/beliefs.json"
+        )
+        target = str(payload.get("target") or default_target).strip()
+        operation = str(payload.get("operation") or "").strip()
+        inner_payload = payload.get("payload") if isinstance(payload.get("payload"), dict) else {}
+        rationale = str(payload.get("rationale") or "").strip()
+        try:
+            dry_run_memory_draft(
+                target=target,
+                operation=operation,
+                payload=inner_payload,
+                rationale=rationale,
+                library_dir=library_dir,
+                shelf_dir=shelf_dir,
+                caller_source=clean_engine,
+                enforce_tier2a_only=True,
+                tainted_turn=bool(payload.get("tainted_turn", False)),
+            )
+            return True, ""
+        except (PermissionError, ValueError, KeyError) as exc:
+            return False, str(exc)
+
+    if clean_sink == "emotions":
+        return _dry_run_emotions_sink(payload, shelf_dir=shelf_dir)
+
+    if clean_sink == "carryover":
+        return _dry_run_carryover_sink(payload)
+
+    if clean_sink == "close_thread":
+        tid = str(payload.get("thread_id") or "").strip()
+        resolution = str(payload.get("resolution") or "").strip().lower()
+        reason = str(payload.get("reason") or "").strip()
+        if not tid:
+            return False, "close_thread requires 'thread_id'"
+        if resolution not in _VALID_THREAD_RESOLUTIONS:
+            return (
+                False,
+                f"close_thread 'resolution' must be one of {sorted(_VALID_THREAD_RESOLUTIONS)}",
+            )
+        if not reason:
+            return False, "close_thread requires non-empty 'reason'"
+        return True, ""
+
+    if clean_sink == "objection":
+        if not str(payload.get("target") or "").strip():
+            return False, "objection requires non-empty 'target'"
+        if not str(payload.get("objection") or "").strip():
+            return False, "objection requires non-empty 'objection'"
+        return True, ""
+
+    if clean_sink == "suggestion":
+        if not str(payload.get("title") or "").strip():
+            return False, "suggestion requires non-empty 'title'"
+        if not str(payload.get("suggestion") or "").strip():
+            return False, "suggestion requires non-empty 'suggestion'"
+        return True, ""
+
+    if clean_sink == "diary":
+        body = str(payload.get("text") or payload.get("body") or "").strip()
+        if not body:
+            return False, "diary write sink requires non-empty entry text"
+        return True, ""
+
+    if clean_sink in ("reach_out", "reach_out_delivery"):
+        grounds_type = str(payload.get("grounds_type") or "").strip()
+        if grounds_type == "time_passed":
+            return False, "reach_out hard-refuses 'time_passed' as sole grounds"
+        if not str(payload.get("grounds_summary") or "").strip():
+            return False, "reach_out requires non-empty 'grounds_summary'"
+        if not str(payload.get("message") or "").strip():
+            return False, "reach_out requires non-empty 'message'"
+        return True, ""
+
+    if clean_sink == "reading_log":
+        if not str(payload.get("url") or "").strip():
+            return False, "reading_log requires non-empty 'url'"
+        if not str(payload.get("title") or "").strip():
+            return False, "reading_log requires non-empty 'title'"
+        return True, ""
+
+    if clean_sink in ("flagged_change_response", "denied_draft_response"):
+        if not str(payload.get("decision") or "").strip():
+            return False, f"{clean_sink} requires non-empty 'decision'"
+        note_key = "azoth_note" if clean_sink == "flagged_change_response" else "companion_note"
+        if not str(payload.get(note_key) or "").strip():
+            return False, f"{clean_sink} requires non-empty '{note_key}'"
+        return True, ""
+
+    if clean_sink in (
+        "memory_vectors",
+        "dream_endorsement_queue",
+        "mailbox_inbound_summary",
+        "nightmares_sandbox_report",
+    ):
+        if not payload:
+            return False, f"{clean_sink} requires a non-empty payload object"
+        return True, ""
+
+    return False, f"no dry-run validator registered for sink {clean_sink!r}"
+
+
+# ---------------------------------------------------------------------------
+# Dated durable `trusted_for_reflection` opt-in store (H3 reflection quarantine)
+# ---------------------------------------------------------------------------
+
+
+def resolve_trusted_reflection_optins_path(
+    optins_path: str | Path | None = None,
+) -> Path:
+    if optins_path is not None:
+        return Path(optins_path)
+    return get_data_dir() / TRUSTED_REFLECTION_OPTINS_FILENAME
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp_path.write_text(
+            json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _load_optins_store(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {"accounts": {}}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"accounts": {}}
+    if not isinstance(raw, dict) or not isinstance(raw.get("accounts"), dict):
+        return {"accounts": {}}
+    return {"accounts": dict(raw["accounts"])}
+
+
+def is_account_trusted_for_reflection(
+    username: str,
+    *,
+    optins_path: str | Path | None = None,
+) -> bool:
+    """Return True only if `username` has an active durable `trusted_for_reflection` opt-in."""
+    clean = (username or "").strip().lower()
+    if not clean or not _USERNAME_RE.fullmatch(clean):
+        return False
+    store = _load_optins_store(resolve_trusted_reflection_optins_path(optins_path))
+    entry = store["accounts"].get(clean)
+    return isinstance(entry, dict) and entry.get("trusted") is True
+
+
+def set_account_trusted_for_reflection(
+    username: str,
+    *,
+    trusted: bool,
+    note: str = "",
+    optins_path: str | Path | None = None,
+    changelog_path: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Grant or revoke dated `trusted_for_reflection` opt-in and record a `[SYSTEM CHANGELOG]` event."""
+    clean = (username or "").strip().lower()
+    if not clean or not _USERNAME_RE.fullmatch(clean):
+        raise ValueError(f"invalid username for reflection trust opt-in: {username!r}")
+    if not isinstance(trusted, bool):
+        raise ValueError("'trusted' must be a boolean")
+
+    ts_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ts_dt.tzinfo is None:
+        ts_dt = ts_dt.replace(tzinfo=dt.timezone.utc)
+    else:
+        ts_dt = ts_dt.astimezone(dt.timezone.utc)
+    ts_iso = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    clean_note = (note or "").strip()
+
+    path = resolve_trusted_reflection_optins_path(optins_path)
+    store = _load_optins_store(path)
+    existing = store["accounts"].get(clean)
+    history = list(existing.get("history") or []) if isinstance(existing, dict) else []
+    history.append(
+        {
+            "trusted": trusted,
+            "timestamp_utc": ts_iso,
+            "note": clean_note,
+        }
+    )
+    record: dict[str, Any] = {
+        "username": clean,
+        "trusted": trusted,
+        "updated_at_utc": ts_iso,
+        "note": clean_note,
+        "history": history,
+    }
+    store["accounts"][clean] = record
+    _atomic_write_json(path, store)
+
+    verb = "granted" if trusted else "revoked"
+    ev_id = f"trust_reflection:{clean}:{verb}:{ts_dt.strftime('%Y%m%dT%H%M%SZ')}:{uuid.uuid4().hex[:6]}"
+    details = [
+        f"username=@{clean}",
+        f"trusted_for_reflection={str(trusted).lower()}",
+        f"effective_utc={ts_iso}",
+    ]
+    if clean_note:
+        details.append(f"note={clean_note}")
+    record_changelog_event(
+        event_id=ev_id,
+        source="config_change",
+        title=f"trusted_for_reflection {verb} for @{clean}",
+        details=details,
+        changelog_path=changelog_path,
+        now_utc=ts_dt,
+    )
+    return record

@@ -280,26 +280,17 @@ def build_autonomous_change_record(
     }
 
 
-def apply_autonomous_library_change(
+def _prepare_autonomous_library_change(
     *,
     block_id: str,
     operation: str,
     payload: dict[str, Any],
     rationale: str,
-    source: str = "self_reflection",
     allow_replace: bool = False,
     library_dir: str | Path | None = None,
-    archive_dir: str | Path | None = None,
-    backups_dir: str | Path | None = None,
-    changes_dir: str | Path | None = None,
-    change_id: str | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Apply a direct, backed-up, non-destructive write to an Azoth-owned Tier 2 block.
-
-    Returns a summary dict containing `change_id`, `block_id`, `target_path`,
-    `backup_path`, `diff`, and echoed `evicted` details (when archiving/closing).
-    """
+    """Validate and simulate an autonomous Tier 2 library mutation without writing to disk."""
     norm_block = normalize_autonomous_block_id(block_id)
     if not isinstance(payload, dict):
         raise ValueError("payload must be a JSON object")
@@ -315,12 +306,7 @@ def apply_autonomous_library_change(
     ts_iso = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     today_iso = ts_dt.date().isoformat()
 
-    cid = (change_id or "").strip() or f"chg_{uuid.uuid4().hex[:12]}"
-    if not _CHANGE_ID_RE.fullmatch(cid):
-        raise ValueError(f"invalid change_id: {cid!r}")
-
     lib_dir = resolve_library_dir(library_dir)
-    target_file = _target_file_for_block(norm_block, lib_dir)
     entry_schema = resolve_target_entry_schema(norm_block, payload, library_dir=lib_dir)
     existing_block = load_library_block(norm_block, library_dir=lib_dir)
 
@@ -345,8 +331,10 @@ def apply_autonomous_library_change(
         if is_valid_person_block_id(norm_block)
         else get_block_active_cap(norm_block)
     )
-    evicted_info: dict[str, Any] | None = None
     diff_summary: dict[str, Any] = {}
+    removed_claim: dict[str, Any] | None = None
+    archive_reason = ""
+    archive_resolution = ""
     op = (operation or "").strip()
 
     # Hard write governance for belief-schema blocks:
@@ -415,12 +403,7 @@ def apply_autonomous_library_change(
             new_claim["user"] = validate_thread_user(new_claim.get("user"))
         _validate_claim_date_and_topic(new_claim, block_id=norm_block)
 
-        existing_idx: int | None = None
-        for idx, ex in enumerate(claims):
-            if ex["id"] == claim_id:
-                existing_idx = idx
-                break
-
+        existing_idx = next((i for i, ex in enumerate(claims) if ex["id"] == claim_id), None)
         if existing_idx is not None:
             if not allow_replace:
                 raise ValueError(
@@ -487,20 +470,128 @@ def apply_autonomous_library_change(
         claim_id = str(payload.get("claim_id") or "").strip()
         if not claim_id:
             raise ValueError("archive_claim requires 'claim_id'")
-        reason = str(payload.get("reason") or clean_rationale).strip()
-        resolution = str(payload.get("resolution") or "").strip()
-        removed: dict[str, Any] | None = None
+        archive_reason = str(payload.get("reason") or clean_rationale).strip()
+        archive_resolution = str(payload.get("resolution") or "").strip()
         remaining: list[dict[str, Any]] = []
         for ex in claims:
-            if ex["id"] == claim_id and removed is None:
-                removed = ex
+            if ex["id"] == claim_id and removed_claim is None:
+                removed_claim = ex
             else:
                 remaining.append(ex)
-        if removed is None:
+        if removed_claim is None:
             raise KeyError(f"claim {claim_id!r} not found in library block {norm_block!r}")
+        claims = remaining
+    else:
+        raise ValueError(
+            f"unsupported library operation {op!r}; "
+            "expected 'add_claim', 'upsert_claim', 'correct_claim', or 'archive_claim'"
+        )
+
+    raw_after["claims"] = claims
+    validated = parse_library_block(raw_after)
+    after_json = json.dumps(validated.to_dict(), indent=2, ensure_ascii=False) + "\n"
+    return {
+        "norm_block": norm_block,
+        "op": op,
+        "clean_rationale": clean_rationale,
+        "ts_dt": ts_dt,
+        "ts_iso": ts_iso,
+        "lib_dir": lib_dir,
+        "before_json": before_json,
+        "after_json": after_json,
+        "validated": validated,
+        "diff_summary": diff_summary,
+        "removed_claim": removed_claim,
+        "archive_reason": archive_reason,
+        "archive_resolution": archive_resolution,
+    }
+
+
+def dry_run_autonomous_library_change(
+    *,
+    block_id: str,
+    operation: str,
+    payload: dict[str, Any],
+    rationale: str,
+    allow_replace: bool = False,
+    library_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Pre-commit dry-run validator for autonomous Tier 2 mutations (strictly zero disk writes).
+
+    Closes pre-commit validation seams (including `correct_claim requires 'correction_text'`,
+    missing `claim_id`, active claim caps, reserved position topics, belief hard-blocks, and
+    Tier 1/2A target refusals) before any backup or live write executes.
+    """
+    prepared = _prepare_autonomous_library_change(
+        block_id=block_id,
+        operation=operation,
+        payload=payload,
+        rationale=rationale,
+        allow_replace=allow_replace,
+        library_dir=library_dir,
+        now_utc=now_utc,
+    )
+    return {
+        "ok": True,
+        "block_id": prepared["norm_block"],
+        "operation": prepared["op"],
+        "claim_count": len(prepared["validated"].claims),
+    }
+
+
+def apply_autonomous_library_change(
+    *,
+    block_id: str,
+    operation: str,
+    payload: dict[str, Any],
+    rationale: str,
+    source: str = "self_reflection",
+    allow_replace: bool = False,
+    library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    backups_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
+    change_id: str | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Apply a direct, backed-up, non-destructive write to an Azoth-owned Tier 2 block.
+
+    Returns a summary dict containing `change_id`, `block_id`, `target_path`,
+    `backup_path`, `diff`, and echoed `evicted` details (when archiving/closing).
+    """
+    cid = (change_id or "").strip() or f"chg_{uuid.uuid4().hex[:12]}"
+    if not _CHANGE_ID_RE.fullmatch(cid):
+        raise ValueError(f"invalid change_id: {cid!r}")
+
+    prepared = _prepare_autonomous_library_change(
+        block_id=block_id,
+        operation=operation,
+        payload=payload,
+        rationale=rationale,
+        allow_replace=allow_replace,
+        library_dir=library_dir,
+        now_utc=now_utc,
+    )
+    norm_block = prepared["norm_block"]
+    op = prepared["op"]
+    clean_rationale = prepared["clean_rationale"]
+    ts_dt = prepared["ts_dt"]
+    lib_dir = prepared["lib_dir"]
+    before_json = prepared["before_json"]
+    after_json = prepared["after_json"]
+    validated = prepared["validated"]
+    diff_summary = dict(prepared["diff_summary"])
+
+    target_file = _target_file_for_block(norm_block, lib_dir)
+    evicted_info: dict[str, Any] | None = None
+    removed_claim = prepared["removed_claim"]
+    if removed_claim is not None:
+        reason = prepared["archive_reason"]
+        resolution = prepared["archive_resolution"]
         arch_path, receipt = _append_eviction_receipt(
             block_id=norm_block,
-            claim_dict=removed,
+            claim_dict=removed_claim,
             reason=reason,
             resolution=resolution,
             archive_dir=archive_dir,
@@ -516,7 +607,7 @@ def apply_autonomous_library_change(
             evicted_info["resolution"] = resolution
         diff_summary = {
             "action": "archived",
-            "claim_id": claim_id,
+            "claim_id": str(removed_claim.get("id") or ""),
             "evicted_id": receipt["evicted_id"],
             "evicted_text": receipt["evicted_text"],
             "before": receipt["evicted_text"],
@@ -525,16 +616,6 @@ def apply_autonomous_library_change(
         }
         if resolution:
             diff_summary["resolution"] = resolution
-        claims = remaining
-    else:
-        raise ValueError(
-            f"unsupported library operation {op!r}; "
-            "expected 'add_claim', 'upsert_claim', 'correct_claim', or 'archive_claim'"
-        )
-
-    raw_after["claims"] = claims
-    validated = parse_library_block(raw_after)
-    after_json = json.dumps(validated.to_dict(), indent=2, ensure_ascii=False) + "\n"
 
     # Always save a pristine out-of-band backup BEFORE touching the live file!
     backup_path_val: str | None = None
@@ -776,6 +857,7 @@ def revert_change_to_backup(
     *,
     reason: str,
     library_dir: str | Path | None = None,
+    shelf_dir: str | Path | None = None,
     backups_dir: str | Path | None = None,
     changes_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
@@ -800,7 +882,7 @@ def revert_change_to_backup(
     if block_id == "shelf:emotions":
         from companion.memory.shelf import EMOTIONS_SHELF_FILENAME, resolve_shelf_dir
 
-        emo_file = resolve_shelf_dir() / EMOTIONS_SHELF_FILENAME
+        emo_file = resolve_shelf_dir(shelf_dir) / EMOTIONS_SHELF_FILENAME
         if emo_file.is_file():
             bdir = resolve_backups_dir(backups_dir) / "shelf_emotions"
             bdir.mkdir(parents=True, exist_ok=True)

@@ -34,7 +34,7 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -72,6 +72,13 @@ BLOCK_ACTIVE_CAPS: dict[str, int] = {
 
 def get_block_active_cap(block_id: str) -> int:
     return BLOCK_ACTIVE_CAPS.get(block_id, MAX_ACTIVE_CUSTOM_CLAIMS)
+
+
+# Host-authored reference Tier 2A blocks and cue_index.md (human pre-approval lane).
+SOFIA_GATED_LIBRARY_BLOCKS: frozenset[str] = frozenset(
+    {"human", "project", "origin", "cosmology"}
+)
+TIER2A_DRAFT_TARGETS: frozenset[str] = SOFIA_GATED_LIBRARY_BLOCKS | frozenset({"cue_index"})
 
 # Automated drafts are hard-refused on all three identity/posture shelf files.
 NON_DRAFTABLE_SHELF_FILES: frozenset[str] = PROTECTED_SHELF_FILES | frozenset({"stance.md"})
@@ -202,8 +209,16 @@ def _atomic_write_text(path: Path, content: str) -> None:
         raise
 
 
-def validate_draft_target(target: str) -> tuple[str, str, str]:
-    """Validate and classify a proposed memory update target."""
+def validate_draft_target(
+    target: str,
+    *,
+    tier2a_only: bool = False,
+) -> tuple[str, str, str]:
+    """Validate and classify a proposed memory update target.
+
+    When `tier2a_only=True`, restricts targets strictly to `TIER2A_DRAFT_TARGETS`
+    (`human`, `project`, `origin`, `cosmology`, `cue_index`).
+    """
     if not isinstance(target, str) or not target.strip():
         raise PermissionError("draft target must be a non-empty path or target specifier")
 
@@ -246,12 +261,28 @@ def validate_draft_target(target: str) -> tuple[str, str, str]:
         block_id = cleaned
 
     if block_id is not None and is_valid_block_id(block_id):
-        return "library", block_id, f"data/library/{block_id}.json"
+        norm_bid = block_id.lower()
+        if tier2a_only and norm_bid not in TIER2A_DRAFT_TARGETS:
+            raise PermissionError(
+                f"draft target {target!r} ({norm_bid!r}) is not a Tier 2A host-gated target; "
+                f"Pending Drafts are restricted to {sorted(TIER2A_DRAFT_TARGETS)} "
+                "(or tainted-turn carve-out drafts). Use autonomous Tier 2B writes for companion-owned blocks."
+            )
+        return "library", norm_bid, f"data/library/{norm_bid}.json"
 
     raise PermissionError(
         f"draft target {target!r} is not permitted; allowed targets are "
         "`data/library/<block_id>.json` or `data/shelf/cue_index.md`"
     )
+
+
+def is_tier2a_draft_target(target: str) -> bool:
+    """Return True if `target` resolves to `SOFIA_GATED_LIBRARY_BLOCKS | {'cue_index'}`."""
+    try:
+        validate_draft_target(target, tier2a_only=True)
+        return True
+    except PermissionError:
+        return False
 
 
 def _validate_claim_date_and_topic(
@@ -633,19 +664,20 @@ def _simulate_cue_index_mutation(
     return before_md, after_md
 
 
-def propose_memory_update(
+def _validate_and_prepare_draft(
     *,
     target: str,
     operation: str,
     payload: dict[str, Any],
     rationale: str,
-    drafts_dir: str | Path | None = None,
     library_dir: str | Path | None = None,
     shelf_dir: str | Path | None = None,
-    draft_id: str | None = None,
     caller_source: str = "chat",
-) -> dict[str, Any]:
-    """Write a candidate memory update JSON file into `data/drafts/` for human review."""
+    enforce_tier2a_only: bool = False,
+    tainted_turn: bool = False,
+    simulate_library: bool = False,
+) -> tuple[str, str, str, str]:
+    """Validate draft target, Tier 2A gating, payload schema, simulation, and belief governance."""
     target_kind, block_id, normalized_target = validate_draft_target(target)
     entry_schema = DEFAULT_ENTRY_SCHEMA
     if target_kind == "library":
@@ -654,6 +686,18 @@ def propose_memory_update(
             payload if isinstance(payload, dict) else None,
             library_dir=library_dir,
         )
+    if (
+        enforce_tier2a_only
+        and not tainted_turn
+        and block_id not in TIER2A_DRAFT_TARGETS
+        and entry_schema != "belief"
+    ):
+        raise PermissionError(
+            f"draft target {target!r} ({block_id!r}) is not a Tier 2A host-gated target; "
+            f"Pending Drafts are restricted to {sorted(TIER2A_DRAFT_TARGETS)} "
+            "(plus belief-schema drafts and web-tainted turn carve-out drafts)"
+        )
+
     _validate_payload(
         target_kind,
         operation,
@@ -670,6 +714,14 @@ def propose_memory_update(
             payload=payload,
             shelf_dir=resolve_shelf_dir(shelf_dir),
         )
+    elif simulate_library:
+        _simulate_library_mutation(
+            block_id=block_id,
+            operation=operation,
+            payload=payload,
+            library_dir=resolve_library_dir(library_dir),
+        )
+
     # Hard write governance: automated passes may add reaffirmations or draft NEW beliefs,
     # NEVER rewrite text / commits_to / abandonment_condition of (or archive) a live belief.
     clean_source = str(caller_source or "chat").strip().lower()
@@ -691,12 +743,80 @@ def propose_memory_update(
             )
     if not isinstance(rationale, str) or not rationale.strip():
         raise ValueError("rationale must be a non-empty string")
+    return target_kind, block_id, normalized_target, entry_schema
+
+
+def dry_run_memory_draft(
+    *,
+    target: str,
+    operation: str,
+    payload: dict[str, Any],
+    rationale: str,
+    library_dir: str | Path | None = None,
+    shelf_dir: str | Path | None = None,
+    caller_source: str = "chat",
+    enforce_tier2a_only: bool = False,
+    tainted_turn: bool = False,
+) -> dict[str, Any]:
+    """Validate and simulate a candidate Pending Draft without touching disk."""
+    target_kind, block_id, normalized_target, entry_schema = _validate_and_prepare_draft(
+        target=target,
+        operation=operation,
+        payload=payload,
+        rationale=rationale,
+        library_dir=library_dir,
+        shelf_dir=shelf_dir,
+        caller_source=caller_source,
+        enforce_tier2a_only=enforce_tier2a_only,
+        tainted_turn=tainted_turn,
+        simulate_library=True,
+    )
+    return {
+        "ok": True,
+        "target_kind": target_kind,
+        "block_id": block_id,
+        "target_path": normalized_target,
+        "entry_schema": entry_schema,
+    }
+
+
+def propose_memory_update(
+    *,
+    target: str,
+    operation: str,
+    payload: dict[str, Any],
+    rationale: str,
+    drafts_dir: str | Path | None = None,
+    library_dir: str | Path | None = None,
+    shelf_dir: str | Path | None = None,
+    draft_id: str | None = None,
+    caller_source: str = "chat",
+    enforce_tier2a_only: bool = False,
+    tainted_turn: bool = False,
+    source_urls: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Write a candidate memory update JSON file into `data/drafts/` for human review."""
+    target_kind, block_id, normalized_target, _ = _validate_and_prepare_draft(
+        target=target,
+        operation=operation,
+        payload=payload,
+        rationale=rationale,
+        library_dir=library_dir,
+        shelf_dir=shelf_dir,
+        caller_source=caller_source,
+        enforce_tier2a_only=enforce_tier2a_only,
+        tainted_turn=tainted_turn,
+        simulate_library=False,
+    )
 
     did = draft_id or f"draft_{uuid.uuid4().hex[:12]}"
     if not _DRAFT_ID_RE.fullmatch(did):
         raise ValueError(f"invalid draft_id: {did!r}")
 
-    record = {
+    cleaned_urls = list(
+        dict.fromkeys(str(u).strip() for u in (source_urls or ()) if str(u).strip())
+    )
+    record: dict[str, Any] = {
         "draft_id": did,
         "status": "pending",
         "revision": 1,
@@ -706,6 +826,8 @@ def propose_memory_update(
         "operation": operation,
         "rationale": rationale.strip(),
         "payload": payload,
+        "tainted_turn": bool(tainted_turn),
+        "source_urls": cleaned_urls,
         "created_at": time.time(),
         "reviewed_at": None,
         "review_note": "",
@@ -929,6 +1051,51 @@ def _append_to_block_archive(
     return arch_path
 
 
+def _append_cue_index_archive(
+    *,
+    target_block_id: str,
+    removed_cues: Sequence[str],
+    reason: str,
+    draft_id: str,
+    archive_dir: str | Path | None,
+) -> Path:
+    """Append an immutable eviction receipt to `data/archive/cue_index_archive.json`."""
+    arch_dir = resolve_archive_dir(archive_dir)
+    arch_dir.mkdir(parents=True, exist_ok=True)
+    arch_path = arch_dir / "cue_index_archive.json"
+    if arch_path.is_file():
+        try:
+            existing = json.loads(arch_path.read_text(encoding="utf-8"))
+            entries = list(existing.get("entries", [])) if isinstance(existing, dict) else []
+        except (OSError, ValueError):
+            entries = []
+    else:
+        entries = []
+
+    clean_removed = [str(c).strip() for c in removed_cues if str(c).strip()]
+    entries.append(
+        {
+            "archived_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "source_block": "cue_index",
+            "target_block_id": target_block_id,
+            "draft_id": draft_id,
+            "evicted_id": f"cue:{target_block_id}",
+            "evicted_text": ", ".join(clean_removed),
+            "removed_cues": clean_removed,
+            "reason": reason,
+        }
+    )
+    out_payload = {
+        "source_block": "cue_index",
+        "entries": entries,
+    }
+    _atomic_write_text(
+        arch_path,
+        json.dumps(out_payload, indent=2, ensure_ascii=False) + "\n",
+    )
+    return arch_path
+
+
 def promote_draft(
     draft_id: str,
     *,
@@ -941,7 +1108,6 @@ def promote_draft(
     review_note: str = "",
 ) -> dict[str, Any]:
     """Promote a pending draft atomically through `ops.sqlite`, backing up the original."""
-    _ = shelf_dir  # retained in signature for strict caller compatibility
     draft_path, draft = _load_draft_file(draft_id, drafts_dir)
     target_path_str = str(draft.get("target_path", ""))
     target_kind, block_id, normalized_target = validate_draft_target(target_path_str)
@@ -974,6 +1140,7 @@ def promote_draft(
         def _apply() -> dict[str, Any]:
             backup_path: Path | None = None
             archived_to: str | None = None
+            archived_claim: dict[str, Any] | None = None
 
             if target_kind == "cue_index":
                 s_dir = resolve_shelf_dir(shelf_dir)
@@ -992,6 +1159,18 @@ def promote_draft(
                         backups_dir=backups_dir,
                         ext="md",
                     )
+                if operation == "remove_cues":
+                    target_bid = str(payload.get("block_id") or "").strip().lower()
+                    removed_cues = _clean_cue_list(payload.get("cues"))
+                    reason = str(payload.get("reason") or draft.get("rationale") or "").strip()
+                    arch_path = _append_cue_index_archive(
+                        target_block_id=target_bid,
+                        removed_cues=removed_cues,
+                        reason=reason,
+                        draft_id=draft_id,
+                        archive_dir=archive_dir,
+                    )
+                    archived_to = arch_path.name
                 _atomic_write_text(target_file, after_md)
             else:
                 lib_dir = resolve_library_dir(library_dir)
@@ -1258,8 +1437,13 @@ def make_propose_memory_tool_handler(
     drafts_dir: str | Path | None = None,
     library_dir: str | Path | None = None,
     shelf_dir: str | Path | None = None,
+    enforce_tier2a_only: bool = False,
+    tainted_turn_fn: Callable[[], bool] | None = None,
+    source_urls_fn: Callable[[], Sequence[str]] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     def _handler(args: dict[str, Any]) -> dict[str, Any]:
+        is_tainted = bool(tainted_turn_fn()) if tainted_turn_fn is not None else False
+        urls = tuple(source_urls_fn()) if source_urls_fn is not None else ()
         try:
             draft = propose_memory_update(
                 target=str(args.get("target", "")),
@@ -1269,11 +1453,15 @@ def make_propose_memory_tool_handler(
                 drafts_dir=drafts_dir,
                 library_dir=library_dir,
                 shelf_dir=shelf_dir,
+                enforce_tier2a_only=enforce_tier2a_only,
+                tainted_turn=is_tainted,
+                source_urls=urls,
             )
             return {
                 "status": "drafted",
                 "draft_id": draft["draft_id"],
                 "target_path": draft["target_path"],
+                "tainted_turn": bool(draft.get("tainted_turn", False)),
                 "awaiting_human_approval": True,
             }
         except (PermissionError, ValueError, KeyError) as exc:
