@@ -1,0 +1,22 @@
+{
+  "taint_write_policy": "block",
+  "url_provenance_allowlist": {
+    "enabled": true,
+    "secondary_max_query_chars": 256
+  },
+  "fetch_ssrf": {
+    "max_redirects": 5,
+    "pin_connect_ip": true
+  },
+  "unicode_sanitizer": {
+    "anomalous_zero_width_threshold": 3
+  },
+  "injection_scanner": {
+    "enabled": false,
+    "chip": "cheap",
+    "timeout_seconds": 10.0,
+    "chunk_chars": 4000,
+    "max_chunks": 4,
+    "audit_log_enabled": true
+  }
+}

@@ -45,7 +45,7 @@ shutil.copytree(_REPO_ROOT / "config", _TEST_CONFIG_DIR)
             "max_results": 5,
             "timeout_seconds": 10,
             "max_calls_per_turn": 2,
-            "fetch_enabled": False,
+            "fetch_enabled": True,
             "max_fetch_calls_per_turn": 2,
             "max_fetch_chars": 6000,
             "allow_guests": False,

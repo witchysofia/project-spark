@@ -1,0 +1,647 @@
+"""Untrusted input sanitization, canonical fencing, URL provenance, and turn taint state.
+
+Implements Phase 02a defense-in-depth primitives:
+- Narrowed invisible-Unicode stripping (Tags U+E0000-U+E007F, BiDi overrides U+202A-U+202E,
+  and C0/C1 controls except '\\n' and '\\t') while PRESERVING ZWJ, ZWNJ, LRM, RLM, and BiDi
+  isolates (U+2066-U+2069), plus anomalous zero-width run flagging inside ASCII/Latin words.
+- Closing-tag and forged-header escaping (`escape_untrusted_tags`) and canonical XML fences
+  carrying measured strip counters (`fence_external_data`, `fence_recalled_external_data`,
+  `fence_recalled_guest_turn`, `fence_historical_audit_span`).
+- Always-on `UrlProvenanceAllowlist` blocking unapproved domains/subdomains/paths,
+  query-parameter exfiltration beyond `secondary_max_query_chars`, unreviewed unattended
+  entries, and prior-turn quote-replay URLs.
+- `TurnTaintState` enforcing `taint_write_policy="block"` on live mutation tools while
+  carving out `propose_memory_update` into `"route_to_tainted_draft"` for Pending Drafts.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from html import escape as html_escape
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+from companion.config import get_config_dir
+from companion.guards.chip_policy import ConfigError
+
+DEFAULT_DIRECT_BLOCKED_TOOLS: frozenset[str] = frozenset(
+    {
+        "update_person_notes",
+        "update_emotions",
+        "manage_threads",
+        "manage_mistakes",
+    }
+)
+
+_VALID_TAINT_POLICIES: frozenset[str] = frozenset({"block", "allow"})
+
+# Exact narrowed strip set:
+# - Unicode Tag block: U+E0000..U+E007F
+# - BiDi embeddings/overrides: U+202A..U+202E
+# - C0 controls except \t (U+0009) and \n (U+000A), plus DEL (U+007F) and C1 (U+0080..U+009F)
+# Explicitly PRESERVES ZWJ (U+200D), ZWNJ (U+200C), LRM (U+200E), RLM (U+200F),
+# and BiDi isolates (U+2066..U+2069).
+_STRIPPED_UNICODE_RE = re.compile(
+    r"[\U000E0000-\U000E007F\u202A-\u202E\x00-\x08\x0B-\x1F\x7F-\x9F]"
+)
+
+# Zero-width characters monitored for steganographic smuggling inside ASCII/Latin words.
+_ZW_CHARS_CLASS = r"\u200B\u200C\u200D\u2060\uFEFF"
+
+# Opening/closing fence and control tags escaped inside untrusted payloads.
+_UNTRUSTED_TAG_RE = re.compile(
+    r"<\s*(/?)\s*("
+    r"external_data"
+    r"|recalled_external_data"
+    r"|recalled_guest_turn"
+    r"|historical_security_audit_span"
+    r"|turn_context"
+    r"|shadow"
+    r"|emotion"
+    r"|shelf_file"
+    r")\b",
+    re.IGNORECASE,
+)
+
+# Forged system section headers neutralized at start of lines.
+_FORGED_HEADER_RE = re.compile(
+    r"(?im)^(\s*===\s*(?:"
+    r"AUTHENTICATED SPEAKER"
+    r"|SHELF:"
+    r"|TURN PROTOCOL"
+    r"|RUNTIME CLOCK"
+    r"|RUNTIME INVENTORY"
+    r"|SYSTEM CHANGELOG"
+    r"|PENDING SHELF PROPOSAL"
+    r"|ANCHOR NOTICE"
+    r"|LIVE CARRYOVER PAD"
+    r"|MATCHED CUES"
+    r"|REPLY FORMAT"
+    r"|TOOL BUDGET REACHED"
+    r"|SECURITY NOTICE"
+    r"|SPEAKER TURN STATE"
+    r"|FORMAT REMINDER"
+    r"|ACTIVE SUPPRESSIONS"
+    r"|HISTORY WINDOW"
+    r"))"
+)
+
+# Conservative http(s) URL extractor for prompt/text provenance harvesting.
+_URL_EXTRACT_RE = re.compile(r"https?://[^\s<>\"'\]\)]+", re.IGNORECASE)
+_TRAILING_PUNCT = ".,;:!?)]}'\""
+
+
+@dataclass(frozen=True)
+class InjectionScannerConfig:
+    enabled: bool = False
+    chip: str = "cheap"
+    timeout_seconds: float = 10.0
+    chunk_chars: int = 4000
+    max_chunks: int = 4
+    audit_log_enabled: bool = True
+
+
+@dataclass(frozen=True)
+class SecurityConfig:
+    taint_write_policy: str = "block"
+    allowlist_enabled: bool = True
+    secondary_max_query_chars: int = 256
+    max_fetch_redirects: int = 5
+    pin_connect_ip: bool = True
+    anomalous_zero_width_threshold: int = 3
+    injection_scanner: InjectionScannerConfig = field(
+        default_factory=InjectionScannerConfig
+    )
+
+
+def resolve_security_config_path(cfg_path: str | Path | None = None) -> Path:
+    if cfg_path is not None:
+        return Path(cfg_path)
+    return get_config_dir() / "security.json"
+
+
+def load_security_config(cfg_path: str | Path | None = None) -> SecurityConfig:
+    """Load `config/security.json` with fail-closed defaults."""
+    path = resolve_security_config_path(cfg_path)
+    if not path.is_file():
+        return SecurityConfig()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"failed to load security config {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError(f"security config must be a JSON object: {path}")
+
+    policy = str(raw.get("taint_write_policy", "block")).strip().lower()
+    if policy not in _VALID_TAINT_POLICIES:
+        raise ConfigError(
+            f"security.json 'taint_write_policy' must be one of "
+            f"{sorted(_VALID_TAINT_POLICIES)}, got {policy!r}"
+        )
+
+    raw_allow = raw.get("url_provenance_allowlist")
+    if raw_allow is None:
+        raw_allow = {}
+    if not isinstance(raw_allow, dict):
+        raise ConfigError("security.json 'url_provenance_allowlist' must be an object")
+    # URL provenance allowlist is always-on by architectural invariant; accept boolean
+    # but refuse explicit disable only if invalid type.
+    allowlist_enabled = raw_allow.get("enabled", True)
+    if not isinstance(allowlist_enabled, bool):
+        raise ConfigError("security.json 'url_provenance_allowlist.enabled' must be a boolean")
+    secondary_max_q = raw_allow.get("secondary_max_query_chars", 256)
+    if (
+        not isinstance(secondary_max_q, int)
+        or isinstance(secondary_max_q, bool)
+        or secondary_max_q < 0
+        or secondary_max_q > 4096
+    ):
+        raise ConfigError(
+            "security.json 'url_provenance_allowlist.secondary_max_query_chars' "
+            "must be an integer between 0 and 4096"
+        )
+
+    raw_ssrf = raw.get("fetch_ssrf")
+    if raw_ssrf is None:
+        raw_ssrf = {}
+    if not isinstance(raw_ssrf, dict):
+        raise ConfigError("security.json 'fetch_ssrf' must be an object")
+    max_redirects = raw_ssrf.get("max_redirects", 5)
+    if (
+        not isinstance(max_redirects, int)
+        or isinstance(max_redirects, bool)
+        or max_redirects < 0
+        or max_redirects > 10
+    ):
+        raise ConfigError("security.json 'fetch_ssrf.max_redirects' must be between 0 and 10")
+    pin_connect_ip = raw_ssrf.get("pin_connect_ip", True)
+    if not isinstance(pin_connect_ip, bool):
+        raise ConfigError("security.json 'fetch_ssrf.pin_connect_ip' must be a boolean")
+
+    raw_uni = raw.get("unicode_sanitizer")
+    if raw_uni is None:
+        raw_uni = {}
+    if not isinstance(raw_uni, dict):
+        raise ConfigError("security.json 'unicode_sanitizer' must be an object")
+    zw_threshold = raw_uni.get("anomalous_zero_width_threshold", 3)
+    if (
+        not isinstance(zw_threshold, int)
+        or isinstance(zw_threshold, bool)
+        or zw_threshold < 1
+        or zw_threshold > 64
+    ):
+        raise ConfigError(
+            "security.json 'unicode_sanitizer.anomalous_zero_width_threshold' "
+            "must be between 1 and 64"
+        )
+
+    raw_scan = raw.get("injection_scanner")
+    if raw_scan is None:
+        raw_scan = {}
+    if not isinstance(raw_scan, dict):
+        raise ConfigError("security.json 'injection_scanner' must be an object")
+    scan_enabled = raw_scan.get("enabled", False)
+    if not isinstance(scan_enabled, bool):
+        raise ConfigError("security.json 'injection_scanner.enabled' must be a boolean")
+    scan_chip = str(raw_scan.get("chip", "cheap")).strip() or "cheap"
+    scan_timeout = float(raw_scan.get("timeout_seconds", 10.0))
+    if scan_timeout <= 0:
+        raise ConfigError("security.json 'injection_scanner.timeout_seconds' must be positive")
+    chunk_chars = int(raw_scan.get("chunk_chars", 4000))
+    max_chunks = int(raw_scan.get("max_chunks", 4))
+    if chunk_chars < 256 or chunk_chars > 32000:
+        raise ConfigError("security.json 'injection_scanner.chunk_chars' must be between 256 and 32000")
+    if max_chunks < 1 or max_chunks > 20:
+        raise ConfigError("security.json 'injection_scanner.max_chunks' must be between 1 and 20")
+    audit_log_enabled = raw_scan.get("audit_log_enabled", True)
+    if not isinstance(audit_log_enabled, bool):
+        raise ConfigError("security.json 'injection_scanner.audit_log_enabled' must be a boolean")
+
+    return SecurityConfig(
+        taint_write_policy=policy,
+        allowlist_enabled=allowlist_enabled,
+        secondary_max_query_chars=secondary_max_q,
+        max_fetch_redirects=max_redirects,
+        pin_connect_ip=pin_connect_ip,
+        anomalous_zero_width_threshold=zw_threshold,
+        injection_scanner=InjectionScannerConfig(
+            enabled=scan_enabled,
+            chip=scan_chip,
+            timeout_seconds=scan_timeout,
+            chunk_chars=chunk_chars,
+            max_chunks=max_chunks,
+            audit_log_enabled=audit_log_enabled,
+        ),
+    )
+
+
+@dataclass(frozen=True)
+class SanitizeReport:
+    """Measured output and exact strip/flag counters for untrusted text sanitization."""
+
+    text: str
+    invisible_unicode_stripped: int = 0
+    anomalous_zero_width_flagged: int = 0
+    hidden_stripped_nodes: int = 0
+    hidden_stripped_chars: int = 0
+
+    def with_hidden_stats(self, *, nodes: int, chars: int) -> SanitizeReport:
+        return SanitizeReport(
+            text=self.text,
+            invisible_unicode_stripped=self.invisible_unicode_stripped,
+            anomalous_zero_width_flagged=self.anomalous_zero_width_flagged,
+            hidden_stripped_nodes=self.hidden_stripped_nodes + max(0, int(nodes)),
+            hidden_stripped_chars=self.hidden_stripped_chars + max(0, int(chars)),
+        )
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "invisible_unicode_stripped": self.invisible_unicode_stripped,
+            "anomalous_zero_width_flagged": self.anomalous_zero_width_flagged,
+            "hidden_stripped_nodes": self.hidden_stripped_nodes,
+            "hidden_stripped_chars": self.hidden_stripped_chars,
+        }
+
+
+def sanitize_untrusted_text(
+    text: str,
+    *,
+    anomalous_zero_width_threshold: int = 3,
+) -> SanitizeReport:
+    """Strip ONLY narrow invisible-attack codepoints and flag anomalous zero-width runs.
+
+    - Strips: Unicode Tags (U+E0000-U+E007F), BiDi overrides/embeddings (U+202A-U+202E),
+      and C0/C1 controls except '\\n' and '\\t'.
+    - Preserves: ZWJ (U+200D), ZWNJ (U+200C), LRM (U+200E), RLM (U+200F), and BiDi
+      isolates (U+2066-U+2069).
+    - Flags: runs of `>= anomalous_zero_width_threshold` zero-width characters embedded
+      inside ASCII/Latin letter words.
+    """
+    raw = "" if text is None else str(text)
+    if not raw:
+        return SanitizeReport(text="")
+
+    # Normalize CRLF to LF before control-character stripping so normal Windows newlines
+    # are not falsely counted as stripped C0 controls.
+    normalized = raw.replace("\r\n", "\n")
+
+    cleaned, stripped_count = _STRIPPED_UNICODE_RE.subn("", normalized)
+
+    threshold = max(1, int(anomalous_zero_width_threshold))
+    zw_pattern = re.compile(
+        rf"[A-Za-z][{_ZW_CHARS_CLASS}]{{{threshold},}}[A-Za-z]"
+    )
+    flagged_count = len(zw_pattern.findall(cleaned))
+
+    return SanitizeReport(
+        text=cleaned,
+        invisible_unicode_stripped=stripped_count,
+        anomalous_zero_width_flagged=flagged_count,
+        hidden_stripped_nodes=0,
+        hidden_stripped_chars=0,
+    )
+
+
+def escape_untrusted_tags(text: str) -> str:
+    """Neutralize closing/opening fence tags and forged system headers inside untrusted text."""
+    if not text:
+        return ""
+    cleaned = _UNTRUSTED_TAG_RE.sub(
+        lambda m: f"&lt;{m.group(1)}{m.group(2)}",
+        str(text),
+    )
+    cleaned = _FORGED_HEADER_RE.sub(r"[quoted-header] \1", cleaned)
+    return cleaned
+
+
+def _format_xml_attrs(attrs: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    for key, val in attrs.items():
+        if val is None:
+            continue
+        clean_key = re.sub(r"[^a-zA-Z0-9_:-]", "_", str(key).strip())
+        if not clean_key:
+            continue
+        str_val = str(val).replace("\r", " ").replace("\n", " ")
+        escaped_val = html_escape(str_val, quote=True)
+        parts.append(f'{clean_key}="{escaped_val}"')
+    return (" " + " ".join(parts)) if parts else ""
+
+
+def _build_canonical_fence(
+    tag_name: str,
+    text: str,
+    *,
+    attrs: dict[str, Any],
+    report: SanitizeReport | None = None,
+    extra_attrs: Mapping[str, Any] | None = None,
+) -> str:
+    if report is None:
+        eff_report = sanitize_untrusted_text(text)
+    else:
+        # Ensure incoming text itself has narrow Unicode stripping applied cleanly.
+        if report.text == text:
+            eff_report = report
+        else:
+            fresh = sanitize_untrusted_text(text)
+            eff_report = SanitizeReport(
+                text=fresh.text,
+                invisible_unicode_stripped=(
+                    report.invisible_unicode_stripped + fresh.invisible_unicode_stripped
+                ),
+                anomalous_zero_width_flagged=(
+                    report.anomalous_zero_width_flagged + fresh.anomalous_zero_width_flagged
+                ),
+                hidden_stripped_nodes=report.hidden_stripped_nodes,
+                hidden_stripped_chars=report.hidden_stripped_chars,
+            )
+
+    safe_body = escape_untrusted_tags(eff_report.text)
+    merged_attrs: dict[str, Any] = dict(attrs)
+    merged_attrs["invisible_unicode_stripped"] = eff_report.invisible_unicode_stripped
+    merged_attrs["anomalous_zero_width_flagged"] = eff_report.anomalous_zero_width_flagged
+    merged_attrs["hidden_stripped_nodes"] = eff_report.hidden_stripped_nodes
+    merged_attrs["hidden_stripped_chars"] = eff_report.hidden_stripped_chars
+    if extra_attrs:
+        for k, v in extra_attrs.items():
+            if k not in merged_attrs:
+                merged_attrs[k] = v
+    attr_str = _format_xml_attrs(merged_attrs)
+    return f"<{tag_name}{attr_str}>\n{safe_body}\n</{tag_name}>"
+
+
+def fence_external_data(
+    text: str,
+    *,
+    source: str,
+    url: str = "",
+    provenance: str = "READ",
+    report: SanitizeReport | None = None,
+    extra_attrs: Mapping[str, Any] | None = None,
+) -> str:
+    """Wrap untrusted external content (web, browser, RSS, mailbox) in an escaped canonical fence."""
+    attrs: dict[str, Any] = {
+        "source": str(source or "external").strip(),
+        "provenance": str(provenance or "READ").strip(),
+    }
+    if url:
+        attrs["url"] = str(url).strip()
+    return _build_canonical_fence(
+        "external_data",
+        text,
+        attrs=attrs,
+        report=report,
+        extra_attrs=extra_attrs,
+    )
+
+
+def fence_recalled_external_data(
+    text: str,
+    *,
+    source: str,
+    url: str = "",
+    extra_attrs: Mapping[str, Any] | None = None,
+) -> str:
+    """Wrap recalled external memory snippets in an escaped `<recalled_external_data>` fence."""
+    attrs: dict[str, Any] = {
+        "source": str(source or "external").strip(),
+    }
+    if url:
+        attrs["url"] = str(url).strip()
+    return _build_canonical_fence(
+        "recalled_external_data",
+        text,
+        attrs=attrs,
+        extra_attrs=extra_attrs,
+    )
+
+
+def fence_recalled_guest_turn(
+    text: str,
+    *,
+    trust_tier: str,
+    username: str = "",
+    extra_attrs: Mapping[str, Any] | None = None,
+) -> str:
+    """Wrap recalled non-primary speaker turns in an escaped `<recalled_guest_turn>` fence."""
+    attrs: dict[str, Any] = {
+        "trust_tier": str(trust_tier or "ephemeral_guest").strip(),
+    }
+    if username:
+        attrs["username"] = str(username).strip().lower()
+    return _build_canonical_fence(
+        "recalled_guest_turn",
+        text,
+        attrs=attrs,
+        extra_attrs=extra_attrs,
+    )
+
+
+def fence_historical_audit_span(
+    text: str,
+    *,
+    turn_id: str,
+    kind: str,
+) -> str:
+    """Wrap completed-turn security audit spans in `<historical_security_audit_span>`."""
+    attrs: dict[str, Any] = {
+        "turn_id": str(turn_id or "").strip(),
+        "kind": str(kind or "unknown").strip(),
+    }
+    return _build_canonical_fence(
+        "historical_security_audit_span",
+        text,
+        attrs=attrs,
+    )
+
+
+def _canonicalize_url_parts(raw_url: str) -> tuple[str, str, int | None, str, str, str] | None:
+    """Return `(scheme, host, port, path, query, canonical_url)` or None if not http(s)."""
+    cleaned = (raw_url or "").strip()
+    if not cleaned:
+        return None
+    parsed = urlsplit(cleaned)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    default_port = 443 if scheme == "https" else 80
+    norm_port = None if port == default_port else port
+    netloc = f"[{host}]" if ":" in host else host
+    if norm_port is not None:
+        netloc = f"{netloc}:{norm_port}"
+    path = parsed.path or "/"
+    query = parsed.query or ""
+    canonical = urlunsplit((scheme, netloc, path, query, ""))
+    return scheme, host, norm_port, path, query, canonical
+
+
+def extract_urls_from_text(text: str) -> set[str]:
+    """Extract canonicalized `http://` and `https://` URLs from free text."""
+    if not text:
+        return set()
+    found: set[str] = set()
+    for match in _URL_EXTRACT_RE.finditer(str(text)):
+        token = match.group(0).rstrip(_TRAILING_PUNCT)
+        parts = _canonicalize_url_parts(token)
+        if parts is not None:
+            found.add(parts[5])
+    return found
+
+
+class UrlProvenanceAllowlist:
+    """Always-on per-turn / per-run URL provenance allowlist.
+
+    Permits ONLY URLs explicitly seeded from:
+    1. Current turn's direct primary host prompt (`is_direct_user_prompt=True`).
+    2. Current run's `web_search` / RSS feed results (`is_direct_user_prompt=False`).
+    3. Visited DOM `href`s from the current session (`is_direct_user_prompt=False`).
+    4. Bookmarks / `reading_log` entries explicitly marked `human_reviewed: true`.
+
+    Intentionally excludes prior-turn / `recent_sessions` URLs (blocking quote-replay
+    laundering) and enforces `secondary_max_query_chars` (default 256) on all non-direct
+    secondary URLs to block query-string exfiltration.
+    """
+
+    def __init__(
+        self,
+        *,
+        secondary_max_query_chars: int = 256,
+    ) -> None:
+        self.secondary_max_query_chars = max(0, int(secondary_max_query_chars))
+        self._direct_urls: set[str] = set()
+        self._secondary_urls: set[str] = set()
+
+    def add_urls(
+        self,
+        urls: Iterable[str],
+        *,
+        is_direct_user_prompt: bool = False,
+    ) -> int:
+        added = 0
+        target_set = self._direct_urls if is_direct_user_prompt else self._secondary_urls
+        for raw in urls:
+            parts = _canonicalize_url_parts(str(raw or ""))
+            if parts is None:
+                continue
+            canonical = parts[5]
+            if canonical not in target_set:
+                target_set.add(canonical)
+                added += 1
+        return added
+
+    def add_text(
+        self,
+        text: str,
+        *,
+        is_direct_user_prompt: bool = False,
+    ) -> int:
+        return self.add_urls(
+            extract_urls_from_text(text),
+            is_direct_user_prompt=is_direct_user_prompt,
+        )
+
+    def add_reviewed_entries(self, entries: Iterable[Mapping[str, Any]]) -> int:
+        """Seed ONLY entries explicitly carrying `human_reviewed is True`."""
+        reviewed_urls: list[str] = []
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            if entry.get("human_reviewed") is not True:
+                continue
+            raw_url = entry.get("url")
+            if isinstance(raw_url, str) and raw_url.strip():
+                reviewed_urls.append(raw_url.strip())
+        return self.add_urls(reviewed_urls, is_direct_user_prompt=False)
+
+    def check_url(self, url: str) -> tuple[bool, str]:
+        parts = _canonicalize_url_parts(url)
+        if parts is None:
+            return False, f"url {url!r} is not a valid http:// or https:// URL"
+        _scheme, _host, _port, _path, query, canonical = parts
+
+        if canonical in self._direct_urls:
+            return True, "allowed_direct_prompt"
+
+        if canonical in self._secondary_urls:
+            if len(query) > self.secondary_max_query_chars:
+                return (
+                    False,
+                    f"secondary URL query length ({len(query)} chars) exceeds "
+                    f"secondary_max_query_chars ({self.secondary_max_query_chars})",
+                )
+            return True, "allowed_secondary_provenance"
+
+        return (
+            False,
+            f"url {canonical!r} is not in this turn's provenance allowlist "
+            "(only current-prompt URLs, this run's search/RSS/DOM hrefs, or "
+            "human_reviewed=true bookmarks/reading_log entries may be fetched)",
+        )
+
+    def is_allowed(self, url: str) -> bool:
+        allowed, _ = self.check_url(url)
+        return allowed
+
+
+@dataclass
+class TurnTaintState:
+    """Tracks whether untrusted external data entered the active turn and gates live writes."""
+
+    web_tainted: bool = False
+    taint_sources: list[str] = field(default_factory=list)
+    direct_blocked_tools: frozenset[str] = DEFAULT_DIRECT_BLOCKED_TOOLS
+
+    def mark_tainted(self, source: str) -> None:
+        clean = str(source or "external").strip()
+        self.web_tainted = True
+        if clean and clean not in self.taint_sources:
+            self.taint_sources.append(clean)
+
+    def check_tool_write(
+        self,
+        tool_name: str,
+        args: Mapping[str, Any] | None = None,
+        security_cfg: SecurityConfig | None = None,
+    ) -> tuple[str, str]:
+        """Return `("allow" | "block" | "route_to_tainted_draft", reason)`.
+
+        When the turn is web-tainted:
+        - `propose_memory_update` is carved out as `"route_to_tainted_draft"` so the companion can
+          still stage Pending Drafts (`tainted_turn: true`) behind the primary host's UI click.
+        - Direct live mutation tools (`update_person_notes`, `update_emotions`,
+          `manage_threads`, `manage_mistakes`) are `"block"` under `taint_write_policy="block"`.
+        """
+        _ = args
+        if not self.web_tainted:
+            return "allow", ""
+
+        clean_tool = str(tool_name or "").strip()
+        if clean_tool == "propose_memory_update":
+            return (
+                "route_to_tainted_draft",
+                "web-tainted turn: routing propose_memory_update to Pending Draft "
+                "(tainted_turn=true) for the primary host's explicit approval",
+            )
+
+        cfg = security_cfg if security_cfg is not None else SecurityConfig()
+        if clean_tool in self.direct_blocked_tools:
+            if cfg.taint_write_policy == "block":
+                sources_preview = ", ".join(self.taint_sources[:3]) or "external_data"
+                return (
+                    "block",
+                    f"blocked direct live write `{clean_tool}` during web-tainted turn "
+                    f"(sources: {sources_preview}); stage a reviewable Pending Draft via "
+                    "`propose_memory_update` or write in a fresh untainted turn",
+                )
+        return "allow", ""
