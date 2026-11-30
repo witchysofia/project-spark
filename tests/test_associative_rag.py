@@ -991,3 +991,63 @@ def test_synced_library_pointers_pass_pointer_consistency_audit(tmp_path: Path) 
         assert audit_rep.orphans_archived == ()
     finally:
         vcon.close()
+
+
+def test_associative_recall_renders_batch_median_and_similarity_bands() -> None:
+    """Block 3 layout encodes per-turn median sim and separates likely-relevant vs loosely-related hits."""
+    from companion.memory.associative import _render_associative_recall_block
+
+    rendered = _render_associative_recall_block(
+        mistake_items=[
+            {"id": "ltm_m1", "source_claim_id": "m-1", "cosine": 0.64, "bio_score": 0.70, "text": "Loose mistake hint."}
+        ],
+        ltm_items=[
+            {
+                "id": "ltm_i1",
+                "source_block_id": "interests",
+                "source_claim_id": "int-1",
+                "cosine": 0.72,
+                "bio_score": 0.76,
+                "text": "Strong interest match.",
+            },
+            {
+                "id": "ltm_ext1",
+                "source_block_id": "reading_log",
+                "source_claim_id": "read-1",
+                "source_kind": "external",
+                "source_url": "https://example.com/a",
+                "cosine": 0.63,
+                "bio_score": 0.55,
+                "text": "Loose external snippet.",
+            },
+        ],
+        stm_items=[
+            {
+                "id": "stm_1",
+                "source_turn_id": "t_old",
+                "created_at_utc": "2026-11-30T10:00:00Z",
+                "cosine": 0.66,
+                "bio_score": 0.61,
+                "text": "Borderline prior turn.",
+            }
+        ],
+        linked_notes_by_ltm_id={
+            "ltm_i1": [{"link_type": "contradicts", "text": "Alternative view.", "note": "check tension"}],
+        },
+        primary_username="sofia",
+    )
+
+    # Batch summary reports count, median (0.64, 0.66 -> 0.65), and range cleanly.
+    assert "Batch summary (measured): count=4 | median sim=0.65 | range=0.63..0.72" in rendered
+    likely_pos = rendered.index("[LIKELY RELEVANT (sim >= 0.70)]")
+    loose_pos = rendered.index("[LOOSELY RELATED (sim < 0.70 — weak associations, context hints only)]")
+    assert likely_pos < loose_pos
+
+    likely_section = rendered[likely_pos:loose_pos]
+    loose_section = rendered[loose_pos:]
+    assert "- [ltm | interests:int-1 | sim=0.72] Strong interest match." in likely_section
+    assert "-> [CONTRADICTS] Alternative view. (note: check tension)" in likely_section
+    assert "  ~ [stm | t_old | 2026-11-30T10:00:00Z | sim=0.66] Borderline prior turn." in loose_section
+    assert "  ~ [mistake_watch | mistakes:m-1 | sim=0.64] Loose mistake hint." in loose_section
+    assert "<recalled_external_data" in loose_section
+    assert "sim=0.63" in loose_section
