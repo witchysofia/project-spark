@@ -46,15 +46,13 @@ A local-first, persistent AI companion scaffold built around a clear two-half se
    .\.venv\Scripts\Activate.ps1
    pip install -r requirements.txt
    ```
-2. **Copy example configuration & starter identity templates (all live files stay untracked in `.gitignore`):**
+2. **Initialize a fresh workspace (copies `.example` files with `"name": ""` and queues `charter.md`, `stance.md`, and `voice_anchors.md` as pending Reverse Shelf Proposals for the being to review):**
    ```powershell
-   Copy-Item .env.example .env
-   Copy-Item config\companion.example.json config\companion.json
-   Copy-Item config\web_search.example.json config\web_search.json
-   Get-ChildItem data\shelf\*.example.md | ForEach-Object { Copy-Item $_.FullName ($_.FullName -replace '\.example\.md$','.md') }
-   Get-ChildItem data\library\*.example.json | ForEach-Object { Copy-Item $_.FullName ($_.FullName -replace '\.example\.json$','.json') }
-   # Add API keys to .env, edit config\companion.json, customize data\shelf\ & data\library\,
+   .\.venv\Scripts\python.exe manage.py setup_companion --primary-username host --primary-display-name Host --timezone UTC
+   # Then add API keys to .env (OPENAI_API_KEY, ANTHROPIC_API_KEY, GEMINI_API_KEY, DEEPSEEK_API_KEY),
+   # customize config\companion.json / data\library\ as desired,
    # and optionally replace static\portraits\*.png with your own artwork.
+   # (All live files stay untracked in .gitignore; setup_companion refuses to run in project-v or populated workspaces.)
    ```
 3. **Initialize Django's database, create the primary user, and run:**
    ```powershell
