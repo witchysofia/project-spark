@@ -27,6 +27,7 @@ from companion.config import get_data_dir
 
 COMPANION_LOG_FILENAME = "companion.jsonl"
 SERVER_LOG_FILENAME = "server.log"
+SECURITY_AUDIT_LOG_FILENAME = "security_audit.jsonl"
 
 MAX_COMPANION_LOG_BYTES = 2 * 1024 * 1024  # 2 MiB
 MAX_LOG_ROTATIONS = 3
@@ -191,6 +192,99 @@ def _read_tail_lines(path: Path, max_lines: int) -> list[str]:
     return lines
 
 
+def log_security_audit_event(
+    *,
+    turn_id: str,
+    source: str,
+    url_or_scope: str,
+    kind: str,
+    why: str,
+    raw_span: str,
+    action: str = "stripped",
+    confidence: float = 0.0,
+    scanned_chars: int = 0,
+    total_chars: int = 0,
+    logs_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Append one `A0-5b` security audit event to `data/logs/security_audit.jsonl`.
+
+    Stores the raw span on disk strictly for post-turn completed-turn audit; `read_logs`
+    withholds `raw_span` for active/in-progress turns and returns metadata only unless
+    `include_completed_spans=True` verifies `status == 'done'` AND `turn_id != active_turn_id`.
+    """
+    import hashlib
+
+    ts_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ts_dt.tzinfo is None:
+        ts_dt = ts_dt.replace(tzinfo=dt.timezone.utc)
+    else:
+        ts_dt = ts_dt.astimezone(dt.timezone.utc)
+
+    redacted_span = redact_secrets(str(raw_span or ""))[:4000]
+    span_sha = hashlib.sha256(redacted_span.encode("utf-8")).hexdigest() if redacted_span else ""
+    record: dict[str, Any] = {
+        "ts": ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "turn_id": str(turn_id or "").strip(),
+        "source": str(source or "unknown").strip(),
+        "url_or_scope": redact_secrets(str(url_or_scope or "")).strip()[:500],
+        "kind": str(kind or "embedded_order").strip().lower(),
+        "char_len": len(redacted_span),
+        "why": redact_secrets(str(why or "")).strip()[:300],
+        "span_sha256": span_sha,
+        "action": str(action or "stripped").strip().lower(),
+        "confidence": round(float(confidence or 0.0), 4),
+        "scanned_chars": int(scanned_chars),
+        "total_chars": int(total_chars),
+        "raw_span": redacted_span,
+    }
+
+    target_dir = resolve_logs_dir(logs_dir)
+    target_path = target_dir / SECURITY_AUDIT_LOG_FILENAME
+    line = json.dumps(record, ensure_ascii=False) + "\n"
+    with _LOG_WRITE_LOCK:
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            _rotate_if_needed(target_path)
+            with target_path.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+        except OSError:
+            pass
+    return record
+
+
+def _lookup_completed_turn_ids(
+    turn_ids: set[str],
+    *,
+    turns_db_path: str | Path | None = None,
+) -> set[str]:
+    """Verify against `turns.sqlite` which turn IDs have `status == 'done'`."""
+    clean_ids = [tid for tid in turn_ids if tid]
+    if not clean_ids:
+        return set()
+    db_path = (
+        Path(turns_db_path)
+        if turns_db_path is not None
+        else get_data_dir() / "db" / "turns.sqlite"
+    )
+    if not db_path.is_file():
+        return set()
+    from companion.guards.db import open_turns_db
+
+    con = open_turns_db(db_path)
+    try:
+        placeholders = ",".join("?" for _ in clean_ids)
+        rows = con.execute(
+            f"SELECT turn_id FROM turns WHERE turn_id IN ({placeholders}) AND status = 'done'",
+            clean_ids,
+        ).fetchall()
+        return {str(r["turn_id"]) for r in rows}
+    except Exception:
+        return set()
+    finally:
+        con.close()
+
+
 def read_logs(
     *,
     source: str = "companion",
@@ -199,10 +293,22 @@ def read_logs(
     limit: int = DEFAULT_READ_LIMIT,
     max_chars: int = DEFAULT_MAX_CHARS,
     logs_dir: str | Path | None = None,
+    include_completed_spans: bool = False,
+    turns_db_path: str | Path | None = None,
+    active_turn_id: str = "",
 ) -> dict[str, Any]:
-    """Read recent companion diagnostic events and/or Django server log lines (read-only)."""
+    """Read recent companion diagnostic, server, and/or security audit log entries (read-only).
+
+    Security audit policy (`source='security'` or `'all'`):
+    - By default (and ALWAYS for the active or any incomplete turn), returns metadata ONLY:
+      `ts`, `turn_id`, `source`, `url_or_scope`, `kind`, `char_len`, `why`, `span_sha256`,
+      `action`, `scanned_chars`, `total_chars`.
+    - ONLY when `include_completed_spans=True` AND `turns.sqlite` confirms `status == 'done'`
+      AND `turn_id != active_turn_id`, wraps the stored raw span via
+      `fence_historical_audit_span()` (`<historical_security_audit_span ...>`).
+    """
     clean_source = str(source or "companion").strip().lower()
-    if clean_source not in ("companion", "server", "all"):
+    if clean_source not in ("companion", "server", "security", "all"):
         clean_source = "companion"
     clean_level = str(level or "all").strip().lower()
     if clean_level not in ("all", "debug", "info", "warning", "error"):
@@ -279,6 +385,103 @@ def read_logs(
         out["server_lines"] = trimmed_srv
         out["server_count"] = len(trimmed_srv)
 
+    if clean_source in ("security", "all"):
+        sec_path = base_dir / SECURITY_AUDIT_LOG_FILENAME
+        raw_sec_lines = _read_tail_lines(sec_path, max_lines=500)
+        parsed_sec: list[dict[str, Any]] = []
+        for raw_ln in raw_sec_lines:
+            raw_ln = raw_ln.strip()
+            if not raw_ln:
+                continue
+            try:
+                ev = json.loads(raw_ln)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            if clean_cat:
+                hay = (
+                    f"{ev.get('source', '')} {ev.get('kind', '')} "
+                    f"{ev.get('url_or_scope', '')} {ev.get('why', '')} {ev.get('action', '')}"
+                ).lower()
+                if clean_cat not in hay:
+                    continue
+            parsed_sec.append(ev)
+
+        selected_sec = parsed_sec[-eff_limit:]
+        completed_ids: set[str] = set()
+        if include_completed_spans and selected_sec:
+            candidate_ids = {
+                str(ev.get("turn_id") or "").strip()
+                for ev in selected_sec
+                if str(ev.get("turn_id") or "").strip()
+                and str(ev.get("turn_id") or "").strip() != str(active_turn_id or "").strip()
+            }
+            completed_ids = _lookup_completed_turn_ids(
+                candidate_ids,
+                turns_db_path=turns_db_path,
+            )
+
+        fence_fn = None
+        if include_completed_spans and completed_ids:
+            from companion.security.untrusted import fence_historical_audit_span
+
+            fence_fn = fence_historical_audit_span
+
+        sanitized_sec: list[dict[str, Any]] = []
+        contains_historical_spans = False
+        for ev in selected_sec:
+            ev_tid = str(ev.get("turn_id") or "").strip()
+            ev_kind = str(ev.get("kind") or "embedded_order").strip()
+            raw_span = redact_secrets(str(ev.get("raw_span") or ""))
+            meta_row: dict[str, Any] = {
+                "ts": str(ev.get("ts") or ""),
+                "turn_id": ev_tid,
+                "source": str(ev.get("source") or ""),
+                "url_or_scope": redact_secrets(str(ev.get("url_or_scope") or "")),
+                "kind": ev_kind,
+                "char_len": int(ev.get("char_len", len(raw_span))),
+                "why": redact_secrets(str(ev.get("why") or "")),
+                "span_sha256": str(ev.get("span_sha256") or ""),
+                "action": str(ev.get("action") or ""),
+                "scanned_chars": int(ev.get("scanned_chars", 0)),
+                "total_chars": int(ev.get("total_chars", 0)),
+            }
+            if (
+                include_completed_spans
+                and raw_span
+                and ev_tid
+                and ev_tid != str(active_turn_id or "").strip()
+                and ev_tid in completed_ids
+                and fence_fn is not None
+            ):
+                meta_row["raw_span_status"] = "completed_turn_fenced"
+                meta_row["fenced_raw_span"] = fence_fn(
+                    raw_span,
+                    turn_id=ev_tid,
+                    kind=ev_kind,
+                )
+                contains_historical_spans = True
+            elif include_completed_spans and raw_span:
+                meta_row["raw_span_status"] = "withheld_turn_not_completed"
+            else:
+                meta_row["raw_span_status"] = "redacted_metadata_only"
+            sanitized_sec.append(meta_row)
+
+        trimmed_sec: list[dict[str, Any]] = []
+        used_sec = 0
+        for row in reversed(sanitized_sec):
+            sz = len(json.dumps(row, ensure_ascii=False))
+            if trimmed_sec and used_sec + sz > char_cap:
+                break
+            trimmed_sec.append(row)
+            used_sec += sz
+        trimmed_sec.reverse()
+        out["security_events"] = trimmed_sec
+        out["security_count"] = len(trimmed_sec)
+        if contains_historical_spans and any("fenced_raw_span" in r for r in trimmed_sec):
+            out["contains_historical_audit_spans"] = True
+
     return out
 
 
@@ -286,18 +489,20 @@ READ_LOGS_TOOL_SCHEMA: dict[str, Any] = {
     "name": "read_logs",
     "description": (
         "Read-only diagnostics tool (primary user sessions only). Inspect recent "
-        "entries from your own structured diagnostic log (`source='companion'`: "
-        "self-reflection outcomes, invalid JSON / schema errors, tool failures, "
-        "turn errors, pulse runs) and/or the Django server log (`source='server'`), "
-        "or both (`source='all'`). Secrets are automatically redacted and diary "
-        "prose is never logged."
+        "entries from your structured diagnostic log (`source='companion'`), "
+        "Django server log (`source='server'`), security audit log (`source='security'`: "
+        "metadata-only for active/in-progress turns), or all (`source='all'`). "
+        "Pass `include_completed_spans=true` with `source='security'` to inspect raw "
+        "stripped spans from COMPLETED past turns only (fenced inside "
+        "`<historical_security_audit_span>` and marks the current turn tainted against "
+        "direct live memory writes). Secrets are redacted and diary prose is never logged."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "source": {
                 "type": "string",
-                "enum": ["companion", "server", "all"],
+                "enum": ["companion", "server", "security", "all"],
                 "description": "Which log stream to read (default 'companion').",
             },
             "level": {
@@ -309,12 +514,21 @@ READ_LOGS_TOOL_SCHEMA: dict[str, Any] = {
                 "type": "string",
                 "description": (
                     "Optional substring filter (e.g. 'reflection', 'mistakes', "
-                    "'turn', 'tool', 'pulse')."
+                    "'turn', 'tool', 'pulse', 'security')."
                 ),
             },
             "limit": {
                 "type": "integer",
                 "description": "Max recent entries/lines to return (1-100, default 30).",
+            },
+            "include_completed_spans": {
+                "type": "boolean",
+                "description": (
+                    "Optional (default false). Only with source='security' or 'all': "
+                    "include fenced raw stripped spans for COMPLETED prior turns only "
+                    "(never active/in-progress turns). Returning a raw span taints the "
+                    "current turn against direct live memory writes."
+                ),
             },
         },
     },
@@ -324,6 +538,8 @@ READ_LOGS_TOOL_SCHEMA: dict[str, Any] = {
 def make_read_logs_tool_handler(
     *,
     logs_dir: str | Path | None = None,
+    turns_db_path: str | Path | None = None,
+    active_turn_id: str = "",
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     def _handler(args: dict[str, Any]) -> dict[str, Any]:
         raw_limit = args.get("limit")
@@ -339,6 +555,9 @@ def make_read_logs_tool_handler(
             category=str(args.get("category") or ""),
             limit=parsed_limit,
             logs_dir=logs_dir,
+            include_completed_spans=bool(args.get("include_completed_spans", False)),
+            turns_db_path=turns_db_path,
+            active_turn_id=active_turn_id,
         )
 
     return _handler

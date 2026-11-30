@@ -67,6 +67,35 @@
 </div>
 {% endif %}
 
+{% if security_config %}
+<div class="card" style="margin-top: 2px;">
+  <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px;">
+    <div>
+      <div class="section-label" style="margin: 0;">A0-5b Injection Scanner</div>
+      <div style="font-size: 0.72rem; color: var(--text-faint);">
+        mode: <code>{{ security_config.injection_scanner.mode }}</code> |
+        coverage: <code>{{ security_config.injection_scanner.coverage_mode }}</code>
+        ({{ security_config.injection_scanner.chunk_chars }}x{{ security_config.injection_scanner.max_chunks }})
+      </div>
+    </div>
+    <form
+      method="post"
+      action="{% url 'companion:toggle_injection_scanner' %}"
+      hx-post="{% url 'companion:toggle_injection_scanner' %}"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+      style="margin: 0;"
+    >
+      {% csrf_token %}
+      <input type="hidden" name="enabled" value="{% if scanner_enabled %}false{% else %}true{% endif %}">
+      <button type="submit" class="btn btn-small {% if scanner_enabled %}btn-primary{% endif %}">
+        {% if scanner_enabled %}Scanner: ON (Turn Off){% else %}Scanner: OFF (Turn On){% endif %}
+      </button>
+    </form>
+  </div>
+</div>
+{% endif %}
+
 {% if active_threads %}
 <div class="card" style="margin-top: 2px;">
   <div class="section-label">Active Open Threads ({{ active_threads|length }}/15)</div>

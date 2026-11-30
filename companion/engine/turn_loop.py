@@ -194,11 +194,18 @@ from companion.tools.scaffold_read import (
     SCAFFOLD_TOOL_SCHEMAS,
     make_scaffold_tool_handlers,
 )
+from companion.security.injection_scanner import (
+    format_scan_fence_attrs,
+    scan_untrusted_payload,
+)
 from companion.security.untrusted import (
+    SanitizeReport,
     SecurityConfig,
     TurnTaintState,
     UrlProvenanceAllowlist,
+    fence_external_data,
     load_security_config,
+    sanitize_untrusted_text,
 )
 from companion.tools.web_search import (
     FETCH_WEBPAGE_TOOL_SCHEMA,
@@ -944,6 +951,7 @@ def _make_default_tool_handlers(
     models_cfg: ModelsConfig,
     now_fn: Callable[[], dt.datetime],
     stats_dir: str | Path | None = None,
+    switches_dir: str | Path | None = None,
     repo_dir: str | Path | None = None,
     turn_id: str = "",
     url_allowlist: UrlProvenanceAllowlist | None = None,
@@ -1096,7 +1104,11 @@ def _make_default_tool_handlers(
         )
 
         schemas.append(READ_LOGS_TOOL_SCHEMA)
-        handlers["read_logs"] = make_read_logs_tool_handler(logs_dir=logs_dir)
+        handlers["read_logs"] = make_read_logs_tool_handler(
+            logs_dir=logs_dir,
+            turns_db_path=turns_db_path,
+            active_turn_id=turn_id,
+        )
 
         schemas.append(UPDATE_EMOTIONS_TOOL_SCHEMA)
         handlers["update_emotions"] = make_update_emotions_tool_handler(
@@ -1117,6 +1129,155 @@ def _make_default_tool_handlers(
         schemas.extend(SCAFFOLD_TOOL_SCHEMAS)
         handlers.update(scaffold_handlers)
 
+    def _wrap_web_fetch_with_scanner(
+        base_handler: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def _wrapped(args: dict[str, Any]) -> dict[str, Any]:
+            res = base_handler(args)
+            if not isinstance(res, dict) or not res.get("ok"):
+                return res
+            raw_content = str(res.get("raw_content") or "")
+            existing_report = (
+                res.get("sanitize_report")
+                if isinstance(res.get("sanitize_report"), dict)
+                else None
+            )
+            if not raw_content:
+                content_str = str(res.get("content") or "")
+                if (
+                    content_str.startswith("<external_data ")
+                    and content_str.endswith("\n</external_data>")
+                    and "\n" in content_str
+                ):
+                    raw_content = content_str.split("\n", 1)[1].rsplit(
+                        "\n</external_data>", 1
+                    )[0]
+                else:
+                    raw_content = content_str
+            scan_res = scan_untrusted_payload(
+                raw_content,
+                source="fetch_webpage",
+                turn_id=turn_id,
+                url_or_scope=str(res.get("final_url") or res.get("url") or ""),
+                security_cfg=security_cfg,
+                client=client,
+                models_cfg=models_cfg,
+                logs_dir=logs_dir,
+                stats_dir=stats_dir,
+                switches_dir=switches_dir,
+            )
+            fence_attrs = format_scan_fence_attrs(scan_res)
+            if fence_attrs:
+                san = sanitize_untrusted_text(scan_res.cleaned_text)
+                if existing_report is not None:
+                    san = SanitizeReport(
+                        text=san.text,
+                        invisible_unicode_stripped=max(
+                            san.invisible_unicode_stripped,
+                            int(existing_report.get("invisible_unicode_stripped", 0)),
+                        ),
+                        anomalous_zero_width_flagged=max(
+                            san.anomalous_zero_width_flagged,
+                            int(existing_report.get("anomalous_zero_width_flagged", 0)),
+                        ),
+                        hidden_stripped_nodes=int(
+                            existing_report.get("hidden_stripped_nodes", 0)
+                        ),
+                        hidden_stripped_chars=int(
+                            existing_report.get("hidden_stripped_chars", 0)
+                        ),
+                    )
+                updated = dict(res)
+                updated["content"] = fence_external_data(
+                    san.text,
+                    source="fetch_webpage",
+                    url=str(res.get("final_url") or res.get("url") or ""),
+                    provenance="READ",
+                    report=san,
+                    extra_attrs=fence_attrs,
+                )
+                updated["scanner"] = {
+                    "had_redactions": scan_res.had_redactions,
+                    "stripped_count": scan_res.stripped_count,
+                    "kinds": list(scan_res.kinds),
+                    "scanned_chars": scan_res.scanned_chars,
+                    "total_chars": scan_res.total_chars,
+                    "timed_out": scan_res.timed_out,
+                }
+                return updated
+            return res
+
+        return _wrapped
+
+    def _wrap_web_search_with_scanner(
+        base_handler: Callable[[dict[str, Any]], dict[str, Any]],
+    ) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        def _wrapped(args: dict[str, Any]) -> dict[str, Any]:
+            res = base_handler(args)
+            if not isinstance(res, dict) or not res.get("ok"):
+                return res
+            results = res.get("results")
+            if not isinstance(results, list) or not results:
+                return res
+
+            scanned_items: list[dict[str, Any]] = []
+            cleaned_lines: list[str] = []
+            any_scanned = False
+            for item in results:
+                if not isinstance(item, dict):
+                    continue
+                snippet_raw = str(item.get("raw_snippet") or item.get("snippet") or "")
+                scan_res = scan_untrusted_payload(
+                    snippet_raw,
+                    source="web_search",
+                    turn_id=turn_id,
+                    url_or_scope=str(item.get("url") or ""),
+                    security_cfg=security_cfg,
+                    client=client,
+                    models_cfg=models_cfg,
+                    logs_dir=logs_dir,
+                    stats_dir=stats_dir,
+                    switches_dir=switches_dir,
+                )
+                fence_attrs = format_scan_fence_attrs(scan_res)
+                if fence_attrs:
+                    any_scanned = True
+                    san = sanitize_untrusted_text(scan_res.cleaned_text)
+                    copied = dict(item)
+                    fenced = fence_external_data(
+                        san.text,
+                        source="web_search",
+                        url=str(item.get("url") or ""),
+                        provenance="READ",
+                        report=san,
+                        extra_attrs=fence_attrs,
+                    )
+                    copied["snippet"] = fenced
+                    if "fenced_snippet" in copied:
+                        copied["fenced_snippet"] = fenced
+                    scanned_items.append(copied)
+                    cleaned_lines.append(
+                        f"- {copied.get('title', '')} ({copied.get('url', '')}): {san.text}"
+                    )
+                else:
+                    scanned_items.append(item)
+                    cleaned_lines.append(
+                        f"- {item.get('title', '')} ({item.get('url', '')}): {snippet_raw}"
+                    )
+            if any_scanned:
+                updated = dict(res)
+                updated["results"] = scanned_items
+                if "fenced_results" in updated:
+                    updated["fenced_results"] = fence_external_data(
+                        "\n".join(cleaned_lines),
+                        source="web_search",
+                        provenance="READ",
+                    )
+                return updated
+            return res
+
+        return _wrapped
+
     # Read-only web search & webpage reader (primary-only unless allow_guests=true).
     try:
         ws_cfg = load_web_search_config(web_search_cfg_path)
@@ -1124,17 +1285,21 @@ def _make_default_tool_handlers(
         ws_cfg = None
     if ws_cfg is not None and ws_cfg.enabled and (speaker.is_primary or ws_cfg.allow_guests):
         schemas.append(WEB_SEARCH_TOOL_SCHEMA)
-        handlers["web_search"] = make_web_search_tool_handler(
-            cfg=ws_cfg,
-            http_client=web_search_http_client,
+        handlers["web_search"] = _wrap_web_search_with_scanner(
+            make_web_search_tool_handler(
+                cfg=ws_cfg,
+                http_client=web_search_http_client,
+            )
         )
         if ws_cfg.fetch_enabled:
             schemas.append(FETCH_WEBPAGE_TOOL_SCHEMA)
-            handlers["fetch_webpage"] = make_fetch_webpage_tool_handler(
-                cfg=ws_cfg,
-                http_client=web_search_http_client,
-                allowlist=url_allowlist,
-                security_cfg=security_cfg,
+            handlers["fetch_webpage"] = _wrap_web_fetch_with_scanner(
+                make_fetch_webpage_tool_handler(
+                    cfg=ws_cfg,
+                    http_client=web_search_http_client,
+                    allowlist=url_allowlist,
+                    security_cfg=security_cfg,
+                )
             )
 
     return schemas, handlers
@@ -1306,6 +1471,7 @@ def run_turn(
     suggestions_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
     stats_dir: str | Path | None = None,
+    switches_dir: str | Path | None = None,
     changelog_path: str | Path | None = None,
     repo_dir: str | Path | None = None,
     companion_cfg_path: str | Path | None = None,
@@ -1359,6 +1525,10 @@ def run_turn(
     effective_stats_dir: str | Path | None = stats_dir
     if effective_stats_dir is None and base_data_dir is not None:
         effective_stats_dir = base_data_dir / "stats"
+
+    effective_switches_dir: str | Path | None = switches_dir
+    if effective_switches_dir is None and base_data_dir is not None:
+        effective_switches_dir = base_data_dir / "switches"
 
     effective_changelog_path: str | Path | None = changelog_path
     if effective_changelog_path is None and base_data_dir is not None:
@@ -1595,6 +1765,7 @@ def run_turn(
             models_cfg=cfg,
             now_fn=clock_fn,
             stats_dir=effective_stats_dir,
+            switches_dir=effective_switches_dir,
             repo_dir=repo_dir,
             turn_id=turn_id,
         )
@@ -2117,6 +2288,13 @@ def run_turn(
                         security_cfg=security_cfg,
                         drafts_dir=effective_drafts_dir,
                     )
+                    if tc.name == "read_logs" and isinstance(raw_tool_result, dict):
+                        serialized_logs = json.dumps(raw_tool_result, ensure_ascii=False)
+                        if (
+                            raw_tool_result.get("contains_historical_audit_spans")
+                            or "<historical_security_audit_span" in serialized_logs
+                        ):
+                            taint_state.mark_tainted("security_audit")
                     tool_result = annotate_tool_result(tc.name, tc.arguments, raw_tool_result)
                     if tool_result.get("outcome_state") == "FAILED / UNEXPECTED":
                         err_kind = str(tool_result.get("error_kind") or "semantic_refusal")

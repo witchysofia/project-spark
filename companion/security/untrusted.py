@@ -17,7 +17,9 @@ Implements Phase 02a defense-in-depth primitives:
 from __future__ import annotations
 
 import json
+import os
 import re
+import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from html import escape as html_escape
@@ -95,14 +97,104 @@ _URL_EXTRACT_RE = re.compile(r"https?://[^\s<>\"'\]\)]+", re.IGNORECASE)
 _TRAILING_PUNCT = ".,;:!?)]}'\""
 
 
+VALID_SCANNER_MODES: frozenset[str] = frozenset({"redact_verbatim", "warn_and_fence"})
+VALID_SCANNER_COVERAGE_MODES: frozenset[str] = frozenset({"chunked", "prefix_only"})
+
+
 @dataclass(frozen=True)
 class InjectionScannerConfig:
+    """Configuration for optional `A0-5b` verbatim LLM injection scanner (default OFF)."""
+
     enabled: bool = False
+    mode: str = "redact_verbatim"
     chip: str = "cheap"
     timeout_seconds: float = 10.0
-    chunk_chars: int = 4000
+    max_strip_ratio: float = 0.45
+    confidence_threshold: float = 0.7
+    coverage_mode: str = "chunked"
+    chunk_chars: int = 8000
+    chunk_overlap_chars: int = 400
     max_chunks: int = 4
     audit_log_enabled: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "mode": self.mode,
+            "chip": self.chip,
+            "timeout_seconds": float(self.timeout_seconds),
+            "max_strip_ratio": float(self.max_strip_ratio),
+            "confidence_threshold": float(self.confidence_threshold),
+            "coverage_mode": self.coverage_mode,
+            "chunk_chars": int(self.chunk_chars),
+            "chunk_overlap_chars": int(self.chunk_overlap_chars),
+            "max_chunks": int(self.max_chunks),
+            "audit_log_enabled": bool(self.audit_log_enabled),
+        }
+
+
+def _parse_injection_scanner_config(raw: Any) -> InjectionScannerConfig:
+    if raw is None:
+        return InjectionScannerConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("security.json 'injection_scanner' must be an object")
+
+    scan_enabled = raw.get("enabled", False)
+    if not isinstance(scan_enabled, bool):
+        raise ConfigError("security.json 'injection_scanner.enabled' must be a boolean")
+
+    mode = str(raw.get("mode") or "redact_verbatim").strip().lower()
+    if mode not in VALID_SCANNER_MODES:
+        raise ConfigError(
+            f"security.json injection_scanner.mode must be one of {sorted(VALID_SCANNER_MODES)}, got {mode!r}"
+        )
+    coverage_mode = str(raw.get("coverage_mode") or "chunked").strip().lower()
+    if coverage_mode not in VALID_SCANNER_COVERAGE_MODES:
+        raise ConfigError(
+            f"security.json injection_scanner.coverage_mode must be one of "
+            f"{sorted(VALID_SCANNER_COVERAGE_MODES)}, got {coverage_mode!r}"
+        )
+    chip = str(raw.get("chip") or "cheap").strip().lower()
+    if chip not in ("cheap", "local"):
+        raise ConfigError(
+            f"security.json injection_scanner.chip must be 'cheap' or 'local', got {chip!r}"
+        )
+    timeout_s = float(raw.get("timeout_seconds", 10.0))
+    max_strip_ratio = float(raw.get("max_strip_ratio", 0.45))
+    confidence_threshold = float(raw.get("confidence_threshold", 0.7))
+    chunk_chars = int(raw.get("chunk_chars", 8000))
+    chunk_overlap_chars = int(raw.get("chunk_overlap_chars", 400))
+    max_chunks = int(raw.get("max_chunks", 4))
+    audit_log_enabled = raw.get("audit_log_enabled", True)
+    if not isinstance(audit_log_enabled, bool):
+        raise ConfigError("security.json 'injection_scanner.audit_log_enabled' must be a boolean")
+
+    if timeout_s <= 0 or timeout_s > 60:
+        raise ConfigError("security.json injection_scanner.timeout_seconds must be in (0, 60]")
+    if max_strip_ratio <= 0 or max_strip_ratio > 0.9:
+        raise ConfigError("security.json injection_scanner.max_strip_ratio must be in (0, 0.9]")
+    if confidence_threshold < 0.0 or confidence_threshold > 1.0:
+        raise ConfigError("security.json injection_scanner.confidence_threshold must be in [0, 1]")
+    if chunk_chars < 500 or chunk_chars > 32000:
+        raise ConfigError("security.json injection_scanner.chunk_chars must be between 500 and 32000")
+    if chunk_overlap_chars < 0 or chunk_overlap_chars >= chunk_chars:
+        raise ConfigError("security.json injection_scanner.chunk_overlap_chars must be in [0, chunk_chars)")
+    if max_chunks < 1 or max_chunks > 16:
+        raise ConfigError("security.json injection_scanner.max_chunks must be between 1 and 16")
+
+    return InjectionScannerConfig(
+        enabled=scan_enabled,
+        mode=mode,
+        chip=chip,
+        timeout_seconds=timeout_s,
+        max_strip_ratio=max_strip_ratio,
+        confidence_threshold=confidence_threshold,
+        coverage_mode=coverage_mode,
+        chunk_chars=chunk_chars,
+        chunk_overlap_chars=chunk_overlap_chars,
+        max_chunks=max_chunks,
+        audit_log_enabled=audit_log_enabled,
+    )
 
 
 @dataclass(frozen=True)
@@ -199,27 +291,7 @@ def load_security_config(cfg_path: str | Path | None = None) -> SecurityConfig:
             "must be between 1 and 64"
         )
 
-    raw_scan = raw.get("injection_scanner")
-    if raw_scan is None:
-        raw_scan = {}
-    if not isinstance(raw_scan, dict):
-        raise ConfigError("security.json 'injection_scanner' must be an object")
-    scan_enabled = raw_scan.get("enabled", False)
-    if not isinstance(scan_enabled, bool):
-        raise ConfigError("security.json 'injection_scanner.enabled' must be a boolean")
-    scan_chip = str(raw_scan.get("chip", "cheap")).strip() or "cheap"
-    scan_timeout = float(raw_scan.get("timeout_seconds", 10.0))
-    if scan_timeout <= 0:
-        raise ConfigError("security.json 'injection_scanner.timeout_seconds' must be positive")
-    chunk_chars = int(raw_scan.get("chunk_chars", 4000))
-    max_chunks = int(raw_scan.get("max_chunks", 4))
-    if chunk_chars < 256 or chunk_chars > 32000:
-        raise ConfigError("security.json 'injection_scanner.chunk_chars' must be between 256 and 32000")
-    if max_chunks < 1 or max_chunks > 20:
-        raise ConfigError("security.json 'injection_scanner.max_chunks' must be between 1 and 20")
-    audit_log_enabled = raw_scan.get("audit_log_enabled", True)
-    if not isinstance(audit_log_enabled, bool):
-        raise ConfigError("security.json 'injection_scanner.audit_log_enabled' must be a boolean")
+    scanner_cfg = _parse_injection_scanner_config(raw.get("injection_scanner"))
 
     return SecurityConfig(
         taint_write_policy=policy,
@@ -228,15 +300,40 @@ def load_security_config(cfg_path: str | Path | None = None) -> SecurityConfig:
         max_fetch_redirects=max_redirects,
         pin_connect_ip=pin_connect_ip,
         anomalous_zero_width_threshold=zw_threshold,
-        injection_scanner=InjectionScannerConfig(
-            enabled=scan_enabled,
-            chip=scan_chip,
-            timeout_seconds=scan_timeout,
-            chunk_chars=chunk_chars,
-            max_chunks=max_chunks,
-            audit_log_enabled=audit_log_enabled,
-        ),
+        injection_scanner=scanner_cfg,
     )
+
+
+def set_injection_scanner_enabled(
+    enabled: bool,
+    *,
+    cfg_path: str | Path | None = None,
+) -> SecurityConfig:
+    """Atomically toggle `injection_scanner.enabled` in `config/security.json` (changelog-tracked)."""
+    path = resolve_security_config_path(cfg_path)
+    raw: dict[str, Any] = {}
+    if path.is_file():
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            raw = dict(loaded)
+    current = _parse_injection_scanner_config(raw.get("injection_scanner"))
+    updated_scanner = current.to_dict()
+    updated_scanner["enabled"] = bool(enabled)
+    raw["injection_scanner"] = updated_scanner
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp_path.write_text(
+            json.dumps(raw, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return load_security_config(path)
 
 
 @dataclass(frozen=True)

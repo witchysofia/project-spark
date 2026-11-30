@@ -99,6 +99,11 @@ urlpatterns = [
     path("reflection/dreamcycle/", views.run_dreamcycle_view, name="run_dreamcycle"),
     path("reflection/idle-thoughts/", views.run_idle_thoughts_view, name="run_idle_thoughts"),
     path("reflection/reach-out/", views.run_reachout_view, name="run_reachout"),
+    path(
+        "reflection/security/toggle-scanner/",
+        views.toggle_injection_scanner_view,
+        name="toggle_injection_scanner",
+    ),
     path("api/menu-status/", views.menu_status_view, name="menu_status"),
     path("api/menu-status/stream/", views.menu_status_stream_view, name="menu_status_stream"),
 ]

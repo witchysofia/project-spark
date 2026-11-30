@@ -61,6 +61,7 @@ from companion.engine.reachout import (
     run_reachout_knock,
 )
 from companion.engine.reflection import run_self_reflection
+from companion.engine.session_titles import maybe_spawn_session_title_thread
 from companion.engine.sse import format_sse_event
 from companion.engine.thinking_buffer import (
     append_thinking_chunk,
@@ -114,6 +115,7 @@ from companion.memory.autonomy import (
     revert_change_to_backup,
 )
 from companion.memory.carryover import MAX_CARRYOVER_ITEMS, load_carryover_items
+from companion.memory.changelog import sync_changelog
 from companion.memory.diary import consider_diary_entry, list_diary_summary
 from companion.memory.objections import list_design_objections, respond_to_objection
 from companion.memory.people import format_card_visibility_notice, read_person_card
@@ -144,6 +146,7 @@ from companion.memory.suggestions import (
     summarize_suggestion_triage,
 )
 from companion.memory.threads import list_active_threads
+from companion.security.untrusted import load_security_config, set_injection_scanner_enabled
 
 
 class CompanionLoginView(LoginView):
@@ -829,9 +832,14 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
         turn_row = get_turn(con, turn_id)
         if turn_row is None:
             raise Http404(f"Turn not found: {turn_id}")
-        _require_owned_session(con, turn_row["session_id"], speaker)
+        sess_row = _require_owned_session(con, turn_row["session_id"], speaker)
+        opening_turns = list_session_turns(con, turn_row["session_id"], limit=3)
     finally:
         con.close()
+    opening_user_prompt = next(
+        (str(t.get("content") or "") for t in opening_turns if t.get("role") == "user" and t.get("status") == "done"),
+        "",
+    )
 
     companion_cfg = load_companion_config()
     models_cfg = load_models_config()
@@ -994,6 +1002,14 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                         created_at_utc=ev.data.get("created_at_utc", ""),
                         opened_emotion=ev.data.get("opened_emotion", ""),
                         emotion_source=ev.data.get("emotion_source", ""),
+                    )
+                    maybe_spawn_session_title_thread(
+                        session_id=session_id,
+                        initial_title=sess_row["title"],
+                        user_prompt=opening_user_prompt,
+                        assistant_reply=ev.data.get("content", ""),
+                        models_cfg=models_cfg,
+                        client=client,
                     )
                     yield format_sse_event("done", meta_html)
         except SessionLockedError as exc:
@@ -1621,6 +1637,11 @@ def _reflection_drawer_context(
     except Exception:
         ro_cfg = None
 
+    try:
+        security_cfg = load_security_config()
+    except Exception:
+        security_cfg = None
+
     carryover_items = load_carryover_items()
     active_threads = list_active_threads()
     flagged_count = len(list_autonomous_changes(awaiting_azoth_only=True))
@@ -1639,6 +1660,10 @@ def _reflection_drawer_context(
         "reachout_audit": list_reachout_audit(limit=12),
         "pulse_info": pulse_info,
         "pulse_modules": pulse_modules,
+        "security_config": security_cfg,
+        "scanner_enabled": bool(
+            security_cfg is not None and security_cfg.injection_scanner.enabled
+        ),
         "decision_stats": summarize_decision_stats(),
         "outcomes": outcomes or [],
         "notice": notice,
@@ -1842,4 +1867,46 @@ def drawer_thinking_view(request: HttpRequest) -> HttpResponse:
         request,
         "companion/partials/_drawer_thinking.html",
         {"entries": list_thinking_entries()},
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def toggle_injection_scanner_view(request: HttpRequest) -> HttpResponse:
+    """1-click primary-user toggle for `A0-5b` injection scanner in `config/security.json`."""
+    notice = ""
+    error = ""
+    try:
+        current_cfg = load_security_config()
+        raw_target = (request.POST.get("enabled") or "").strip().lower()
+        if raw_target in ("1", "true", "on", "yes"):
+            next_enabled = True
+        elif raw_target in ("0", "false", "off", "no"):
+            next_enabled = False
+        else:
+            next_enabled = not current_cfg.injection_scanner.enabled
+        updated_cfg = set_injection_scanner_enabled(next_enabled)
+        try:
+            sync_changelog()
+        except Exception:
+            pass
+        state_word = "ENABLED" if updated_cfg.injection_scanner.enabled else "DISABLED"
+        log_companion_event(
+            category="security",
+            level="info",
+            message=f"A0-5b injection scanner {state_word} via UI toggle in config/security.json",
+            detail={"enabled": updated_cfg.injection_scanner.enabled},
+        )
+        notice = (
+            f"A0-5b injection scanner {state_word} in config/security.json "
+            "(config diff synced to changelog)."
+        )
+    except Exception as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        _reflection_drawer_context(notice=notice, error=error),
     )
