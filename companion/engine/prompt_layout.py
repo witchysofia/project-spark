@@ -69,13 +69,55 @@ def escape_prompt_tags(text: str, *, is_guest: bool = False) -> str:
     return cleaned
 
 
+_SHELF_SECTION_RE = re.compile(
+    r"^=== SHELF:\s*([^\n=]+?)\s*===\s*\n",
+    re.MULTILINE,
+)
+
+
+def wrap_shelf_for_instruction_style(
+    shelf_text: str,
+    *,
+    instruction_style: str = "standard",
+) -> str:
+    """Thin structural shelf wrapper for chip parity (zero semantic rewriting or directive drift).
+
+    - `"standard"`: returns `shelf_text` byte-identical.
+    - `"anthropic"`: wraps each `=== SHELF: <filename> ===` section verbatim inside
+      `<shelf_file name="<filename>">...</shelf_file>`.
+    """
+    style = (instruction_style or "standard").strip().lower()
+    if style != "anthropic" or not shelf_text:
+        return shelf_text
+
+    matches = list(_SHELF_SECTION_RE.finditer(shelf_text))
+    if not matches:
+        return f'<shelf_file name="shelf">\n{shelf_text.strip()}\n</shelf_file>'
+
+    wrapped_parts: list[str] = []
+    for idx, match in enumerate(matches):
+        fname = match.group(1).strip()
+        body_start = match.end()
+        body_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(shelf_text)
+        body = shelf_text[body_start:body_end].strip()
+        wrapped_parts.append(f'<shelf_file name="{fname}">\n{body}\n</shelf_file>')
+    return "\n\n".join(wrapped_parts)
+
+
 def build_block1_turn_protocol(
     *,
     speaker_display_name: str,
     primary_display_name: str = "Sofia",
+    instruction_style: str = "standard",
 ) -> str:
     """Stable Block 1 turn protocol (enduring rules across turns and intra-turn rounds)."""
     host_name = (primary_display_name or "Host").strip()
+    style = (instruction_style or "standard").strip().lower()
+    anthropic_tool_line = (
+        "\n- Invoke tools directly via structured tool_use blocks when needed; emit plain text otherwise."
+        if style == "anthropic"
+        else ""
+    )
     return (
         "\n\n=== TURN PROTOCOL ===\n"
         "- Begin every reply with a brief 1 to 3 sentence `<shadow>...</shadow>` note "
@@ -105,6 +147,7 @@ def build_block1_turn_protocol(
         "- Pay close attention to explicit tool outcome lines (`SUCCEEDED AND WROTE`, "
         "`SUCCEEDED (READ-ONLY)`, `RAN BUT FOUND NOTHING / NO-OP`, `FAILED / UNEXPECTED`): "
         "never invent retrieved memories or claim a tool wrote when it was a no-op or failed."
+        f"{anthropic_tool_line}"
     )
 
 
@@ -270,11 +313,19 @@ def assemble_turn_prompt(
     has_untagged_history: bool = False,
     primary_display_name: str = "Sofia",
     onboarding_notice: str = "",
+    instruction_style: str = "standard",
+    history_window_trimmed_note: str = "",
+    active_suppressions_note: str = "",
 ) -> AssembledTurnPrompt:
     """Assemble Block 1 (immutable system), Block 2 (verbatim history), and Block 3 (turn context)."""
+    styled_shelf = wrap_shelf_for_instruction_style(
+        shelf_text,
+        instruction_style=instruction_style,
+    )
     protocol_text = build_block1_turn_protocol(
         speaker_display_name=speaker.display_name,
         primary_display_name=primary_display_name,
+        instruction_style=instruction_style,
     )
     speaker_static = build_block1_speaker_static(
         speaker,
@@ -287,7 +338,7 @@ def assemble_turn_prompt(
     )
 
     block1_parts: tuple[tuple[str, str], ...] = (
-        ("block1_shelf", shelf_text),
+        ("block1_shelf", styled_shelf),
         ("block1_turn_protocol", protocol_text),
         ("block1_speaker_static", speaker_static),
         ("block1_tool_help", tool_help_block),
@@ -319,6 +370,8 @@ def assemble_turn_prompt(
         ("block3_changelog", changelog_block.strip()),
         ("block3_matched_cues", matched_cues_block.strip()),
         ("block3_runtime_inventory", inventory_block.strip()),
+        ("block3_history_window_trimmed", history_window_trimmed_note.strip()),
+        ("block3_active_suppressions", active_suppressions_note.strip()),
         ("block3_format_reminder", drift_note.strip()),
     ]
     non_empty_b3 = tuple((name, text) for name, text in raw_block3 if text)
