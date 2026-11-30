@@ -24,17 +24,33 @@ import datetime as dt
 import hashlib
 import inspect
 import json
+import os
 import re
 import sqlite3
 import time
+import uuid
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from companion.auth import SpeakerIdentity, default_primary_speaker
-from companion.config import ModelsConfig, load_companion_config, load_models_config
+from companion.config import (
+    ModelsConfig,
+    infer_data_dir_from_turns_db,
+    load_companion_config,
+    load_models_config,
+)
 from companion.engine.clock import build_clock_block
+from companion.engine.context_fit import (
+    BASE_HISTORY_TURN_WINDOW,
+    DEFAULT_STEPPED_EVICTION_CHUNK,
+    estimate_message_tokens,
+    estimate_text_tokens,
+    fit_history_groups,
+    shrink_history_groups_on_overflow,
+    slice_stepped_history,
+)
 from companion.engine.prompt_layout import (
     PROMPT_LAYOUT_VERSION,
     assemble_turn_prompt,
@@ -66,6 +82,7 @@ from companion.guards.db import (
     get_meta,
     get_session_turns_window,
     get_turn,
+    list_active_suppressions,
     list_session_turns,
     list_sessions_with_counts,
     open_locks_db,
@@ -75,7 +92,8 @@ from companion.guards.db import (
 from companion.guards.dedupe import action_key, claim_once
 from companion.guards.killswitch import outbound_enabled
 from companion.llm.classifier import classify_emotion
-from companion.llm.client import LLMClient, ToolCall
+from companion.llm.client import LLMClient, LLMError, ToolCall
+from companion.llm.errors import ERROR_CONTEXT_EXCEEDED, classify_exception
 from companion.logging_store import (
     READ_LOGS_TOOL_SCHEMA,
     log_companion_event,
@@ -134,7 +152,7 @@ from companion.memory.people import (
     make_update_person_notes_tool_handler,
     person_profile_exists,
 )
-from companion.memory.promotion import list_drafts
+from companion.memory.promotion import list_drafts, resolve_drafts_dir
 from companion.memory.router import (
     LIST_SESSIONS_TOOL_SCHEMA,
     READ_SESSION_TURNS_TOOL_SCHEMA,
@@ -176,6 +194,12 @@ from companion.tools.scaffold_read import (
     SCAFFOLD_TOOL_SCHEMAS,
     make_scaffold_tool_handlers,
 )
+from companion.security.untrusted import (
+    SecurityConfig,
+    TurnTaintState,
+    UrlProvenanceAllowlist,
+    load_security_config,
+)
 from companion.tools.web_search import (
     FETCH_WEBPAGE_TOOL_SCHEMA,
     WEB_SEARCH_TOOL_SCHEMA,
@@ -187,7 +211,9 @@ from companion.tools.web_search import (
 MAX_TOOL_ROUNDS = 4
 DEFAULT_VALIDATION_RETRIES_PER_TOOL = 1
 VALID_TURN_MODES: frozenset[str] = frozenset({"chat", "deep"})
-RECENT_HISTORY_LIMIT = 30
+RECENT_HISTORY_LIMIT = BASE_HISTORY_TURN_WINDOW
+STEPPED_EVICTION_CHUNK = DEFAULT_STEPPED_EVICTION_CHUNK
+HISTORY_PROMPT_HEADROOM_TOKENS = 2048
 NATIVE_THINKING_DEBUG_META_KEY = "native_thinking_debug_state"
 
 _DSML_LEAK_RE = re.compile(
@@ -202,10 +228,10 @@ def resolve_turn_mode(raw: object) -> str:
     return "deep" if cleaned == "deep" else "chat"
 
 
-def _stream_chat_supports_kwarg(stream_chat_fn: Callable[..., Any], kwarg_name: str) -> bool:
-    """Return True if `stream_chat_fn` accepts `kwarg_name` as a keyword argument."""
+def _callable_supports_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    """Return True if `fn` accepts `kwarg_name` or arbitrary `**kwargs`."""
     try:
-        params = inspect.signature(stream_chat_fn).parameters
+        params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
     if kwarg_name in params:
@@ -213,9 +239,113 @@ def _stream_chat_supports_kwarg(stream_chat_fn: Callable[..., Any], kwarg_name: 
     return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
+_stream_chat_supports_kwarg = _callable_supports_kwarg
+
+
 def _stream_chat_supports_tool_choice(stream_chat_fn: Callable[..., Any]) -> bool:
     """Return True if `stream_chat_fn` accepts a `tool_choice` keyword argument."""
-    return _stream_chat_supports_kwarg(stream_chat_fn, "tool_choice")
+    return _callable_supports_kwarg(stream_chat_fn, "tool_choice")
+
+
+def _build_turn_url_allowlist(
+    *,
+    current_user_prompt: str,
+    security_cfg: SecurityConfig,
+    library_dir: str | Path | None = None,
+    data_dir: Path | None = None,
+) -> UrlProvenanceAllowlist:
+    """Build the always-on per-turn URL provenance allowlist (A0-5a).
+
+    Seeds strictly from:
+    1. Current turn's incoming user message (`is_direct_user_prompt=True`).
+    2. Bookmarks (`data/bookmarks.json`) and `reading_log` entries explicitly
+       carrying `human_reviewed is True`.
+
+    NEVER seeds from prior session turns or `recent_sessions` (intentional
+    trade-off blocking quote-replay laundering, Charter Clause III).
+    """
+    allowlist = UrlProvenanceAllowlist(
+        secondary_max_query_chars=security_cfg.secondary_max_query_chars,
+    )
+    if current_user_prompt:
+        allowlist.add_text(current_user_prompt, is_direct_user_prompt=True)
+
+    # Optional human-reviewed bookmarks store (`data/bookmarks.json`).
+    if data_dir is not None:
+        bookmarks_path = data_dir / "bookmarks.json"
+        if bookmarks_path.is_file():
+            try:
+                raw_bm = json.loads(bookmarks_path.read_text(encoding="utf-8"))
+                entries = (
+                    raw_bm.get("entries")
+                    if isinstance(raw_bm, dict)
+                    else (raw_bm if isinstance(raw_bm, list) else [])
+                )
+                if isinstance(entries, list):
+                    allowlist.add_reviewed_entries(entries)
+            except (OSError, ValueError):
+                pass
+
+    # Optional `reading_log` library block (entries explicitly marked `human_reviewed: true`).
+    try:
+        from companion.memory.library import resolve_library_dir
+
+        rl_path = resolve_library_dir(library_dir) / "reading_log.json"
+        if rl_path.is_file():
+            raw_rl = json.loads(rl_path.read_text(encoding="utf-8"))
+            if isinstance(raw_rl, dict):
+                raw_claims = raw_rl.get("claims") or raw_rl.get("entries") or []
+                if isinstance(raw_claims, list):
+                    allowlist.add_reviewed_entries(raw_claims)
+    except (OSError, ValueError):
+        pass
+
+    return allowlist
+
+
+def _stamp_tainted_draft_file(
+    draft_id: str,
+    *,
+    source_urls: Sequence[str],
+    taint_notice: str,
+    drafts_dir: str | Path | None = None,
+) -> bool:
+    """Atomically stamp `tainted_turn: true` and `source_urls` onto a Pending Draft JSON file."""
+    clean_id = (draft_id or "").strip()
+    if not clean_id:
+        return False
+    base_dir = resolve_drafts_dir(drafts_dir).resolve()
+    target_path = (base_dir / f"{clean_id}.json").resolve()
+    if target_path.parent != base_dir or not target_path.is_file():
+        return False
+    try:
+        record = json.loads(target_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(record, dict):
+        return False
+    existing_urls = [
+        str(u).strip() for u in (record.get("source_urls") or []) if str(u).strip()
+    ]
+    merged_urls = sorted(
+        set(existing_urls) | {str(u).strip() for u in source_urls if str(u).strip()}
+    )
+    record["tainted_turn"] = True
+    record["source_urls"] = merged_urls
+    if taint_notice:
+        record["taint_notice"] = taint_notice
+    tmp_path = target_path.parent / f".{target_path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp_path.write_text(
+            json.dumps(record, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+    return True
 
 
 def _sanitize_leaked_tool_markup(text: str) -> str:
@@ -492,6 +622,7 @@ def _build_runtime_inventory(
     max_tokens: int | None = None,
     max_tool_rounds: int | None = None,
     turns_con: sqlite3.Connection | None = None,
+    locks_con: sqlite3.Connection | None = None,
     library_dir: str | Path | None = None,
     drafts_dir: str | Path | None = None,
     suggestions_dir: str | Path | None = None,
@@ -592,6 +723,19 @@ def _build_runtime_inventory(
                             base_s += f" last_turns_summary({';'.join(snips)})"
                         s_parts.append(base_s)
                     lines.append("recent_sessions: " + " | ".join(s_parts))
+            except Exception:
+                pass
+        if locks_con is not None:
+            try:
+                active_sups = list_active_suppressions(locks_con, now=utc_dt.timestamp())
+                if active_sups:
+                    sup_parts = [
+                        f"{s['target_channel']}({s['mode']},{s['reason']},{int(round(s['remaining_s']))}s)"
+                        for s in active_sups[:6]
+                    ]
+                    if len(active_sups) > 6:
+                        sup_parts.append(f"+{len(active_sups) - 6} more")
+                    lines.append("active_suppressions: " + ", ".join(sup_parts))
             except Exception:
                 pass
     lines.append(f"outbound_enabled: {out_str}")
@@ -802,6 +946,8 @@ def _make_default_tool_handlers(
     stats_dir: str | Path | None = None,
     repo_dir: str | Path | None = None,
     turn_id: str = "",
+    url_allowlist: UrlProvenanceAllowlist | None = None,
+    security_cfg: SecurityConfig | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Callable[[dict[str, Any]], dict[str, Any]]]]:
     def _handle_load_block(args: dict[str, Any]) -> dict[str, Any]:
         return load_block(
@@ -917,21 +1063,30 @@ def _make_default_tool_handlers(
         )
 
         schemas.append(SELF_REFLECT_TOOL_SCHEMA)
-        handlers["self_reflect"] = make_self_reflect_tool_handler(
-            client=client,
-            models_cfg=models_cfg,
-            turns_db_path=turns_db_path,
-            locks_db_path=locks_db_path,
-            shelf_dir=shelf_dir,
-            library_dir=library_dir,
-            drafts_dir=drafts_dir,
-            archive_dir=archive_dir,
-            diary_dir=diary_dir,
-            objections_dir=objections_dir,
-            suggestions_dir=suggestions_dir,
-            companion_cfg_path=companion_cfg_path,
-            now_fn=now_fn,
-        )
+        reflect_kwargs: dict[str, Any] = {
+            "client": client,
+            "models_cfg": models_cfg,
+            "turns_db_path": turns_db_path,
+            "locks_db_path": locks_db_path,
+            "shelf_dir": shelf_dir,
+            "library_dir": library_dir,
+            "drafts_dir": drafts_dir,
+            "archive_dir": archive_dir,
+            "diary_dir": diary_dir,
+            "objections_dir": objections_dir,
+            "suggestions_dir": suggestions_dir,
+            "stats_dir": stats_dir,
+            "logs_dir": logs_dir,
+            "companion_cfg_path": companion_cfg_path,
+            "now_fn": now_fn,
+        }
+        # Forward backups_dir and changes_dir cleanly (supported once Phase 03c lands,
+        # while remaining import-independent during parallel execution).
+        if _callable_supports_kwarg(make_self_reflect_tool_handler, "backups_dir"):
+            reflect_kwargs["backups_dir"] = backups_dir
+        if _callable_supports_kwarg(make_self_reflect_tool_handler, "changes_dir"):
+            reflect_kwargs["changes_dir"] = changes_dir
+        handlers["self_reflect"] = make_self_reflect_tool_handler(**reflect_kwargs)
 
         schemas.append(REVIEW_SHELF_PROPOSAL_TOOL_SCHEMA)
         handlers["review_shelf_proposal"] = make_review_shelf_proposal_tool_handler(
@@ -978,6 +1133,8 @@ def _make_default_tool_handlers(
             handlers["fetch_webpage"] = make_fetch_webpage_tool_handler(
                 cfg=ws_cfg,
                 http_client=web_search_http_client,
+                allowlist=url_allowlist,
+                security_cfg=security_cfg,
             )
 
     return schemas, handlers
@@ -989,6 +1146,11 @@ def _execute_tool_call(
     handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]],
     seen_tools: dict[tuple[str, str], bool],
     turn_id: str,
+    speaker: SpeakerIdentity | None = None,
+    taint_state: TurnTaintState | None = None,
+    url_allowlist: UrlProvenanceAllowlist | None = None,
+    security_cfg: SecurityConfig | None = None,
+    drafts_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     canonical_args = json.dumps(tc.arguments, sort_keys=True, separators=(",", ":"))
     target = str(
@@ -996,6 +1158,7 @@ def _execute_tool_call(
         or tc.arguments.get("query")
         or tc.arguments.get("username")
         or tc.arguments.get("target")
+        or tc.arguments.get("url")
         or tc.arguments.get("path")
         or tc.arguments.get("symbol_name")
         or tc.arguments.get("stream")
@@ -1016,7 +1179,107 @@ def _execute_tool_call(
             "tool": tc.name,
             "error": f"unknown tool {tc.name!r}",
         }
-    return handler(tc.arguments)
+
+    # Defense-in-depth always-on URL provenance check (runs even if extra_tool_handlers
+    # replaced `fetch_webpage`).
+    if tc.name == "fetch_webpage" and url_allowlist is not None:
+        req_url = str(tc.arguments.get("url") or "").strip()
+        ok_url, url_reason = url_allowlist.check_url(req_url)
+        if not ok_url:
+            return {
+                "status": "refused",
+                "tool": tc.name,
+                "ok": False,
+                "url": req_url,
+                "error": f"url provenance blocked: {url_reason}",
+                "error_kind": "semantic_refusal",
+            }
+
+    # Voice-laundering taint write guard (runs AFTER extra_tool_handlers merge):
+    # - Hard-blocks direct live mutation tools on web-tainted turns (zero receipts).
+    # - Carves out `propose_memory_update` to stage `tainted_turn: true` Pending Drafts.
+    routed_tainted_draft_reason = ""
+    if taint_state is not None and taint_state.web_tainted:
+        is_readonly_thread_list = (
+            tc.name == "manage_threads"
+            and str(tc.arguments.get("action") or "").strip().lower() == "list"
+        )
+        if not is_readonly_thread_list:
+            check_args = dict(tc.arguments)
+            if (
+                tc.name == "update_person_notes"
+                and not str(check_args.get("username") or "").strip()
+                and speaker is not None
+            ):
+                check_args["username"] = speaker.username
+            policy_action, policy_reason = taint_state.check_tool_write(
+                tc.name,
+                check_args,
+                security_cfg,
+            )
+            if policy_action == "block":
+                return {
+                    "status": "refused",
+                    "tool": tc.name,
+                    "error": policy_reason,
+                    "error_kind": "semantic_refusal",
+                    "tainted_turn": True,
+                    "source_urls": list(taint_state.taint_sources),
+                }
+            if policy_action == "route_to_tainted_draft":
+                routed_tainted_draft_reason = policy_reason
+
+    result = handler(tc.arguments)
+
+    if routed_tainted_draft_reason and isinstance(result, dict):
+        draft_id = str(result.get("draft_id") or "").strip()
+        if result.get("status") == "drafted" and draft_id:
+            taint_urls = list(taint_state.taint_sources) if taint_state is not None else []
+            _stamp_tainted_draft_file(
+                draft_id,
+                source_urls=taint_urls,
+                taint_notice=routed_tainted_draft_reason,
+                drafts_dir=drafts_dir,
+            )
+            result = {
+                **result,
+                "tainted_turn": True,
+                "source_urls": taint_urls,
+                "taint_notice": routed_tainted_draft_reason,
+            }
+
+    # Dynamic same-turn allowlist extension & web-taint marking on external reads.
+    if isinstance(result, dict):
+        if tc.name == "web_search" and result.get("ok") is not False:
+            returned_urls: list[str] = []
+            for item in result.get("results") or []:
+                if isinstance(item, dict):
+                    raw_u = str(item.get("url") or "").strip()
+                    if raw_u:
+                        returned_urls.append(raw_u)
+            if url_allowlist is not None and returned_urls:
+                url_allowlist.add_urls(returned_urls, is_direct_user_prompt=False)
+            if taint_state is not None and (
+                returned_urls or result.get("results") or result.get("fenced_summary")
+            ):
+                if returned_urls:
+                    for u in returned_urls:
+                        taint_state.mark_tainted(u)
+                else:
+                    taint_state.mark_tainted(f"web_search:{tc.arguments.get('query', '')}")
+        elif tc.name == "fetch_webpage" and result.get("ok") is not False:
+            if taint_state is not None and (
+                result.get("content") or result.get("final_url") or result.get("url")
+            ):
+                src_u = str(
+                    result.get("final_url")
+                    or result.get("url")
+                    or tc.arguments.get("url")
+                    or "fetch_webpage"
+                ).strip()
+                taint_state.mark_tainted(src_u)
+
+    return result
 
 
 def run_turn(
@@ -1049,6 +1312,7 @@ def run_turn(
     outbound_cfg_path: str | Path | None = None,
     web_search_cfg_path: str | Path | None = None,
     web_search_http_client: Any = None,
+    security_cfg_path: str | Path | None = None,
     extra_tool_schemas: list[dict[str, Any]] | None = None,
     extra_tool_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
     include_thoughts: bool = False,
@@ -1073,50 +1337,56 @@ def run_turn(
     lock_key = f"session:{session_id}"
     lock_acquired = False
 
-    # Keep isolated test runs from touching live data/diary, data/objections, or data/changelog.json.
+    # A5: derive data root cleanly in both live (`data/db/turns.sqlite`) and `tmp_path` test layouts.
+    base_data_dir = infer_data_dir_from_turns_db(turns_db_path)
+
     effective_diary_dir: str | Path | None = diary_dir
-    if effective_diary_dir is None and turns_db_path is not None:
-        effective_diary_dir = Path(turns_db_path).parent / "diary"
+    if effective_diary_dir is None and base_data_dir is not None:
+        effective_diary_dir = base_data_dir / "diary"
 
     effective_objections_dir: str | Path | None = objections_dir
-    if effective_objections_dir is None and turns_db_path is not None:
-        effective_objections_dir = Path(turns_db_path).parent / "objections"
+    if effective_objections_dir is None and base_data_dir is not None:
+        effective_objections_dir = base_data_dir / "objections"
 
     effective_suggestions_dir: str | Path | None = suggestions_dir
-    if effective_suggestions_dir is None and turns_db_path is not None:
-        effective_suggestions_dir = Path(turns_db_path).parent / "suggestions"
+    if effective_suggestions_dir is None and base_data_dir is not None:
+        effective_suggestions_dir = base_data_dir / "suggestions"
 
     effective_logs_dir: str | Path | None = logs_dir
-    if effective_logs_dir is None and turns_db_path is not None:
-        effective_logs_dir = Path(turns_db_path).parent / "logs"
+    if effective_logs_dir is None and base_data_dir is not None:
+        effective_logs_dir = base_data_dir / "logs"
 
     effective_stats_dir: str | Path | None = stats_dir
-    if effective_stats_dir is None and turns_db_path is not None:
-        effective_stats_dir = Path(turns_db_path).parent / "stats"
+    if effective_stats_dir is None and base_data_dir is not None:
+        effective_stats_dir = base_data_dir / "stats"
 
     effective_changelog_path: str | Path | None = changelog_path
-    if effective_changelog_path is None and turns_db_path is not None:
-        effective_changelog_path = Path(turns_db_path).parent / "changelog.json"
+    if effective_changelog_path is None and base_data_dir is not None:
+        effective_changelog_path = base_data_dir / "changelog.json"
 
     effective_carryover_path: str | Path | None = None
-    if turns_db_path is not None:
-        effective_carryover_path = Path(turns_db_path).parent / "carryover.json"
+    if base_data_dir is not None:
+        effective_carryover_path = base_data_dir / "carryover.json"
 
     effective_backups_dir: str | Path | None = backups_dir
-    if effective_backups_dir is None and turns_db_path is not None:
-        effective_backups_dir = Path(turns_db_path).parent / "backups"
+    if effective_backups_dir is None and base_data_dir is not None:
+        effective_backups_dir = base_data_dir / "backups"
 
     effective_changes_dir: str | Path | None = changes_dir
-    if effective_changes_dir is None and turns_db_path is not None:
-        effective_changes_dir = Path(turns_db_path).parent / "changes"
+    if effective_changes_dir is None and base_data_dir is not None:
+        effective_changes_dir = base_data_dir / "changes"
 
     effective_shelf_proposals_dir: str | Path | None = shelf_proposals_dir
-    if effective_shelf_proposals_dir is None and turns_db_path is not None:
-        effective_shelf_proposals_dir = Path(turns_db_path).parent / "shelf_proposals"
+    if effective_shelf_proposals_dir is None and base_data_dir is not None:
+        effective_shelf_proposals_dir = base_data_dir / "shelf_proposals"
 
     effective_attachments_dir: str | Path | None = attachments_dir
-    if effective_attachments_dir is None and turns_db_path is not None:
-        effective_attachments_dir = Path(turns_db_path).parent / "attachments"
+    if effective_attachments_dir is None and base_data_dir is not None:
+        effective_attachments_dir = base_data_dir / "attachments"
+
+    effective_drafts_dir: str | Path | None = drafts_dir
+    if effective_drafts_dir is None and base_data_dir is not None:
+        effective_drafts_dir = base_data_dir / "drafts"
 
     try:
         if not arm_once(locks_con, lock_key, stale_after_s=lock_stale_after_s):
@@ -1168,30 +1438,50 @@ def run_turn(
             last_overall_ts=last_overall_ts,
         )
 
-        # Server-verified authenticated speaker identity & conversation history count.
-        recent_turns = list_session_turns(
-            turns_con,
-            session_id,
-            limit=RECENT_HISTORY_LIMIT + 1,
+        # A0-3: Epoch-pinned stepped Block 2 eviction (whole turns ONLY, ZERO summarization).
+        # Oscillates across [RECENT_HISTORY_LIMIT .. RECENT_HISTORY_LIMIT + STEPPED_EVICTION_CHUNK)
+        # so 9/10 turns in long sessions append strictly at the tail of Block 2!
+        all_session_turns = list_session_turns(turns_con, session_id, limit=None)
+        done_session_rows = [
+            r
+            for r in all_session_turns
+            if r["turn_id"] != turn_id
+            and r["status"] == "done"
+            and r["role"] in ("user", "assistant")
+        ]
+        incoming_user_row: dict[str, Any] | None = None
+        if done_session_rows and done_session_rows[-1]["role"] == "user":
+            incoming_user_row = done_session_rows[-1]
+            prior_done_rows = done_session_rows[:-1]
+        else:
+            prior_done_rows = done_session_rows
+
+        stepped_prior_rows, stepped_evicted_count = slice_stepped_history(
+            prior_done_rows,
+            base_window=RECENT_HISTORY_LIMIT,
+            step_chunk=STEPPED_EVICTION_CHUNK,
+        )
+        selected_turns = stepped_prior_rows + (
+            [incoming_user_row] if incoming_user_row is not None else []
         )
         messages, last_user_prompt = _recent_messages_from_turns(
-            recent_turns,
+            selected_turns,
             exclude_turn_id=turn_id,
             supports_vision=tier.supports_vision,
             attachments_dir=effective_attachments_dir,
         )
         # Exclude the just-posted user message in this exchange when checking if
-        # Azoth has ever spoken with this account before (count completed assistant turns
-        # OR completed prior turns excluding the current pending assistant turn and the
-        # single opening user turn if there are no prior assistant replies).
+        # the companion has ever spoken with this account before.
         exclude_for_prior: list[str] = [turn_id]
         completed_assistant_before = [
-            r for r in recent_turns if r["role"] == "assistant" and r["status"] == "done"
+            r for r in all_session_turns if r["role"] == "assistant" and r["status"] == "done"
         ]
         if not completed_assistant_before:
-            # First exchange in this session: exclude this session's lone opening user message
-            # so a brand-new guest sees prior_completed_turns_with_speaker=0.
-            user_done = [r["turn_id"] for r in recent_turns if r["role"] == "user" and r["status"] == "done"]
+            user_done = [
+                r["turn_id"]
+                for r in all_session_turns
+                if r["role"] == "user" and r["status"] == "done"
+            ]
             if len(user_done) == 1:
                 exclude_for_prior.append(user_done[0])
 
@@ -1268,12 +1558,22 @@ def run_turn(
 
         session_turn_index = len(completed_assistant_before)
 
+        # A0-5a: Always-on URL provenance allowlist + per-turn voice-laundering taint tracker.
+        security_cfg = load_security_config(security_cfg_path)
+        url_allowlist = _build_turn_url_allowlist(
+            current_user_prompt=last_user_prompt,
+            security_cfg=security_cfg,
+            library_dir=library_dir,
+            data_dir=base_data_dir,
+        )
+        taint_state = TurnTaintState()
+
         tool_schemas, handlers = _make_default_tool_handlers(
             speaker=active_speaker,
             block_filter=block_filter,
             claim_filter=claim_filter,
             library_dir=library_dir,
-            drafts_dir=drafts_dir,
+            drafts_dir=effective_drafts_dir,
             turns_db_path=turns_db_path,
             locks_db_path=locks_db_path,
             archive_dir=archive_dir,
@@ -1289,6 +1589,8 @@ def run_turn(
             companion_cfg_path=companion_cfg_path,
             web_search_cfg_path=web_search_cfg_path,
             web_search_http_client=web_search_http_client,
+            url_allowlist=url_allowlist,
+            security_cfg=security_cfg,
             client=llm,
             models_cfg=cfg,
             now_fn=clock_fn,
@@ -1344,8 +1646,9 @@ def run_turn(
             max_tokens=effective_max_tokens,
             max_tool_rounds=base_tool_rounds,
             turns_con=turns_con,
+            locks_con=locks_con,
             library_dir=library_dir,
-            drafts_dir=drafts_dir,
+            drafts_dir=effective_drafts_dir,
             suggestions_dir=effective_suggestions_dir,
             carryover_path=effective_carryover_path,
             outbound_cfg_path=outbound_cfg_path,
@@ -1459,8 +1762,14 @@ def run_turn(
             )
             show_format_reminder = _has_untagged_assistant_messages(messages) or reinstated_rate
 
-        # Ontological 4-Block assembly (`A0-2`): Block 1 (immutable system), Block 2 (verbatim
-        # prior history), Block 3 (<turn_context> adjacent to incoming user turn), Block 4 (tail).
+        # Ontological 4-Block assembly (`A0-2` + `A0-1` instruction_style + `A0-3` trim notice).
+        trim_note = (
+            f"=== HISTORY WINDOW ===\n"
+            f"Earlier {stepped_evicted_count} whole message(s) in this session sit outside the "
+            "active Block 2 window (never summarized; use `read_session_turns` if needed)."
+            if stepped_evicted_count > 0
+            else ""
+        )
         assembled = assemble_turn_prompt(
             shelf_text=shelf.rendered_text,
             speaker=active_speaker,
@@ -1479,19 +1788,81 @@ def run_turn(
             has_untagged_history=show_format_reminder,
             primary_display_name=companion_cfg.primary_display_name,
             onboarding_notice=onboarding_notice,
+            instruction_style=getattr(tier, "instruction_style", "standard"),
+            history_window_trimmed_note=trim_note,
         )
         stable_system_prompt = assembled.system_prompt
         messages = assembled.messages
         history_msg_count = assembled.history_msg_count
+
+        # A0-3: Pre-flight whole-turn context-window fit (never summarizes prose).
+        context_window = int(getattr(tier, "context_window_tokens", 128_000) or 128_000)
+        fixed_system_tokens = estimate_text_tokens(stable_system_prompt)
+        fixed_tools_tokens = (
+            estimate_text_tokens(json.dumps(tool_schemas, sort_keys=True, ensure_ascii=False))
+            if tool_schemas
+            else 0
+        )
+        block3_user_tokens = sum(
+            estimate_message_tokens(m) for m in messages[history_msg_count:]
+        )
+        max_history_tokens = max(
+            0,
+            context_window
+            - fixed_system_tokens
+            - fixed_tools_tokens
+            - block3_user_tokens
+            - effective_max_tokens
+            - HISTORY_PROMPT_HEADROOM_TOKENS,
+        )
+        if history_msg_count > 0:
+            fitted_history, dropped_by_fit = fit_history_groups(
+                messages[:history_msg_count],
+                max_history_tokens=max_history_tokens,
+            )
+            if dropped_by_fit > 0:
+                messages = fitted_history + messages[history_msg_count:]
+                history_msg_count = len(fitted_history)
+                log_companion_event(
+                    category="context_fit",
+                    level="info",
+                    message=(
+                        f"[{turn_id}] Trimmed {dropped_by_fit} oldest whole message(s) "
+                        f"to fit context_window_tokens={context_window}"
+                    ),
+                    detail={
+                        "turn_id": turn_id,
+                        "session_id": session_id,
+                        "dropped_messages": dropped_by_fit,
+                        "context_window_tokens": context_window,
+                        "max_history_tokens": max_history_tokens,
+                    },
+                    logs_dir=effective_logs_dir,
+                    now_utc=turn_now_utc,
+                )
+
         turn_entry_msg_count = len(messages)
         supports_tool_choice = _stream_chat_supports_tool_choice(llm.stream_chat)
-        supports_reasoning_effort = _stream_chat_supports_kwarg(
+        supports_reasoning_effort = _callable_supports_kwarg(
             llm.stream_chat, "reasoning_effort"
         )
-        supports_include_thoughts = _stream_chat_supports_kwarg(
+        supports_include_thoughts = _callable_supports_kwarg(
             llm.stream_chat, "include_thoughts"
         )
+        supports_history_cache_index = _callable_supports_kwarg(
+            llm.stream_chat, "history_cache_index"
+        )
+        supports_prompt_cache_key = _callable_supports_kwarg(
+            llm.stream_chat, "prompt_cache_key"
+        )
+        supports_cache_system = _callable_supports_kwarg(llm.stream_chat, "cache_system")
+        turn_prompt_cache_key = (
+            f"project-spark:{session_id}"
+            if getattr(tier, "send_prompt_cache_key", False)
+            else None
+        )
         turn_reasoning_effort = "high" if effective_mode == "deep" else "low"
+        overflow_retried = False
 
         # Allow up to `base_tool_rounds` of tool calls (+up to `max_validation_retries` bonus rounds on schema validation retries).
         round_index = 0
@@ -1528,6 +1899,7 @@ def run_turn(
             round_text_parts: list[str] = []
             round_thought_parts: list[str] = []
             round_tool_calls: tuple[ToolCall, ...] = ()
+            round_raw_assistant_blocks: tuple[dict[str, Any], ...] = ()
             round_prompt_tokens = 0
             round_completion_tokens = 0
             round_cache_read_tokens: int | None = None
@@ -1550,51 +1922,98 @@ def run_turn(
                 stream_kwargs["reasoning_effort"] = turn_reasoning_effort
             if include_thoughts and supports_include_thoughts:
                 stream_kwargs["include_thoughts"] = True
+            if supports_history_cache_index and history_msg_count > 0:
+                stream_kwargs["history_cache_index"] = history_msg_count - 1
+            if supports_cache_system and tier.provider == "anthropic":
+                stream_kwargs["cache_system"] = True
+            if supports_prompt_cache_key and turn_prompt_cache_key:
+                stream_kwargs["prompt_cache_key"] = turn_prompt_cache_key
 
-            for chunk in llm.stream_chat(tier, **stream_kwargs):
-                if chunk.kind == "thought":
-                    if chunk.text:
-                        round_thought_parts.append(chunk.text)
-                        yield TurnEvent(
-                            "thought",
-                            {
-                                "round_index": round_index,
-                                "text": chunk.text,
-                                "is_summary": bool(chunk.is_summary),
-                            },
+            try:
+                for chunk in llm.stream_chat(tier, **stream_kwargs):
+                    if chunk.kind == "thought":
+                        if chunk.text:
+                            round_thought_parts.append(chunk.text)
+                            yield TurnEvent(
+                                "thought",
+                                {
+                                    "round_index": round_index,
+                                    "text": chunk.text,
+                                    "is_summary": bool(chunk.is_summary),
+                                },
+                            )
+                    elif chunk.kind == "text":
+                        round_text_parts.append(chunk.text)
+                        for parsed in round_parser.feed(chunk.text):
+                            if parsed.kind == "shadow":
+                                if parsed.text:
+                                    if parsed.text not in round_shadow_notes:
+                                        round_shadow_notes.append(parsed.text)
+                                    combined_so_far = "\n\n".join(round_shadow_notes)
+                                    if combined_so_far != last_shadow_emitted:
+                                        last_shadow_emitted = combined_so_far
+                                        yield TurnEvent("shadow", {"shadow_note": combined_so_far})
+                                elif not last_shadow_emitted:
+                                    yield TurnEvent("shadow", {"shadow_note": ""})
+                            elif parsed.kind == "token":
+                                if not talking_emitted:
+                                    yield TurnEvent("portrait", {"state": "talking"})
+                                    talking_emitted = True
+                                yield TurnEvent("token", {"text": parsed.text})
+                    elif chunk.kind == "done":
+                        round_tool_calls = chunk.tool_calls
+                        round_raw_assistant_blocks = tuple(
+                            getattr(chunk, "raw_assistant_blocks", ())
+                            or getattr(chunk, "anthropic_content_blocks", ())
+                            or ()
                         )
-                elif chunk.kind == "text":
-                    round_text_parts.append(chunk.text)
-                    for parsed in round_parser.feed(chunk.text):
-                        if parsed.kind == "shadow":
-                            if parsed.text:
-                                if parsed.text not in round_shadow_notes:
-                                    round_shadow_notes.append(parsed.text)
-                                combined_so_far = "\n\n".join(round_shadow_notes)
-                                if combined_so_far != last_shadow_emitted:
-                                    last_shadow_emitted = combined_so_far
-                                    yield TurnEvent("shadow", {"shadow_note": combined_so_far})
-                            elif not last_shadow_emitted:
-                                yield TurnEvent("shadow", {"shadow_note": ""})
-                        elif parsed.kind == "token":
-                            if not talking_emitted:
-                                yield TurnEvent("portrait", {"state": "talking"})
-                                talking_emitted = True
-                            yield TurnEvent("token", {"text": parsed.text})
-                elif chunk.kind == "done":
-                    round_tool_calls = chunk.tool_calls
-                    if chunk.model:
-                        actual_model = chunk.model
-                    if chunk.endpoint:
-                        actual_endpoint = chunk.endpoint
-                    round_prompt_tokens = chunk.prompt_tokens
-                    round_completion_tokens = chunk.completion_tokens
-                    round_cache_read_tokens = chunk.cache_read_tokens
-                    round_cache_creation_tokens = chunk.cache_creation_tokens
-                    round_uncached_input_tokens = chunk.uncached_input_tokens
-                    round_cache_reporting_status = chunk.cache_reporting_status
-                    total_prompt_tokens += chunk.prompt_tokens
-                    total_completion_tokens += chunk.completion_tokens
+                        if chunk.model:
+                            actual_model = chunk.model
+                        if chunk.endpoint:
+                            actual_endpoint = chunk.endpoint
+                        round_prompt_tokens = chunk.prompt_tokens
+                        round_completion_tokens = chunk.completion_tokens
+                        round_cache_read_tokens = chunk.cache_read_tokens
+                        round_cache_creation_tokens = chunk.cache_creation_tokens
+                        round_uncached_input_tokens = chunk.uncached_input_tokens
+                        round_cache_reporting_status = chunk.cache_reporting_status
+                        total_prompt_tokens += chunk.prompt_tokens
+                        total_completion_tokens += chunk.completion_tokens
+            except LLMError as exc:
+                err_cat = getattr(exc, "category", "") or classify_exception(exc)
+                if (
+                    round_index == 0
+                    and not overflow_retried
+                    and not talking_emitted
+                    and err_cat == ERROR_CONTEXT_EXCEEDED
+                    and history_msg_count > 0
+                ):
+                    shrunk_history, dropped_overflow = shrink_history_groups_on_overflow(
+                        messages[:history_msg_count]
+                    )
+                    if dropped_overflow > 0:
+                        overflow_retried = True
+                        messages = shrunk_history + messages[history_msg_count:]
+                        history_msg_count = len(shrunk_history)
+                        turn_entry_msg_count = len(messages)
+                        log_companion_event(
+                            category="context_fit",
+                            level="warning",
+                            message=(
+                                f"[{turn_id}] Round-0 context_exceeded: dropped {dropped_overflow} "
+                                "oldest whole message(s) and retrying once"
+                            ),
+                            detail={
+                                "turn_id": turn_id,
+                                "session_id": session_id,
+                                "dropped_messages": dropped_overflow,
+                                "error": str(exc)[:240],
+                            },
+                            logs_dir=effective_logs_dir,
+                            now_utc=clock_fn(),
+                        )
+                        continue
+                raise
 
             try:
                 tools_serialized = (
@@ -1683,6 +2102,8 @@ def run_turn(
                 }
                 if round_thought_parts:
                     assistant_tool_msg["reasoning_content"] = "".join(round_thought_parts)
+                if round_raw_assistant_blocks:
+                    assistant_tool_msg["raw_assistant_blocks"] = list(round_raw_assistant_blocks)
                 messages.append(assistant_tool_msg)
                 for tc in round_tool_calls:
                     raw_tool_result = _execute_tool_call(
@@ -1690,6 +2111,11 @@ def run_turn(
                         handlers=handlers,
                         seen_tools=seen_tools,
                         turn_id=turn_id,
+                        speaker=active_speaker,
+                        taint_state=taint_state,
+                        url_allowlist=url_allowlist,
+                        security_cfg=security_cfg,
+                        drafts_dir=effective_drafts_dir,
                     )
                     tool_result = annotate_tool_result(tc.name, tc.arguments, raw_tool_result)
                     if tool_result.get("outcome_state") == "FAILED / UNEXPECTED":

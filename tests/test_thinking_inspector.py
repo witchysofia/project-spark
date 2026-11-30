@@ -47,6 +47,7 @@ class _ThinkingStubLLMClient(LLMClient):
         temperature: float | None = None,
         tool_choice: str | None = None,
         reasoning_effort: str | None = None,
+        **_extra: Any,
     ) -> Iterator[StreamChunk]:
         yield from self._stream_rounds.pop(0)
 
