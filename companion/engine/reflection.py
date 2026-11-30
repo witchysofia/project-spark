@@ -89,6 +89,10 @@ from companion.memory.autonomy import (
     list_autonomous_changes,
     respond_to_flagged_change,
 )
+from companion.memory.contradiction_nli import (
+    is_l1_eligible_block,
+    run_post_write_l1_check,
+)
 from companion.memory.diary import (
     DIARY_VERBATIM_WINDOW,
     READ_DIARY_TOOL_SCHEMA,
@@ -1975,6 +1979,7 @@ def _execute_library_block_action(
                     "block_id": block_id,
                     "change_id": applied["change_id"],
                     "target_path": applied["target_path"],
+                    "diff": applied.get("diff"),
                 }
             if operation == "upsert_claim":
                 _assert_reflection_sink_valid(
@@ -2043,6 +2048,7 @@ def _execute_library_block_action(
             "block_id": block_id,
             "change_id": applied["change_id"],
             "target_path": applied["target_path"],
+            "diff": applied.get("diff"),
         }
 
     return _complete_and_apply_json_action(
@@ -2695,6 +2701,8 @@ def run_self_reflection(
     stats_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
+    vectors_db_path: str | Path | None = None,
+    embedding_client: Any = None,
     optins_path: str | Path | None = None,
     scheduled_knocks_path: str | Path | None = None,
     speaker_trust_tiers: Mapping[str, str] | None = None,
@@ -2782,6 +2790,15 @@ def run_self_reflection(
             Path(switches_dir)
             if switches_dir is not None
             else (base_data_dir / "switches" if base_data_dir is not None else None)
+        )
+        effective_vectors_db_path = (
+            Path(vectors_db_path)
+            if vectors_db_path is not None
+            else (
+                Path(turns_db_path).parent / "memory_vectors.sqlite"
+                if turns_db_path is not None
+                else None
+            )
         )
         effective_optins_path = (
             Path(optins_path)
@@ -3683,6 +3700,55 @@ def run_self_reflection(
                 now_utc=now_utc,
             )
 
+        # Post-write Core L1 contradiction NLI hook for autonomous Tier 2 writes (non-fatal).
+        for outcome in outcomes:
+            if outcome.get("status") != "updated":
+                continue
+            raw_written = str(
+                outcome.get("block_id") or outcome.get("action") or ""
+            ).strip().lower()
+            written_block = _ACTION_TO_LIBRARY_BLOCK_ID.get(raw_written, raw_written)
+            if not is_l1_eligible_block(written_block):
+                continue
+            diff = outcome.get("diff") if isinstance(outcome.get("diff"), dict) else {}
+            if diff.get("action") in ("archived", "reaffirmed"):
+                continue
+            written_cid = str(diff.get("claim_id") or "").strip()
+            written_text = str(diff.get("after") or "").strip()
+            if not written_cid or not written_text:
+                continue
+            owner_scope = (
+                written_block.split("/", 1)[1]
+                if is_valid_person_block_id(written_block)
+                else companion_cfg.primary_username
+            )
+            try:
+                l1_res = run_post_write_l1_check(
+                    block_id=written_block,
+                    claim_id=written_cid,
+                    claim_text=written_text,
+                    owner_scope=owner_scope,
+                    vectors_db_path=effective_vectors_db_path,
+                    embedding_client=embedding_client,
+                    llm_client=llm,
+                    models_cfg=cfg,
+                    stats_dir=effective_stats_dir,
+                    switches_dir=effective_switches_dir,
+                    logs_dir=effective_logs_dir,
+                    now_utc=now_utc,
+                )
+                if l1_res.get("ran"):
+                    outcome["l1_nli"] = l1_res
+            except Exception as exc:
+                log_companion_event(
+                    category="memory",
+                    level="warning",
+                    message=f"Reflection post-write L1 NLI failed non-fatally for {written_block}: {exc}",
+                    detail={"block_id": written_block, "claim_id": written_cid, "error": str(exc)},
+                    logs_dir=effective_logs_dir,
+                    now_utc=now_utc,
+                )
+
         reviewed_cnt = mark_turns_reflection_reviewed(turns_con, reviewed_ids)
         # A5: advance autonomous-digest cursor ONLY after Phase 2 completes.
         set_meta(turns_con, _META_LAST_AUTONOMOUS_DIGEST_TS, str(now_epoch))
@@ -3785,6 +3851,8 @@ def make_self_reflect_tool_handler(
     stats_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
+    vectors_db_path: str | Path | None = None,
+    embedding_client: Any = None,
     optins_path: str | Path | None = None,
     companion_cfg_path: str | Path | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
@@ -3808,6 +3876,8 @@ def make_self_reflect_tool_handler(
             stats_dir=stats_dir,
             logs_dir=logs_dir,
             switches_dir=switches_dir,
+            vectors_db_path=vectors_db_path,
+            embedding_client=embedding_client,
             optins_path=optins_path,
             companion_cfg_path=companion_cfg_path,
             now_fn=now_fn,
