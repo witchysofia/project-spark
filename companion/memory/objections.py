@@ -232,3 +232,112 @@ def make_read_design_objections_tool_handler(
         }
 
     return _handler
+
+
+# ---------------------------------------------------------------------------
+# Feedback response seen-state helpers (`turns.sqlite -> meta["feedback_responses_seen_ids"]`)
+# ---------------------------------------------------------------------------
+
+FEEDBACK_RESPONSES_SEEN_META_KEY = "feedback_responses_seen_ids"
+
+
+def make_feedback_response_seen_key(
+    kind: str,
+    item_id: str,
+    *,
+    status: str = "",
+    responded_at_utc: str | None = None,
+) -> str:
+    """Canonical idempotent key for a responded objection or suggestion."""
+    clean_kind = str(kind or "").strip().lower()
+    clean_id = str(item_id or "").strip()
+    clean_status = str(status or "").strip().lower()
+    clean_ts = str(responded_at_utc or "").strip()
+    return f"{clean_kind}:{clean_id}:{clean_status}:{clean_ts}"
+
+
+def _load_seen_feedback_keys(turns_con: Any) -> set[str]:
+    from companion.guards.db import get_meta
+
+    raw = get_meta(turns_con, FEEDBACK_RESPONSES_SEEN_META_KEY)
+    if not raw:
+        return set()
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return set()
+    if not isinstance(parsed, list):
+        return set()
+    return {str(x) for x in parsed if str(x).strip()}
+
+
+def get_unseen_responded_objections(
+    turns_con: Any,
+    *,
+    objections_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return objections with a written primary host response not yet marked seen in `turns.sqlite`."""
+    seen = _load_seen_feedback_keys(turns_con)
+    unseen: list[dict[str, Any]] = []
+    for rec in list_design_objections(objections_dir=objections_dir):
+        if rec.get("status") == "open":
+            continue
+        if not str(rec.get("sofia_response") or "").strip():
+            continue
+        oid = str(rec.get("objection_id") or "").strip()
+        seen_key = make_feedback_response_seen_key(
+            "objection",
+            oid,
+            status=str(rec.get("status") or ""),
+            responded_at_utc=rec.get("responded_at_utc"),
+        )
+        if seen_key in seen or oid in seen:
+            continue
+        enriched = dict(rec)
+        enriched["seen_key"] = seen_key
+        unseen.append(enriched)
+    return unseen
+
+
+def get_unseen_feedback_responses(
+    turns_con: Any,
+    *,
+    objections_dir: str | Path | None = None,
+    suggestions_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Return unseen responded objections and suggestions plus their canonical seen keys."""
+    from companion.memory.suggestions import get_unseen_responded_suggestions
+
+    unseen_obj = get_unseen_responded_objections(
+        turns_con,
+        objections_dir=objections_dir,
+    )
+    unseen_sug = get_unseen_responded_suggestions(
+        turns_con,
+        suggestions_dir=suggestions_dir,
+    )
+    keys = [str(item["seen_key"]) for item in unseen_obj] + [
+        str(item["seen_key"]) for item in unseen_sug
+    ]
+    return {
+        "objections": unseen_obj,
+        "suggestions": unseen_sug,
+        "keys": keys,
+    }
+
+
+def mark_feedback_responses_seen(
+    turns_con: Any,
+    keys: list[str] | tuple[str, ...] | set[str],
+) -> list[str]:
+    """Persist responded objection/suggestion seen keys into `turns.sqlite -> meta`."""
+    from companion.guards.db import set_meta
+
+    incoming = [str(k).strip() for k in keys if str(k).strip()]
+    if not incoming:
+        return sorted(_load_seen_feedback_keys(turns_con))
+    seen = _load_seen_feedback_keys(turns_con)
+    seen.update(incoming)
+    ordered = sorted(seen)
+    set_meta(turns_con, FEEDBACK_RESPONSES_SEEN_META_KEY, json.dumps(ordered))
+    return ordered

@@ -466,3 +466,62 @@ def make_read_suggestions_tool_handler(
         }
 
     return _handler
+
+
+def get_unseen_responded_suggestions(
+    turns_con: Any,
+    *,
+    suggestions_dir: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """Return suggestions with a written primary host response not yet marked seen in `turns.sqlite`."""
+    from companion.memory.objections import (
+        _load_seen_feedback_keys,
+        make_feedback_response_seen_key,
+    )
+
+    seen = _load_seen_feedback_keys(turns_con)
+    unseen: list[dict[str, Any]] = []
+    for rec in list_suggestions(suggestions_dir=suggestions_dir):
+        if rec.get("status") == "open":
+            continue
+        if not str(rec.get("sofia_response") or "").strip():
+            continue
+        sid = str(rec.get("suggestion_id") or "").strip()
+        seen_key = make_feedback_response_seen_key(
+            "suggestion",
+            sid,
+            status=str(rec.get("status") or ""),
+            responded_at_utc=rec.get("responded_at_utc"),
+        )
+        if seen_key in seen or sid in seen:
+            continue
+        enriched = dict(rec)
+        enriched["seen_key"] = seen_key
+        unseen.append(enriched)
+    return unseen
+
+
+def get_unseen_feedback_responses(
+    turns_con: Any,
+    *,
+    objections_dir: str | Path | None = None,
+    suggestions_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Delegate to unified `turns.sqlite -> meta['feedback_responses_seen_ids']` helper."""
+    from companion.memory.objections import get_unseen_feedback_responses as _get_unseen
+
+    return _get_unseen(
+        turns_con,
+        objections_dir=objections_dir,
+        suggestions_dir=suggestions_dir,
+    )
+
+
+def mark_feedback_responses_seen(
+    turns_con: Any,
+    keys: list[str] | tuple[str, ...] | set[str],
+) -> list[str]:
+    """Delegate to unified `turns.sqlite -> meta['feedback_responses_seen_ids']` marker."""
+    from companion.memory.objections import mark_feedback_responses_seen as _mark_seen
+
+    return _mark_seen(turns_con, keys)
