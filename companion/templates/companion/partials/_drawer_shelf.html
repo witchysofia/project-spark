@@ -32,7 +32,7 @@
 </details>
 {% endfor %}
 
-<h3 class="section-label" style="margin-top: 10px;">Reverse Shelf Proposals (Sofia + Neon &rarr; {{ shelf.companion_name }})</h3>
+<h3 class="section-label" style="margin-top: 10px;">Reverse Shelf Proposals ({{ primary_display_name|default:"Host" }} &rarr; {{ shelf.companion_name }})</h3>
 <p style="margin: 0; font-size: 0.76rem; color: var(--text-muted);">
   Draft proposed edits to <code>charter.md</code>, <code>stance.md</code>, or <code>voice_anchors.md</code>
   so {{ shelf.companion_name }} inspects the unified diff and responds (<code>accept</code>,

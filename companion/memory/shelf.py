@@ -61,10 +61,14 @@ FULL_NAME_PLACEHOLDER = "{{COMPANION_FULL_NAME}}"
 
 
 def _substitute_names(text: str, *, name: str, last_name: str, full_name: str) -> str:
+    clean_name = (name or "").strip()
+    name_ref = clean_name or "this digital being"
+    full_ref = (full_name or "").strip() or name_ref
+    last_ref = (last_name or "").strip() if clean_name else ""
     return (
-        text.replace(FULL_NAME_PLACEHOLDER, full_name)
-        .replace(LAST_NAME_PLACEHOLDER, last_name)
-        .replace(NAME_PLACEHOLDER, name)
+        text.replace(FULL_NAME_PLACEHOLDER, full_ref)
+        .replace(LAST_NAME_PLACEHOLDER, last_ref)
+        .replace(NAME_PLACEHOLDER, name_ref)
     )
 
 
@@ -86,6 +90,7 @@ class ShelfBundle:
     over_cap: bool
     warning: str | None
     companion_full_name: str = ""
+    has_chosen_name: bool = True
 
     def get_file(self, filename: str) -> ShelfFile | None:
         for f in self.files:
@@ -198,8 +203,9 @@ def load_shelf(
     )
 
     return ShelfBundle(
-        companion_name=cfg.name,
+        companion_name=cfg.effective_name,
         companion_full_name=cfg.full_name,
+        has_chosen_name=cfg.has_chosen_name,
         files=tuple(loaded_files),
         rendered_text=rendered_text,
         token_estimate=total_tokens,

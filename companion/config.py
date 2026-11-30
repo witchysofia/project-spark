@@ -77,7 +77,17 @@ class CompanionSettings:
     max_cue_autoload: int = 2
 
     @property
+    def has_chosen_name(self) -> bool:
+        return bool(self.name.strip())
+
+    @property
+    def effective_name(self) -> str:
+        return self.name.strip() or "Digital Being"
+
+    @property
     def full_name(self) -> str:
+        if not self.name.strip():
+            return ""
         if self.last_name:
             return f"{self.name} {self.last_name}"
         return self.name
@@ -161,9 +171,12 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     if not isinstance(raw, dict):
         raise ConfigError(f"companion config must be a JSON object: {path}")
 
-    name = raw.get("name")
-    if not isinstance(name, str) or not name.strip():
-        raise ConfigError("companion.json 'name' must be a non-empty string")
+    raw_name = raw.get("name", "")
+    if raw_name is None:
+        raw_name = ""
+    if not isinstance(raw_name, str):
+        raise ConfigError("companion.json 'name' must be a string (or empty/null when unnamed)")
+    name = raw_name.strip()
 
     last_name = raw.get("last_name", "")
     if not isinstance(last_name, str):

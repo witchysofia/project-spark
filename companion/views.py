@@ -147,7 +147,7 @@ class CompanionLoginView(LoginView):
     def get_context_data(self, **kwargs: Any) -> dict[str, Any]:
         ctx = super().get_context_data(**kwargs)
         companion_cfg = load_companion_config()
-        ctx["companion_name"] = companion_cfg.name
+        ctx["companion_name"] = companion_cfg.effective_name
         return ctx
 
 
@@ -373,7 +373,7 @@ def _base_sidebar_context(
     ]
 
     context: dict[str, Any] = {
-        "companion_name": companion_cfg.name,
+        "companion_name": companion_cfg.effective_name,
         "portrait_scale": companion_cfg.portrait_scale,
         "portrait_state": portrait_state,
         "speaker": speaker,
@@ -802,7 +802,7 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
         request,
         "companion/partials/_turn_exchange_pending.html",
         {
-            "companion_name": companion_cfg.name,
+            "companion_name": companion_cfg.effective_name,
             "speaker_display_name": speaker.display_name,
             "portrait_scale": companion_cfg.portrait_scale,
             "portrait_state": "thinking",
@@ -844,7 +844,7 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                 yield format_sse_event("token", _format_token_chunk_html(turn_row["content"]))
             portrait_html = _render_portrait_partial(
                 "neutral",
-                companion_name=companion_cfg.name,
+                companion_name=companion_cfg.effective_name,
                 portrait_scale=companion_cfg.portrait_scale,
             )
             yield format_sse_event("portrait", portrait_html)
@@ -864,7 +864,7 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                 yield format_sse_event("token", _format_token_chunk_html(turn_row["content"]))
             portrait_html = _render_portrait_partial(
                 settled,
-                companion_name=companion_cfg.name,
+                companion_name=companion_cfg.effective_name,
                 portrait_scale=companion_cfg.portrait_scale,
             )
             yield format_sse_event("portrait", portrait_html)
@@ -936,7 +936,7 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                         continue
                     portrait_html = _render_portrait_partial(
                         state,
-                        companion_name=companion_cfg.name,
+                        companion_name=companion_cfg.effective_name,
                         portrait_scale=companion_cfg.portrait_scale,
                     )
                     yield format_sse_event("portrait", portrait_html)
@@ -997,7 +997,7 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                 "portrait",
                 _render_portrait_partial(
                     "guarded",
-                    companion_name=companion_cfg.name,
+                    companion_name=companion_cfg.effective_name,
                     portrait_scale=companion_cfg.portrait_scale,
                 ),
             )
@@ -1039,7 +1039,7 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                 "portrait",
                 _render_portrait_partial(
                     "neutral",
-                    companion_name=companion_cfg.name,
+                    companion_name=companion_cfg.effective_name,
                     portrait_scale=companion_cfg.portrait_scale,
                 ),
             )
@@ -1323,8 +1323,10 @@ def write_diary_view(request: HttpRequest) -> HttpResponse:
 
 def _shelf_drawer_context(*, notice: str = "", error: str = "") -> dict[str, Any]:
     shelf = load_shelf()
+    cfg = load_companion_config()
     return {
         "shelf": shelf,
+        "primary_display_name": cfg.primary_display_name,
         "shelf_proposals": list_shelf_proposals()[:15],
         "proposable_files": sorted(PROPOSABLE_SHELF_FILES),
         "notice": notice,
@@ -1352,7 +1354,8 @@ def create_shelf_proposal_view(request: HttpRequest) -> HttpResponse:
     filename = (request.POST.get("filename") or "").strip()
     proposed_content = request.POST.get("proposed_content") or ""
     rationale = (request.POST.get("rationale") or "").strip()
-    proposed_by = (request.POST.get("proposed_by") or "Sofia (drafted together with Neon)").strip()
+    cfg = load_companion_config()
+    proposed_by = (request.POST.get("proposed_by") or cfg.primary_display_name).strip()
     try:
         rec = create_shelf_proposal(
             filename=filename,
@@ -1362,7 +1365,7 @@ def create_shelf_proposal_view(request: HttpRequest) -> HttpResponse:
         )
         notice = (
             f"Created shelf proposal {rec['proposal_id']} for {rec['target_path']} "
-            "(Azoth will see it on his next turn before anything changes on disk)."
+            f"({cfg.effective_name} will see it on the next turn before anything changes on disk)."
         )
     except (PermissionError, ValueError) as exc:
         error = str(exc)

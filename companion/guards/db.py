@@ -214,19 +214,19 @@ def resolve_turn_speaker(
     role: str,
     *,
     owner_username: str = "",
-    companion_name: str = "Azoth",
-    primary_username: str = "sofia",
-    primary_display_name: str = "Sofia",
+    companion_name: str = "Digital Being",
+    primary_username: str = "host",
+    primary_display_name: str = "Host",
 ) -> str:
-    """Resolve a human/entity display name (`Azoth`, `Sofia`, or `@guest`) for a turn."""
+    """Resolve a speaker display label (`companion_name`, `primary_display_name`, or `@guest`)."""
     norm_role = (role or "").strip().lower()
     if norm_role == "assistant":
-        return (companion_name or "Azoth").strip()
+        return (companion_name or "Digital Being").strip()
     if norm_role == "user":
         owner = (owner_username or "").strip().lower()
-        prim = (primary_username or "sofia").strip().lower()
+        prim = (primary_username or "host").strip().lower()
         if not owner or owner == prim:
-            return (primary_display_name or "Sofia").strip()
+            return (primary_display_name or "Host").strip()
         return f"@{owner}"
     return norm_role or "system"
 
@@ -234,9 +234,9 @@ def resolve_turn_speaker(
 def _safe_companion_names() -> tuple[str, str, str]:
     try:
         cfg = load_companion_config()
-        return cfg.name, cfg.primary_username, cfg.primary_display_name
+        return cfg.effective_name, cfg.primary_username, cfg.primary_display_name
     except Exception:
-        return "Azoth", "sofia", "Sofia"
+        return "Digital Being", "host", "Host"
 
 
 def _migrate_turns_schema(con: sqlite3.Connection) -> None:

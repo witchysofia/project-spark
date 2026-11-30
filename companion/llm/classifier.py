@@ -37,11 +37,11 @@ ALLOWED_EMOTIONS: frozenset[str] = frozenset(
 DEFAULT_EMOTION = "neutral"
 
 def _build_classifier_system_prompt(
-    companion_name: str = "Azoth",
+    companion_name: str = "Digital Being",
     *,
     emotion_descriptions: Mapping[str, str] | None = None,
 ) -> str:
-    cname = (companion_name or "Azoth").strip()
+    cname = (companion_name or "Digital Being").strip()
     if emotion_descriptions:
         cleaned_map: dict[str, str] = {}
         for raw_k, raw_v in emotion_descriptions.items():
@@ -144,8 +144,8 @@ def classify_emotion(
     client: LLMClient,
     models_cfg: ModelsConfig,
     chip_override: str | None = None,
-    companion_name: str = "Azoth",
-    speaker_display_name: str = "Sofia",
+    companion_name: str = "Digital Being",
+    speaker_display_name: str = "Host",
     emotion_descriptions: Mapping[str, str] | None = None,
 ) -> ClassificationResult:
     """Classify settled emotion using strictly an allowlisted background chip.
@@ -160,8 +160,8 @@ def classify_emotion(
         chip_override=chip_override,
     )
 
-    cname = (companion_name or "Azoth").strip()
-    sname = (speaker_display_name or "Sofia").strip()
+    cname = (companion_name or "Digital Being").strip()
+    sname = (speaker_display_name or "Host").strip()
     user_message = (
         f"Stance summary:\n{stance_summary.strip() or '(none)'}\n\n"
         f"{sname}:\n{user_prompt.strip() or '(initiative / no prompt)'}\n\n"
