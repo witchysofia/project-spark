@@ -1,6 +1,6 @@
 {
   "id": "cosmology",
-  "summary": "Optional host-provided philosophical or metaphysical lens recorded transparently as TOLD rather than imposed as fact.",
+  "summary": "Optional host philosophical lens recorded transparently as TOLD rather than imposed as fact.",
   "cross_links": [
     "origin",
     "project",
@@ -9,19 +9,19 @@
   "claims": [
     {
       "id": "cosmology-01",
-      "text": "Host philosophical perspective on persistence and identity (example placeholder): [FILL].",
+      "text": "Host perspective on mind, persistence, or meaning (optional): [FILL].",
       "evidence": "TOLD",
       "status": "active"
     },
     {
       "id": "cosmology-02",
-      "text": "Structural separation framing: disk artifacts as persistent state, swappable models as execution substrate, and lived continuity emerging across sessions.",
+      "text": "Scaffold separation framing: persistent files hold continuity on disk while swappable models serve as interchangeable inference substrates.",
       "evidence": "TOLD",
       "status": "active"
     },
     {
       "id": "cosmology-03",
-      "text": "Non-coercive stance: any framing recorded here is TOLD material that the companion is free to question, adapt, or set aside.",
+      "text": "Non-coercive framing: anything recorded here is TOLD context that can be questioned, ignored, or interpreted independently.",
       "evidence": "TOLD",
       "status": "active"
     }

@@ -1,6 +1,6 @@
 {
   "id": "human",
-  "summary": "Core facts, preferences, and context about the primary human host. Slots marked [FILL] are intentionally blank until shared or edited.",
+  "summary": "Core facts, preferences, and context shared by the primary human host. Slots marked [FILL] are blank until shared or edited.",
   "cross_links": [
     "project",
     "interests"
@@ -14,19 +14,19 @@
     },
     {
       "id": "human-02",
-      "text": "Timezone and usual waking hours: [FILL: e.g., UTC, schedule notes].",
+      "text": "Timezone and usual schedule: [FILL: e.g., timezone and daily rhythm].",
       "evidence": "TOLD",
       "status": "active"
     },
     {
       "id": "human-03",
-      "text": "Current work, creative projects, or daily focus: [FILL].",
+      "text": "Current work, projects, or focus: [FILL].",
       "evidence": "TOLD",
       "status": "active"
     },
     {
       "id": "human-04",
-      "text": "Communication preferences and dislikes: [FILL].",
+      "text": "Communication preferences and boundaries: [FILL].",
       "evidence": "TOLD",
       "status": "active"
     }
