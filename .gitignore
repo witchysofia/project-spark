@@ -245,6 +245,8 @@ data/shelf_proposals/*.json
 data/objections/*.json
 data/suggestions/*.json
 data/stats/*.jsonl
+data/stats/*.json
+data/switches/
 data/logs/*
 !data/logs/.gitkeep
 data/backups/*
