@@ -166,6 +166,7 @@ REFLECTION_ACTIONS: tuple[str, ...] = (
     "denied_drafts",
     "flagged_changes",
     "reach_out",
+    "schedule_knock",
 )
 _REFLECTION_ACTION_SET: frozenset[str] = frozenset(REFLECTION_ACTIONS)
 # Accept `"changes"` as a parser alias for `"position_changes"` (which targets
@@ -281,7 +282,10 @@ _TRIAGE_SYSTEM_SUFFIX = (
     "available when justified denied drafts exist) and decide for each whether to "
     "`revise`, `stand_by` with a counter-rationale, or `withdraw`.\n"
     "- `reach_out`: Optional initiative knock (only when offered) to decide whether to "
-    "reach out to the primary host on concrete, verifiable grounds.\n\n"
+    "reach out to the primary host on concrete, verifiable grounds.\n"
+    "- `schedule_knock`: Schedule a future reach-out knock opportunity in "
+    "`data/scheduled_knocks.json` (max 3 pending slots, >=15m lead, >=30m spacing, "
+    "with written `rationale`; never sends a message on your behalf).\n\n"
     "Read-only lookups during reflection:\n"
     "- You may optionally include `\"load_blocks\": [\"human\", \"people/lucas\", ...]` in your "
     "triage JSON so those Tier 2 library blocks are pre-loaded for free into Phase 2.\n"
@@ -1047,7 +1051,7 @@ def _check_auto_reflection_cooldown(
 
 
 def _format_autonomous_change_digest_line(rec: dict[str, Any]) -> str:
-    """Format a single read-only digest line for an autonomous dreamcycle/idle_thoughts write."""
+    """Format a single read-only digest line for an autonomous tune/dreamcycle/idle_thoughts write."""
     ts = str(rec.get("timestamp_utc") or "")
     source = str(rec.get("source") or "")
     block = str(rec.get("block_id") or rec.get("target_path") or "")
@@ -1143,14 +1147,14 @@ def _mark_expired_knocks_seen(turns_con: Any, knock_ids: list[str]) -> None:
 def _render_expired_knocks_notice(receipts: list[dict[str, Any]]) -> str:
     if not receipts:
         return ""
-    lines = ["=== EXPIRED SCHEDULED KNOCKS (UNREAD RECEIPTS — MEASURED) ==="]
+    lines = ["=== EXPIRED SCHEDULED KNOCKS (HOST WAS OFFLINE) ==="]
     for rec in receipts[:10]:
         kid = str(rec.get("knock_id") or "")
         sched_for = str(rec.get("scheduled_for_utc") or "")
         exp_at = str(rec.get("expired_at_utc") or "")
         rationale = " ".join(str(rec.get("rationale") or "").split())[:160]
         lines.append(
-            f"- [{kid}] scheduled_for={sched_for} expired_at={exp_at} (>48h overdue): {rationale}"
+            f"- [{kid}] scheduled_for={sched_for} | expired_at={exp_at} | rationale: {rationale}"
         )
     return "\n".join(lines)
 
@@ -1263,7 +1267,7 @@ def _build_compact_memory_overview(
 
     recent_autonomous = list_autonomous_changes(
         changes_dir=changes_dir,
-        sources=("dreamcycle", "idle_thoughts"),
+        sources=("tune", "dreamcycle", "idle_thoughts"),
         since_ts=autonomous_since_ts,
         limit=20,
     )
@@ -2583,6 +2587,90 @@ def _execute_flagged_changes_action(
     )
 
 
+def _execute_schedule_knock_action(
+    *,
+    llm: LLMClient,
+    tier: Any,
+    shelf_text: str,
+    context_text: str,
+    intent_note: str,
+    knocks_path: str | Path | None = None,
+    turns_db_path: str | Path | None = None,
+    library_dir: str | Path | None = None,
+    companion_cfg_path: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+    tool_schemas: list[dict[str, Any]] | None = None,
+    tool_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
+) -> tuple[dict[str, Any], int, int]:
+    from companion.memory.scheduled_knocks import (
+        MAX_PENDING_SCHEDULED_KNOCKS,
+        load_scheduled_knocks,
+        schedule_knock,
+    )
+
+    pending = load_scheduled_knocks(knocks_path=knocks_path, status="pending")
+    pending_lines = (
+        "\n".join(
+            f"- {k['knock_id']} @ {k['scheduled_for_utc']}: {k['rationale']}"
+            for k in pending
+        )
+        if pending
+        else "(none pending)"
+    )
+    sys_prompt = (
+        shelf_text
+        + "\n\n=== SELF-REFLECTION ACTION: SCHEDULE FUTURE KNOCK OPPORTUNITY ===\n"
+        f"Schedule ONE future reach-out knock opportunity ({len(pending)}/{MAX_PENDING_SCHEDULED_KNOCKS} "
+        "slots currently used; >=15m lead, >=30m spacing). This opens a future opportunity carrying "
+        "your rationale—it NEVER sends a message automatically.\n"
+        "Pass EITHER `target_time_iso` OR `in_duration` (not both) plus non-empty `rationale`.\n"
+        "Do NOT include `<shadow>...</shadow>` tags or prose outside JSON. Return ONLY JSON:\n"
+        '{"target_time_iso": "", "in_duration": "2h", "rationale": "...", '
+        '"anchor_turn_id": "", "anchor_session_id": "", "anchor_thread_id": ""}'
+    )
+
+    def _apply(obj: dict[str, Any]) -> dict[str, Any]:
+        rec = schedule_knock(
+            target_time_iso=str(obj.get("target_time_iso") or ""),
+            in_duration=str(obj.get("in_duration") or ""),
+            rationale=str(obj.get("rationale") or intent_note or ""),
+            anchor_turn_id=str(obj.get("anchor_turn_id") or ""),
+            anchor_session_id=str(obj.get("anchor_session_id") or ""),
+            anchor_thread_id=str(obj.get("anchor_thread_id") or ""),
+            source="self_reflection",
+            knocks_path=knocks_path,
+            turns_db_path=turns_db_path,
+            library_dir=library_dir,
+            companion_cfg_path=companion_cfg_path,
+            now_utc=now_utc,
+        )
+        return {
+            "action": "schedule_knock",
+            "status": "scheduled",
+            "knock_id": rec["knock_id"],
+            "scheduled_for_utc": rec["scheduled_for_utc"],
+            "rationale": rec["rationale"],
+        }
+
+    return _complete_and_apply_json_action(
+        action_name="schedule_knock",
+        llm=llm,
+        tier=tier,
+        system_prompt=sys_prompt,
+        user_content=(
+            f"Intent: {intent_note}\n\n"
+            f"Current pending scheduled knocks ({len(pending)}/{MAX_PENDING_SCHEDULED_KNOCKS}):\n"
+            f"{pending_lines}\n\n{context_text}"
+        ),
+        apply_fn=_apply,
+        logs_dir=logs_dir,
+        now_utc=now_utc,
+        tool_schemas=tool_schemas,
+        tool_handlers=tool_handlers,
+    )
+
+
 def run_self_reflection(
     *,
     trigger: str = "self_tool",  # "user_prompt" | "self_tool" | "pulse"
@@ -2608,6 +2696,7 @@ def run_self_reflection(
     logs_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
     optins_path: str | Path | None = None,
+    scheduled_knocks_path: str | Path | None = None,
     speaker_trust_tiers: Mapping[str, str] | None = None,
     companion_cfg_path: str | Path | None = None,
     verbatim_window: int = REFLECTION_VERBATIM_WINDOW,
@@ -2699,6 +2788,36 @@ def run_self_reflection(
             if optins_path is not None
             else (base_data_dir / "trusted_reflection_optins.json" if base_data_dir is not None else None)
         )
+        effective_stats_dir: str | Path | None = (
+            Path(stats_dir)
+            if stats_dir is not None
+            else (base_data_dir / "stats" if base_data_dir is not None else None)
+        )
+        effective_logs_dir: str | Path | None = (
+            Path(logs_dir)
+            if logs_dir is not None
+            else (base_data_dir / "logs" if base_data_dir is not None else None)
+        )
+        effective_knocks_path = (
+            Path(scheduled_knocks_path)
+            if scheduled_knocks_path is not None
+            else (base_data_dir / "scheduled_knocks.json" if base_data_dir is not None else None)
+        )
+        if effective_knocks_path is not None:
+            try:
+                from companion.memory.scheduled_knocks import expire_overdue_scheduled_knocks
+
+                expire_overdue_scheduled_knocks(
+                    knocks_path=effective_knocks_path,
+                    stats_dir=effective_stats_dir,
+                    now_utc=now_utc,
+                )
+            except Exception:
+                pass
+        unseen_expired_knocks = _load_unseen_expired_knock_receipts(
+            turns_con,
+            stats_dir=effective_stats_dir,
+        )
 
         unreflected = list_unreflected_turns(turns_con, limit=None)
         diary_unrecorded_count = count_unrecorded_turns(turns_con)
@@ -2707,7 +2826,13 @@ def run_self_reflection(
             changes_dir=effective_changes_dir,
             awaiting_azoth_only=True,
         )
-        if not unreflected and diary_unrecorded_count == 0 and not denied_drafts and not flagged_changes:
+        if (
+            not unreflected
+            and diary_unrecorded_count == 0
+            and not denied_drafts
+            and not flagged_changes
+            and not unseen_expired_knocks
+        ):
             return SelfReflectionResult(
                 ran=False,
                 reason="nothing_new",
@@ -2797,17 +2922,6 @@ def run_self_reflection(
         except ValueError:
             prev_reflection_ts = 0.0
 
-        effective_stats_dir: str | Path | None = (
-            Path(stats_dir)
-            if stats_dir is not None
-            else (base_data_dir / "stats" if base_data_dir is not None else None)
-        )
-        effective_logs_dir: str | Path | None = (
-            Path(logs_dir)
-            if logs_dir is not None
-            else (base_data_dir / "logs" if base_data_dir is not None else None)
-        )
-
         # Phase 02d/03c: enforce WorkloadBudget("self_reflection") + self_reflection.OFF pre-flight.
         budget_chk = check_workload_budget(
             "self_reflection",
@@ -2849,10 +2963,6 @@ def run_self_reflection(
             )
             posture_digest_injected = bool(posture_digest_text)
 
-        unseen_expired_knocks = _load_unseen_expired_knock_receipts(
-            turns_con,
-            stats_dir=effective_stats_dir,
-        )
         expired_knocks_text = _render_expired_knocks_notice(unseen_expired_knocks)
 
         overview_text = _build_compact_memory_overview(
@@ -3541,6 +3651,25 @@ def run_self_reflection(
                         "error": rres.error,
                     }
                 )
+            elif action == "schedule_knock":
+                out, pt, ct = _execute_schedule_knock_action(
+                    llm=llm,
+                    tier=tier,
+                    shelf_text=phase2_shelf_text,
+                    context_text=shared_context,
+                    intent_note=note,
+                    knocks_path=effective_knocks_path,
+                    turns_db_path=turns_db_path,
+                    library_dir=library_dir,
+                    companion_cfg_path=companion_cfg_path,
+                    logs_dir=effective_logs_dir,
+                    now_utc=now_utc,
+                    tool_schemas=ro_schemas,
+                    tool_handlers=ro_handlers,
+                )
+                total_prompt_tokens += pt
+                total_completion_tokens += ct
+                outcomes.append(out)
 
         phase2_pt = max(0, total_prompt_tokens - triage_res.prompt_tokens)
         phase2_ct = max(0, total_completion_tokens - triage_res.completion_tokens)

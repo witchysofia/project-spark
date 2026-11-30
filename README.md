@@ -32,7 +32,7 @@ A local-first, persistent AI companion scaffold built around a clear two-half se
   Speaker-scoped archive search, private Base64 diary entries with provenance, and immutable SHA-256 era snapshots.
 
 ### 3. Autonomous Pulse Engine & Trust Boundaries
-- Four background passes configured in `config/pulse.json` and `config/reachout.json`: `self_reflection`, `idle_thoughts`, `dreamcycle`, and host-idle-aware `reach_out`.
+- Four background passes configured in `config/pulse.json` and `config/reachout.json`: `self_reflection`, `idle_thoughts`, `tune` (mechanical hygiene), and host-idle-aware `reach_out`.
 - Separate single-responsibility SQLite stores under `data/db/` (`django.sqlite`, `turns.sqlite`, `ops.sqlite`, `locks.sqlite`, `outbound.sqlite`) with schema validation guards.
 - Fail-closed outbound messaging (`config/outbound.json` `"enabled": false`) and per-user isolation across `primary`, `family`, and `guest` roles (`companion/auth.py`).
 

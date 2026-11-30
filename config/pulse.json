@@ -16,12 +16,12 @@
       "chip": "cheap",
       "description": "Reads almost nothing (zero chat transcript): unprompted thinking over the 3-item Tier 1 Live Carryover Pad, open threads.json, and one-shot cold-start seeds. Outputs to Carryover Pad, threads.json, or SILENCE with skip_reason."
     },
-    "dreamcycle": {
+    "tune": {
       "enabled": true,
       "min_interval": "18h",
       "max_interval": "36h",
       "chip": "cheap",
-      "description": "Reads aged Tier 2 material (zero chat transcript): cross-time consolidation across library blocks, people/*, diary manifest, carryover, objections/suggestions, and read-only reference blocks. Exits with 0 LLM calls when unchanged."
+      "description": "Reads aged Tier 2 material (zero chat transcript): mechanical shelf hygiene, LTM pointer audit preflight, cue_index drafts, and carryover-only spotlight tension surfacing without smoothing contradictions. Exits with 0 LLM calls when unchanged."
     },
     "reach_out": {
       "enabled": true,

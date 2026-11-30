@@ -308,12 +308,18 @@ _IDLE_THOUGHTS_DESTINATIONS_SUFFIX = (
     "If graduating an item off the Carryover Pad, include `evict_carryover_id` and `evict_reason`.\n"
     "3. **Not at all (`\"decision\": \"silence\"`)** -> first-class result when nothing genuinely "
     "pulls at your attention right now. Nothing touches the shelf; only your 1-sentence "
-    "`skip_reason` is logged.\n\n"
+    "`skip_reason` is logged.\n"
+    "4. **Scheduled knock opportunity (`\"decision\": \"schedule_knock\"`, inward pass only)** "
+    "-> queues a future knock opportunity in `data/scheduled_knocks.json` (`target_time_iso` "
+    "or `in_duration`, plus required `rationale`, optional `anchor_thread_id`). Never sends a "
+    "message automatically; unavailable on outward web-reading passes.\n\n"
     "Respond ONLY with a single valid JSON object (no `<shadow>` tags, no prose outside JSON):\n"
     '- Carryover: {"decision": "carryover", "operation": "add|touch|drop", "text": "...", '
     '"thought_id": "...", "evict_id": "...", "evict_reason": "...", "source_thread_id": ""}\n'
     '- Thread: {"decision": "thread", "operation": "open_thread|touch_thread|close_thread|upsert_claim|correct_claim|archive_claim", '
     '"payload": {...}, "rationale": "...", "evict_carryover_id": "", "evict_reason": ""}\n'
+    '- Schedule knock (inward only): {"decision": "schedule_knock", "target_time_iso": "", '
+    '"in_duration": "2h", "rationale": "...", "anchor_thread_id": ""}\n'
     '- Silence: {"decision": "silence", "skip_reason": "brief 1-sentence reason why silence is the honest choice right now"}'
 )
 
@@ -568,6 +574,7 @@ def run_idle_thoughts(
     changes_dir: str | Path | None = None,
     diary_dir: str | Path | None = None,
     carryover_path: str | Path | None = None,
+    scheduled_knocks_path: str | Path | None = None,
     stats_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
@@ -640,6 +647,11 @@ def run_idle_thoughts(
         Path(intent_path)
         if intent_path is not None
         else (base_data_dir / IDLE_MODE_INTENT_FILENAME if base_data_dir is not None else None)
+    )
+    effective_knocks_path = (
+        Path(scheduled_knocks_path)
+        if scheduled_knocks_path is not None
+        else (base_data_dir / "scheduled_knocks.json" if base_data_dir is not None else None)
     )
 
     # A0-4: Check `idle_thoughts.OFF` switch and daily/monthly token ceilings BEFORE any LLM call.
@@ -1310,6 +1322,12 @@ def run_idle_thoughts(
                         logs_dir=effective_logs_dir,
                         now_utc=now_utc,
                     )
+                    if isinstance(obj.get("schedule_knock"), dict):
+                        if str(idle_mode or "inward").strip().lower() == "outward":
+                            raise PermissionError(
+                                "schedule_knock is permitted on inward idle_thoughts passes only; "
+                                "outward web-reading passes cannot schedule knocks"
+                            )
                     return IdleThoughtsResult(
                         ran=True,
                         reason="thread",
@@ -1324,8 +1342,100 @@ def run_idle_thoughts(
                         completion_tokens=current_res.completion_tokens,
                     )
 
+                if decision == "schedule_knock":
+                    active_mode = str(idle_mode or "inward").strip().lower()
+                    if active_mode == "outward":
+                        raise PermissionError(
+                            "schedule_knock is permitted on inward idle_thoughts passes only; "
+                            "outward web-reading passes cannot schedule knocks"
+                        )
+                    from companion.memory.scheduled_knocks import schedule_knock
+
+                    sk_payload = (
+                        obj.get("schedule_knock")
+                        if isinstance(obj.get("schedule_knock"), dict)
+                        else obj
+                    )
+                    rec = schedule_knock(
+                        target_time_iso=str(sk_payload.get("target_time_iso") or ""),
+                        in_duration=str(sk_payload.get("in_duration") or ""),
+                        rationale=str(sk_payload.get("rationale") or ""),
+                        anchor_turn_id=str(sk_payload.get("anchor_turn_id") or ""),
+                        anchor_session_id=str(sk_payload.get("anchor_session_id") or ""),
+                        anchor_thread_id=str(sk_payload.get("anchor_thread_id") or ""),
+                        source="idle_thoughts",
+                        knocks_path=effective_knocks_path,
+                        turns_db_path=turns_db_path,
+                        library_dir=library_dir,
+                        companion_cfg_path=companion_cfg_path,
+                        now_utc=now_utc,
+                    )
+                    retained_path, diag_warnings = _retain_idle_raw(
+                        destination_label="schedule_knock",
+                        text_fields={"schedule_knock.rationale": rec["rationale"]},
+                    )
+                    detail_sk: dict[str, Any] = {
+                        "status": "scheduled",
+                        "knock_id": rec["knock_id"],
+                        "scheduled_for_utc": rec["scheduled_for_utc"],
+                        "rationale": rec["rationale"],
+                        "idle_mode": idle_mode,
+                        "selector_provenance": selector_provenance,
+                        "tick_id": tick_id,
+                        "raw_log_path": str(retained_path),
+                        **({"warnings": diag_warnings} if diag_warnings else {}),
+                    }
+                    record_decision_event(
+                        kind="idle_thoughts",
+                        trigger=trigger,
+                        chip_id=current_res.chip_id,
+                        model=current_res.model,
+                        offered_actions=["carryover", "thread", "schedule_knock"],
+                        chosen_actions=["schedule_knock"],
+                        reason="schedule_knock",
+                        skip_reason="",
+                        llm_calls=llm_calls,
+                        turns_considered=0,
+                        stats_dir=effective_stats_dir,
+                        now_utc=now_utc,
+                        extra={
+                            "idle_mode": idle_mode,
+                            "selector_provenance": selector_provenance,
+                        },
+                    )
+                    log_companion_event(
+                        category="idle_thoughts",
+                        level="info",
+                        message=f"Idle thoughts ({trigger}) scheduled knock {rec['knock_id']} for {rec['scheduled_for_utc']}",
+                        detail={
+                            "trigger": trigger,
+                            "idle_mode": idle_mode,
+                            "selector_provenance": selector_provenance,
+                            "llm_calls": llm_calls,
+                            "knock_id": rec["knock_id"],
+                            "scheduled_for_utc": rec["scheduled_for_utc"],
+                            "tick_id": tick_id,
+                            "raw_log_path": str(retained_path),
+                        },
+                        logs_dir=effective_logs_dir,
+                        now_utc=now_utc,
+                    )
+                    return IdleThoughtsResult(
+                        ran=True,
+                        reason="schedule_knock",
+                        destination="schedule_knock",
+                        skip_reason="",
+                        detail=detail_sk,
+                        llm_calls=llm_calls,
+                        chip_id=current_res.chip_id,
+                        model=current_res.model,
+                        endpoint=current_res.endpoint,
+                        prompt_tokens=current_res.prompt_tokens,
+                        completion_tokens=current_res.completion_tokens,
+                    )
+
                 raise ValueError(
-                    f"invalid idle_thoughts decision {decision!r}; expected 'carryover', 'thread', or 'silence'"
+                    f"invalid idle_thoughts decision {decision!r}; expected 'carryover', 'thread', 'schedule_knock', or 'silence'"
                 )
             except (PermissionError, ValueError, KeyError) as exc:
                 err_str = str(exc)

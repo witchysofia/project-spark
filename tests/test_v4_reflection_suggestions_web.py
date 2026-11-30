@@ -1893,7 +1893,7 @@ class TestV5DreamcycleIdleThoughtsCarryoverAndSkipReason:
 
         # Verify decision_log.jsonl recorded the 0-call silence with llm_calls=0!
         events = load_decision_events()
-        zero_ev = [e for e in events if e["kind"] == "dreamcycle" and e["reason"] == "skipped_empty"]
+        zero_ev = [e for e in events if e["kind"] in ("tune", "dreamcycle") and e["reason"] == "skipped_empty"]
         assert len(zero_ev) == 1
         assert zero_ev[0]["llm_calls"] == 0
         assert "preflight:" in zero_ev[0]["skip_reason"]

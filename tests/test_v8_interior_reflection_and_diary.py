@@ -196,7 +196,8 @@ def _seed_turn(turns_db: Path, *, text: str = "Let's review our architecture not
 
 
 def test_reflection_actions_18_and_changes_alias_disambiguation() -> None:
-    assert len(REFLECTION_ACTIONS) == 18
+    assert len(REFLECTION_ACTIONS) == 19
+    assert "schedule_knock" in REFLECTION_ACTIONS
     for act in ("wants", "questions", "regrets", "position_changes"):
         assert act in REFLECTION_ACTIONS
         assert act in _AUTONOMOUS_LIBRARY_ACTIONS

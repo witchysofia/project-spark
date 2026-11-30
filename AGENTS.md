@@ -57,7 +57,7 @@ All engineering work flows **strictly one way**:
 Treat git history as a primary audit trail:
 
 1. **Use atomic Conventional Commits (`feat(<scope>): ...`, `fix(<scope>): ...`, `test(<scope>): ...`):**
-   - Break work into **small, bounded, single-purpose commits** grouped by subsystem/layer (e.g., `feat(turn_loop): ...`, `feat(dreamcycle): ...`, `feat(ui): ...`, `feat(reflection): ...`).
+   - Break work into **small, bounded, single-purpose commits** grouped by subsystem/layer (e.g., `feat(turn_loop): ...`, `feat(tune): ...`, `feat(ui): ...`, `feat(reflection): ...`).
    - Avoid bundling unrelated UI, engine, and template edits into one monolithic commit. Each commit should be easy to read, review, and revert independently.
    - Write clear, factual commit subjects — in `project-v` they are surfaced directly in `[SYSTEM CHANGELOG]`.
 

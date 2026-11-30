@@ -71,7 +71,7 @@ from companion.llm.errors import (
 from companion.logging_store import log_companion_event
 from companion.memory.diary import consider_diary_entry
 from companion.memory.stats import record_decision_event
-from companion.engine.dreamcycle import run_dreamcycle
+from companion.engine.tune import run_tune
 from companion.engine.idle_thoughts import run_idle_thoughts
 from companion.engine.raw_model_logs import (
     RAW_MODEL_LOG_RETENTION_DAYS,
@@ -115,10 +115,11 @@ PULSE_BUSY_LOCK_PREFIXES: tuple[str, ...] = (
 PULSE_RATE_LIMIT_BACKOFF_SECONDS: float = 300.0
 PULSE_TRANSIENT_ERROR_BACKOFF_SECONDS: float = 120.0
 PREMIUM_CAPABLE_PULSE_MODULES: frozenset[str] = frozenset(
-    {"self_reflection", "idle_thoughts", "dreamcycle", "diary"}
+    {"self_reflection", "idle_thoughts", "tune", "dreamcycle", "diary"}
 )
 
 _PULSE_MODULE_TO_WORKLOAD: dict[str, str] = {
+    "tune": "tune",
     "dreamcycle": "tune",
 }
 
@@ -194,11 +195,22 @@ class PulseModuleConfig:
     description: str = ""
 
 
+class PulseModulesDict(dict[str, PulseModuleConfig]):
+    """Dict of configured pulse modules supporting legacy `['dreamcycle']` subscript fallback."""
+
+    def __missing__(self, key: str) -> PulseModuleConfig:
+        if key == "dreamcycle" and "tune" in self:
+            return self["tune"]
+        if key == "tune" and "dreamcycle" in self:
+            return self["dreamcycle"]
+        raise KeyError(key)
+
+
 @dataclass(frozen=True)
 class PulseConfig:
     enabled: bool
     poll_interval_seconds: int
-    modules: dict[str, PulseModuleConfig]
+    modules: PulseModulesDict
 
 
 @dataclass(frozen=True)
@@ -253,7 +265,7 @@ def load_pulse_config(cfg_path: str | Path | None = None) -> PulseConfig:
     if not isinstance(raw_modules, dict):
         raise ConfigError("pulse.json 'modules' must be an object")
 
-    modules: dict[str, PulseModuleConfig] = {}
+    modules: PulseModulesDict = PulseModulesDict()
     for name, entry in raw_modules.items():
         if not isinstance(entry, dict):
             raise ConfigError(f"pulse module {name!r} must be a JSON object")
@@ -646,7 +658,7 @@ def _run_self_reflection_pulse_module(
 register_pulse_module("self_reflection", _run_self_reflection_pulse_module)
 
 
-def _run_dreamcycle_pulse_module(
+def _run_tune_pulse_module(
     *,
     mod_cfg: PulseModuleConfig,
     client: LLMClient | None,
@@ -669,8 +681,9 @@ def _run_dreamcycle_pulse_module(
     switches_dir: str | Path | None = None,
     **_extra: Any,
 ) -> tuple[str, str, bool]:
+    meta_mod = mod_cfg.name if mod_cfg.name in ("tune", "dreamcycle") else "tune"
     try:
-        res = run_dreamcycle(
+        res = run_tune(
             trigger="pulse",
             chip_override=mod_cfg.chip,
             allow_premium_background=(mod_cfg.chip == "premium"),
@@ -697,7 +710,7 @@ def _run_dreamcycle_pulse_module(
         err_summary = _format_pulse_exception_detail(exc)
         _record_pulse_outcome_meta(
             turns_db_path,
-            "dreamcycle",
+            meta_mod,
             event_ts=now_fn().timestamp(),
             action_count=0,
             color="red",
@@ -706,16 +719,16 @@ def _run_dreamcycle_pulse_module(
         return "error", err_summary, True
 
     if res.reason in ("switched_off", "budget_exhausted"):
-        return res.reason, res.skip_reason or f"dreamcycle {res.reason}", False
+        return res.reason, res.skip_reason or f"tune {res.reason}", False
     if res.reason == "nothing_aged":
         return "skipped_empty", res.skip_reason or "no aged shelf material", False
     if res.reason == "busy":
-        return "yielded_busy", "dreamcycle lock busy", False
+        return "yielded_busy", "tune lock busy", False
     if res.reason == "error":
-        err_summary = f"error: {(res.skip_reason or 'dreamcycle failed')[:120]}"
+        err_summary = f"error: {(res.skip_reason or 'tune failed')[:120]}"
         _record_pulse_outcome_meta(
             turns_db_path,
-            "dreamcycle",
+            meta_mod,
             event_ts=now_fn().timestamp(),
             action_count=0,
             color="red",
@@ -729,11 +742,11 @@ def _run_dreamcycle_pulse_module(
     summary = (
         f"SILENCE ({res.llm_calls} call): {res.skip_reason}"
         if op_count == 0
-        else f"{op_count} consolidation draft(s)"
+        else f"{op_count} hygiene operation(s)"
     )
     _record_pulse_outcome_meta(
         turns_db_path,
-        "dreamcycle",
+        meta_mod,
         event_ts=event_ts,
         action_count=op_count,
         color=color,
@@ -743,7 +756,9 @@ def _run_dreamcycle_pulse_module(
     return "executed", summary, res.llm_calls > 0
 
 
-register_pulse_module("dreamcycle", _run_dreamcycle_pulse_module)
+_run_dreamcycle_pulse_module = _run_tune_pulse_module
+register_pulse_module("tune", _run_tune_pulse_module)
+register_pulse_module("dreamcycle", _run_tune_pulse_module)
 
 
 def _run_idle_thoughts_pulse_module(
@@ -1360,7 +1375,7 @@ def run_pulse_tick(
             status = "error"
             detail = _format_pulse_exception_detail(exc)
             llm_called = True
-            if name in ("self_reflection", "dreamcycle", "idle_thoughts", "reach_out"):
+            if name in ("self_reflection", "tune", "dreamcycle", "idle_thoughts", "reach_out"):
                 try:
                     _record_pulse_outcome_meta(
                         turns_db_path,

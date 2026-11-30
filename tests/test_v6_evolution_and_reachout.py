@@ -1288,7 +1288,7 @@ class TestDreamcycleBoundedRandomness:
                 encoding="utf-8",
             )
 
-        # 1. Run 1: spotlight Tier 2 write succeeds when spotlight_tension is provided & quota available.
+        # 1. Run 1: spotlight direct Tier 2 write is disabled under `tune` -> raises ValueError (0 valid operations).
         llm1 = ScriptedLLM(
             completions=[
                 _mk_comp(
@@ -1319,67 +1319,35 @@ class TestDreamcycleBoundedRandomness:
                 )
             ]
         )
-        r1 = run_dreamcycle(
-            trigger="pulse",
-            client=llm1,
-            turns_db_path=ws["turns_db"],
-            locks_db_path=ws["locks_db"],
-            shelf_dir=ws["shelf_dir"],
-            library_dir=ws["library_dir"],
-            drafts_dir=ws["drafts_dir"],
-            archive_dir=ws["archive_dir"],
-            backups_dir=ws["backups_dir"],
-            changes_dir=ws["changes_dir"],
-            diary_dir=ws["diary_dir"],
-            carryover_path=ws["carryover_path"],
-            objections_dir=ws["objections_dir"],
-            suggestions_dir=ws["suggestions_dir"],
-            stats_dir=ws["stats_dir"],
-            logs_dir=ws["logs_dir"],
-            now_fn=lambda: t0 + dt.timedelta(hours=1),
-            rng=random.Random(42),
-            spotlight_quota_every_n=3,
-        )
-        assert r1.ran is True
-        assert r1.reason == "consolidated"
-        pair = r1.spotlight_sample["spotlight_pair"]
-        assert len(pair) == 2
-        assert pair[0]["block_id"] != pair[1]["block_id"]
-        assert len(r1.spotlight_sample["sampled_diary_ids"]) >= 1
-        assert len(r1.spotlight_sample["sampled_archive_claims"]) == 1
+        with pytest.raises(ValueError, match="0 valid operations"):
+            run_dreamcycle(
+                trigger="pulse",
+                client=llm1,
+                turns_db_path=ws["turns_db"],
+                locks_db_path=ws["locks_db"],
+                shelf_dir=ws["shelf_dir"],
+                library_dir=ws["library_dir"],
+                drafts_dir=ws["drafts_dir"],
+                archive_dir=ws["archive_dir"],
+                backups_dir=ws["backups_dir"],
+                changes_dir=ws["changes_dir"],
+                diary_dir=ws["diary_dir"],
+                carryover_path=ws["carryover_path"],
+                objections_dir=ws["objections_dir"],
+                suggestions_dir=ws["suggestions_dir"],
+                stats_dir=ws["stats_dir"],
+                logs_dir=ws["logs_dir"],
+                now_fn=lambda: t0 + dt.timedelta(hours=1),
+                rng=random.Random(42),
+                spotlight_quota_every_n=3,
+            )
 
         # Silence-by-default phrasing in prompt.
         sys_p = llm1.calls[0]["system_prompt"]
         assert "Most random pairs are unrelated" in sys_p
         assert "NEVER force a connection" in sys_p
 
-        # 2. Immediate second run without force -> 0 LLM calls (preflight stays deterministic!).
-        llm_zero = ScriptedLLM(completions=[])
-        r_zero = run_dreamcycle(
-            trigger="pulse",
-            client=llm_zero,
-            turns_db_path=ws["turns_db"],
-            locks_db_path=ws["locks_db"],
-            shelf_dir=ws["shelf_dir"],
-            library_dir=ws["library_dir"],
-            drafts_dir=ws["drafts_dir"],
-            archive_dir=ws["archive_dir"],
-            backups_dir=ws["backups_dir"],
-            changes_dir=ws["changes_dir"],
-            diary_dir=ws["diary_dir"],
-            carryover_path=ws["carryover_path"],
-            objections_dir=ws["objections_dir"],
-            suggestions_dir=ws["suggestions_dir"],
-            stats_dir=ws["stats_dir"],
-            logs_dir=ws["logs_dir"],
-            now_fn=lambda: t0 + dt.timedelta(hours=2),
-            rng=random.Random(43),
-            spotlight_quota_every_n=3,
-        )
-        assert r_zero.ran is False
-        assert r_zero.llm_calls == 0
-
-        # 3. Run 2 (forced): quota is SPENT -> spotlight Tier 2 write is refused, carryover write succeeds!
+        # 2. Run 2 (forced): blocked spotlight Tier 2 write is refused, spotlight carryover write succeeds!
         llm2 = ScriptedLLM(
             completions=[
                 _mk_comp(
@@ -1446,9 +1414,34 @@ class TestDreamcycleBoundedRandomness:
         assert r2.operations_drafted[0]["mode"] == "carryover"
         assert len(load_carryover_items(ws["carryover_path"])) == 1
 
-        events = [e for e in load_decision_events(stats_dir=ws["stats_dir"]) if e["kind"] == "dreamcycle" and e["offered_actions"]]
-        assert len(events) == 2
-        assert events[0]["spotlight_tier2_write"] is True
-        assert events[1]["spotlight_tier2_budget_available"] is False
-        assert events[1]["spotlight_tier2_write"] is False
-        assert "spotlight_sample" in events[1]
+        # 3. Immediate subsequent run without force -> 0 LLM calls (preflight stays deterministic!).
+        llm_zero = ScriptedLLM(completions=[])
+        r_zero = run_dreamcycle(
+            trigger="pulse",
+            client=llm_zero,
+            turns_db_path=ws["turns_db"],
+            locks_db_path=ws["locks_db"],
+            shelf_dir=ws["shelf_dir"],
+            library_dir=ws["library_dir"],
+            drafts_dir=ws["drafts_dir"],
+            archive_dir=ws["archive_dir"],
+            backups_dir=ws["backups_dir"],
+            changes_dir=ws["changes_dir"],
+            diary_dir=ws["diary_dir"],
+            carryover_path=ws["carryover_path"],
+            objections_dir=ws["objections_dir"],
+            suggestions_dir=ws["suggestions_dir"],
+            stats_dir=ws["stats_dir"],
+            logs_dir=ws["logs_dir"],
+            now_fn=lambda: t0 + dt.timedelta(hours=4),
+            rng=random.Random(43),
+            spotlight_quota_every_n=3,
+        )
+        assert r_zero.ran is False
+        assert r_zero.llm_calls == 0
+
+        events = [e for e in load_decision_events(stats_dir=ws["stats_dir"]) if e["kind"] in ("tune", "dreamcycle") and e["offered_actions"]]
+        assert len(events) == 1
+        assert events[-1]["spotlight_tier2_write"] is False
+        assert events[-1]["spotlight_decision"] == "carryover"
+        assert "spotlight_sample" in events[-1]
