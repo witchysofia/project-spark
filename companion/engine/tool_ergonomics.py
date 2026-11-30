@@ -75,6 +75,10 @@ COMPLEX_TOOL_HELP: dict[str, str] = {
         "For `endorse|reject|ignore`, pass `dream_id`, optional `destination` "
         "(`carryover` or the companion-owned Tier 2 block), `edited_text`, and `note`."
     ),
+    "manage_nightmare_consent": (
+        "- `manage_nightmare_consent`: pass `action` (`status|grant|renew|revoke_and_halt`).\n"
+        "  `grant`/`renew` require `note` in your own words; `revoke_and_halt` writes `data/nightmares/OFF` immediately."
+    ),
 }
 
 
@@ -216,6 +220,8 @@ def _write_summary(tool_name: str, result: dict[str, Any]) -> str:
         return f"withdrew queued letter {result.get('letter_id', '')} with plain statement".strip()
     if tool_name == "review_dream_candidates":
         return f"resolved dream candidate {result.get('dream_id', '')} ({result.get('status', 'resolved')})".strip()
+    if tool_name == "manage_nightmare_consent":
+        return f"updated nightmare consent ({result.get('action', '')} -> {result.get('consent_status', '')})".strip()
     return f"{tool_name} wrote changes"
 
 
@@ -357,6 +363,19 @@ def annotate_tool_result(
         else:
             out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
             out["result_line"] = f"SUCCEEDED (READ-ONLY): inspected shelf proposal {out.get('proposal_id', '')}"
+        return out
+
+    if tool_name == "manage_nightmare_consent":
+        action = str((args or {}).get("action") or out.get("action") or "").strip().lower()
+        if action in ("grant", "renew", "revoke_and_halt"):
+            out["outcome_state"] = "SUCCEEDED AND WROTE"
+            out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+        else:
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): nightmare consent={out.get('consent_status', 'none')}, "
+                f"off_switch={bool(out.get('off_switch_active', False))}"
+            )
         return out
 
     if tool_name == "schedule_knock":

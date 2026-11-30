@@ -259,6 +259,11 @@ from companion.tools.mailbox_tools import (
     MAILBOX_TOOL_SCHEMAS,
     make_mailbox_tool_handlers,
 )
+from companion.engine.nightmares import render_open_waking_reviews_notice
+from companion.guards.nightmares_gate import (
+    MANAGE_NIGHTMARE_CONSENT_TOOL_SCHEMA,
+    make_manage_nightmare_consent_tool_handler,
+)
 from companion.tools.web_search import (
     FETCH_WEBPAGE_TOOL_SCHEMA,
     WEB_SEARCH_TOOL_SCHEMA,
@@ -1142,6 +1147,8 @@ def _make_default_tool_handlers(
     mailbox_dir: str | Path | None = None,
     dreams_dir: str | Path | None = None,
     carryover_path: str | Path | None = None,
+    nightmares_dir: str | Path | None = None,
+    nightmares_cfg_path: str | Path | None = None,
     turn_id: str = "",
     url_allowlist: UrlProvenanceAllowlist | None = None,
     turn_taint: TurnTaintState | None = None,
@@ -1513,6 +1520,14 @@ def _make_default_tool_handlers(
             archive_dir=archive_dir,
             backups_dir=backups_dir,
             changes_dir=changes_dir,
+            now_fn=now_fn,
+        )
+
+        schemas.append(MANAGE_NIGHTMARE_CONSENT_TOOL_SCHEMA)
+        handlers["manage_nightmare_consent"] = make_manage_nightmare_consent_tool_handler(
+            speaker=speaker,
+            nightmares_dir=nightmares_dir,
+            cfg_path=nightmares_cfg_path,
             now_fn=now_fn,
         )
 
@@ -1919,6 +1934,8 @@ def run_turn(
     mailbox_dir: str | Path | None = None,
     dreams_dir: str | Path | None = None,
     vectors_db_path: str | Path | None = None,
+    nightmares_dir: str | Path | None = None,
+    nightmares_cfg_path: str | Path | None = None,
     embedding_client: Any = None,
     security_cfg_path: str | Path | None = None,
     extra_tool_schemas: list[dict[str, Any]] | None = None,
@@ -2003,6 +2020,10 @@ def run_turn(
     effective_attachments_dir: str | Path | None = attachments_dir
     if effective_attachments_dir is None and base_data_dir is not None:
         effective_attachments_dir = base_data_dir / "attachments"
+
+    effective_nightmares_dir: str | Path | None = nightmares_dir
+    if effective_nightmares_dir is None and base_data_dir is not None:
+        effective_nightmares_dir = base_data_dir / "nightmares"
 
     effective_drafts_dir: str | Path | None = drafts_dir
     if effective_drafts_dir is None and base_data_dir is not None:
@@ -2196,6 +2217,17 @@ def run_turn(
             if active_speaker.is_primary
             else ""
         )
+        nightmare_reviews_notice = (
+            render_open_waking_reviews_notice(nightmares_dir=effective_nightmares_dir)
+            if active_speaker.is_primary
+            else ""
+        )
+        if nightmare_reviews_notice:
+            shelf_proposals_notice = (
+                f"{shelf_proposals_notice}\n\n{nightmare_reviews_notice}".strip()
+                if shelf_proposals_notice
+                else nightmare_reviews_notice
+            )
         onboarding_notice = build_block3_onboarding_notice(
             has_chosen_name=companion_cfg.has_chosen_name,
             has_onboarding_proposals=(
@@ -2307,6 +2339,8 @@ def run_turn(
             repo_dir=repo_dir,
             scheduled_knocks_path=effective_scheduled_knocks_path,
             vectors_db_path=effective_vectors_db_path,
+            nightmares_dir=effective_nightmares_dir,
+            nightmares_cfg_path=nightmares_cfg_path,
             turn_id=turn_id,
         )
         if extra_tool_schemas:

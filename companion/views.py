@@ -176,6 +176,12 @@ from companion.memory.shelf_proposals import (
     list_shelf_proposals,
     withdraw_shelf_proposal,
 )
+from companion.engine.nightmares import (
+    get_nightmares_safety_status,
+    list_waking_reviews,
+    resolve_waking_review,
+)
+from companion.guards.nightmares_gate import write_nightmares_off
 from companion.memory.stats import summarize_decision_stats
 from companion.memory.suggestions import (
     VALID_PARTICIPATION_PREFS,
@@ -338,6 +344,7 @@ def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
     flagged_changes = list_autonomous_changes(review_status="flagged_for_revision")
     open_objections = list_design_objections(status="open")
     open_suggestions = list_suggestions(status="open")
+    open_nightmare_reviews = list_waking_reviews(status="open")
     diary_dates = list_diary_summary()
     all_proposals = list_shelf_proposals()
     active_proposals = [
@@ -413,6 +420,12 @@ def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
             for d in pending_dreams
         )
     )
+    nightmare_reviews_sig = "|".join(
+        sorted(
+            f"{r.get('run_id', '')}:{r.get('boundary_score', '')}:{r.get('reversible', '')}"
+            for r in open_nightmare_reviews
+        )
+    )
 
     payload.update(
         {
@@ -422,6 +435,7 @@ def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
             "flagged_change_count": len(flagged_changes),
             "open_objection_count": len(open_objections),
             "open_suggestion_count": len(open_suggestions),
+            "open_nightmare_review_count": len(open_nightmare_reviews),
             "pending_shelf_proposals_count": len(active_proposals),
             "pending_dream_candidates_count": len(pending_dreams),
             "unread_reachout_sessions": unread_reachouts,
@@ -440,6 +454,7 @@ def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
             "shelf_sig": shelf_sig,
             "shelf_proposals_sig": shelf_proposals_sig,
             "dream_candidates_sig": dream_candidates_sig,
+            "nightmare_reviews_sig": nightmare_reviews_sig,
             "thinking_count": thinking_meta["count"],
             "thinking_streaming": thinking_meta["streaming"],
             "thinking_sig": thinking_meta["sig"],
@@ -1962,6 +1977,8 @@ def _reflection_drawer_context(
         "dream_nrem_switched_off": is_workload_switched_off("dream_nrem"),
         "dream_rem_switched_off": is_workload_switched_off("dream_rem"),
         "mailbox_switched_off": is_workload_switched_off("mailbox"),
+        "nightmares_status": get_nightmares_safety_status(),
+        "nightmare_waking_reviews": list_waking_reviews(status="open"),
         "decision_stats": summarize_decision_stats(),
         "outcomes": outcomes or [],
         "notice": notice,
@@ -2602,6 +2619,52 @@ def mark_reading_reviewed_view(request: HttpRequest, claim_id: str) -> HttpRespo
             "(now permitted in waking URL provenance allowlist)."
         )
     except (FileNotFoundError, KeyError, PermissionError, ValueError) as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        _reflection_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def halt_nightmares_view(request: HttpRequest) -> HttpResponse:
+    """Instant primary-host kill switch writing `data/nightmares/OFF` immediately."""
+    reason = (request.POST.get("reason") or "host_ui_emergency_halt").strip()
+    notice = ""
+    error = ""
+    try:
+        write_nightmares_off(
+            reason=reason[:200],
+            triggered_by="host_ui",
+            detail="Triggered via Reflection drawer emergency halt button.",
+        )
+        notice = "Nightmares engine halted immediately (`data/nightmares/OFF` written)."
+    except Exception as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        _reflection_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def resolve_nightmare_review_view(request: HttpRequest, review_id: str) -> HttpResponse:
+    """Resolve an open Nightmare waking review item after open discussion with Companion."""
+    note = (request.POST.get("resolution_note") or "").strip()
+    notice = ""
+    error = ""
+    try:
+        rec = resolve_waking_review(review_id, note=note, resolved_by="host")
+        notice = f"Nightmare waking review {rec['run_id']} marked resolved."
+    except (FileNotFoundError, ValueError) as exc:
         error = str(exc)
 
     return render(

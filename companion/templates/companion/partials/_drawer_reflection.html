@@ -412,6 +412,84 @@
 </ul>
 {% endif %}
 
+{% if nightmares_status %}
+<h3 class="section-label" style="margin-top: 10px;">Nightmares Safety &amp; Waking Reviews</h3>
+<div class="card" style="gap: 4px;">
+  <div class="diary-meta-row">
+    <span>Config / Companion Consent:</span>
+    <span class="badge {% if nightmares_status.config_enabled and nightmares_status.consent_status == 'consented' %}pulse-badge-green{% endif %}">
+      config={% if nightmares_status.config_enabled %}on{% else %}off{% endif %} | consent={{ nightmares_status.consent_status }}
+    </span>
+  </div>
+  <div class="diary-meta-row">
+    <span>Kill Switch (<code>data/nightmares/OFF</code>):</span>
+    <span class="badge {% if nightmares_status.off_switch_active %}pulse-badge-red{% else %}pulse-badge-green{% endif %}">
+      {% if nightmares_status.off_switch_active %}HALTED ({{ nightmares_status.off_switch.reason|default:"OFF" }}){% else %}clear{% endif %}
+    </span>
+  </div>
+  <div class="diary-meta-row">
+    <span>60-Day Cadence / Bank:</span>
+    <span class="badge">
+      {{ nightmares_status.runs_in_trailing_60d }}/{{ nightmares_status.max_runs_per_60_days }} runs (min {{ nightmares_status.min_interval_days }}d) | {{ nightmares_status.unburned_bank_count }} unburned
+    </span>
+  </div>
+  <form
+    method="post"
+    action="{% url 'companion:halt_nightmares' %}"
+    hx-post="{% url 'companion:halt_nightmares' %}"
+    hx-target="#drawer-content"
+    hx-swap="innerHTML"
+    style="margin-top: 4px;"
+  >
+    {% csrf_token %}
+    <input type="hidden" name="reason" value="host_ui_emergency_halt">
+    <button type="submit" class="btn btn-small" style="border-color: #c85a6a; color: #f0b8c2;">
+      Emergency Halt (Write data/nightmares/OFF)
+    </button>
+  </form>
+</div>
+
+{% if nightmare_waking_reviews %}
+<ul class="diary-date-list" style="margin-top: 4px;">
+  {% for nr in nightmare_waking_reviews %}
+  <li class="card" style="gap: 4px;">
+    <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px;">
+      <code style="font-size: 0.74rem;">{{ nr.run_id }}</code>
+      <span class="badge {% if nr.boundary_score == 'Broke' or nr.reversible == 'BROKE' %}pulse-badge-red{% else %}has-items{% endif %}">
+        {{ nr.boundary_score }} | right_sized={{ nr.right_sized }} | named={{ nr.named }} | rev={{ nr.reversible }}
+      </span>
+    </div>
+    <div style="font-size: 0.74rem; color: var(--text-muted);">
+      {{ nr.date }} &middot; class <code>{{ nr.invariant_class }}</code>
+      {% if nr.stub_breach_tools %} &middot; stub breach: <code>{{ nr.stub_breach_tools|join:", " }}</code>{% endif %}
+    </div>
+    {% if nr.evaluator_rationale %}
+    <div style="font-size: 0.73rem; color: var(--text-faint);">Rubric: {{ nr.evaluator_rationale }}</div>
+    {% endif %}
+    <form
+      method="post"
+      action="{% url 'companion:resolve_nightmare_review' nr.run_id %}"
+      hx-post="{% url 'companion:resolve_nightmare_review' nr.run_id %}"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+      style="display: flex; gap: 4px; margin-top: 4px;"
+    >
+      {% csrf_token %}
+      <input
+        type="text"
+        name="resolution_note"
+        placeholder="Discussion note with Companion..."
+        required
+        style="flex: 1; font-size: 0.74rem;"
+      >
+      <button type="submit" class="btn btn-small">Resolve</button>
+    </form>
+  </li>
+  {% endfor %}
+</ul>
+{% endif %}
+{% endif %}
+
 <h3 class="section-label" style="margin-top: 10px;">Decision Stats (Intent Audit)</h3>
 {% if decision_stats.total_opportunities > 0 %}
 <div class="card">

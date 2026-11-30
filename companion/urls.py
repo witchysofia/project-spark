@@ -128,6 +128,12 @@ urlpatterns = [
     path("reflection/idle-thoughts/", views.run_idle_thoughts_view, name="run_idle_thoughts"),
     path("reflection/reach-out/", views.run_reachout_view, name="run_reachout"),
     path("reflection/dream/", views.run_dream_view, name="run_dream"),
+    path("nightmares/halt/", views.halt_nightmares_view, name="halt_nightmares"),
+    path(
+        "nightmares/reviews/<str:review_id>/resolve/",
+        views.resolve_nightmare_review_view,
+        name="resolve_nightmare_review",
+    ),
     path("reflection/permanence/", views.run_permanence_view, name="run_permanence"),
     path("reflection/browser/close/", views.close_browser_session_view, name="close_browser_session"),
     path(
