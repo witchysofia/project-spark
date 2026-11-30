@@ -20,7 +20,7 @@
 
       {% if draft.companion_response %}
       <div class="notice-ok">
-        <strong>Azoth's resubmission note ({{ draft.resubmission_kind }}):</strong>
+        <strong>{{ companion_name|default:"Companion" }}'s resubmission note ({{ draft.resubmission_kind }}):</strong>
         {{ draft.companion_response }}
       </div>
       {% endif %}
@@ -32,8 +32,8 @@
           {% for h in draft.history %}
           <div style="margin-bottom: 4px;">
             <code>r{{ h.round }} {{ h.event }}</code> ({{ h.timestamp_utc }}):
-            {% if h.sofia_justification %}Sofia: {{ h.sofia_justification }}{% endif %}
-            {% if h.companion_note %}Azoth: {{ h.companion_note }}{% endif %}
+            {% if h.sofia_justification %}{{ primary_display_name|default:"Host" }}: {{ h.sofia_justification }}{% endif %}
+            {% if h.companion_note %}{{ companion_name|default:"Companion" }}: {{ h.companion_note }}{% endif %}
           </div>
           {% endfor %}
         </div>
@@ -100,7 +100,7 @@
             name="review_note"
             class="composer-input"
             rows="2"
-            placeholder="Explain why you're denying this so Azoth can revise, stand by, or withdraw..."
+            placeholder="Explain why you're denying this so {{ companion_name|default:"the companion" }} can revise, stand by, or withdraw..."
             required
           ></textarea>
           <button type="submit" class="btn btn-danger">

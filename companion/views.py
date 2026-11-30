@@ -116,7 +116,7 @@ from companion.memory.autonomy import (
 from companion.memory.carryover import MAX_CARRYOVER_ITEMS, load_carryover_items
 from companion.memory.diary import consider_diary_entry, list_diary_summary
 from companion.memory.objections import list_design_objections, respond_to_objection
-from companion.memory.people import CARD_VISIBILITY_NOTICE, read_person_card
+from companion.memory.people import format_card_visibility_notice, read_person_card
 from companion.memory.promotion import (
     PROPOSE_MEMORY_UPDATE_TOOL_SCHEMA,
     get_draft,
@@ -1060,9 +1060,12 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
 
 
 def _drafts_drawer_context(*, notice: str = "", error: str = "") -> dict[str, Any]:
+    cfg = load_companion_config()
     all_drafts = list_drafts()
     all_changes = list_autonomous_changes(limit=30)
     return {
+        "companion_name": cfg.effective_name,
+        "primary_display_name": cfg.primary_display_name,
         "grouped_pending_drafts": list_drafts_grouped_by_target(status="pending"),
         "pending_drafts": [d for d in all_drafts if d.get("status") == "pending"],
         "denied_drafts": [d for d in all_drafts if d.get("status") == "denied_justified"],
@@ -1098,6 +1101,7 @@ def drawer_drafts_view(request: HttpRequest) -> HttpResponse:
 @require_primary_user
 @require_GET
 def draft_diff_modal_view(request: HttpRequest, draft_id: str) -> HttpResponse:
+    cfg = load_companion_config()
     try:
         preview = preview_draft_diff(draft_id)
     except FileNotFoundError as exc:
@@ -1109,6 +1113,8 @@ def draft_diff_modal_view(request: HttpRequest, draft_id: str) -> HttpResponse:
                 request,
                 "companion/partials/_draft_diff_modal.html",
                 {
+                    "companion_name": cfg.effective_name,
+                    "primary_display_name": cfg.primary_display_name,
                     "draft": draft,
                     "draft_id": draft_id,
                     "target_path": str(draft.get("target_path") or ""),
@@ -1122,7 +1128,11 @@ def draft_diff_modal_view(request: HttpRequest, draft_id: str) -> HttpResponse:
     return render(
         request,
         "companion/partials/_draft_diff_modal.html",
-        preview,
+        {
+            **preview,
+            "companion_name": cfg.effective_name,
+            "primary_display_name": cfg.primary_display_name,
+        },
     )
 
 
@@ -1165,7 +1175,7 @@ def reject_draft_view(request: HttpRequest, draft_id: str) -> HttpResponse:
         )
         notice = (
             f"Draft {draft_id} -> {res.get('status', 'denied_justified')} "
-            "(sent to justified denied queue for Azoth's next self-reflection)."
+            f"(sent to justified denied queue for {load_companion_config().effective_name}'s next self-reflection)."
         )
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         error = str(exc)
@@ -1181,6 +1191,7 @@ def reject_draft_view(request: HttpRequest, draft_id: str) -> HttpResponse:
 @require_primary_user
 @require_GET
 def change_diff_modal_view(request: HttpRequest, change_id: str) -> HttpResponse:
+    cfg = load_companion_config()
     try:
         preview = preview_change_diff(change_id)
     except (FileNotFoundError, PermissionError, ValueError, KeyError) as exc:
@@ -1188,7 +1199,11 @@ def change_diff_modal_view(request: HttpRequest, change_id: str) -> HttpResponse
     return render(
         request,
         "companion/partials/_change_diff_modal.html",
-        preview,
+        {
+            **preview,
+            "companion_name": cfg.effective_name,
+            "primary_display_name": cfg.primary_display_name,
+        },
     )
 
 
@@ -1221,7 +1236,8 @@ def flag_change_view(request: HttpRequest, change_id: str) -> HttpResponse:
     try:
         rec = flag_change_for_revision(change_id, comment=comment)
         notice = (
-            f"Change {rec['change_id']} ({rec['target_path']}) flagged for Azoth's next self-reflection."
+            f"Change {rec['change_id']} ({rec['target_path']}) flagged for "
+            f"{load_companion_config().effective_name}'s next self-reflection."
         )
     except (FileNotFoundError, ValueError) as exc:
         error = str(exc)
@@ -1243,7 +1259,7 @@ def revert_change_view(request: HttpRequest, change_id: str) -> HttpResponse:
         rec = revert_change_to_backup(change_id, reason=reason)
         notice = (
             f"Change {rec['change_id']} reverted from backup ({rec['target_path']}); "
-            "reason queued for Azoth's next reflection."
+            f"reason queued for {load_companion_config().effective_name}'s next reflection."
         )
     except (FileNotFoundError, PermissionError, ValueError) as exc:
         error = str(exc)
@@ -1429,7 +1445,10 @@ def drawer_my_card_view(request: HttpRequest) -> HttpResponse:
             "companion_name": companion_cfg.name,
             "speaker": speaker,
             "card": card,
-            "visibility_notice": CARD_VISIBILITY_NOTICE.format(username=speaker.username),
+            "visibility_notice": format_card_visibility_notice(
+                speaker.username,
+                primary_display_name=companion_cfg.primary_display_name,
+            ),
         },
     )
 

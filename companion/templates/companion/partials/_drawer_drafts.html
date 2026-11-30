@@ -4,9 +4,9 @@
 </div>
 
 <p style="margin: 0; font-size: 0.78rem; color: var(--text-muted);">
-  <strong>Recent Autonomous Changes</strong> are live updates Azoth wrote to his own Tier 2 mind
-  (always backed up in <code>data/backups/</code>)—acknowledge, flag with a comment for him to
-  revise, or 1-click revert. <strong>Pending Drafts</strong> gate Sofia-authored reference files
+  <strong>Recent Autonomous Changes</strong> are live updates {{ companion_name|default:"Companion" }} wrote to Tier 2 mind files
+  (always backed up in <code>data/backups/</code>)—acknowledge, flag with a comment for
+  revision, or 1-click revert. <strong>Pending Drafts</strong> gate {{ primary_display_name|default:"Host" }}-authored reference files
   and <code>cue_index.md</code> before they go live.
 </p>
 
@@ -31,7 +31,7 @@
     </div>
     {% if c.azoth_response %}
     <div style="font-size: 0.78rem; color: #d8c8f0;">
-      <strong>Azoth ({{ c.azoth_decision }}):</strong> {{ c.azoth_response }}
+      <strong>{{ companion_name|default:"Companion" }} ({{ c.azoth_decision }}):</strong> {{ c.azoth_response }}
     </div>
     {% endif %}
     <div class="card-actions">
@@ -65,7 +65,7 @@
 {% endif %}
 
 {% if flagged_changes %}
-<h3 class="section-label" style="margin-top: 8px;">Flagged / Reverted (Awaiting Azoth)</h3>
+<h3 class="section-label" style="margin-top: 8px;">Flagged / Reverted (Awaiting {{ companion_name|default:"Companion" }})</h3>
   {% for c in flagged_changes %}
   <div class="card" data-flagged-change-id="{{ c.change_id }}">
     <div class="draft-card-top">
@@ -113,7 +113,7 @@
       </div>
       {% if d.companion_response %}
       <div style="font-size: 0.8rem; color: #d8c8f0;">
-        <strong>Azoth's response:</strong> {{ d.companion_response }}
+        <strong>{{ companion_name|default:"Companion" }}'s response:</strong> {{ d.companion_response }}
       </div>
       {% endif %}
       <div class="card-actions">
@@ -133,12 +133,12 @@
   {% endfor %}
 {% else %}
 <p style="color: var(--text-muted); font-size: 0.82rem; margin: 0;">
-  No pending drafts in <code>data/drafts/</code>. Sofia-authored files and <code>cue_index.md</code> change only after explicit approval.
+  No pending drafts in <code>data/drafts/</code>. Host-authored files and <code>cue_index.md</code> change only after explicit approval.
 </p>
 {% endif %}
 
 {% if denied_drafts %}
-<h3 class="section-label" style="margin-top: 10px;">Justified Denied (Awaiting Azoth)</h3>
+<h3 class="section-label" style="margin-top: 10px;">Justified Denied (Awaiting {{ companion_name|default:"Companion" }})</h3>
   {% for d in denied_drafts %}
   <div class="card" data-denied-draft-id="{{ d.draft_id }}">
     <div class="card-title">{{ d.draft_id }} &rarr; {{ d.target_path }} (r{{ d.revision|default:1 }})</div>

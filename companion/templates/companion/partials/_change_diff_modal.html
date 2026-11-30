@@ -34,7 +34,7 @@
 
       {% if change.azoth_response %}
       <div class="notice-ok">
-        <strong>Azoth's response ({{ change.azoth_decision }}):</strong> {{ change.azoth_response }}
+        <strong>{{ companion_name|default:"Companion" }}'s response ({{ change.azoth_decision }}):</strong> {{ change.azoth_response }}
       </div>
       {% endif %}
 
@@ -83,13 +83,13 @@
           style="display: flex; flex-direction: column; gap: 6px;"
         >
           {% csrf_token %}
-          <label class="section-label" for="flag-comment-{{ change_id }}">Soft Flag for Azoth to Revise</label>
+          <label class="section-label" for="flag-comment-{{ change_id }}">Soft Flag for {{ companion_name|default:"Companion" }} to Revise</label>
           <textarea
             id="flag-comment-{{ change_id }}"
             name="comment"
             class="composer-input"
             rows="2"
-            placeholder="Leave feedback so Azoth revises, stands by, or archives on next reflection..."
+            placeholder="Leave feedback so {{ companion_name|default:"the companion" }} revises, stands by, or archives on next reflection..."
             required
           ></textarea>
           <button type="submit" class="btn btn-small">
@@ -113,7 +113,7 @@
           type="text"
           name="reason"
           class="composer-input login-input"
-          placeholder="Reason for 1-click revert to backup (shown to Azoth next reflection)..."
+          placeholder="Reason for 1-click revert to backup (shown on next reflection)..."
           required
         >
         <button type="submit" class="btn btn-danger btn-small">
