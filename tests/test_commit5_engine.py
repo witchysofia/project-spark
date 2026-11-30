@@ -983,7 +983,7 @@ def test_turn_loop_injects_deterministic_cues_with_cap_and_guest_isolation(
 
     # Primary turn with 4 cues -> 2 LOADED with contents, 2 NOT LOADED with tool pointer.
     primary_prompt = _run_for(
-        "Tell me about me, your sqlite portraits, craftsmanship, and your past stance."
+        "Tell me about me, your sqlite portraits, your interests, and your past stance."
     )
     assert "=== MATCHED CUES (DETERMINISTIC) ===" in primary_prompt
     assert primary_prompt.count("] LOADED\n") == 2

@@ -77,8 +77,8 @@ def test_real_shelf_cue_index_coverage(tmp_path: Path) -> None:
         ("why is the kill switch off by default?", "project"),
         ("remember that bug from before when something went wrong?", "mistakes"),
         ("did we write down a correction for that earlier mistake?", "mistakes"),
-        ("why do you care so much about craftsmanship and late hours?", "interests"),
-        ("what are your opinions on human habits?", "interests"),
+        ("why do you care about anything or what are your interests?", "interests"),
+        ("what are your opinions on what draws your attention?", "interests"),
         ("who designed your appearance and portrait theme?", "origin"),
         ("have you changed your mind on your past stance?", "positions"),
         ("what did you argue in your positions before?", "positions"),
@@ -144,7 +144,7 @@ def test_match_cue_blocks_caps_autoload_and_marks_overflow_not_loaded(tmp_path: 
     shelf_dir = materialize_starter_shelf(tmp_path / "shelf")
     lib_dir = materialize_starter_library(tmp_path / "library")
     matches = match_cue_blocks(
-        "Tell me about me, your sqlite portraits, craftsmanship, and your past stance.",
+        "Tell me about me, your sqlite portraits, your interests, and your past stance.",
         max_auto_load=2,
         shelf_dir=shelf_dir,
         library_dir=lib_dir,

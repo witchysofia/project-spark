@@ -35,7 +35,9 @@ class TestStarterIdentityShelf:
         assert NAME_PLACEHOLDER in raw_charter
 
         bundle = load_shelf(shelf_dir=shelf_dir, companion_cfg_path=cfg_path)
-        assert bundle.companion_name == "Companion"
+        assert bundle.has_chosen_name is False
+        assert bundle.companion_name == "Digital Being"
+        assert bundle.companion_full_name == ""
         assert NAME_PLACEHOLDER not in bundle.rendered_text
         assert bundle.over_cap is False
         assert bundle.warning is None

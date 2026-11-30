@@ -115,7 +115,10 @@ class TestConfigLoaders:
         assert cfg.shelf_token_cap >= 100
 
         example_cfg = load_companion_config(get_config_dir() / "companion.example.json")
-        assert example_cfg.name == "Companion"
+        assert example_cfg.name == ""
+        assert example_cfg.has_chosen_name is False
+        assert example_cfg.effective_name == "Digital Being"
+        assert example_cfg.full_name == ""
         assert example_cfg.primary_username == "host"
         assert example_cfg.timezone == "UTC"
 
