@@ -132,7 +132,9 @@ def test_draft_diff_modal_htmx_shows_error_and_deny_button_instead_of_silent_400
         encoding="utf-8",
     )
 
-    monkeypatch.setenv("COMPANION_DATA_DIR", str(tmp_path))
+    from django.conf import settings
+
+    monkeypatch.setattr(settings, "COMPANION_DATA_DIR", tmp_path)
     monkeypatch.setattr("companion.views.preview_draft_diff", lambda did: preview_draft_diff(did, drafts_dir=drafts_dir, shelf_dir=shelf_dir))
     monkeypatch.setattr("companion.views.get_draft", lambda did: json.loads((drafts_dir / f"{did}.json").read_text(encoding="utf-8")) if (drafts_dir / f"{did}.json").is_file() else None)
 

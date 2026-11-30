@@ -324,6 +324,7 @@ class TestDraftPromotion:
             drafts_dir=drafts_dir,
             library_dir=lib_dir,
             shelf_dir=shelf_dir,
+            backups_dir=tmp_path / "backups",
             ops_db_path=ops_db,
             review_note="Accurate",
         )
@@ -343,6 +344,7 @@ class TestDraftPromotion:
             drafts_dir=drafts_dir,
             library_dir=lib_dir,
             shelf_dir=shelf_dir,
+            backups_dir=tmp_path / "backups",
             ops_db_path=ops_db,
         )
         assert replay["status"] == "not_replayed"
@@ -444,6 +446,7 @@ class TestDraftPromotion:
                 drafts_dir=drafts_dir,
                 library_dir=lib_dir,
                 shelf_dir=shelf_dir,
+                backups_dir=tmp_path / "backups",
                 ops_db_path=ops_db,
             )
 
@@ -520,6 +523,7 @@ class TestDraftPromotion:
                 drafts_dir=drafts_dir,
                 library_dir=lib_dir,
                 archive_dir=archive_dir,
+                backups_dir=tmp_path / "backups",
                 ops_db_path=ops_db,
             )
 
@@ -536,6 +540,7 @@ class TestDraftPromotion:
             drafts_dir=drafts_dir,
             library_dir=lib_dir,
             archive_dir=archive_dir,
+            backups_dir=tmp_path / "backups",
             ops_db_path=ops_db,
         )
         assert arch_res["archived_to"] == "positions_archive.json"
@@ -570,6 +575,7 @@ class TestDraftPromotion:
             drafts_dir=drafts_dir,
             library_dir=lib_dir,
             archive_dir=archive_dir,
+            backups_dir=tmp_path / "backups",
             ops_db_path=ops_db,
         )
         block_after = load_library_block("positions", library_dir=lib_dir)

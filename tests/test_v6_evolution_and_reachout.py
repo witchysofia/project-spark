@@ -989,8 +989,10 @@ class TestV6WebIsolationAndEndpoints:
     def test_guest_blocked_from_v6_endpoints_and_sofia_can_use_menu_status(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        from django.conf import settings
+
         ws = _setup_workspace(tmp_path)
-        monkeypatch.setenv("COMPANION_DATA_DIR", str(ws["data_dir"]))
+        monkeypatch.setattr(settings, "COMPANION_DATA_DIR", ws["data_dir"])
 
         User = get_user_model()
         sofia_u, _ = User.objects.get_or_create(username="sofia")

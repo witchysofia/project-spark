@@ -599,6 +599,7 @@ class TestLooseThreadsAndWebSearch:
                 drafts_dir=drafts_dir,
                 library_dir=lib_dir,
                 archive_dir=archive_dir,
+                backups_dir=tmp_path / "backups",
                 ops_db_path=ops_db,
             )
 
@@ -614,6 +615,7 @@ class TestLooseThreadsAndWebSearch:
             drafts_dir=drafts_dir,
             library_dir=lib_dir,
             archive_dir=archive_dir,
+            backups_dir=tmp_path / "backups",
             ops_db_path=ops_db,
         )
         assert res["archived_to"] == "threads_archive.json"
