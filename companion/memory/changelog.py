@@ -357,10 +357,22 @@ def _is_redacted_path(rel_path: str) -> bool:
     low = norm.lower()
     if low == ".env" or low.startswith(".env.") or "/.env" in low:
         return True
-    return any(
+    if any(
         low == pref.rstrip("/") or low.startswith(pref)
         for pref in _REDACTED_PATH_PREFIXES
-    )
+    ):
+        return True
+    # Multi-entity redaction: redact sensitive data subpaths under `entities/<slug>/...`.
+    if low.startswith("entities/"):
+        parts = low.split("/", 2)
+        if len(parts) == 3:
+            sub = parts[2]
+            if any(
+                sub == pref.rstrip("/") or sub.startswith(pref)
+                for pref in _REDACTED_PATH_PREFIXES
+            ):
+                return True
+    return False
 
 
 def _format_commit_location_diffs(

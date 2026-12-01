@@ -268,4 +268,8 @@ data/feed_cursors.json
 data/cache/reading_shelf/
 data/mailbox/
 data/nightmares/
+data/house_locks.sqlite*
+entities/*
+!entities/.gitkeep
+!entities/registry.example.json
 

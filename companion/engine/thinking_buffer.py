@@ -74,15 +74,32 @@ class _ThinkingEntry:
 
 
 _LOCK = threading.Lock()
-_ENTRIES: deque[_ThinkingEntry] = deque(maxlen=MAX_THINKING_ENTRIES)
-_BY_TURN_ID: dict[str, _ThinkingEntry] = {}
+_ENTRIES_BY_ENTITY: dict[str, deque[_ThinkingEntry]] = {}
+_BY_TURN_ID_BY_ENTITY: dict[str, dict[str, _ThinkingEntry]] = {}
 
 
-def _prune_index_locked() -> None:
-    live_ids = {entry.turn_id for entry in _ENTRIES}
-    stale = [tid for tid in _BY_TURN_ID if tid not in live_ids]
+def _current_entity_bucket() -> str:
+    from companion.entities import get_active_entity
+
+    ent = get_active_entity()
+    return ent.entity_id if ent is not None else "__default__"
+
+
+def _bucket_locked(entity_key: str | None = None) -> tuple[deque[_ThinkingEntry], dict[str, _ThinkingEntry]]:
+    key = entity_key if entity_key is not None else _current_entity_bucket()
+    entries = _ENTRIES_BY_ENTITY.setdefault(key, deque(maxlen=MAX_THINKING_ENTRIES))
+    by_turn = _BY_TURN_ID_BY_ENTITY.setdefault(key, {})
+    return entries, by_turn
+
+
+def _prune_index_locked(
+    entries: deque[_ThinkingEntry],
+    by_turn: dict[str, _ThinkingEntry],
+) -> None:
+    live_ids = {entry.turn_id for entry in entries}
+    stale = [tid for tid in by_turn if tid not in live_ids]
     for tid in stale:
-        del _BY_TURN_ID[tid]
+        del by_turn[tid]
 
 
 def start_thinking_turn(
@@ -97,7 +114,8 @@ def start_thinking_turn(
 ) -> None:
     """Register or reset an in-memory thinking entry for a streaming turn."""
     with _LOCK:
-        existing = _BY_TURN_ID.get(turn_id)
+        entries, by_turn = _bucket_locked()
+        existing = by_turn.get(turn_id)
         if existing is not None:
             existing.chip_id = chip_id
             existing.model = model
@@ -117,9 +135,9 @@ def start_thinking_turn(
             is_summary=bool(is_summary),
             status="streaming",
         )
-        _ENTRIES.append(entry)
-        _BY_TURN_ID[turn_id] = entry
-        _prune_index_locked()
+        entries.append(entry)
+        by_turn[turn_id] = entry
+        _prune_index_locked(entries, by_turn)
 
 
 def append_thinking_chunk(
@@ -133,7 +151,8 @@ def append_thinking_chunk(
     if not text:
         return
     with _LOCK:
-        entry = _BY_TURN_ID.get(turn_id)
+        _entries, by_turn = _bucket_locked()
+        entry = by_turn.get(turn_id)
         if entry is None:
             return
         if is_summary:
@@ -149,25 +168,27 @@ def append_thinking_chunk(
 def finish_thinking_turn(turn_id: str) -> None:
     """Mark an in-memory thinking entry finished; drop empty entries."""
     with _LOCK:
-        entry = _BY_TURN_ID.get(turn_id)
+        entries, by_turn = _bucket_locked()
+        entry = by_turn.get(turn_id)
         if entry is None:
             return
         has_text = any("".join(parts).strip() for parts in entry.rounds.values())
         if not has_text:
             try:
-                _ENTRIES.remove(entry)
+                entries.remove(entry)
             except ValueError:
                 pass
-            _BY_TURN_ID.pop(turn_id, None)
+            by_turn.pop(turn_id, None)
             return
         entry.status = "done"
 
 
 def list_thinking_entries(*, session_id: str | None = None) -> list[dict[str, Any]]:
-    """Return newest-first snapshots of in-memory thinking traces."""
+    """Return newest-first snapshots of in-memory thinking traces for the active entity."""
     with _LOCK:
+        entries, _by_turn = _bucket_locked()
         items = []
-        for entry in reversed(_ENTRIES):
+        for entry in reversed(entries):
             if session_id and entry.session_id != session_id:
                 continue
             snap = entry.snapshot()
@@ -179,9 +200,10 @@ def list_thinking_entries(*, session_id: str | None = None) -> list[dict[str, An
 def thinking_status_summary() -> dict[str, Any]:
     """Return lightweight metadata for live sidebar badge & change detection."""
     with _LOCK:
+        entries, _by_turn = _bucket_locked()
         visible = [
             e
-            for e in _ENTRIES
+            for e in entries
             if e.status == "streaming" or any("".join(p).strip() for p in e.rounds.values())
         ]
         streaming = any(e.status == "streaming" for e in visible)
@@ -199,5 +221,5 @@ def thinking_status_summary() -> dict[str, Any]:
 def clear_thinking_buffer() -> None:
     """Clear all in-memory thinking traces (primarily for test isolation)."""
     with _LOCK:
-        _ENTRIES.clear()
-        _BY_TURN_ID.clear()
+        _ENTRIES_BY_ENTITY.clear()
+        _BY_TURN_ID_BY_ENTITY.clear()

@@ -1,0 +1,20 @@
+{
+  "house_name": "Companion House",
+  "house_mailbox": {
+    "direct_inhouse_delivery": true,
+    "max_inhouse_letters_per_day": 4,
+    "host_expose_opened_status": false
+  },
+  "serialize_headed_browser": true,
+  "entities": [
+    {
+      "entity_id": "ent_first",
+      "slug": "first",
+      "folder": "entities/first",
+      "aliases": [],
+      "enabled": true,
+      "room_order": 1,
+      "room_subtitle": "Starter room"
+    }
+  ]
+}

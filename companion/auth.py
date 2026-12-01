@@ -10,7 +10,7 @@ from typing import Any
 
 from django.http import HttpRequest, HttpResponse, HttpResponseForbidden
 
-from companion.config import CompanionSettings, ModelsConfig, load_companion_config
+from companion.config import CompanionSettings, ModelsConfig, get_config_dir, load_companion_config
 
 # Non-primary users (guests and family) are strictly restricted to the `cheap` cloud tier
 # (never `premium` or local models).
@@ -73,15 +73,39 @@ def normalize_username(username: str) -> str:
     return (username or "").strip().lower()
 
 
+def _load_effective_companion_config(
+    *,
+    companion_cfg: CompanionSettings | None = None,
+    companion_cfg_path: str | Path | None = None,
+) -> CompanionSettings:
+    """Resolve `CompanionSettings`, falling back to the first enabled entity at house root."""
+    if companion_cfg is not None:
+        return companion_cfg
+    if companion_cfg_path is not None:
+        return load_companion_config(companion_cfg_path)
+
+    from companion.entities import get_active_entity, is_multi_entity_mode, list_entities
+
+    if get_active_entity() is None and is_multi_entity_mode():
+        root_cfg = get_config_dir() / "companion.json"
+        if root_cfg.is_file():
+            return load_companion_config(root_cfg)
+        entities = list_entities(enabled_only=True) or list_entities(enabled_only=False)
+        for ent in entities:
+            ent_cfg = ent.config_dir / "companion.json"
+            if ent_cfg.is_file():
+                return load_companion_config(ent_cfg)
+    return load_companion_config()
+
+
 def default_primary_speaker(
     *,
     companion_cfg: CompanionSettings | None = None,
     companion_cfg_path: str | Path | None = None,
 ) -> SpeakerIdentity:
-    cfg = (
-        companion_cfg
-        if companion_cfg is not None
-        else load_companion_config(companion_cfg_path)
+    cfg = _load_effective_companion_config(
+        companion_cfg=companion_cfg,
+        companion_cfg_path=companion_cfg_path,
     )
     return SpeakerIdentity(
         username=normalize_username(cfg.primary_username),
@@ -100,10 +124,9 @@ def is_primary_user(
 ) -> bool:
     if user is None or not getattr(user, "is_authenticated", False):
         return False
-    cfg = (
-        companion_cfg
-        if companion_cfg is not None
-        else load_companion_config(companion_cfg_path)
+    cfg = _load_effective_companion_config(
+        companion_cfg=companion_cfg,
+        companion_cfg_path=companion_cfg_path,
     )
     return normalize_username(getattr(user, "username", "")) == normalize_username(
         cfg.primary_username
@@ -140,10 +163,9 @@ def list_existing_usernames(
     companion_cfg_path: str | Path | None = None,
 ) -> set[str]:
     """Return normalized usernames of existing accounts (always including `primary_username`)."""
-    cfg = (
-        companion_cfg
-        if companion_cfg is not None
-        else load_companion_config(companion_cfg_path)
+    cfg = _load_effective_companion_config(
+        companion_cfg=companion_cfg,
+        companion_cfg_path=companion_cfg_path,
     )
     usernames: set[str] = {normalize_username(cfg.primary_username)}
     try:
@@ -169,10 +191,9 @@ def validate_thread_user(
     companion_cfg_path: str | Path | None = None,
 ) -> str:
     """Normalize and validate a thread's `user` target (`<existing-username>` or `'any'`)."""
-    cfg = (
-        companion_cfg
-        if companion_cfg is not None
-        else load_companion_config(companion_cfg_path)
+    cfg = _load_effective_companion_config(
+        companion_cfg=companion_cfg,
+        companion_cfg_path=companion_cfg_path,
     )
     if raw_user is None:
         return normalize_username(cfg.primary_username)
@@ -210,10 +231,9 @@ def resolve_speaker_from_user(
     if user is None or not getattr(user, "is_authenticated", False):
         raise PermissionError("user must be authenticated")
 
-    cfg = (
-        companion_cfg
-        if companion_cfg is not None
-        else load_companion_config(companion_cfg_path)
+    cfg = _load_effective_companion_config(
+        companion_cfg=companion_cfg,
+        companion_cfg_path=companion_cfg_path,
     )
     raw_username = str(getattr(user, "username", "")).strip()
     username = normalize_username(raw_username)

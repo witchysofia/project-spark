@@ -45,6 +45,11 @@ PORTRAIT_LABELS: dict[str, str] = {
 def resolve_portraits_dir(portraits_dir: str | Path | None = None) -> Path:
     if portraits_dir is not None:
         return Path(portraits_dir)
+    from companion.entities import get_active_entity
+
+    ent = get_active_entity()
+    if ent is not None:
+        return ent.portraits_dir
     return get_static_dir() / "portraits"
 
 
@@ -53,7 +58,7 @@ def resolve_portrait_filename(
     *,
     portraits_dir: str | Path | None = None,
 ) -> str:
-    """Resolve `<state>.png` inside `static/portraits/`.
+    """Resolve `<state>.png` inside the active portraits directory.
 
     - Invalid/traversal state strings fall back to `neutral.png`.
     - Core states missing their PNG fall back to `neutral.png`.
@@ -73,24 +78,52 @@ def resolve_portrait_filename(
     return "neutral.png"
 
 
+def _effective_portrait_url_prefix(
+    *,
+    portraits_dir: str | Path | None = None,
+    static_url: str = "/static/",
+    entity_slug: str | None = None,
+) -> str:
+    if entity_slug:
+        return f"/e/{entity_slug}/portraits/"
+    if portraits_dir is None:
+        from companion.entities import get_active_entity
+
+        ent = get_active_entity()
+        if ent is not None:
+            return f"/e/{ent.slug}/portraits/"
+    prefix = static_url if static_url.endswith("/") else f"{static_url}/"
+    return f"{prefix}portraits/"
+
+
 def resolve_portrait_url(
     state: str,
     *,
     portraits_dir: str | Path | None = None,
     static_url: str = "/static/",
+    entity_slug: str | None = None,
 ) -> str:
-    prefix = static_url if static_url.endswith("/") else f"{static_url}/"
+    url_prefix = _effective_portrait_url_prefix(
+        portraits_dir=portraits_dir,
+        static_url=static_url,
+        entity_slug=entity_slug,
+    )
     filename = resolve_portrait_filename(state, portraits_dir=portraits_dir)
-    return f"{prefix}portraits/{filename}"
+    return f"{url_prefix}{filename}"
 
 
 def all_portrait_preload_urls(
     *,
     portraits_dir: str | Path | None = None,
     static_url: str = "/static/",
+    entity_slug: str | None = None,
 ) -> list[str]:
-    """Return deduplicated static URLs for preloading core and dynamically discovered portrait PNGs."""
-    prefix = static_url if static_url.endswith("/") else f"{static_url}/"
+    """Return deduplicated URLs for preloading core and dynamically discovered portrait PNGs."""
+    url_prefix = _effective_portrait_url_prefix(
+        portraits_dir=portraits_dir,
+        static_url=static_url,
+        entity_slug=entity_slug,
+    )
     base_dir = resolve_portraits_dir(portraits_dir)
     urls: list[str] = []
     seen: set[str] = set()
@@ -98,7 +131,8 @@ def all_portrait_preload_urls(
         url = resolve_portrait_url(
             state,
             portraits_dir=base_dir,
-            static_url=prefix,
+            static_url=static_url,
+            entity_slug=entity_slug,
         )
         if url not in seen:
             seen.add(url)
@@ -109,7 +143,7 @@ def all_portrait_preload_urls(
                 continue
             if not _VALID_STATE_SLUG_RE.fullmatch(entry.stem):
                 continue
-            url = f"{prefix}portraits/{entry.name}"
+            url = f"{url_prefix}{entry.name}"
             if url not in seen:
                 seen.add(url)
                 urls.append(url)

@@ -47,8 +47,15 @@ ALLOWED_READ_ROOTS: tuple[str, ...] = (
     "data/shelf",
 )
 
+ENTITY_SCOPED_READ_ROOTS: tuple[str, ...] = (
+    "config",
+    "data/library",
+    "data/shelf",
+)
+
 DENIED_PATH_PREFIXES: tuple[str, ...] = (
     ".env",
+    "entities",
     "data/diary",
     "data/nightmares",
     "data/db",
@@ -116,6 +123,31 @@ def _matches_allowed_root(rel_posix: str) -> bool:
     return False
 
 
+def _matches_entity_scoped_root(rel_posix: str) -> bool:
+    low = rel_posix.strip().lower().lstrip("/")
+    for root in ENTITY_SCOPED_READ_ROOTS:
+        r = root.lower().rstrip("/")
+        if low == r or low.startswith(r + "/"):
+            return True
+    return False
+
+
+def _active_entity_root_for(repo_root: Path) -> Path | None:
+    """Return active entity's resolved `root_dir` when it sits under `repo_root`."""
+    from companion.entities import get_active_entity
+
+    ctx = get_active_entity()
+    if ctx is None:
+        return None
+    try:
+        ent_root = ctx.root_dir.resolve(strict=True)
+    except OSError:
+        return None
+    if not ent_root.is_relative_to(repo_root):
+        return None
+    return ent_root
+
+
 def _resolve_allowed_file(
     raw_path: str,
     *,
@@ -128,7 +160,13 @@ def _resolve_allowed_file(
     if _matches_denied_prefix(norm_input):
         raise ScaffoldAccessError(f"path is denied by scaffold policy: {norm_input!r}")
 
-    candidate = repo_root / Path(norm_input)
+    ent_root = _active_entity_root_for(repo_root)
+    if ent_root is not None and _matches_entity_scoped_root(norm_input):
+        anchor_root = ent_root
+    else:
+        anchor_root = repo_root
+
+    candidate = anchor_root / Path(norm_input)
     try:
         resolved = candidate.resolve(strict=True)
     except FileNotFoundError as exc:
@@ -140,13 +178,14 @@ def _resolve_allowed_file(
     except OSError as exc:
         raise ScaffoldAccessError(f"cannot resolve scaffold path {norm_input!r}: {exc}") from exc
 
-    # Verify resolved real path stays inside repo_root (catches symlinks/junctions escaping repo).
-    if not resolved.is_relative_to(repo_root):
+    # Verify resolved real path stays strictly inside its confinement root
+    # (prevents symlinks/junctions from escaping repo or crossing into a sibling entity).
+    if not resolved.is_relative_to(anchor_root):
         raise ScaffoldAccessError(
             f"symlink escapes repository root for requested path: {norm_input!r}"
         )
 
-    canonical_rel = resolved.relative_to(repo_root).as_posix()
+    canonical_rel = resolved.relative_to(anchor_root).as_posix()
 
     # Check resolved canonical path against denylist AND allowlist.
     if _matches_denied_prefix(canonical_rel):
@@ -208,16 +247,22 @@ def _iter_allowlisted_files(
 
     seen_rel: set[str] = set()
     results: list[tuple[Path, str]] = []
+    ent_root = _active_entity_root_for(repo_root)
 
     for root_rel in ALLOWED_READ_ROOTS:
-        root_candidate = repo_root / Path(root_rel)
+        anchor_root = (
+            ent_root
+            if (ent_root is not None and _matches_entity_scoped_root(root_rel))
+            else repo_root
+        )
+        root_candidate = anchor_root / Path(root_rel)
         if not root_candidate.exists():
             continue
         try:
             root_resolved = root_candidate.resolve(strict=True)
         except OSError:
             continue
-        if not root_resolved.is_relative_to(repo_root):
+        if not root_resolved.is_relative_to(anchor_root):
             continue
         for dirpath, dirnames, filenames in os.walk(root_resolved):
             dirnames.sort()
@@ -236,9 +281,9 @@ def _iter_allowlisted_files(
                     fresolved = fpath.resolve(strict=True)
                 except OSError:
                     continue
-                if not fresolved.is_file() or not fresolved.is_relative_to(repo_root):
+                if not fresolved.is_file() or not fresolved.is_relative_to(anchor_root):
                     continue
-                crel = fresolved.relative_to(repo_root).as_posix()
+                crel = fresolved.relative_to(anchor_root).as_posix()
                 if _matches_denied_prefix(crel) or not _matches_allowed_root(crel):
                     continue
                 if clean_prefix and not (

@@ -36,7 +36,21 @@ def get_base_dir() -> Path:
     return _REPO_ROOT
 
 
+def get_entity_root() -> Path:
+    from companion.entities import get_active_entity
+
+    ent = get_active_entity()
+    if ent is not None:
+        return ent.root_dir
+    return get_base_dir()
+
+
 def get_config_dir() -> Path:
+    from companion.entities import get_active_entity
+
+    ent = get_active_entity()
+    if ent is not None:
+        return ent.config_dir
     try:
         from django.conf import settings
 
@@ -48,6 +62,11 @@ def get_config_dir() -> Path:
 
 
 def get_data_dir() -> Path:
+    from companion.entities import get_active_entity
+
+    ent = get_active_entity()
+    if ent is not None:
+        return ent.data_dir
     try:
         from django.conf import settings
 
@@ -97,6 +116,7 @@ class CompanionSettings:
     associative_max_ltm: int = 3
     associative_max_tokens: int = 500
     guest_readable_human_profile: bool = False
+    theme: dict[str, str] = field(default_factory=dict)
 
     @property
     def has_chosen_name(self) -> bool:
@@ -303,6 +323,13 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     if not isinstance(guest_readable_human, bool):
         raise ConfigError("companion.json 'guest_readable_human_profile' must be a boolean")
 
+    from companion.entities import validate_theme_dict
+
+    try:
+        theme = validate_theme_dict(raw.get("theme"))
+    except ValueError as exc:
+        raise ConfigError(f"companion.json 'theme' invalid: {exc}") from exc
+
     return CompanionSettings(
         name=name.strip(),
         last_name=last_name.strip(),
@@ -318,6 +345,7 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         associative_max_ltm=assoc_max_ltm,
         associative_max_tokens=assoc_max_tokens,
         guest_readable_human_profile=guest_readable_human,
+        theme=theme,
     )
 
 

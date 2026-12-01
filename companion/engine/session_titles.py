@@ -13,6 +13,7 @@ still holds an auto-generated title (`"Session N"` or the opening message snippe
 
 from __future__ import annotations
 
+import contextvars
 import re
 import threading
 from pathlib import Path
@@ -304,8 +305,10 @@ def maybe_spawn_session_title_thread(
                 logs_dir=logs_dir,
             )
 
+    captured_ctx = contextvars.copy_context()
+
     thread = threading.Thread(
-        target=_worker,
+        target=lambda: captured_ctx.run(_worker),
         name=f"session-title-{session_id[:8]}",
         daemon=True,
     )

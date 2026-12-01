@@ -39,6 +39,8 @@ from urllib.parse import quote_plus, urlparse
 from companion.config import get_base_dir, get_config_dir
 from companion.guards.chip_policy import ConfigError
 from companion.guards.db import (
+    arm_once,
+    finish,
     get_active_suppression,
     open_locks_db,
     set_suppression_lease,
@@ -191,7 +193,16 @@ def load_browser_config(cfg_path: str | Path | None = None) -> BrowserConfig:
 
 def _resolve_repo_relative(rel_or_abs: str | Path) -> Path:
     p = Path(rel_or_abs)
-    return p if p.is_absolute() else (get_base_dir() / p)
+    if p.is_absolute():
+        return p
+    from companion.config import get_data_dir, get_entity_root
+
+    norm = p.as_posix().lstrip("./")
+    if norm == "data":
+        return get_data_dir()
+    if norm.startswith("data/"):
+        return get_data_dir() / Path(norm[len("data/") :])
+    return get_entity_root() / p
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -770,9 +781,57 @@ class BrowserSessionManager:
             if backend is not None
             else (lambda: PlaywrightBrowserBackend(self.cfg, self._dns_cache))
         )
+        self._holds_house_browser_lock = False
+        self._house_locks_db_path: Path | None = None
+
+    def _should_serialize_house_browser(self) -> bool:
+        if self.cfg.headless:
+            return False
+        from companion.entities import is_multi_entity_mode, load_entity_registry
+
+        if not is_multi_entity_mode():
+            return False
+        try:
+            return bool(load_entity_registry().serialize_headed_browser)
+        except Exception:
+            return False
+
+    def _acquire_house_browser_lock(self) -> bool:
+        if self._holds_house_browser_lock:
+            return True
+        if not self._should_serialize_house_browser():
+            return True
+        lock_path = get_base_dir() / "data" / "house_locks.sqlite"
+        con = open_locks_db(lock_path)
+        try:
+            acquired = arm_once(con, "house:browser_window", stale_after_s=1800.0)
+        finally:
+            con.close()
+        if acquired:
+            self._holds_house_browser_lock = True
+            self._house_locks_db_path = lock_path
+        return acquired
+
+    def _release_house_browser_lock(self) -> None:
+        if not self._holds_house_browser_lock:
+            return
+        lock_path = self._house_locks_db_path or (get_base_dir() / "data" / "house_locks.sqlite")
+        try:
+            con = open_locks_db(lock_path)
+            try:
+                finish(con, "house:browser_window")
+            finally:
+                con.close()
+        except Exception:
+            pass
+        finally:
+            self._holds_house_browser_lock = False
 
     def close(self) -> None:
-        self._worker.close()
+        try:
+            self._worker.close()
+        finally:
+            self._release_house_browser_lock()
 
     def _require_enabled(self) -> None:
         if not self.cfg.enabled:
@@ -898,13 +957,29 @@ class BrowserSessionManager:
             }
         if act == "start":
             self._require_enabled()
-            self._worker.submit(lambda b: b.start())
-            tabs = self._worker.submit(lambda b: b.list_tabs())
-            self._persist_state(tabs, session_open=True)
+            if not self._acquire_house_browser_lock():
+                return {
+                    "ok": False,
+                    "status": "house_browser_busy",
+                    "error": (
+                        "Another house resident currently has the headed browser window open; "
+                        "try again after their browsing session closes."
+                    ),
+                }
+            try:
+                self._worker.submit(lambda b: b.start())
+                tabs = self._worker.submit(lambda b: b.list_tabs())
+                self._persist_state(tabs, session_open=True)
+            except Exception:
+                self._release_house_browser_lock()
+                raise
             return {"ok": True, "status": "started", "tabs": tabs}
         if act == "stop":
-            self._worker.submit(lambda b: b.stop())
-            self._persist_state([], session_open=False)
+            try:
+                self._worker.submit(lambda b: b.stop())
+                self._persist_state([], session_open=False)
+            finally:
+                self._release_house_browser_lock()
             return {"ok": True, "status": "stopped", "tabs": []}
         return {"ok": False, "error": f"invalid action {action!r}; expected 'status', 'start', or 'stop'"}
 
