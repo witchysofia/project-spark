@@ -66,7 +66,11 @@ from companion.tools.browser_session import (
     load_browser_config,
     make_browser_tool_handlers,
 )
-from companion.tools.mailbox_tools import MAILBOX_TOOL_SCHEMAS, make_mailbox_tool_handlers
+from companion.tools.mailbox_tools import (
+    MAILBOX_TOOL_SCHEMAS,
+    build_mailbox_tool_schemas,
+    make_mailbox_tool_handlers,
+)
 from companion.tools.outward_activities import (
     OUTWARD_ACTIVITY_REGISTRY,
     build_mailbox_activity_triage_summary,
@@ -494,7 +498,7 @@ def run_permanence_cycle(
         mailbox_available = not is_workload_switched_off("mailbox", switches_dir=effective_switches)
         mailbox_triage_line = "mailbox: disabled (mailbox.OFF)"
         if mailbox_available:
-            schemas.extend(MAILBOX_TOOL_SCHEMAS)
+            schemas.extend(build_mailbox_tool_schemas())
             handlers.update(
                 make_mailbox_tool_handlers(
                     mailbox_dir=mailbox_dir,

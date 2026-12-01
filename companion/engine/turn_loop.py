@@ -257,6 +257,7 @@ from companion.memory.dream_endorsement import (
 )
 from companion.tools.mailbox_tools import (
     MAILBOX_TOOL_SCHEMAS,
+    build_mailbox_tool_schemas,
     make_mailbox_tool_handlers,
 )
 from companion.engine.nightmares import render_open_waking_reviews_notice
@@ -1485,7 +1486,7 @@ def _make_default_tool_handlers(
                 mailbox_dir=mailbox_dir,
                 now_fn=now_fn,
             )
-            for m_schema in MAILBOX_TOOL_SCHEMAS:
+            for m_schema in build_mailbox_tool_schemas():
                 m_name = str(m_schema["name"])
                 m_fn = raw_mailbox_handlers[m_name]
 

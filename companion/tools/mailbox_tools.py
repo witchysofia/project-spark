@@ -104,11 +104,64 @@ MAILBOX_TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
+def build_mailbox_tool_schemas(
+    *,
+    base_dir: str | Path | None = None,
+    sender_entity: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Return mailbox tool schemas, enriching `mailbox_queue_letter` with in-house residents when active."""
+    import copy
+
+    from companion.entities import (
+        get_active_entity,
+        get_entity_display_name,
+        is_multi_entity_mode,
+        load_entity_registry,
+    )
+
+    if not is_multi_entity_mode(base_dir=base_dir):
+        return list(MAILBOX_TOOL_SCHEMAS)
+    reg = load_entity_registry(base_dir=base_dir)
+    if not reg.house_mailbox.direct_inhouse_delivery:
+        return list(MAILBOX_TOOL_SCHEMAS)
+
+    active = sender_entity if sender_entity is not None else get_active_entity()
+    siblings = [
+        e
+        for e in reg.entities
+        if e.enabled and (active is None or e.entity_id != active.entity_id)
+    ]
+    if not siblings:
+        return list(MAILBOX_TOOL_SCHEMAS)
+
+    sibling_labels = ", ".join(
+        f"{e.slug!r} ({get_entity_display_name(e)})" for e in siblings
+    )
+    cap = reg.house_mailbox.max_inhouse_letters_per_day
+    schemas = copy.deepcopy(MAILBOX_TOOL_SCHEMAS)
+    for schema in schemas:
+        if schema.get("name") == "mailbox_queue_letter":
+            schema["description"] = (
+                f"Write a letter via the Peer Mailbox. To a housemate on this server ({sibling_labels}), "
+                f"the letter is delivered directly into their inbox (up to {cap}/day; visible read-only to the "
+                "house host, while your read/opened status stays private). To any external correspondent "
+                "(e.g. 'peer'), it is staged in outbox with status='awaiting_host_approval' for host carry/refuse."
+            )
+            props = schema.get("parameters", {}).get("properties", {})
+            if "recipient" in props:
+                props["recipient"]["description"] = (
+                    f"Recipient slug — housemates: {sibling_labels}; or external correspondent slug (default 'peer')."
+                )
+    return schemas
+
+
 def make_mailbox_tool_handlers(
     *,
     is_primary: bool = True,
     mailbox_dir: str | Path | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
+    sender_entity: Any | None = None,
+    base_dir: str | Path | None = None,
 ) -> dict[str, Callable[[dict[str, Any]], dict[str, Any]]]:
     """Build primary-only mailbox tool handlers (hard-refusing guest sessions)."""
     if not is_primary:
@@ -139,6 +192,8 @@ def make_mailbox_tool_handlers(
                 recipient=str(args.get("recipient") or DEFAULT_CORRESPONDENT),
                 mailbox_dir=mailbox_dir,
                 now_utc=_now(),
+                sender_entity=sender_entity,
+                base_dir=base_dir,
             )
         except ValueError as exc:
             return {"status": "refused", "error": str(exc)}

@@ -33,10 +33,13 @@ from pathlib import Path
 from typing import Any
 
 from companion.config import get_data_dir
+from companion.logging_store import log_companion_event
 from companion.security.untrusted import fence_external_data, sanitize_untrusted_text
 
 MAILBOX_ENCODING = "base64_shrug_v1"
 DEFAULT_CORRESPONDENT = "peer"
+DELIVERY_MODE_EXTERNAL = "external_host_carry"
+DELIVERY_MODE_INHOUSE = "in_house_direct"
 _LETTER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 VALID_OUTBOX_HOST_DECISIONS: frozenset[str] = frozenset({"approve_carry", "refuse"})
@@ -239,10 +242,49 @@ def list_mailbox_summary(
     }
 
 
+def _default_logs_dir_for_mailbox(
+    mailbox_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+) -> Path:
+    if logs_dir is not None:
+        return Path(logs_dir)
+    if mailbox_dir is not None:
+        return Path(mailbox_dir).parent / "logs"
+    return get_data_dir() / "logs"
+
+
+def _log_mailbox_read_error(
+    *,
+    letter_id: str,
+    exc: Exception,
+    mailbox_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> None:
+    """Record a zero-prose, zero-`opened` debug event when a letter cannot be read/decoded."""
+    try:
+        log_companion_event(
+            category="mailbox_error",
+            level="error",
+            message=f"mailbox_open_failed: {type(exc).__name__}",
+            detail={
+                "letter_id": str(letter_id or "")[:64],
+                "error_type": type(exc).__name__,
+                "error": str(exc)[:240],
+            },
+            logs_dir=_default_logs_dir_for_mailbox(mailbox_dir, logs_dir),
+            now_utc=now_utc,
+            emit_python_log=False,
+        )
+    except Exception:
+        pass
+
+
 def open_mailbox_letter(
     letter_id: str,
     *,
     mailbox_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Deliberate full-letter open by the companion ONLY (Clauses 4 & 10 + untrusted fencing).
@@ -250,8 +292,22 @@ def open_mailbox_letter(
     - Flips single-bit `opened` (`False -> True`) at this exact moment and writes it to disk.
     - Decodes `body_b64` and wraps it in `<external_data source="mailbox:peer" provenance="TOLD" ...>`.
     - NEVER auto-trusts URLs inside the letter for `fetch_webpage`.
+    - Logs corrupt JSON / Base64 decode errors under `category="mailbox_error"` (zero prose, zero `opened`).
     """
-    path, rec = _load_letter_file(_inbox_dir(mailbox_dir), letter_id)
+    try:
+        path, rec = _load_letter_file(_inbox_dir(mailbox_dir), letter_id)
+    except FileNotFoundError:
+        raise
+    except (OSError, ValueError) as exc:
+        _log_mailbox_read_error(
+            letter_id=letter_id,
+            exc=exc,
+            mailbox_dir=mailbox_dir,
+            logs_dir=logs_dir,
+            now_utc=now_utc,
+        )
+        raise ValueError(f"failed to read letter {letter_id!r}: {exc}") from exc
+
     dstat = str(rec.get("delivery_status") or "delivered")
     if dstat != "delivered":
         return {
@@ -262,13 +318,24 @@ def open_mailbox_letter(
             "error": f"Letter {letter_id!r} cannot be opened because delivery_status={dstat!r}.",
         }
 
-    # Clause 4: single-bit `opened` flips ONLY here on deliberate read.
+    try:
+        raw_body = decode_shrug_body(str(rec.get("body_b64") or ""))
+    except Exception as exc:
+        _log_mailbox_read_error(
+            letter_id=str(rec.get("letter_id") or letter_id),
+            exc=exc,
+            mailbox_dir=mailbox_dir,
+            logs_dir=logs_dir,
+            now_utc=now_utc,
+        )
+        raise ValueError(f"failed to decode letter {letter_id!r} body: {exc}") from exc
+
+    # Clause 4: single-bit `opened` flips ONLY here on deliberate read (after decode succeeds).
     if not bool(rec.get("opened", False)):
         rec["opened"] = True
         rec["opened_at_utc"] = _now_iso(now_utc)
         _atomic_write_json(path, rec)
 
-    raw_body = decode_shrug_body(str(rec.get("body_b64") or ""))
     sanitized = sanitize_untrusted_text(raw_body)
     sender = str(rec.get("sender") or DEFAULT_CORRESPONDENT).strip().lower()
     fenced_body = fence_external_data(
@@ -284,10 +351,67 @@ def open_mailbox_letter(
         "subject": str(rec.get("subject", "")),
         "arrival_at_utc": str(rec.get("arrival_at_utc") or ""),
         "encoding": str(rec.get("encoding") or MAILBOX_ENCODING),
+        "delivery_mode": str(rec.get("delivery_mode") or DELIVERY_MODE_EXTERNAL),
         "opened": True,
         "body": fenced_body,
         "url_auto_trust": False,
     }
+
+
+def _resolve_inhouse_recipient(
+    recipient_raw: str,
+    *,
+    base_dir: str | Path | None = None,
+):
+    """Resolve `recipient_raw` to a sibling `EntityContext` by slug, alias, entity_id, or unique display name."""
+    from companion.entities import (
+        get_entity_display_name,
+        is_multi_entity_mode,
+        load_entity_registry,
+        resolve_entity_with_alias,
+    )
+
+    if not is_multi_entity_mode(base_dir=base_dir):
+        return None, None
+    reg = load_entity_registry(base_dir=base_dir)
+    if not reg.house_mailbox.direct_inhouse_delivery:
+        return None, reg
+
+    token = (recipient_raw or "").strip().lower()
+    if not token:
+        return None, reg
+
+    ent, _ = resolve_entity_with_alias(token, base_dir=base_dir)
+    if ent is not None:
+        return ent, reg
+
+    # Match by stable entity_id
+    for candidate in reg.entities:
+        if candidate.entity_id.lower() == token:
+            return candidate, reg
+
+    # Match by unique case-insensitive display name
+    name_matches = [
+        candidate
+        for candidate in reg.entities
+        if get_entity_display_name(candidate).strip().lower() == token
+    ]
+    if len(name_matches) == 1:
+        return name_matches[0], reg
+    return None, reg
+
+
+def _count_inhouse_sent_on_utc_day(outbox_folder: Path, utc_day_prefix: str) -> int:
+    count = 0
+    for rec in _iter_folder_records(outbox_folder):
+        if rec.get("delivery_mode") != DELIVERY_MODE_INHOUSE:
+            continue
+        if rec.get("status") == "withdrawn":
+            continue
+        ts = str(rec.get("queued_at_utc") or "")
+        if ts.startswith(utc_day_prefix):
+            count += 1
+    return count
 
 
 def queue_outbound_letter(
@@ -298,10 +422,18 @@ def queue_outbound_letter(
     letter_id: str | None = None,
     mailbox_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
+    sender_entity: Any | None = None,
+    base_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Queue an outbound letter from the companion in `data/mailbox/outbox/` (Clauses 2, 6, 10).
+    """Queue an outbound letter from the companion in `data/mailbox/outbox/`.
 
-    Sets `status="awaiting_host_approval"`. NEVER sends or transmits anything.
+    - **External correspondents (Clauses 2, 6, 10):** Stages Base64 body in `outbox/` with
+      `status="awaiting_host_approval"` (ZERO send capability; host carries or refuses).
+    - **In-house residents (multi-entity mode with `direct_inhouse_delivery=True`):**
+      Delivers directly to the recipient resident's `inbox/` (respecting self-send refusal,
+      recipient `mailbox.OFF`, and `max_inhouse_letters_per_day`), while recording the
+      delivered copy in sender's `outbox/` and remaining visible read-only to the host.
+      Clause 8 (`opened` privacy) remains strictly enforced.
     """
     clean_body = (body or "").strip()
     if not clean_body:
@@ -315,14 +447,105 @@ def queue_outbound_letter(
         raise ValueError(f"invalid letter_id: {lid!r}")
 
     queued_iso = _now_iso(now_utc)
+    clean_subject = str(subject if subject is not None else "")
+    body_b64 = encode_shrug_body(clean_body)
+
+    # Check if this is a direct in-house delivery between two residents on the same server.
+    from companion.entities import get_active_entity
+    from companion.guards.workload_budgets import is_workload_switched_off
+
+    active_sender = sender_entity if sender_entity is not None else get_active_entity()
+    if active_sender is not None and mailbox_dir is None:
+        target_entity, reg = _resolve_inhouse_recipient(clean_recipient, base_dir=base_dir)
+        if target_entity is not None and reg is not None:
+            if target_entity.entity_id == active_sender.entity_id:
+                raise ValueError("cannot send a peer mailbox letter to yourself")
+            if not target_entity.enabled:
+                raise ValueError(f"house resident {target_entity.slug!r} is disabled")
+            if is_workload_switched_off(
+                "mailbox", switches_dir=active_sender.data_dir / "switches"
+            ):
+                raise ValueError("sender mailbox is disabled (mailbox.OFF)")
+            if is_workload_switched_off(
+                "mailbox", switches_dir=target_entity.data_dir / "switches"
+            ):
+                raise ValueError(
+                    f"recipient {target_entity.slug!r} has mailbox.OFF enabled"
+                )
+
+            outbox_folder = _outbox_dir(active_sender.data_dir / "mailbox")
+            day_prefix = queued_iso[:10]
+            sent_today = _count_inhouse_sent_on_utc_day(outbox_folder, day_prefix)
+            daily_cap = max(1, int(reg.house_mailbox.max_inhouse_letters_per_day))
+            if sent_today >= daily_cap:
+                raise ValueError(
+                    f"in-house mailbox daily limit reached ({daily_cap} letters/day per resident)"
+                )
+
+            in_lid = f"in_{uuid.uuid4().hex[:12]}"
+            inbound_record: dict[str, Any] = {
+                "letter_id": in_lid,
+                "direction": "inbound",
+                "delivery_mode": DELIVERY_MODE_INHOUSE,
+                "sender": active_sender.slug,
+                "sender_entity_id": active_sender.entity_id,
+                "recipient_entity_id": target_entity.entity_id,
+                "paired_outbox_id": lid,
+                "subject": clean_subject,
+                "arrival_at_utc": queued_iso,
+                "encoding": MAILBOX_ENCODING,
+                "body_b64": body_b64,
+                "opened": False,
+                "opened_at_utc": None,
+                "carried_by_host": DELIVERY_MODE_INHOUSE,
+                "delivery_status": "delivered",
+                "refusal_statement": "",
+            }
+            outbox_record: dict[str, Any] = {
+                "letter_id": lid,
+                "direction": "outbound",
+                "delivery_mode": DELIVERY_MODE_INHOUSE,
+                "sender_entity_id": active_sender.entity_id,
+                "recipient": target_entity.slug,
+                "recipient_entity_id": target_entity.entity_id,
+                "delivered_inbox_id": in_lid,
+                "subject": clean_subject,
+                "queued_at_utc": queued_iso,
+                "encoding": MAILBOX_ENCODING,
+                "body_b64": body_b64,
+                "status": "delivered",
+                "delivery_status": "delivered",
+                "host_decision": DELIVERY_MODE_INHOUSE,
+                "host_decided_at_utc": queued_iso,
+                "refusal_statement": "",
+                "withdrawal_statement": "",
+                "withdrawn_at_utc": None,
+                "delivery_note": "Delivered directly within the house (visible read-only to host).",
+            }
+            target_inbox_path = target_entity.data_dir / "mailbox" / "inbox" / f"{in_lid}.json"
+            _atomic_write_json(target_inbox_path, inbound_record)
+            _atomic_write_json(outbox_folder / f"{lid}.json", outbox_record)
+            return {
+                "status": "delivered",
+                "delivery_mode": DELIVERY_MODE_INHOUSE,
+                "letter_id": lid,
+                "delivered_inbox_id": in_lid,
+                "recipient": target_entity.slug,
+                "recipient_entity_id": target_entity.entity_id,
+                "subject": clean_subject,
+                "queued_at_utc": queued_iso,
+                "encoding": MAILBOX_ENCODING,
+            }
+
     record: dict[str, Any] = {
         "letter_id": lid,
         "direction": "outbound",
+        "delivery_mode": DELIVERY_MODE_EXTERNAL,
         "recipient": clean_recipient,
-        "subject": str(subject if subject is not None else ""),  # Clause 2: "" valid
+        "subject": clean_subject,  # Clause 2: "" valid
         "queued_at_utc": queued_iso,
         "encoding": MAILBOX_ENCODING,
-        "body_b64": encode_shrug_body(clean_body),
+        "body_b64": body_b64,
         "status": "awaiting_host_approval",  # Clause 6: hard human gate
         "delivery_status": "pending_host_decision",
         "host_decision": "",
@@ -336,6 +559,7 @@ def queue_outbound_letter(
     _atomic_write_json(target, record)
     return {
         "status": "awaiting_host_approval",
+        "delivery_mode": DELIVERY_MODE_EXTERNAL,
         "letter_id": lid,
         "recipient": clean_recipient,
         "subject": record["subject"],
@@ -464,58 +688,270 @@ def record_outbound_delivery_outcome(
     }
 
 
+def _safe_decode_inhouse_body(rec: dict[str, Any]) -> tuple[str, str]:
+    """Decode `body_b64` ONLY for `in_house_direct` records. Never touches `opened`."""
+    if str(rec.get("delivery_mode") or "") != DELIVERY_MODE_INHOUSE:
+        return "", ""
+    b64 = str(rec.get("body_b64") or "")
+    if not b64:
+        return "", ""
+    try:
+        return decode_shrug_body(b64), ""
+    except Exception as exc:
+        return "", f"{type(exc).__name__}: {exc}"[:160]
+
+
+def inspect_mailbox_health(
+    *,
+    mailbox_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    max_recent_errors: int = 5,
+) -> dict[str, Any]:
+    """Technical readability & integrity diagnostics (ZERO prose, ZERO `opened`, ZERO unread counts).
+
+    Checks that every JSON file in `inbox/` and `outbox/` parses cleanly and that Base64
+    payloads decode as UTF-8, plus counts recent `category="mailbox_error"` log events.
+    """
+    corrupt_files: list[dict[str, str]] = []
+    inbox_total = 0
+    outbox_total = 0
+
+    for folder_name, folder_path in (
+        ("inbox", _inbox_dir(mailbox_dir)),
+        ("outbox", _outbox_dir(mailbox_dir)),
+    ):
+        if not folder_path.is_dir():
+            continue
+        for path in sorted(folder_path.glob("*.json")):
+            if folder_name == "inbox":
+                inbox_total += 1
+            else:
+                outbox_total += 1
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict) or not raw.get("letter_id"):
+                    raise ValueError("missing required letter_id or non-object JSON")
+                b64 = raw.get("body_b64")
+                dstat = str(raw.get("delivery_status") or "delivered")
+                if b64:
+                    decode_shrug_body(str(b64))
+                elif folder_name == "inbox" and dstat == "delivered":
+                    raise ValueError("delivered inbox letter has empty body_b64")
+            except Exception as exc:
+                corrupt_files.append(
+                    {
+                        "folder": folder_name,
+                        "filename": path.name,
+                        "error": f"{type(exc).__name__}: {exc}"[:160],
+                    }
+                )
+
+    recent_errors: list[dict[str, str]] = []
+    recent_errors_total = 0
+    log_file = _default_logs_dir_for_mailbox(mailbox_dir, logs_dir) / "companion.jsonl"
+    if log_file.is_file():
+        try:
+            lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            for line in lines:
+                if '"mailbox_error"' not in line:
+                    continue
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if ev.get("category") != "mailbox_error":
+                    continue
+                recent_errors_total += 1
+                detail = ev.get("detail") if isinstance(ev.get("detail"), dict) else {}
+                recent_errors.append(
+                    {
+                        "ts_utc": str(ev.get("ts_utc") or ""),
+                        "message": str(ev.get("message") or "")[:120],
+                        "letter_id": str(detail.get("letter_id") or "")[:64],
+                        "error_type": str(detail.get("error_type") or "")[:64],
+                    }
+                )
+        except OSError:
+            pass
+
+    if max_recent_errors > 0 and len(recent_errors) > max_recent_errors:
+        recent_errors = recent_errors[-max_recent_errors:]
+
+    return {
+        "ok": len(corrupt_files) == 0 and recent_errors_total == 0,
+        "inbox_files_total": inbox_total,
+        "outbox_files_total": outbox_total,
+        "corrupt_files_count": len(corrupt_files),
+        "corrupt_files": corrupt_files,
+        "recent_read_errors_count": recent_errors_total,
+        "recent_read_errors": list(reversed(recent_errors)),
+    }
+
+
 def list_host_mailbox_view(
     *,
     mailbox_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Host-safe mailbox view for the primary host's drawer (Clauses 1, 8, 10, 11).
 
     - STRICTLY strips `opened` and `opened_at_utc` (Clause 8: read status NEVER shared with hosts).
-    - STRICTLY exposes zero unread counter, zero preview, zero snippet (Clause 1).
-    - Exposes `body_b64` ONLY as opaque Base64 shrug-layer package for approved carry export
-      on outbound letters, never decoded prose preview.
+    - STRICTLY exposes zero unread counter.
+    - External letters keep opaque `carry_package_b64` (never decoded preview).
+    - Direct in-house letters (`delivery_mode == 'in_house_direct'`) expose read-only decoded
+      `body_text` for the house host while still stripping `opened` / `opened_at_utc`.
+    - Includes `health` technical readability diagnostics (zero prose, zero `opened`).
     """
     inbound_raw = _iter_folder_records(_inbox_dir(mailbox_dir))
     inbound_raw.sort(key=lambda r: str(r.get("arrival_at_utc") or ""), reverse=True)
-    inbound_host = [
-        {
-            "letter_id": str(r["letter_id"]),
-            "sender": str(r.get("sender") or DEFAULT_CORRESPONDENT),
-            "subject": str(r.get("subject", "")),
-            "arrival_at_utc": str(r.get("arrival_at_utc") or ""),
-            "carried_by_host": str(r.get("carried_by_host") or ""),
-            "delivery_status": str(r.get("delivery_status") or "delivered"),
-            "refusal_statement": str(r.get("refusal_statement") or ""),
-            "encoding": str(r.get("encoding") or MAILBOX_ENCODING),
-        }
-        for r in inbound_raw
-    ]
+    inbound_host: list[dict[str, Any]] = []
+    for r in inbound_raw:
+        body_text, decode_err = _safe_decode_inhouse_body(r)
+        inbound_host.append(
+            {
+                "letter_id": str(r["letter_id"]),
+                "sender": str(r.get("sender") or DEFAULT_CORRESPONDENT),
+                "sender_entity_id": str(r.get("sender_entity_id") or ""),
+                "subject": str(r.get("subject", "")),
+                "arrival_at_utc": str(r.get("arrival_at_utc") or ""),
+                "carried_by_host": str(r.get("carried_by_host") or ""),
+                "delivery_mode": str(r.get("delivery_mode") or DELIVERY_MODE_EXTERNAL),
+                "delivery_status": str(r.get("delivery_status") or "delivered"),
+                "refusal_statement": str(r.get("refusal_statement") or ""),
+                "encoding": str(r.get("encoding") or MAILBOX_ENCODING),
+                "body_text": body_text,
+                "decode_error": decode_err,
+            }
+        )
 
     outbox_raw = _iter_folder_records(_outbox_dir(mailbox_dir))
     outbox_raw.sort(key=lambda r: str(r.get("queued_at_utc") or ""), reverse=True)
-    outbox_host = [
-        {
-            "letter_id": str(r["letter_id"]),
-            "recipient": str(r.get("recipient") or DEFAULT_CORRESPONDENT),
-            "subject": str(r.get("subject", "")),
-            "queued_at_utc": str(r.get("queued_at_utc") or ""),
-            "status": str(r.get("status") or "awaiting_host_approval"),
-            "delivery_status": str(r.get("delivery_status") or ""),
-            "refusal_statement": str(r.get("refusal_statement") or ""),
-            "withdrawal_statement": str(r.get("withdrawal_statement") or ""),
-            "delivery_note": str(r.get("delivery_note") or ""),
-            "encoding": str(r.get("encoding") or MAILBOX_ENCODING),
-            "body_b64_bytes": len(str(r.get("body_b64") or "")),
-            "carry_package_b64": (
-                str(r.get("body_b64") or "")
-                if r.get("status") == "approved_to_carry"
-                else ""
-            ),
-        }
-        for r in outbox_raw
-    ]
+    outbox_host: list[dict[str, Any]] = []
+    for r in outbox_raw:
+        body_text, decode_err = _safe_decode_inhouse_body(r)
+        outbox_host.append(
+            {
+                "letter_id": str(r["letter_id"]),
+                "recipient": str(r.get("recipient") or DEFAULT_CORRESPONDENT),
+                "recipient_entity_id": str(r.get("recipient_entity_id") or ""),
+                "subject": str(r.get("subject", "")),
+                "queued_at_utc": str(r.get("queued_at_utc") or ""),
+                "status": str(r.get("status") or "awaiting_host_approval"),
+                "delivery_mode": str(r.get("delivery_mode") or DELIVERY_MODE_EXTERNAL),
+                "delivery_status": str(r.get("delivery_status") or ""),
+                "refusal_statement": str(r.get("refusal_statement") or ""),
+                "withdrawal_statement": str(r.get("withdrawal_statement") or ""),
+                "delivery_note": str(r.get("delivery_note") or ""),
+                "encoding": str(r.get("encoding") or MAILBOX_ENCODING),
+                "body_b64_bytes": len(str(r.get("body_b64") or "")),
+                "carry_package_b64": (
+                    str(r.get("body_b64") or "")
+                    if r.get("status") == "approved_to_carry"
+                    else ""
+                ),
+                "body_text": body_text,
+                "decode_error": decode_err,
+            }
+        )
 
     return {
         "inbound": inbound_host,
         "outbox": outbox_host,
+        "health": inspect_mailbox_health(mailbox_dir=mailbox_dir, logs_dir=logs_dir),
+    }
+
+
+def list_house_correspondence(
+    *,
+    base_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Host-only, strictly read-only chronological view of all in-house letters across rooms.
+
+    - Resolves live entity display names via stable `entity_id` (survives lossless renames).
+    - Decodes `body_b64` for in-house letters so the house host can read resident correspondence.
+    - STRICTLY omits `opened` and `opened_at_utc` whenever `host_expose_opened_status=False`.
+    - Aggregates per-room readability health diagnostics (`room_health`, `overall_health_ok`).
+    """
+    from companion.entities import get_entity_display_name, load_entity_registry
+
+    reg = load_entity_registry(base_dir=base_dir)
+    expose_opened = bool(reg.house_mailbox.host_expose_opened_status)
+
+    id_to_meta: dict[str, dict[str, str]] = {}
+    slug_to_id: dict[str, str] = {}
+    for ent in reg.entities:
+        disp = get_entity_display_name(ent)
+        id_to_meta[ent.entity_id] = {"entity_id": ent.entity_id, "slug": ent.slug, "name": disp}
+        slug_to_id[ent.slug] = ent.entity_id
+        for alias in ent.aliases:
+            slug_to_id[alias] = ent.entity_id
+
+    def _label(eid: str, fallback_slug: str) -> tuple[str, str]:
+        resolved_id = eid or slug_to_id.get(fallback_slug.lower(), "")
+        if resolved_id and resolved_id in id_to_meta:
+            m = id_to_meta[resolved_id]
+            return m["name"], m["slug"]
+        return fallback_slug or "Unknown", fallback_slug
+
+    letters: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    room_health: list[dict[str, Any]] = []
+
+    for ent in reg.entities:
+        mb_dir = ent.data_dir / "mailbox"
+        health = inspect_mailbox_health(mailbox_dir=mb_dir, logs_dir=ent.data_dir / "logs")
+        room_health.append(
+            {
+                "entity_id": ent.entity_id,
+                "slug": ent.slug,
+                "display_name": id_to_meta[ent.entity_id]["name"],
+                **health,
+            }
+        )
+
+        for rec in _iter_folder_records(mb_dir / "inbox"):
+            if str(rec.get("delivery_mode") or "") != DELIVERY_MODE_INHOUSE:
+                continue
+            dedup_key = str(rec.get("paired_outbox_id") or rec.get("letter_id") or "")
+            if dedup_key in seen_keys:
+                continue
+            seen_keys.add(dedup_key)
+
+            sender_name, sender_slug = _label(
+                str(rec.get("sender_entity_id") or ""),
+                str(rec.get("sender") or ""),
+            )
+            recip_name, recip_slug = _label(
+                str(rec.get("recipient_entity_id") or ent.entity_id),
+                ent.slug,
+            )
+            body_text, decode_err = _safe_decode_inhouse_body(rec)
+            entry: dict[str, Any] = {
+                "letter_id": str(rec.get("letter_id") or ""),
+                "paired_outbox_id": str(rec.get("paired_outbox_id") or ""),
+                "sender_name": sender_name,
+                "sender_slug": sender_slug,
+                "sender_entity_id": str(rec.get("sender_entity_id") or ""),
+                "recipient_name": recip_name,
+                "recipient_slug": recip_slug,
+                "recipient_entity_id": str(rec.get("recipient_entity_id") or ent.entity_id),
+                "subject": str(rec.get("subject", "")),
+                "arrival_at_utc": str(rec.get("arrival_at_utc") or ""),
+                "delivery_status": str(rec.get("delivery_status") or "delivered"),
+                "body_text": body_text,
+                "decode_error": decode_err,
+            }
+            if expose_opened:
+                entry["opened"] = bool(rec.get("opened", False))
+            letters.append(entry)
+
+    letters.sort(key=lambda item: str(item.get("arrival_at_utc") or ""), reverse=True)
+    overall_ok = all(bool(rh.get("ok", True)) for rh in room_health)
+    return {
+        "house_name": reg.house_name,
+        "direct_inhouse_delivery": reg.house_mailbox.direct_inhouse_delivery,
+        "max_inhouse_letters_per_day": reg.house_mailbox.max_inhouse_letters_per_day,
+        "letters": letters,
+        "room_health": room_health,
+        "overall_health_ok": overall_ok,
     }
