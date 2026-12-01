@@ -1664,6 +1664,7 @@ def get_pulse_status(
 _logger = logging.getLogger("companion.pulse")
 _PULSE_THREAD_LOCK = threading.Lock()
 _PULSE_THREAD: threading.Thread | None = None
+_PULSE_THREADS: dict[str, threading.Thread] = {}
 _PULSE_STOP_EVENT = threading.Event()
 
 
@@ -1692,33 +1693,75 @@ def should_autostart_pulse(
     return str(environ.get("RUN_MAIN", "")).strip().lower() == "true"
 
 
-def _pulse_daemon_loop(stop_event: threading.Event) -> None:
+def _pulse_daemon_loop(
+    stop_event: threading.Event,
+    entity_ctx: Any | None = None,
+) -> None:
+    from companion.entities import entity_context
+
     while not stop_event.is_set():
         poll_s = 60
         try:
-            cfg = load_pulse_config()
-            poll_s = max(5, int(cfg.poll_interval_seconds))
-            if cfg.enabled:
-                run_pulse_tick()
+            with entity_context(entity_ctx):
+                cfg = load_pulse_config()
+                poll_s = max(5, int(cfg.poll_interval_seconds))
+                if cfg.enabled:
+                    run_pulse_tick()
         except Exception:
-            _logger.exception("Pulse tick failed; continuing background loop.")
+            label = getattr(entity_ctx, "slug", "default")
+            _logger.exception("Pulse tick failed for entity=%s; continuing background loop.", label)
         stop_event.wait(timeout=poll_s)
 
 
 def start_pulse_background_thread() -> bool:
-    """Start the single daemon pulse thread if not already running."""
+    """Start background daemon pulse thread(s): one per enabled entity in multi-entity mode,
+    or a single legacy `companion-pulse` thread in single-entity mode."""
     global _PULSE_THREAD
+    from companion.entities import is_multi_entity_mode, list_entities
+
     with _PULSE_THREAD_LOCK:
+        _PULSE_STOP_EVENT.clear()
+        if is_multi_entity_mode():
+            started_any = False
+            for ent in list_entities(enabled_only=True):
+                existing = _PULSE_THREADS.get(ent.entity_id)
+                if existing is not None and existing.is_alive():
+                    continue
+                t = threading.Thread(
+                    target=_pulse_daemon_loop,
+                    args=(_PULSE_STOP_EVENT, ent),
+                    name=f"companion-pulse:{ent.entity_id}",
+                    daemon=True,
+                )
+                t.start()
+                _PULSE_THREADS[ent.entity_id] = t
+                started_any = True
+            return started_any
+
         if _PULSE_THREAD is not None and _PULSE_THREAD.is_alive():
             return False
-        _PULSE_STOP_EVENT.clear()
         thread = threading.Thread(
             target=_pulse_daemon_loop,
-            args=(_PULSE_STOP_EVENT,),
+            args=(_PULSE_STOP_EVENT, None),
             name="companion-pulse",
             daemon=True,
         )
         thread.start()
         _PULSE_THREAD = thread
         return True
+
+
+def stop_pulse_background_threads(timeout: float = 2.0) -> None:
+    """Signal all running background pulse threads to stop (primarily for tests & shutdown)."""
+    global _PULSE_THREAD
+    with _PULSE_THREAD_LOCK:
+        _PULSE_STOP_EVENT.set()
+        threads = list(_PULSE_THREADS.values())
+        if _PULSE_THREAD is not None:
+            threads.append(_PULSE_THREAD)
+        _PULSE_THREADS.clear()
+        _PULSE_THREAD = None
+    for t in threads:
+        if t.is_alive():
+            t.join(timeout=timeout)
 

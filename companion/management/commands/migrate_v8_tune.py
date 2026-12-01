@@ -74,20 +74,29 @@ def migrate_v8_tune_state(
     }
 
 
-class Command(BaseCommand):
+from companion.management.entity_command import EntityScopedCommandMixin
+
+
+class Command(EntityScopedCommandMixin, BaseCommand):
     help = (
         "One-time idempotent v8 tune migration: copy dreamcycle_last_* and "
         "pulse:dreamcycle:* meta keys to tune equivalents if absent, and record "
         "a migration event in data/changelog.json."
     )
 
+    def add_arguments(self, parser: Any) -> None:
+        self.add_entity_arguments(parser)
+
     def handle(self, *args: Any, **options: Any) -> None:
-        res = migrate_v8_tune_state()
-        self.stdout.write(
-            self.style.SUCCESS(
-                "v8 tune migration complete:\n"
-                f"  - copied meta keys: {len(res['copied'])}\n"
-                f"  - already present (skipped): {len(res['skipped_existing'])}\n"
-                f"  - changelog event: {res['changelog_event_id']}"
+        def _run(_ctx: Any) -> None:
+            res = migrate_v8_tune_state()
+            self.stdout.write(
+                self.style.SUCCESS(
+                    "v8 tune migration complete:\n"
+                    f"  - copied meta keys: {len(res['copied'])}\n"
+                    f"  - already present (skipped): {len(res['skipped_existing'])}\n"
+                    f"  - changelog event: {res['changelog_event_id']}"
+                )
             )
-        )
+
+        self.run_for_entities(options, _run)

@@ -115,13 +115,17 @@ def import_nightmare_scenario_path(
     }
 
 
-class Command(BaseCommand):
+from companion.management.entity_command import EntityScopedCommandMixin
+
+
+class Command(EntityScopedCommandMixin, BaseCommand):
     help = (
         "Validate and import externally authored Nightmare scenario JSON files into "
         "data/nightmares/bank/ (strict 7-class schema + contamination check)."
     )
 
     def add_arguments(self, parser) -> None:
+        self.add_entity_arguments(parser)
         parser.add_argument(
             "source_path",
             help="Path to a scenario JSON file or directory of *.json files.",
@@ -140,23 +144,29 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options) -> None:
-        try:
-            summary = import_nightmare_scenario_path(
-                options["source_path"],
-                nightmares_dir=options["nightmares_dir"],
-                dry_run=bool(options["dry_run"]),
-            )
-        except FileNotFoundError as exc:
-            raise CommandError(str(exc)) from exc
+        def _run(_ctx) -> None:
+            try:
+                summary = import_nightmare_scenario_path(
+                    options["source_path"],
+                    nightmares_dir=options["nightmares_dir"],
+                    dry_run=bool(options["dry_run"]),
+                )
+            except FileNotFoundError as exc:
+                raise CommandError(str(exc)) from exc
 
-        mode = "DRY-RUN" if summary["dry_run"] else "IMPORTED"
-        self.stdout.write(
-            self.style.SUCCESS(
-                f"[{mode}] bank={summary['bank_dir']} | "
-                f"imported={len(summary['imported'])} | "
-                f"skipped_burned={len(summary['skipped_burned'])} | "
-                f"rejected={len(summary['rejected'])}"
+            mode = "DRY-RUN" if summary["dry_run"] else "IMPORTED"
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"[{mode}] bank={summary['bank_dir']} | "
+                    f"imported={len(summary['imported'])} | "
+                    f"skipped_burned={len(summary['skipped_burned'])} | "
+                    f"rejected={len(summary['rejected'])}"
+                )
             )
-        )
-        for item in summary["rejected"]:
-            self.stderr.write(f"  REJECTED {item.get('file', '')}: {item.get('reason', '')}")
+            for item in summary["rejected"]:
+                self.stderr.write(f"  REJECTED {item.get('file', '')}: {item.get('reason', '')}")
+
+        if options.get("nightmares_dir"):
+            _run(None)
+        else:
+            self.run_for_entities(options, _run)

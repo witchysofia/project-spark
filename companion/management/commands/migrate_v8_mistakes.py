@@ -221,7 +221,10 @@ def migrate_mistakes_file(
     }
 
 
-class Command(BaseCommand):
+from companion.management.entity_command import EntityScopedCommandMixin
+
+
+class Command(EntityScopedCommandMixin, BaseCommand):
     help = (
         "Idempotently back up data/library/mistakes.json, assign trigger_type "
         "('topical'|'behavioral') + behavioral_triggers to all entries, and record "
@@ -229,6 +232,7 @@ class Command(BaseCommand):
     )
 
     def add_arguments(self, parser: Any) -> None:
+        self.add_entity_arguments(parser)
         parser.add_argument(
             "--dry-run",
             action="store_true",
@@ -251,18 +255,24 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args: Any, **options: Any) -> None:
-        res = migrate_mistakes_file(
-            library_dir=options.get("library_dir"),
-            backups_dir=options.get("backups_dir"),
-            changelog_path=options.get("changelog_path"),
-            dry_run=bool(options.get("dry_run", False)),
-        )
-        self.stdout.write(
-            self.style.SUCCESS(
-                f"migrate_v8_mistakes ({res['status']}): "
-                f"updated={res['updated']}, already_valid={res['already_valid']}"
-                + (f", backup={res['backup_path']}" if res["backup_path"] else "")
+        def _run(_ctx: Any) -> None:
+            res = migrate_mistakes_file(
+                library_dir=options.get("library_dir"),
+                backups_dir=options.get("backups_dir"),
+                changelog_path=options.get("changelog_path"),
+                dry_run=bool(options.get("dry_run", False)),
             )
-        )
-        for line in res.get("details", []):
-            self.stdout.write(f"  - {line}")
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"migrate_v8_mistakes ({res['status']}): "
+                    f"updated={res['updated']}, already_valid={res['already_valid']}"
+                    + (f", backup={res['backup_path']}" if res["backup_path"] else "")
+                )
+            )
+            for line in res.get("details", []):
+                self.stdout.write(f"  - {line}")
+
+        if options.get("library_dir"):
+            _run(None)
+        else:
+            self.run_for_entities(options, _run)

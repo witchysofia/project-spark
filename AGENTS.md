@@ -38,6 +38,12 @@ All engineering work flows **strictly one way**:
    ```
    If an incoming commit updates an `*.example.*` schema or `config/models.json` / `config/pulse.json`, reconcile your untracked live `data/` or `config/` files manually if new required keys were introduced.
 
+3. **Multi-Entity House Instances (e.g., `D:\dev\witchy-house`):**
+   - Multi-entity mode activates automatically when untracked `entities/registry.json` exists. Each resident lives under `entities/<slug>/{data,config,portraits}/` with completely isolated SQLite databases, shelf, library, diary, portraits, per-room `theme` palette, and independent background pulse threads, while sharing `data/db/django.sqlite` and one Django server.
+   - `entities/*` is `.gitignore`d except `entities/.gitkeep` and `entities/registry.example.json` so `project-spark` stays free of personal resident state.
+   - In multi-entity mode, entity-scoped management commands require `--entity <slug>` or `--all-entities` (e.g. `manage.py sync_changelog --all-entities`, `manage.py backfill_memory_vectors --entity second --all-turns`, `manage.py check_vector_consistency --all-entities`).
+   - Use `manage.py rename_entity <old_slug> <new_slug> [--display-name "..."] [--dry-run]` to rename any room folder/URL losslessly while preserving immutable `entity_id` and adding a `302` alias redirect from `/e/<old_slug>/...`.
+
 ---
 
 ## 1. Environment & Tooling

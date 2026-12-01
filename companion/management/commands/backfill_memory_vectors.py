@@ -3,6 +3,9 @@
 Idempotently backfills `memory_vectors.sqlite`:
 - Completed `turns.sqlite` rows grounded strictly by `turns.started_at`
   (`--recent-days 14` default, or `--all-turns`).
+- Uses batch embeddings (`EmbeddingClient.embed_batch`, up to 50 text turns/call) for fast
+  historical backfills, automatically falling back to single multimodal embeds for turns
+  containing image attachments while preserving `por_prev_id`/`por_next_id` session chains.
 - Active Tier 2 library pointers (`sync_library_pointers_to_ltm`, unless `--skip-library`).
 - NEVER opens or indexes `data/diary/` prose (only `turns.diary_recorded` boolean).
 """
@@ -17,8 +20,9 @@ from django.core.management.base import BaseCommand
 
 from companion.config import load_companion_config
 from companion.guards.db import open_turns_db
+from companion.management.entity_command import EntityScopedCommandMixin
 from companion.memory.associative import (
-    index_turn_to_stm,
+    index_turns_batch_to_stm,
     sanitize_turn_for_indexing,
     sync_library_pointers_to_ltm,
 )
@@ -32,6 +36,7 @@ def run_backfill_memory_vectors(
     all_turns: bool = False,
     skip_library: bool = False,
     dry_run: bool = False,
+    batch_size: int = 50,
     turns_db_path: str | Path | None = None,
     vectors_db_path: str | Path | None = None,
     library_dir: str | Path | None = None,
@@ -40,7 +45,7 @@ def run_backfill_memory_vectors(
     embedding_client: EmbeddingClient | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Execute idempotent STM + LTM vector backfill grounded on `turns.started_at`."""
+    """Execute idempotent batched STM + LTM vector backfill grounded on `turns.started_at`."""
     now_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
     if now_dt.tzinfo is None:
         now_dt = now_dt.replace(tzinfo=dt.timezone.utc)
@@ -63,9 +68,16 @@ def run_backfill_memory_vectors(
             (cutoff_epoch,),
         ).fetchall()
 
+        existing_turn_ids: set[str] = {
+            str(r[0])
+            for r in vcon.execute(
+                "SELECT source_turn_id FROM stm_memories WHERE source_turn_id != ''"
+            ).fetchall()
+        }
+
         turns_scanned = 0
-        turns_indexed = 0
         turns_skipped = 0
+        candidates: list[tuple[dict[str, Any], str, str, list[dict[str, Any]]]] = []
 
         for raw_row in rows:
             turns_scanned += 1
@@ -74,32 +86,31 @@ def run_backfill_memory_vectors(
             if sanitized is None:
                 turns_skipped += 1
                 continue
-
-            existing = vcon.execute(
-                "SELECT 1 FROM stm_memories WHERE source_turn_id = ? LIMIT 1",
-                (str(row["turn_id"]),),
-            ).fetchone()
-            if existing is not None:
+            tid = str(row.get("turn_id") or "")
+            if not tid or tid in existing_turn_ids:
                 turns_skipped += 1
                 continue
-
-            if dry_run:
-                turns_indexed += 1
-                continue
-
+            cleaned_text, attachments = sanitized
             owner = str(row.get("owner_username") or "").strip().lower() or cfg.primary_username
-            stm_id = index_turn_to_stm(
+            candidates.append((row, owner, cleaned_text, attachments))
+
+        embed_batch_calls = 0
+        embed_single_calls = 0
+        if dry_run:
+            turns_indexed = len(candidates)
+        else:
+            batch_res = index_turns_batch_to_stm(
                 vcon,
-                row,
-                owner_scope=owner,
+                candidates,
                 embedding_client=client,
                 attachments_dir=attachments_dir,
+                batch_size=batch_size,
                 now_utc=now_dt,
             )
-            if stm_id:
-                turns_indexed += 1
-            else:
-                turns_skipped += 1
+            turns_indexed = int(batch_res["indexed"])
+            turns_skipped += int(batch_res["skipped"])
+            embed_batch_calls = int(batch_res["batch_calls"])
+            embed_single_calls = int(batch_res["single_calls"])
 
         ltm_res: dict[str, Any] = {
             "synced": 0,
@@ -120,9 +131,12 @@ def run_backfill_memory_vectors(
             "dry_run": dry_run,
             "all_turns": all_turns,
             "recent_days": recent_days,
+            "batch_size": max(1, min(50, int(batch_size or 50))),
             "turns_scanned": turns_scanned,
             "turns_indexed": turns_indexed,
             "turns_skipped": turns_skipped,
+            "embed_batch_calls": embed_batch_calls,
+            "embed_single_calls": embed_single_calls,
             "ltm_synced": int(ltm_res.get("synced", 0)),
             "ltm_skipped_unchanged": int(ltm_res.get("skipped_unchanged", 0)),
             "ltm_archived_stale": int(ltm_res.get("archived_stale", 0)),
@@ -132,13 +146,14 @@ def run_backfill_memory_vectors(
         tcon.close()
 
 
-class Command(BaseCommand):
+class Command(EntityScopedCommandMixin, BaseCommand):
     help = (
         "Idempotently backfill memory_vectors.sqlite from recent/all completed turns "
-        "and Tier 2 library blocks (never opens data/diary/)."
+        "and Tier 2 library blocks using batched embeddings (never opens data/diary/)."
     )
 
     def add_arguments(self, parser) -> None:
+        self.add_entity_arguments(parser)
         parser.add_argument(
             "--recent-days",
             type=int,
@@ -158,6 +173,12 @@ class Command(BaseCommand):
             help="Skip Tier 2 library LTM pointer sync.",
         )
         parser.add_argument(
+            "--batch-size",
+            type=int,
+            default=50,
+            help="Text turns per batch embedding call (1..50, default: 50).",
+        )
+        parser.add_argument(
             "--dry-run",
             action="store_true",
             default=False,
@@ -165,18 +186,23 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options) -> None:
-        res = run_backfill_memory_vectors(
-            recent_days=int(options["recent_days"]),
-            all_turns=bool(options["all_turns"]),
-            skip_library=bool(options["skip_library"]),
-            dry_run=bool(options["dry_run"]),
-        )
-        prefix = "[DRY-RUN] " if res["dry_run"] else ""
-        self.stdout.write(
-            self.style.SUCCESS(
-                f"{prefix}Backfill complete: turns_scanned={res['turns_scanned']}, "
-                f"turns_indexed={res['turns_indexed']}, turns_skipped={res['turns_skipped']}, "
-                f"ltm_synced={res['ltm_synced']}, ltm_unchanged={res['ltm_skipped_unchanged']}, "
-                f"ltm_archived={res['ltm_archived_stale']}"
+        def _run(_ctx) -> None:
+            res = run_backfill_memory_vectors(
+                recent_days=int(options["recent_days"]),
+                all_turns=bool(options["all_turns"]),
+                skip_library=bool(options["skip_library"]),
+                batch_size=int(options["batch_size"]),
+                dry_run=bool(options["dry_run"]),
             )
-        )
+            prefix = "[DRY-RUN] " if res["dry_run"] else ""
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"{prefix}Backfill complete: turns_scanned={res['turns_scanned']}, "
+                    f"turns_indexed={res['turns_indexed']}, turns_skipped={res['turns_skipped']}, "
+                    f"batch_calls={res['embed_batch_calls']}, single_calls={res['embed_single_calls']}, "
+                    f"ltm_synced={res['ltm_synced']}, ltm_unchanged={res['ltm_skipped_unchanged']}, "
+                    f"ltm_archived={res['ltm_archived_stale']}"
+                )
+            )
+
+        self.run_for_entities(options, _run)

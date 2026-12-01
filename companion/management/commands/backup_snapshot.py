@@ -16,15 +16,17 @@ from companion.guards.backups import (
     prune_old_backups,
     restore_encrypted_backup_snapshot,
 )
+from companion.management.entity_command import EntityScopedCommandMixin
 
 
-class Command(BaseCommand):
+class Command(EntityScopedCommandMixin, BaseCommand):
     help = (
         "Create (or restore/verify) an encrypted, authenticated snapshot backup "
         "of SQLite databases (via .backup()), library, shelf, archive, and raw Base64 diary."
     )
 
     def add_arguments(self, parser) -> None:
+        self.add_entity_arguments(parser)
         parser.add_argument(
             "--data-dir",
             dest="data_dir",
@@ -129,55 +131,61 @@ class Command(BaseCommand):
             return
 
         # Snapshot creation mode
-        src_data = Path(options["data_dir"]) if options.get("data_dir") else get_data_dir()
-        out_dir = (
-            Path(options["output_dir"])
-            if options.get("output_dir")
-            else src_data / "backups" / "snapshots"
-        )
-        offsite_dir = Path(options["offsite_dir"]) if options.get("offsite_dir") else None
-
-        try:
-            manifest = create_encrypted_backup_snapshot(
-                data_dir=src_data,
-                output_dir=out_dir,
-                offsite_dir=offsite_dir,
-                passphrase=passphrase,
-                include_nightmares_bank=bool(options.get("include_nightmares_bank", False)),
+        def _run_snapshot(_ctx) -> None:
+            src_data = Path(options["data_dir"]) if options.get("data_dir") else get_data_dir()
+            out_dir = (
+                Path(options["output_dir"])
+                if options.get("output_dir")
+                else src_data / "backups" / "snapshots"
             )
-        except (BackupError, FileNotFoundError, ValueError) as exc:
-            raise CommandError(str(exc)) from exc
+            offsite_dir = Path(options["offsite_dir"]) if options.get("offsite_dir") else None
 
-        verified_msg = ""
-        if options.get("verify_restore"):
             try:
-                with tempfile.TemporaryDirectory(prefix="spark_drill_") as drill_dir:
-                    drill = restore_encrypted_backup_snapshot(
-                        manifest.archive_path,
-                        dest_dir=drill_dir,
-                        passphrase=passphrase,
-                    )
-                    verified_msg = (
-                        f", restore_drill=OK (files={drill['restored_count']}, "
-                        f"dbs_ok={len(drill['verified_dbs'])})"
-                    )
-            except (BackupIntegrityError, BackupError, ValueError) as exc:
-                raise CommandError(f"restore drill failed: {exc}") from exc
+                manifest = create_encrypted_backup_snapshot(
+                    data_dir=src_data,
+                    output_dir=out_dir,
+                    offsite_dir=offsite_dir,
+                    passphrase=passphrase,
+                    include_nightmares_bank=bool(options.get("include_nightmares_bank", False)),
+                )
+            except (BackupError, FileNotFoundError, ValueError) as exc:
+                raise CommandError(str(exc)) from exc
 
-        keep = int(options.get("keep") or 0)
-        pruned_local = prune_old_backups(out_dir, keep=keep) if keep > 0 else []
-        pruned_offsite = (
-            prune_old_backups(offsite_dir, keep=keep)
-            if (keep > 0 and offsite_dir is not None)
-            else []
-        )
+            verified_msg = ""
+            if options.get("verify_restore"):
+                try:
+                    with tempfile.TemporaryDirectory(prefix="spark_drill_") as drill_dir:
+                        drill = restore_encrypted_backup_snapshot(
+                            manifest.archive_path,
+                            dest_dir=drill_dir,
+                            passphrase=passphrase,
+                        )
+                        verified_msg = (
+                            f", restore_drill=OK (files={drill['restored_count']}, "
+                            f"dbs_ok={len(drill['verified_dbs'])})"
+                        )
+                except (BackupIntegrityError, BackupError, ValueError) as exc:
+                    raise CommandError(f"restore drill failed: {exc}") from exc
 
-        self.stdout.write(
-            self.style.SUCCESS(
-                f"Encrypted snapshot {manifest.snapshot_id} created: {manifest.archive_path} "
-                f"(bytes={manifest.archive_bytes}, sha256={manifest.archive_sha256[:12]}, "
-                f"dbs={len(manifest.db_files)}, files={len(manifest.bundled_paths)}, "
-                f"offsite={'yes' if manifest.offsite_archive_path else 'no'}, "
-                f"pruned={len(pruned_local) + len(pruned_offsite)}{verified_msg})"
+            keep = int(options.get("keep") or 0)
+            pruned_local = prune_old_backups(out_dir, keep=keep) if keep > 0 else []
+            pruned_offsite = (
+                prune_old_backups(offsite_dir, keep=keep)
+                if (keep > 0 and offsite_dir is not None)
+                else []
             )
-        )
+
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"Encrypted snapshot {manifest.snapshot_id} created: {manifest.archive_path} "
+                    f"(bytes={manifest.archive_bytes}, sha256={manifest.archive_sha256[:12]}, "
+                    f"dbs={len(manifest.db_files)}, files={len(manifest.bundled_paths)}, "
+                    f"offsite={'yes' if manifest.offsite_archive_path else 'no'}, "
+                    f"pruned={len(pruned_local) + len(pruned_offsite)}{verified_msg})"
+                )
+            )
+
+        if options.get("data_dir"):
+            _run_snapshot(None)
+        else:
+            self.run_for_entities(options, _run_snapshot)

@@ -131,10 +131,14 @@ def run_reembed_memories(
         vcon.close()
 
 
-class Command(BaseCommand):
+from companion.management.entity_command import EntityScopedCommandMixin
+
+
+class Command(EntityScopedCommandMixin, BaseCommand):
     help = "Atomically re-embed STM and LTM memories via batchEmbedContents."
 
     def add_arguments(self, parser) -> None:
+        self.add_entity_arguments(parser)
         parser.add_argument("--batch-size", type=int, default=50, help="Batch size (1..100).")
         parser.add_argument(
             "--force",
@@ -150,15 +154,18 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options) -> None:
-        res = run_reembed_memories(
-            batch_size=int(options["batch_size"]),
-            force=bool(options["force"]),
-            dry_run=bool(options["dry_run"]),
-        )
-        prefix = "[DRY-RUN] " if res["dry_run"] else ""
-        self.stdout.write(
-            self.style.SUCCESS(
-                f"{prefix}Re-embed complete: stm_updated={res['stm_updated']}, "
-                f"ltm_updated={res['ltm_updated']}, skipped={res['skipped']}"
+        def _run(_ctx) -> None:
+            res = run_reembed_memories(
+                batch_size=int(options["batch_size"]),
+                force=bool(options["force"]),
+                dry_run=bool(options["dry_run"]),
             )
-        )
+            prefix = "[DRY-RUN] " if res["dry_run"] else ""
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"{prefix}Re-embed complete: stm_updated={res['stm_updated']}, "
+                    f"ltm_updated={res['ltm_updated']}, skipped={res['skipped']}"
+                )
+            )
+
+        self.run_for_entities(options, _run)

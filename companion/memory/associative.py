@@ -1047,41 +1047,19 @@ def _latest_stm_id_for_session(vectors_con: sqlite3.Connection, session_id: str)
     return str(row["id"]) if row is not None else ""
 
 
-def index_turn_to_stm(
+def _insert_embedded_stm_turn(
     vectors_con: sqlite3.Connection,
     turn_row: dict[str, Any],
     *,
+    cleaned_text: str,
     owner_scope: str,
-    embedding_client: EmbeddingClient,
-    attachments_dir: str | Path | None = None,
+    embed_res: Any,
     used_memory_or_write_tool: bool = False,
     claim_cited: bool = False,
     now_utc: dt.datetime | None = None,
-) -> str | None:
-    """Sanitize, embed, and insert one completed turn into `stm_memories` with `por-` links."""
-    sanitized = sanitize_turn_for_indexing(turn_row)
-    if sanitized is None:
-        return None
-    cleaned_text, attachments = sanitized
+) -> str:
     turn_id = str(turn_row.get("turn_id") or "")
     session_id = str(turn_row.get("session_id") or "")
-    if not turn_id or _stm_row_exists_for_turn(vectors_con, turn_id):
-        return None
-
-    parts: list[EmbedPart] = []
-    if cleaned_text:
-        parts.append(EmbedPart(kind="text", text=cleaned_text))
-    for att in attachments:
-        loaded = load_attachment_base64(session_id, att, attachments_dir=attachments_dir)
-        if loaded is not None:
-            mime_type, data_b64 = loaded
-            parts.append(EmbedPart(kind="image", mime_type=mime_type, data_b64=data_b64))
-    if not parts:
-        return None
-
-    embed_res = embedding_client.embed(
-        EmbedInput(parts=tuple(parts), task_type="RETRIEVAL_DOCUMENT")
-    )
     salience = compute_turn_salience(
         emotion=str(turn_row.get("emotion") or "neutral"),
         emotion_source=str(turn_row.get("emotion_source") or ""),
@@ -1138,6 +1116,138 @@ def index_turn_to_stm(
                 vectors_con.execute("ROLLBACK")
             raise
     return stm_id
+
+
+def index_turn_to_stm(
+    vectors_con: sqlite3.Connection,
+    turn_row: dict[str, Any],
+    *,
+    owner_scope: str,
+    embedding_client: EmbeddingClient,
+    attachments_dir: str | Path | None = None,
+    used_memory_or_write_tool: bool = False,
+    claim_cited: bool = False,
+    now_utc: dt.datetime | None = None,
+) -> str | None:
+    """Sanitize, embed, and insert one completed turn into `stm_memories` with `por-` links."""
+    sanitized = sanitize_turn_for_indexing(turn_row)
+    if sanitized is None:
+        return None
+    cleaned_text, attachments = sanitized
+    turn_id = str(turn_row.get("turn_id") or "")
+    session_id = str(turn_row.get("session_id") or "")
+    if not turn_id or _stm_row_exists_for_turn(vectors_con, turn_id):
+        return None
+
+    parts: list[EmbedPart] = []
+    if cleaned_text:
+        parts.append(EmbedPart(kind="text", text=cleaned_text))
+    for att in attachments:
+        loaded = load_attachment_base64(session_id, att, attachments_dir=attachments_dir)
+        if loaded is not None:
+            mime_type, data_b64 = loaded
+            parts.append(EmbedPart(kind="image", mime_type=mime_type, data_b64=data_b64))
+    if not parts:
+        return None
+
+    embed_res = embedding_client.embed(
+        EmbedInput(parts=tuple(parts), task_type="RETRIEVAL_DOCUMENT")
+    )
+    return _insert_embedded_stm_turn(
+        vectors_con,
+        turn_row,
+        cleaned_text=cleaned_text,
+        owner_scope=owner_scope,
+        embed_res=embed_res,
+        used_memory_or_write_tool=used_memory_or_write_tool,
+        claim_cited=claim_cited,
+        now_utc=now_utc,
+    )
+
+
+def index_turns_batch_to_stm(
+    vectors_con: sqlite3.Connection,
+    candidates: Sequence[tuple[dict[str, Any], str, str, list[dict[str, Any]]]],
+    *,
+    embedding_client: EmbeddingClient,
+    attachments_dir: str | Path | None = None,
+    batch_size: int = 50,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, int]:
+    """Batch-embed text-only completed turns via `embed_batch` while preserving exact `por-` order.
+
+    Each item in `candidates` is `(turn_row, owner_scope, cleaned_text, attachments)`.
+    Text-only turns are embedded in chunks up to `min(50, max(1, batch_size))` via
+    `embedding_client.embed_batch(...)`; turns with image attachments fall back cleanly
+    to single multimodal `index_turn_to_stm(...)`.
+    """
+    eff_batch = max(1, min(50, int(batch_size or 50)))
+    indexed = 0
+    skipped = 0
+    batch_calls = 0
+    single_calls = 0
+    pending_text: list[tuple[dict[str, Any], str, str]] = []
+
+    def _flush_text_batch() -> None:
+        nonlocal indexed, skipped, batch_calls
+        if not pending_text:
+            return
+        inputs = [
+            EmbedInput(
+                parts=(EmbedPart(kind="text", text=cleaned),),
+                task_type="RETRIEVAL_DOCUMENT",
+            )
+            for (_row, _owner, cleaned) in pending_text
+        ]
+        vectors = embedding_client.embed_batch(inputs, task_type="RETRIEVAL_DOCUMENT")
+        batch_calls += 1
+        for (row, owner, cleaned), vec in zip(pending_text, vectors):
+            tid = str(row.get("turn_id") or "")
+            if not tid or _stm_row_exists_for_turn(vectors_con, tid):
+                skipped += 1
+                continue
+            _insert_embedded_stm_turn(
+                vectors_con,
+                row,
+                cleaned_text=cleaned,
+                owner_scope=owner,
+                embed_res=vec,
+                now_utc=now_utc,
+            )
+            indexed += 1
+        pending_text.clear()
+
+    for row, owner, cleaned, attachments in candidates:
+        if attachments:
+            _flush_text_batch()
+            stm_id = index_turn_to_stm(
+                vectors_con,
+                row,
+                owner_scope=owner,
+                embedding_client=embedding_client,
+                attachments_dir=attachments_dir,
+                now_utc=now_utc,
+            )
+            single_calls += 1
+            if stm_id:
+                indexed += 1
+            else:
+                skipped += 1
+        else:
+            if not cleaned:
+                skipped += 1
+                continue
+            pending_text.append((row, owner, cleaned))
+            if len(pending_text) >= eff_batch:
+                _flush_text_batch()
+
+    _flush_text_batch()
+    return {
+        "indexed": indexed,
+        "skipped": skipped,
+        "batch_calls": batch_calls,
+        "single_calls": single_calls,
+    }
 
 
 def index_external_memory(

@@ -8,7 +8,9 @@ import time
 from django.core.management.base import BaseCommand, CommandError
 
 from companion.engine.pulse import get_pulse_status, load_pulse_config, run_pulse_tick
+from companion.entities import entity_context
 from companion.guards.chip_policy import ConfigError
+from companion.management.entity_command import EntityScopedCommandMixin
 
 
 def _fmt_ts(ts: float | None) -> str:
@@ -17,7 +19,7 @@ def _fmt_ts(ts: float | None) -> str:
     return dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
-class Command(BaseCommand):
+class Command(EntityScopedCommandMixin, BaseCommand):
     help = (
         "Run the configurable randomized-interval pulse check system "
         "(config/pulse.json). Use --once for a single tick, --status to inspect "
@@ -26,6 +28,7 @@ class Command(BaseCommand):
     )
 
     def add_arguments(self, parser) -> None:
+        self.add_entity_arguments(parser)
         parser.add_argument(
             "--once",
             action="store_true",
@@ -46,49 +49,71 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options) -> None:
-        try:
-            cfg = load_pulse_config()
-        except ConfigError as exc:
-            raise CommandError(str(exc)) from exc
-
         if options["status"]:
-            rows = get_pulse_status()
-            self.stdout.write(
-                f"Pulse enabled={cfg.enabled}, poll_interval={cfg.poll_interval_seconds}s"
-            )
-            for row in rows:
+            def _status(_ctx) -> None:
+                try:
+                    cfg = load_pulse_config()
+                except ConfigError as exc:
+                    raise CommandError(str(exc)) from exc
+                rows = get_pulse_status()
                 self.stdout.write(
-                    f"  - {row['module']}: enabled={row['enabled']} "
-                    f"window=[{row['min_interval']}..{row['max_interval']}] "
-                    f"chip={row['chip']} last={_fmt_ts(row['last_run_ts'])} "
-                    f"next={_fmt_ts(row['next_run_ts'])}"
+                    f"Pulse enabled={cfg.enabled}, poll_interval={cfg.poll_interval_seconds}s"
                 )
+                for row in rows:
+                    self.stdout.write(
+                        f"  - {row['module']}: enabled={row['enabled']} "
+                        f"window=[{row['min_interval']}..{row['max_interval']}] "
+                        f"chip={row['chip']} last={_fmt_ts(row['last_run_ts'])} "
+                        f"next={_fmt_ts(row['next_run_ts'])}"
+                    )
+
+            self.run_for_entities(options, _status)
             return
 
         if options["force_module"] or options["once"]:
-            results = run_pulse_tick(force_module=options["force_module"])
-            for r in results:
-                self.stdout.write(
-                    f"[{r.module}] status={r.status} llm_called={r.llm_called} "
-                    f"next={_fmt_ts(r.next_run_ts)} — {r.detail}"
-                )
+            def _once(_ctx) -> None:
+                try:
+                    load_pulse_config()
+                except ConfigError as exc:
+                    raise CommandError(str(exc)) from exc
+                results = run_pulse_tick(force_module=options["force_module"])
+                for r in results:
+                    self.stdout.write(
+                        f"[{r.module}] status={r.status} llm_called={r.llm_called} "
+                        f"next={_fmt_ts(r.next_run_ts)} — {r.detail}"
+                    )
+
+            self.run_for_entities(options, _once)
             return
+
+        targets = self.resolve_entity_targets(options)
+        poll_intervals: list[int] = []
+        for ctx in targets:
+            with entity_context(ctx):
+                try:
+                    poll_intervals.append(max(5, int(load_pulse_config().poll_interval_seconds)))
+                except ConfigError as exc:
+                    raise CommandError(str(exc)) from exc
+        poll_s = min(poll_intervals) if poll_intervals else 60
 
         self.stdout.write(
             self.style.SUCCESS(
-                f"Starting pulse runner (poll_interval={cfg.poll_interval_seconds}s). "
+                f"Starting pulse runner (poll_interval={poll_s}s, targets={len(targets)}). "
                 "Press Ctrl+C to stop."
             )
         )
         try:
             while True:
-                results = run_pulse_tick()
-                for r in results:
-                    if r.status not in ("not_due",):
-                        self.stdout.write(
-                            f"[{r.module}] status={r.status} llm_called={r.llm_called} "
-                            f"next={_fmt_ts(r.next_run_ts)} — {r.detail}"
-                        )
-                time.sleep(cfg.poll_interval_seconds)
+                for ctx in targets:
+                    with entity_context(ctx):
+                        prefix = f"[{ctx.slug}] " if ctx is not None else ""
+                        results = run_pulse_tick()
+                        for r in results:
+                            if r.status not in ("not_due",):
+                                self.stdout.write(
+                                    f"{prefix}[{r.module}] status={r.status} llm_called={r.llm_called} "
+                                    f"next={_fmt_ts(r.next_run_ts)} — {r.detail}"
+                                )
+                time.sleep(poll_s)
         except KeyboardInterrupt:
             self.stdout.write("Pulse runner stopped.")

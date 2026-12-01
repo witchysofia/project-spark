@@ -10,9 +10,10 @@ from companion.guest_access import (
     promote_guest_account,
     recover_interrupted_promotion,
 )
+from companion.management.entity_command import EntityScopedCommandMixin
 
 
-class Command(BaseCommand):
+class Command(EntityScopedCommandMixin, BaseCommand):
     help = (
         "Promote an ephemeral guest (`guest_<slug>_<4hex>`) to a permanent user account "
         "across Django, turns.sqlite (preserving immutable turn provenance), "
@@ -20,6 +21,7 @@ class Command(BaseCommand):
     )
 
     def add_arguments(self, parser) -> None:
+        self.add_entity_arguments(parser)
         parser.add_argument(
             "old_username",
             help="Existing ephemeral guest username (e.g. guest_marina_a1b2).",
@@ -52,17 +54,6 @@ class Command(BaseCommand):
         new_username = str(options["new_username"] or "").strip()
         display_name = str(options["display_name"] or "").strip()
 
-        if options["recover"]:
-            try:
-                rec = recover_interrupted_promotion(old_username, new_username)
-            except Exception as exc:
-                raise CommandError(str(exc)) from exc
-            self.stdout.write(
-                self.style.WARNING(
-                    f"Recovery check for {old_username!r} -> {new_username!r}: {rec['status']}"
-                )
-            )
-
         password = options["password"]
         if password is None:
             pw1 = getpass.getpass(f"New permanent password for {new_username}: ")
@@ -71,31 +62,45 @@ class Command(BaseCommand):
                 raise CommandError("passwords do not match")
             password = pw1
 
-        try:
-            res = promote_guest_account(
-                old_username,
-                new_username,
-                new_password=password,
-                new_display_name=display_name,
-            )
-        except Exception as exc:
-            raise CommandError(str(exc)) from exc
+        def _run(_ctx) -> None:
+            if options["recover"]:
+                try:
+                    rec = recover_interrupted_promotion(old_username, new_username)
+                except Exception as exc:
+                    raise CommandError(str(exc)) from exc
+                self.stdout.write(
+                    self.style.WARNING(
+                        f"Recovery check for {old_username!r} -> {new_username!r}: {rec['status']}"
+                    )
+                )
 
-        if res.get("status") == "not_replayed":
+            try:
+                res = promote_guest_account(
+                    old_username,
+                    new_username,
+                    new_password=password,
+                    new_display_name=display_name,
+                )
+            except Exception as exc:
+                raise CommandError(str(exc)) from exc
+
+            if res.get("status") == "not_replayed":
+                self.stdout.write(
+                    self.style.WARNING(
+                        f"Promotion {old_username!r} -> {new_username!r} was already completed (not replayed)."
+                    )
+                )
+                return
+
             self.stdout.write(
-                self.style.WARNING(
-                    f"Promotion {old_username!r} -> {new_username!r} was already completed (not replayed)."
+                self.style.SUCCESS(
+                    f"Promoted @{res['old_username']} -> @{res['new_username']} "
+                    f"(sessions={res['sessions_migrated']}, "
+                    f"immutable_turns_preserved={res['historical_turns_preserved']}, "
+                    f"card_migrated={res['person_card_migrated']}, "
+                    f"vector_rows={res['vector_rows_migrated']}, "
+                    f"changelog={res['changelog_event_id']})."
                 )
             )
-            return
 
-        self.stdout.write(
-            self.style.SUCCESS(
-                f"Promoted @{res['old_username']} -> @{res['new_username']} "
-                f"(sessions={res['sessions_migrated']}, "
-                f"immutable_turns_preserved={res['historical_turns_preserved']}, "
-                f"card_migrated={res['person_card_migrated']}, "
-                f"vector_rows={res['vector_rows_migrated']}, "
-                f"changelog={res['changelog_event_id']})."
-            )
-        )
+        self.run_for_entities(options, _run)
