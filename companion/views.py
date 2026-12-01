@@ -19,6 +19,7 @@ from __future__ import annotations
 import datetime as dt
 import html
 import json
+import re
 import time
 from collections.abc import Iterator
 from typing import Any
@@ -45,9 +46,20 @@ from companion.auth import (
     TRUST_EPHEMERAL,
     SpeakerIdentity,
     allowed_tiers_for_speaker,
+    is_primary_user,
     require_primary_user,
     resolve_speaker_from_user,
 )
+from companion.entities import (
+    entity_context,
+    get_active_entity,
+    get_entity_display_name,
+    is_light_theme,
+    is_multi_entity_mode,
+    load_entity_registry,
+    theme_to_css_vars,
+)
+from companion.portraits import resolve_portrait_url
 from companion.guest_access import (
     GuestNameRejectedError,
     create_ephemeral_guest_user,
@@ -64,6 +76,7 @@ from companion.guest_access import (
     verify_guest_passcode,
 )
 from companion.config import (
+    get_static_dir,
     load_companion_config,
     load_models_config,
 )
@@ -152,7 +165,9 @@ from companion.memory.changelog import sync_changelog
 from companion.memory.diary import consider_diary_entry, list_diary_summary
 from companion.memory.mailbox import (
     host_decide_outbound_letter,
+    inspect_mailbox_health,
     list_host_mailbox_view,
+    list_house_correspondence,
     receive_inbound_letter,
     record_outbound_delivery_outcome,
 )
@@ -213,6 +228,37 @@ def _get_host_presence_override(turns_con: Any) -> str:
     return "available"
 
 
+_SAFE_PORTRAIT_FILENAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\.png$", re.IGNORECASE)
+
+
+def _room_redirect(view_name: str, **kwargs: Any) -> HttpResponse:
+    """Redirect within the active entity room (`/e/<slug>/...`) or root in single-entity mode."""
+    ctx = get_active_entity()
+    if ctx is not None:
+        return redirect(f"companion:room:{view_name}", entity_slug=ctx.slug, **kwargs)
+    return redirect(f"companion:{view_name}", **kwargs)
+
+
+def _theme_context(companion_cfg: Any | None = None) -> dict[str, Any]:
+    ctx = get_active_entity()
+    theme_dict = getattr(companion_cfg, "theme", None) or {}
+    css_vars = theme_to_css_vars(theme_dict)
+    multi = is_multi_entity_mode()
+    house_name = ""
+    if multi:
+        try:
+            house_name = load_entity_registry().house_name
+        except Exception:
+            house_name = "Companion House"
+    return {
+        "entity_ctx": ctx,
+        "is_multi_entity": multi,
+        "house_name": house_name,
+        "entity_theme_css_vars": css_vars,
+        "is_light_theme": is_light_theme(theme_dict),
+    }
+
+
 def _login_guest_context(
     request: HttpRequest,
     *,
@@ -220,6 +266,21 @@ def _login_guest_context(
     guest_error: str = "",
     chosen_name: str = "",
 ) -> dict[str, Any]:
+    ctx = get_active_entity()
+    multi = is_multi_entity_mode()
+    if multi and ctx is None:
+        reg = load_entity_registry()
+        return {
+            "companion_name": reg.house_name,
+            "guest_access_enabled": False,
+            "guest_access_paused": False,
+            "guest_requires_room_url": True,
+            "active_tab": "signin",
+            "guest_error": guest_error,
+            "chosen_name": chosen_name,
+            **_theme_context(None),
+        }
+
     companion_cfg = load_companion_config()
     guest_status = get_guest_access_public_status()
     requested_tab = str(request.GET.get("tab") or active_tab).strip().lower()
@@ -227,15 +288,23 @@ def _login_guest_context(
         "companion_name": companion_cfg.effective_name,
         "guest_access_enabled": guest_status["enabled"],
         "guest_access_paused": guest_status["paused"],
+        "guest_requires_room_url": False,
         "active_tab": "guest" if requested_tab == "guest" else "signin",
         "guest_error": guest_error,
         "chosen_name": chosen_name,
+        **_theme_context(companion_cfg),
     }
 
 
 class CompanionLoginView(LoginView):
     template_name = "companion/login.html"
     redirect_authenticated_user = True
+
+    def get_default_redirect_url(self) -> str:
+        ctx = get_active_entity()
+        if ctx is not None:
+            return f"/e/{ctx.slug}/"
+        return super().get_default_redirect_url()
 
     def get_context_data(self, **kwargs: Any) -> dict[str, Any]:
         ctx = super().get_context_data(**kwargs)
@@ -246,8 +315,14 @@ class CompanionLoginView(LoginView):
 @require_POST
 def guest_login_view(request: HttpRequest) -> HttpResponse:
     """Authenticate an ephemeral guest via shared passcode + confusable-checked display name."""
+    active_entity = get_active_entity()
+    if is_multi_entity_mode() and active_entity is None:
+        return HttpResponseForbidden(
+            "In multi-entity house mode, guests must sign in via the specific room login URL (/e/<slug>/login/)."
+        )
+
     if getattr(request.user, "is_authenticated", False):
-        return redirect("companion:index")
+        return _room_redirect("index")
 
     chosen_raw = str(request.POST.get("chosen_name") or "").strip()
     passcode_raw = str(request.POST.get("passcode") or "")
@@ -296,7 +371,10 @@ def guest_login_view(request: HttpRequest) -> HttpResponse:
         guest_user,
         backend="django.contrib.auth.backends.ModelBackend",
     )
-    return redirect("companion:index")
+    if active_entity is not None:
+        request.session["guest_entity_id"] = active_entity.entity_id
+        request.session["guest_entity_slug"] = active_entity.slug
+    return _room_redirect("index")
 
 
 class CompanionLogoutView(LogoutView):
@@ -360,9 +438,15 @@ def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
         for k in pending_scheduled_knocks
     )
     presence_override = "available"
+    sessions_sig = ""
     pcon = open_turns_db()
     try:
         presence_override = _get_host_presence_override(pcon)
+        user_sessions = list_sessions(pcon, owner_username=speaker.username)
+        sessions_sig = "|".join(
+            f"{s.get('session_id', '')}:{s.get('title', '')}:{s.get('updated_at', '')}"
+            for s in user_sessions[:40]
+        )
     finally:
         pcon.close()
     pulse_rows = []
@@ -440,6 +524,7 @@ def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
             "pending_dream_candidates_count": len(pending_dreams),
             "unread_reachout_sessions": unread_reachouts,
             "unread_reachout_count": len(unread_reachouts),
+            "sessions_sig": sessions_sig,
             "pending_scheduled_knocks_count": len(pending_scheduled_knocks),
             "scheduled_knocks_sig": scheduled_knocks_sig,
             "presence_override": presence_override,
@@ -497,31 +582,33 @@ def menu_status_stream_view(request: HttpRequest) -> StreamingHttpResponse:
     """Server-Sent Events stream pushing menu status updates only when state changes."""
     speaker = resolve_speaker_from_user(request.user)
     once = request.GET.get("once") == "1"
+    active_entity = get_active_entity()
 
     def _event_stream():
-        last_key = ""
-        idle_ticks = 0
-        try:
-            initial = _build_menu_status_payload(speaker)
-            last_key = _menu_status_change_key(initial)
-            yield f"event: menu_status\ndata: {json.dumps(initial, ensure_ascii=False)}\n\n"
-            if once:
-                return
-            while True:
-                time.sleep(3.0)
-                current = _build_menu_status_payload(speaker)
-                cur_key = _menu_status_change_key(current)
-                if cur_key != last_key:
-                    last_key = cur_key
-                    idle_ticks = 0
-                    yield f"event: menu_status\ndata: {json.dumps(current, ensure_ascii=False)}\n\n"
-                else:
-                    idle_ticks += 1
-                    if idle_ticks >= 8:
+        with entity_context(active_entity):
+            last_key = ""
+            idle_ticks = 0
+            try:
+                initial = _build_menu_status_payload(speaker)
+                last_key = _menu_status_change_key(initial)
+                yield f"event: menu_status\ndata: {json.dumps(initial, ensure_ascii=False)}\n\n"
+                if once:
+                    return
+                while True:
+                    time.sleep(3.0)
+                    current = _build_menu_status_payload(speaker)
+                    cur_key = _menu_status_change_key(current)
+                    if cur_key != last_key:
+                        last_key = cur_key
                         idle_ticks = 0
-                        yield ": keepalive\n\n"
-        except GeneratorExit:
-            return
+                        yield f"event: menu_status\ndata: {json.dumps(current, ensure_ascii=False)}\n\n"
+                    else:
+                        idle_ticks += 1
+                        if idle_ticks >= 8:
+                            idle_ticks = 0
+                            yield ": keepalive\n\n"
+            except GeneratorExit:
+                return
 
     resp = StreamingHttpResponse(_event_stream(), content_type="text/event-stream")
     resp["Cache-Control"] = "no-cache"
@@ -588,6 +675,7 @@ def _base_sidebar_context(
         "thinking_streaming": False,
         "pulse_info": None,
         "server_now_ts": time.time(),
+        **_theme_context(companion_cfg),
     }
     if speaker.is_primary:
         shelf = load_shelf()
@@ -723,7 +811,7 @@ def _require_owned_session(
 
 @login_required
 @require_GET
-def index_view(request: HttpRequest) -> HttpResponse:
+def room_index_view(request: HttpRequest) -> HttpResponse:
     speaker = resolve_speaker_from_user(request.user)
     con = open_turns_db()
     try:
@@ -734,10 +822,182 @@ def index_view(request: HttpRequest) -> HttpResponse:
                 title="Session 1",
                 owner_username=speaker.username,
             )
-            return redirect("companion:session_detail", session_id=sess["session_id"])
-        return redirect("companion:session_detail", session_id=sessions[0]["session_id"])
+            return _room_redirect("session_detail", session_id=sess["session_id"])
+        return _room_redirect("session_detail", session_id=sessions[0]["session_id"])
     finally:
         con.close()
+
+
+@login_required
+@require_GET
+def index_view(request: HttpRequest) -> HttpResponse:
+    if not is_multi_entity_mode():
+        return room_index_view(request)
+
+    if not is_primary_user(request.user):
+        return HttpResponseForbidden(
+            "House map is restricted to the primary host; guests enter directly through their room link."
+        )
+
+    reg = load_entity_registry()
+    speaker = resolve_speaker_from_user(request.user)
+    rooms: list[dict[str, Any]] = []
+    house_mailbox_health_ok = True
+
+    for ent in reg.entities:
+        if not ent.enabled:
+            continue
+        with entity_context(ent):
+            try:
+                cfg = load_companion_config()
+            except Exception:
+                cfg = None
+            display_name = cfg.name if (cfg and cfg.name) else "Unnamed Room"
+            has_chosen_name = bool(cfg and cfg.has_chosen_name)
+            theme_dict = cfg.theme if cfg else {}
+            css_vars = theme_to_css_vars(theme_dict)
+            light = is_light_theme(theme_dict)
+
+            session_count = 0
+            last_emotion = "neutral"
+            try:
+                con = open_turns_db()
+                try:
+                    user_sessions = list_sessions(con, owner_username=speaker.username)
+                    session_count = len(user_sessions)
+                    if user_sessions:
+                        last_emotion = get_last_settled_emotion(
+                            con, user_sessions[0]["session_id"], default="neutral"
+                        )
+                finally:
+                    con.close()
+            except Exception:
+                pass
+
+            try:
+                pending_drafts_count = len(list_drafts(status="pending"))
+            except Exception:
+                pending_drafts_count = 0
+            try:
+                unreviewed_changes_count = len(list_autonomous_changes(review_status="unreviewed"))
+            except Exception:
+                unreviewed_changes_count = 0
+            try:
+                unread_reachout_count = len(get_unread_reachout_sessions())
+            except Exception:
+                unread_reachout_count = 0
+            try:
+                mb_health = inspect_mailbox_health()
+            except Exception:
+                mb_health = {"ok": True, "corrupt_files_count": 0, "recent_read_errors_count": 0}
+            if not mb_health.get("ok", True):
+                house_mailbox_health_ok = False
+
+            portrait_src = resolve_portrait_url(last_emotion or "neutral")
+            rooms.append(
+                {
+                    "entity_id": ent.entity_id,
+                    "slug": ent.slug,
+                    "url": f"/e/{ent.slug}/",
+                    "guest_login_url": f"/e/{ent.slug}/login/?tab=guest",
+                    "display_name": display_name,
+                    "has_chosen_name": has_chosen_name,
+                    "subtitle": ent.room_subtitle,
+                    "portrait_url": portrait_src,
+                    "last_emotion": last_emotion,
+                    "session_count": session_count,
+                    "pending_items_count": pending_drafts_count + unreviewed_changes_count,
+                    "unread_reachout_count": unread_reachout_count,
+                    "mailbox_health": mb_health,
+                    "is_light_theme": light,
+                    "card_bg": css_vars.get("--bg-surface", "#1b1726"),
+                    "card_panel": css_vars.get("--bg-panel", "#14111c"),
+                    "card_border": css_vars.get("--border-accent", "#6e2a3a"),
+                    "card_accent": css_vars.get("--crimson", "#a8324a"),
+                    "card_text": css_vars.get("--text-main", "#e6e0e8"),
+                    "card_muted": css_vars.get("--text-muted", "#9e95a8"),
+                }
+            )
+
+    return render(
+        request,
+        "companion/house_map.html",
+        {
+            "companion_name": reg.house_name,
+            "house_name": reg.house_name,
+            "rooms": rooms,
+            "speaker": speaker,
+            "speaker_username": speaker.username,
+            "speaker_display_name": speaker.display_name,
+            "is_primary_user": True,
+            "is_multi_entity": True,
+            "house_mailbox_health_ok": house_mailbox_health_ok,
+            "direct_inhouse_delivery": reg.house_mailbox.direct_inhouse_delivery,
+            "max_inhouse_letters_per_day": reg.house_mailbox.max_inhouse_letters_per_day,
+        },
+    )
+
+
+@login_required
+@require_primary_user
+@require_GET
+def house_correspondence_view(request: HttpRequest) -> HttpResponse:
+    """Host-only, strictly read-only chronological view of in-house peer letters (zero `opened` receipts)."""
+    if not is_multi_entity_mode():
+        raise Http404("House correspondence requires multi-entity mode.")
+    speaker = resolve_speaker_from_user(request.user)
+    data = list_house_correspondence()
+    return render(
+        request,
+        "companion/house_correspondence.html",
+        {
+            "companion_name": f"{data['house_name']} — Correspondence",
+            "house_name": data["house_name"],
+            "speaker": speaker,
+            "speaker_display_name": speaker.display_name,
+            "is_primary_user": True,
+            "is_multi_entity": True,
+            **data,
+        },
+    )
+
+
+@require_GET
+def entity_portrait_view(request: HttpRequest, filename: str) -> HttpResponse:
+    """Serve an entity's own portrait PNG sprite safely, with automatic `neutral.png` fallback."""
+    ctx = get_active_entity()
+    if ctx is None:
+        raise Http404("Portrait route requires an active entity room.")
+    clean = str(filename or "").strip()
+    if not _SAFE_PORTRAIT_FILENAME_RE.fullmatch(clean):
+        raise Http404(f"Invalid portrait filename: {filename!r}")
+
+    static_portraits = get_static_dir() / "portraits"
+    candidates = [
+        ctx.portraits_dir / clean,
+        ctx.portraits_dir / "neutral.png",
+        static_portraits / clean,
+        static_portraits / "neutral.png",
+    ]
+    resolved_path = None
+    for cand in candidates:
+        try:
+            r = cand.resolve(strict=True)
+        except OSError:
+            continue
+        if r.is_file() and (
+            r.is_relative_to(ctx.portraits_dir.resolve())
+            or r.is_relative_to(static_portraits.resolve())
+        ):
+            resolved_path = r
+            break
+
+    if resolved_path is None:
+        raise Http404(f"Portrait not found: {clean}")
+    resp = FileResponse(resolved_path.open("rb"), content_type="image/png")
+    resp["X-Content-Type-Options"] = "nosniff"
+    resp["Cache-Control"] = "private, max-age=300"
+    return resp
 
 
 @login_required
@@ -755,7 +1015,7 @@ def new_session_view(request: HttpRequest) -> HttpResponse:
         )
     finally:
         con.close()
-    return redirect("companion:session_detail", session_id=sess["session_id"])
+    return _room_redirect("session_detail", session_id=sess["session_id"])
 
 
 @login_required
@@ -769,7 +1029,7 @@ def delete_session_view(request: HttpRequest, session_id: str) -> HttpResponse:
     finally:
         con.close()
     delete_session_attachments(session_id)
-    return redirect("companion:index")
+    return _room_redirect("index")
 
 
 @login_required
@@ -797,23 +1057,7 @@ def turn_attachment_view(
     return resp
 
 
-@login_required
-@require_GET
-def session_view(request: HttpRequest, session_id: str) -> HttpResponse:
-    speaker = resolve_speaker_from_user(request.user)
-    if speaker.is_primary:
-        record_primary_web_activity()
-    con = open_turns_db()
-    try:
-        active = _require_owned_session(con, session_id, speaker)
-        if speaker.is_primary:
-            mark_session_reachout_read(session_id, turns_con=con)
-        sessions = list_sessions(con, owner_username=speaker.username)
-        turns = list_session_turns(con, session_id)
-        last_emotion = get_last_settled_emotion(con, session_id, default="neutral")
-    finally:
-        con.close()
-
+def _enrich_turns_for_template(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for t in turns:
         raw_init = str(t.get("initiative_meta") or "").strip()
         if raw_init:
@@ -834,6 +1078,27 @@ def session_view(request: HttpRequest, session_id: str) -> HttpResponse:
             if t.get("emotion")
             else ""
         )
+    return turns
+
+
+@login_required
+@require_GET
+def session_view(request: HttpRequest, session_id: str) -> HttpResponse:
+    speaker = resolve_speaker_from_user(request.user)
+    if speaker.is_primary:
+        record_primary_web_activity()
+    con = open_turns_db()
+    try:
+        active = _require_owned_session(con, session_id, speaker)
+        if speaker.is_primary:
+            mark_session_reachout_read(session_id, turns_con=con)
+        sessions = list_sessions(con, owner_username=speaker.username)
+        turns = list_session_turns(con, session_id)
+        last_emotion = get_last_settled_emotion(con, session_id, default="neutral")
+    finally:
+        con.close()
+
+    _enrich_turns_for_template(turns)
 
     models_cfg = load_models_config()
     allowed = allowed_tiers_for_speaker(speaker, models_cfg)
@@ -859,6 +1124,105 @@ def session_view(request: HttpRequest, session_id: str) -> HttpResponse:
     )
     context["turns"] = turns
     return render(request, "companion/chat.html", context)
+
+
+@login_required
+@require_GET
+def session_turns_after_view(request: HttpRequest, session_id: str) -> HttpResponse:
+    """Return rendered HTML turn articles appended after `after_turn_id` (for live reach-out delivery)."""
+    speaker = resolve_speaker_from_user(request.user)
+    after_turn_id = (request.GET.get("after_turn_id") or "").strip()
+    mark_read = request.GET.get("mark_read") == "1"
+
+    con = open_turns_db()
+    try:
+        active = _require_owned_session(con, session_id, speaker)
+        all_turns = list_session_turns(con, session_id)
+        if mark_read and speaker.is_primary:
+            mark_session_reachout_read(session_id, turns_con=con)
+    finally:
+        con.close()
+
+    completed_turns = [t for t in all_turns if t.get("status") in ("done", "error")]
+    if after_turn_id:
+        idx = next(
+            (i for i, t in enumerate(completed_turns) if str(t.get("turn_id") or "") == after_turn_id),
+            None,
+        )
+        new_turns = completed_turns[idx + 1 :] if idx is not None else []
+    else:
+        new_turns = completed_turns
+
+    _enrich_turns_for_template(new_turns)
+    companion_cfg = load_companion_config()
+
+    latest_emotion = ""
+    for t in reversed(new_turns):
+        if t.get("role") == "assistant" and t.get("status") == "done":
+            latest_emotion = str(t.get("emotion") or "neutral")
+            break
+
+    live_portrait_html = ""
+    if latest_emotion:
+        live_portrait_html = _render_portrait_partial(
+            latest_emotion,
+            companion_name=companion_cfg.effective_name,
+            portrait_scale=companion_cfg.portrait_scale,
+        )
+
+    html_body = render_to_string(
+        "companion/partials/_turn_items.html",
+        {
+            "turns": new_turns,
+            "active_session": active,
+            "companion_name": companion_cfg.effective_name,
+            "speaker_display_name": speaker.display_name,
+            "portrait_scale": companion_cfg.portrait_scale,
+            "live_portrait_html": live_portrait_html,
+        },
+        request=request,
+    )
+    resp = HttpResponse(html_body, content_type="text/html; charset=utf-8")
+    resp["Cache-Control"] = "no-cache"
+    resp["X-New-Turn-Count"] = str(len(new_turns))
+    if latest_emotion:
+        resp["X-Latest-Emotion"] = latest_emotion
+    return resp
+
+
+@login_required
+@require_GET
+def sessions_list_partial_view(request: HttpRequest) -> HttpResponse:
+    """Return rendered sidebar session rows (for live new-session & async title updates)."""
+    speaker = resolve_speaker_from_user(request.user)
+    active_session_id = (request.GET.get("active_session_id") or "").strip()
+    con = open_turns_db()
+    try:
+        sessions = list_sessions(con, owner_username=speaker.username)
+    finally:
+        con.close()
+
+    unread = set(get_unread_reachout_sessions()) if speaker.is_primary else set()
+    active_title = ""
+    for s in sessions:
+        if str(s.get("session_id") or "") == active_session_id:
+            active_title = str(s.get("title") or "")
+            break
+
+    html_body = render_to_string(
+        "companion/partials/_sessions_list.html",
+        {
+            "sessions": sessions,
+            "active_session": {"session_id": active_session_id, "title": active_title},
+            "unread_reachout_sessions": unread,
+        },
+        request=request,
+    )
+    resp = HttpResponse(html_body, content_type="text/html; charset=utf-8")
+    resp["Cache-Control"] = "no-cache"
+    if active_title:
+        resp["X-Active-Session-Title"] = active_title
+    return resp
 
 
 @login_required
@@ -1035,8 +1399,13 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
         else allowed[0]
     )
     session_id = turn_row["session_id"]
+    active_entity = get_active_entity()
 
     def _event_stream() -> Iterator[str]:
+        with entity_context(active_entity):
+            yield from _run_turn_event_stream()
+
+    def _run_turn_event_stream() -> Iterator[str]:
         # Idempotent replay if the turn is already completed or errored on disk.
         if turn_row["status"] == "error":
             if turn_row["content"]:
@@ -1977,6 +2346,7 @@ def _reflection_drawer_context(
         "dream_nrem_switched_off": is_workload_switched_off("dream_nrem"),
         "dream_rem_switched_off": is_workload_switched_off("dream_rem"),
         "mailbox_switched_off": is_workload_switched_off("mailbox"),
+        "mailbox_health": inspect_mailbox_health(),
         "nightmares_status": get_nightmares_safety_status(),
         "nightmare_waking_reviews": list_waking_reviews(status="open"),
         "decision_stats": summarize_decision_stats(),
@@ -2419,6 +2789,7 @@ def _mailbox_drawer_context(*, notice: str = "", error: str = "") -> dict[str, A
     return {
         "inbound_letters": view_data["inbound"],
         "outbox_letters": view_data["outbox"],
+        "mailbox_health": view_data["health"],
         "notice": notice,
         "error": error,
     }

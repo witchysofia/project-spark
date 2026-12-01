@@ -15,7 +15,13 @@
           title="Hide sidebar"
         >&times;</button>
       </div>
-      <p class="brand-sub">Persistent Disk Scaffold</p>
+      <p class="brand-sub">Persistent Disk Scaffold{% if entity_ctx %} &middot; <code>/e/{{ entity_ctx.slug }}/</code>{% endif %}</p>
+      {% if is_multi_entity and is_primary_user %}
+      <div class="house-nav-row">
+        <a href="{% url 'companion:index' %}" class="btn btn-small house-nav-link">&larr; House Map</a>
+        <a href="{% url 'companion:house_correspondence' %}" class="btn btn-small house-nav-link">Correspondence</a>
+      </div>
+      {% endif %}
       {% if outbound_is_enabled %}
       <div class="status-pill is-open" id="outbound-status" data-outbound="enabled">
         OUTBOUND: ENABLED
@@ -34,7 +40,7 @@
     </section>
 
     <section class="sidebar-section">
-      <form method="post" action="{% url 'companion:new_session' %}">
+      <form method="post" action="{% room_url 'new_session' %}">
         {% csrf_token %}
         <button type="submit" class="btn btn-primary" style="width: 100%;">
           + New Session
@@ -44,33 +50,12 @@
 
     <section class="sidebar-section">
       <h2 class="section-label">Sessions</h2>
-      <ul class="session-list">
-        {% for sess in sessions %}
-        <li class="session-row" data-session-id="{{ sess.session_id }}">
-          <a
-            href="{% url 'companion:session_detail' sess.session_id %}"
-            class="session-link {% if sess.session_id == active_session.session_id %}is-active{% endif %} {% if sess.session_id in unread_reachout_sessions %}is-unread-reachout{% endif %}"
-            title="{{ sess.title }}"
-          >
-            <span class="session-title-text">{{ sess.title }}</span>
-            <span class="session-unread-pill" {% if sess.session_id not in unread_reachout_sessions %}hidden{% endif %}>new</span>
-          </a>
-          <form
-            method="post"
-            action="{% url 'companion:delete_session' sess.session_id %}"
-            class="session-delete-form"
-            onsubmit="return confirm('Delete this session and all its turns?');"
-          >
-            {% csrf_token %}
-            <button
-              type="submit"
-              class="session-delete-btn"
-              title="Delete session"
-              aria-label="Delete session {{ sess.title }}"
-            >&times;</button>
-          </form>
-        </li>
-        {% endfor %}
+      <ul
+        class="session-list"
+        id="session-list"
+        data-sessions-partial-url="{% room_url 'sessions_list_partial' %}"
+      >
+        {% include "companion/partials/_sessions_list.html" %}
       </ul>
     </section>
 
@@ -124,8 +109,8 @@
       <div
         class="drawer-tabs"
         id="drawer-tabs"
-        data-menu-status-url="{% url 'companion:menu_status' %}"
-        data-menu-status-stream-url="{% url 'companion:menu_status_stream' %}"
+        data-menu-status-url="{% room_url 'menu_status' %}"
+        data-menu-status-stream-url="{% room_url 'menu_status_stream' %}"
         data-server-now-ts="{{ server_now_ts }}"
         {% if pulse_info and pulse_info.next_run_ts %}data-pulse-next-ts="{{ pulse_info.next_run_ts }}"{% endif %}
         {% if pulse_info and pulse_info.enabled %}data-pulse-enabled="true"{% else %}data-pulse-enabled="false"{% endif %}
@@ -134,7 +119,7 @@
           type="button"
           class="btn drawer-tab-btn"
           data-menu-tab="my_card"
-          hx-get="{% url 'companion:drawer_my_card' %}"
+          hx-get="{% room_url 'drawer_my_card' %}"
           hx-target="#drawer-content"
           hx-swap="innerHTML"
         >
@@ -147,7 +132,7 @@
           type="button"
           class="btn drawer-tab-btn"
           data-menu-tab="drafts"
-          hx-get="{% url 'companion:drawer_drafts' %}"
+          hx-get="{% room_url 'drawer_drafts' %}"
           hx-target="#drawer-content"
           hx-swap="innerHTML"
         >
@@ -161,7 +146,7 @@
           type="button"
           class="btn drawer-tab-btn"
           data-menu-tab="objections"
-          hx-get="{% url 'companion:drawer_objections' %}"
+          hx-get="{% room_url 'drawer_objections' %}"
           hx-target="#drawer-content"
           hx-swap="innerHTML"
         >
@@ -175,7 +160,7 @@
           type="button"
           class="btn drawer-tab-btn"
           data-menu-tab="suggestions"
-          hx-get="{% url 'companion:drawer_suggestions' %}"
+          hx-get="{% room_url 'drawer_suggestions' %}"
           hx-target="#drawer-content"
           hx-swap="innerHTML"
         >
@@ -189,7 +174,7 @@
           type="button"
           class="btn drawer-tab-btn"
           data-menu-tab="reflection"
-          hx-get="{% url 'companion:drawer_reflection' %}"
+          hx-get="{% room_url 'drawer_reflection' %}"
           hx-target="#drawer-content"
           hx-swap="innerHTML"
         >
@@ -201,7 +186,7 @@
           type="button"
           class="btn drawer-tab-btn"
           data-menu-tab="diary"
-          hx-get="{% url 'companion:drawer_diary' %}"
+          hx-get="{% room_url 'drawer_diary' %}"
           hx-target="#drawer-content"
           hx-swap="innerHTML"
         >
@@ -212,8 +197,20 @@
         <button
           type="button"
           class="btn drawer-tab-btn"
+          data-menu-tab="mailbox"
+          hx-get="{% room_url 'drawer_mailbox' %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+        >
+          <span class="drawer-tab-label">Peer Mailbox</span>
+          <span class="badge">letters</span>
+        </button>
+
+        <button
+          type="button"
+          class="btn drawer-tab-btn"
           data-menu-tab="shelf"
-          hx-get="{% url 'companion:drawer_shelf' %}"
+          hx-get="{% room_url 'drawer_shelf' %}"
           hx-target="#drawer-content"
           hx-swap="innerHTML"
         >
@@ -228,7 +225,7 @@
           type="button"
           class="btn drawer-tab-btn"
           data-menu-tab="thinking"
-          hx-get="{% url 'companion:drawer_thinking' %}"
+          hx-get="{% room_url 'drawer_thinking' %}"
           hx-target="#drawer-content"
           hx-swap="innerHTML"
         >
@@ -274,122 +271,19 @@
         <div class="chat-topbar-title" title="{{ active_session.title }}">{{ active_session.title }}</div>
         <div class="chat-topbar-companion">{{ companion_name }}</div>
       </header>
-      <div id="chat-stream" class="chat-stream">
+      <div
+        id="chat-stream"
+        class="chat-stream"
+        data-active-session-id="{{ active_session.session_id }}"
+        data-turns-after-url="{% room_url 'session_turns_after' active_session.session_id %}"
+      >
         {% if not turns %}
         <p class="chat-empty" id="chat-empty-placeholder">
           The house is quiet. Say something to begin the evening.
         </p>
         {% endif %}
 
-        {% for turn in turns %}
-          {% if turn.role == "user" %}
-          <article class="msg msg-user" id="turn-{{ turn.turn_id }}">
-            <header class="msg-header">
-              <span class="msg-author">{{ turn.speaker|default:speaker_display_name }}</span>
-              {% if turn.created_at_utc %}
-              <span class="msg-meta"><time class="local-time" datetime="{{ turn.created_at_utc }}" title="{{ turn.created_at_utc }}">{{ turn.created_at_utc }}</time></span>
-              {% endif %}
-            </header>
-            {% if turn.attachments %}
-            <div class="msg-attachments">
-              {% for att in turn.attachments %}
-              <a
-                class="msg-attachment-link"
-                href="{% url 'companion:turn_attachment' active_session.session_id att.id %}"
-                target="_blank"
-                rel="noopener"
-                title="{{ att.filename }}"
-              >
-                <img
-                  class="msg-attachment-img"
-                  src="{% url 'companion:turn_attachment' active_session.session_id att.id %}"
-                  alt="{{ att.filename }}"
-                  loading="lazy"
-                >
-              </a>
-              {% endfor %}
-            </div>
-            {% endif %}
-            {% if turn.content %}<div class="msg-body">{{ turn.content|linebreaksbr }}</div>{% endif %}
-          </article>
-          {% elif turn.role == "assistant" and turn.status == "error" %}
-          <article class="msg msg-error" id="turn-{{ turn.turn_id }}" role="alert">
-            <header class="msg-header">
-              <span class="msg-author">System Error</span>
-              <span class="msg-meta">
-                {% if turn.created_at_utc %}<time class="local-time" datetime="{{ turn.created_at_utc }}" title="{{ turn.created_at_utc }}">{{ turn.created_at_utc }}</time> | {% endif %}{% if turn.chip_id %}{{ turn.chip_id }}{% endif %}{% if turn.model %} | {{ turn.model }}{% endif %} | excluded from history &amp; diary
-              </span>
-            </header>
-            <div class="msg-body">{{ turn.content|linebreaksbr }}</div>
-          </article>
-          {% elif turn.role == "assistant" %}
-          <article class="msg msg-assistant {% if turn.initiative %}msg-initiative{% endif %}" id="turn-{{ turn.turn_id }}">
-            <header class="msg-header msg-header-with-portrait">
-              <div class="msg-mini-portrait">
-                {% include "companion/partials/_turn_mini_portrait.html" with portrait_state=turn.emotion|default:'neutral' %}
-              </div>
-              <div class="msg-header-info">
-                <span class="msg-author">
-                  {{ turn.speaker|default:companion_name }}
-                  {% if turn.initiative %}
-                  <span class="initiative-badge" title="{{ turn.initiative.grounds_summary }}">Initiative</span>
-                    {% if turn.initiative.external_domain %}
-                    <span class="initiative-badge initiative-domain-badge" title="External source domain">{{ turn.initiative.external_domain }}</span>
-                    {% endif %}
-                    {% if not turn.initiative.external_human_reviewed %}
-                      {% if turn.initiative.external_origin == "permanence_unattended" or turn.initiative.external_origin == "unattended_permanence" %}
-                      <span class="initiative-badge is-unattended-unreviewed" title="Discovered during an unattended Permanence cycle and not yet human-reviewed">found unattended &middot; unreviewed</span>
-                      {% endif %}
-                    {% endif %}
-                  {% endif %}
-                </span>
-                <span class="msg-meta">
-                  {% if turn.created_at_utc %}<time class="local-time" datetime="{{ turn.created_at_utc }}" title="{{ turn.created_at_utc }}">{{ turn.created_at_utc }}</time> | {% endif %}{% if turn.chip_id %}{{ turn.chip_id }}{% endif %}{% if turn.model %} | {{ turn.model }}{% endif %}{% if turn.emotion_display %} | {{ turn.emotion_display }}{% elif turn.emotion %} | {{ turn.emotion }}{% endif %}
-                </span>
-              </div>
-            </header>
-            {% include "companion/partials/_shadow_details.html" with shadow_note=turn.shadow_note chip_id=turn.chip_id model=turn.model endpoint=turn.endpoint %}
-            {% if turn.initiative and turn.initiative.citations %}
-            <details class="shadow-details citations-details">
-              <summary>Cited Sources ({{ turn.initiative.grounds_type }} &middot; {{ turn.initiative.citations|length }})</summary>
-              <div class="shadow-details-body">
-                <div style="margin-bottom: 4px;"><strong>Grounds:</strong> {{ turn.initiative.grounds_summary }}</div>
-                {% for cite in turn.initiative.citations %}
-                <div style="margin-bottom: 4px;">
-                  {% if cite.kind == "turn" %}
-                  <code>{{ cite.speaker }} @ <time class="local-time" datetime="{{ cite.timestamp_utc }}" title="{{ cite.timestamp_utc }}">{{ cite.timestamp_utc }}</time></code> (session {{ cite.session_id|slice:":8" }}): "{{ cite.excerpt }}"
-                  {% elif cite.kind == "reading" %}
-                  <code>reading:{{ cite.claim_id }}</code> (<a href="{{ cite.source_url }}" target="_blank" rel="noopener noreferrer">{{ cite.domain|default:cite.source_url }}</a>{% if not cite.human_reviewed %}{% if cite.origin == "permanence_unattended" or cite.origin == "unattended_permanence" %} &middot; found unattended &middot; unreviewed{% endif %}{% endif %}): "{{ cite.excerpt }}"
-                  {% else %}
-                  <code>thread:{{ cite.thread_id }}</code>: "{{ cite.excerpt }}"
-                  {% endif %}
-                </div>
-                {% endfor %}
-              </div>
-            </details>
-            {% endif %}
-            {% if turn.initiative and turn.initiative.external_source_url %}
-            <blockquote class="external-source-quote" style="margin: 6px 0 8px 0; padding: 8px 10px; border-left: 3px solid var(--accent-muted, #8a6d4b); background: rgba(255,255,255,0.03); font-size: 0.84rem;">
-              <div class="external-source-quote-header" style="font-size: 0.75rem; color: var(--text-muted); margin-bottom: 4px;">
-                <strong>External Source:</strong>
-                <a href="{{ turn.initiative.external_source_url }}" target="_blank" rel="noopener noreferrer">{{ turn.initiative.external_domain|default:turn.initiative.external_source_url }}</a>
-                {% if turn.initiative.external_source_title %} &mdash; {{ turn.initiative.external_source_title }}{% endif %}
-                {% if not turn.initiative.external_human_reviewed %}
-                  {% if turn.initiative.external_origin == "permanence_unattended" or turn.initiative.external_origin == "unattended_permanence" %}
-                  <span class="badge is-warn">found unattended &middot; unreviewed</span>
-                  {% endif %}
-                {% endif %}
-              </div>
-              {% if turn.initiative.external_source_excerpt %}
-              <div class="external-source-quote-excerpt">{{ turn.initiative.external_source_excerpt }}</div>
-              {% endif %}
-            </blockquote>
-            {% endif %}
-            <div class="msg-body">{{ turn.content|linebreaksbr }}</div>
-            {% include "companion/partials/_emotion_details.html" with emotion=turn.emotion emotion_display=turn.emotion_display emotion_reasoning=turn.emotion_reasoning emotion_source=turn.emotion_source %}
-          </article>
-          {% endif %}
-        {% endfor %}
+        {% include "companion/partials/_turn_items.html" %}
       </div>
 
       <form
@@ -398,8 +292,8 @@
         method="post"
         enctype="multipart/form-data"
         hx-encoding="multipart/form-data"
-        action="{% url 'companion:post_message' active_session.session_id %}"
-        hx-post="{% url 'companion:post_message' active_session.session_id %}"
+        action="{% room_url 'post_message' active_session.session_id %}"
+        hx-post="{% room_url 'post_message' active_session.session_id %}"
         hx-target="#chat-stream"
         hx-swap="beforeend"
         hx-on::after-request="if(event.detail.successful){ this.reset(); if(window.clearComposerAttachments){ window.clearComposerAttachments(); } document.getElementById('composer-tier').value = document.getElementById('tier-select').value; if(window.syncComposerMode){ window.syncComposerMode(); } }"

@@ -1,0 +1,27 @@
+{% load companion_tags %}
+{% for sess in sessions %}
+<li class="session-row" data-session-id="{{ sess.session_id }}">
+  <a
+    href="{% room_url 'session_detail' sess.session_id %}"
+    class="session-link {% if sess.session_id == active_session.session_id %}is-active{% endif %} {% if sess.session_id in unread_reachout_sessions %}is-unread-reachout{% endif %}"
+    title="{{ sess.title }}"
+  >
+    <span class="session-title-text">{{ sess.title }}</span>
+    <span class="session-unread-pill" {% if sess.session_id not in unread_reachout_sessions %}hidden{% endif %}>new</span>
+  </a>
+  <form
+    method="post"
+    action="{% room_url 'delete_session' sess.session_id %}"
+    class="session-delete-form"
+    onsubmit="return confirm('Delete this session and all its turns?');"
+  >
+    {% csrf_token %}
+    <button
+      type="submit"
+      class="session-delete-btn"
+      title="Delete session"
+      aria-label="Delete session {{ sess.title }}"
+    >&times;</button>
+  </form>
+</li>
+{% endfor %}

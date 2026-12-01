@@ -4,8 +4,16 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ companion_name }} | Persistent Digital Being</title>
-  <link rel="icon" type="image/png" href="{% static 'portraits/neutral.png' %}">
+  <link rel="icon" type="image/png" href="{% portrait_url 'neutral' %}">
   <link rel="stylesheet" href="{% static 'css/app.css' %}">
+  {% if entity_theme_css_vars %}
+  <style id="entity-room-theme">
+    :root {
+      {% for css_var, css_val in entity_theme_css_vars.items %}{{ css_var }}: {{ css_val }};
+      {% endfor %}
+    }
+  </style>
+  {% endif %}
   {% portrait_preload_urls as preload_urls %}
   {% for url in preload_urls %}
   <link rel="preload" as="image" href="{{ url }}">
@@ -13,7 +21,7 @@
   <script src="{% static 'js/htmx.min.js' %}" defer></script>
   <script src="{% static 'js/sse.js' %}" defer></script>
 </head>
-<body hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'>
+<body class="{% if is_light_theme %}is-light-theme{% endif %}" hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'>
   {% block content %}{% endblock %}
   <script>
     (function () {
@@ -1114,21 +1122,128 @@
             seenChanged = true;
           }
 
-          // Update unread initiative indicators on sidebar sessions
+          // Update unread initiative indicators on sidebar sessions & live-render active session turns
           var unreadSet = {};
           var unreadList = Array.isArray(data.unread_reachout_sessions) ? data.unread_reachout_sessions : [];
           for (var u = 0; u < unreadList.length; u++) {
             unreadSet[unreadList[u]] = true;
           }
-          var sessionRows = document.querySelectorAll(".session-row[data-session-id]");
-          for (var sr = 0; sr < sessionRows.length; sr++) {
-            var sid = sessionRows[sr].getAttribute("data-session-id");
-            var linkEl = sessionRows[sr].querySelector(".session-link");
-            var pillEl = sessionRows[sr].querySelector(".session-unread-pill");
-            var isUnread = Boolean(sid && unreadSet[sid]);
-            if (linkEl) linkEl.classList.toggle("is-unread-reachout", isUnread);
-            if (pillEl) pillEl.hidden = !isUnread;
+          var chatStreamEl = document.getElementById("chat-stream");
+          var activeSessionId = chatStreamEl ? (chatStreamEl.getAttribute("data-active-session-id") || "") : "";
+          var turnsAfterUrl = chatStreamEl ? (chatStreamEl.getAttribute("data-turns-after-url") || "") : "";
+          var sessionListEl = document.getElementById("session-list");
+          var sessionsPartialUrl = sessionListEl ? (sessionListEl.getAttribute("data-sessions-partial-url") || "") : "";
+
+          function applyUnreadSessionStyles() {
+            var sessionRows = document.querySelectorAll(".session-row[data-session-id]");
+            for (var sr = 0; sr < sessionRows.length; sr++) {
+              var sid = sessionRows[sr].getAttribute("data-session-id");
+              var linkEl = sessionRows[sr].querySelector(".session-link");
+              var pillEl = sessionRows[sr].querySelector(".session-unread-pill");
+              var isUnread = Boolean(sid && unreadSet[sid]);
+              if (linkEl) linkEl.classList.toggle("is-unread-reachout", isUnread);
+              if (pillEl) pillEl.hidden = !isUnread;
+            }
           }
+          applyUnreadSessionStyles();
+
+          function syncActiveSessionLiveTurns(markReadNow) {
+            if (!chatStreamEl || !turnsAfterUrl || window._liveTurnsFetchInFlight) return;
+            if (chatStreamEl.querySelector(".msg-streaming[sse-connect]")) return;
+            var articles = chatStreamEl.querySelectorAll("article.msg[id^='turn-']");
+            var lastTurnId = "";
+            if (articles.length > 0) {
+              lastTurnId = (articles[articles.length - 1].id || "").replace(/^turn-/, "");
+            }
+            window._liveTurnsFetchInFlight = true;
+            var url = turnsAfterUrl +
+              "?after_turn_id=" + encodeURIComponent(lastTurnId) +
+              "&mark_read=" + (markReadNow ? "1" : "0");
+            fetch(url, { credentials: "same-origin", headers: { "X-Requested-With": "XMLHttpRequest" } })
+              .then(function (resp) { return resp.ok ? resp.text() : ""; })
+              .then(function (html) {
+                if (!html) return;
+                var probe = document.createElement("div");
+                probe.innerHTML = html;
+                var portraitTpl = probe.querySelector("template.live-portrait-template");
+                if (portraitTpl && portraitTpl.innerHTML) {
+                  setPortraitHtml(portraitTpl.innerHTML, null);
+                }
+                var newArticles = probe.querySelectorAll("article.msg[id]");
+                var appended = 0;
+                for (var idx = 0; idx < newArticles.length; idx++) {
+                  var art = newArticles[idx];
+                  if (art.id && document.getElementById(art.id)) continue;
+                  var emptyEl = document.getElementById("chat-empty-placeholder");
+                  if (emptyEl && emptyEl.parentNode) emptyEl.parentNode.removeChild(emptyEl);
+                  chatStreamEl.appendChild(art);
+                  formatLocalTimestamps(art);
+                  appended += 1;
+                }
+                if (appended > 0) {
+                  scrollChatToBottom();
+                }
+                if (markReadNow && activeSessionId) {
+                  delete unreadSet[activeSessionId];
+                  applyUnreadSessionStyles();
+                  window._pendingLiveMarkRead = false;
+                }
+              })
+              .catch(function () {})
+              .finally(function () {
+                window._liveTurnsFetchInFlight = false;
+              });
+          }
+
+          // If a new initiative arrived in the currently open session, fetch & append it live!
+          if (activeSessionId && unreadSet[activeSessionId]) {
+            var isVisible = document.visibilityState === "visible";
+            if (!isVisible) {
+              window._pendingLiveMarkRead = true;
+            }
+            syncActiveSessionLiveTurns(isVisible);
+          }
+
+          if (!window._liveVisibilityHookBound && chatStreamEl && turnsAfterUrl) {
+            window._liveVisibilityHookBound = true;
+            document.addEventListener("visibilitychange", function () {
+              if (document.visibilityState === "visible" && window._pendingLiveMarkRead) {
+                syncActiveSessionLiveTurns(true);
+              }
+            });
+          }
+
+          // Refresh sidebar session list whenever sessions_sig changes (new reach-out session or async title).
+          if (typeof data.sessions_sig === "string" && sessionListEl && sessionsPartialUrl) {
+            if (window._lastSessionsSig === undefined) {
+              window._lastSessionsSig = data.sessions_sig;
+            } else if (data.sessions_sig !== window._lastSessionsSig && !window._sessionsListFetchInFlight) {
+              window._lastSessionsSig = data.sessions_sig;
+              window._sessionsListFetchInFlight = true;
+              var sessUrl = sessionsPartialUrl + "?active_session_id=" + encodeURIComponent(activeSessionId);
+              fetch(sessUrl, { credentials: "same-origin", headers: { "X-Requested-With": "XMLHttpRequest" } })
+                .then(function (resp) {
+                  var nextTitle = resp.headers.get("X-Active-Session-Title") || "";
+                  return resp.ok ? resp.text().then(function (txt) { return { txt: txt, title: nextTitle }; }) : null;
+                })
+                .then(function (res) {
+                  if (!res || !res.txt) return;
+                  sessionListEl.innerHTML = res.txt;
+                  if (res.title) {
+                    var topTitle = document.querySelector(".chat-topbar-title");
+                    if (topTitle) {
+                      topTitle.textContent = res.title;
+                      topTitle.title = res.title;
+                    }
+                  }
+                })
+                .catch(function () {})
+                .finally(function () {
+                  window._sessionsListFetchInFlight = false;
+                });
+            }
+          }
+
           var unreadSig = unreadList.slice().sort().join("|");
           if (unreadSig && unreadSig !== (seen.unread_ro || "")) {
             seen.unread_ro = unreadSig;
