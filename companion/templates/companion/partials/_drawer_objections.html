@@ -1,3 +1,4 @@
+{% load companion_tags %}
 <div class="drawer-header">
   <h2>Design Objections</h2>
   <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
@@ -28,8 +29,8 @@
     {% endif %}
     <form
       method="post"
-      action="{% url 'companion:respond_objection' obj.objection_id %}"
-      hx-post="{% url 'companion:respond_objection' obj.objection_id %}"
+      action="{% room_url 'respond_objection' obj.objection_id %}"
+      hx-post="{% room_url 'respond_objection' obj.objection_id %}"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
       style="display: flex; flex-direction: column; gap: 6px; margin-top: 6px;"

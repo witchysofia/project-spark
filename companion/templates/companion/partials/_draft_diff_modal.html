@@ -1,3 +1,4 @@
+{% load companion_tags %}
 <div class="modal-backdrop" role="dialog" aria-modal="true" aria-label="Inspect draft diff" onclick="if(event.target === this) window.closeCompanionModal();">
   <div class="modal-dialog">
     <header class="modal-header">
@@ -62,8 +63,8 @@
         {% if not preview_error %}
         <form
           method="post"
-          action="{% url 'companion:approve_draft' draft_id %}"
-          hx-post="{% url 'companion:approve_draft' draft_id %}"
+          action="{% room_url 'approve_draft' draft_id %}"
+          hx-post="{% room_url 'approve_draft' draft_id %}"
           hx-target="#drawer-content"
           hx-swap="innerHTML"
           hx-on::after-request="if(event.detail.successful) window.closeCompanionModal();"
@@ -86,8 +87,8 @@
 
         <form
           method="post"
-          action="{% url 'companion:reject_draft' draft_id %}"
-          hx-post="{% url 'companion:reject_draft' draft_id %}"
+          action="{% room_url 'reject_draft' draft_id %}"
+          hx-post="{% room_url 'reject_draft' draft_id %}"
           hx-target="#drawer-content"
           hx-swap="innerHTML"
           hx-on::after-request="if(event.detail.successful) window.closeCompanionModal();"

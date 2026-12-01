@@ -1,3 +1,4 @@
+{% load companion_tags %}
 <div class="drawer-header">
   <h2>Private Diary</h2>
   <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
@@ -15,8 +16,8 @@
 
 <form
   method="post"
-  action="{% url 'companion:write_diary' %}"
-  hx-post="{% url 'companion:write_diary' %}"
+  action="{% room_url 'write_diary' %}"
+  hx-post="{% room_url 'write_diary' %}"
   hx-target="#drawer-content"
   hx-swap="innerHTML"
 >

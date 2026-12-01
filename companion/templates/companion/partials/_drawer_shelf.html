@@ -1,3 +1,4 @@
+{% load companion_tags %}
 <div class="drawer-header">
   <h2>Shelf Inspector</h2>
   <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
@@ -66,8 +67,8 @@
       {% if p.status == "azoth_accepted" or p.status == "azoth_countered" %}
       <form
         method="post"
-        action="{% url 'companion:apply_shelf_proposal' p.proposal_id %}"
-        hx-post="{% url 'companion:apply_shelf_proposal' p.proposal_id %}"
+        action="{% room_url 'apply_shelf_proposal' p.proposal_id %}"
+        hx-post="{% room_url 'apply_shelf_proposal' p.proposal_id %}"
         hx-target="#drawer-content"
         hx-swap="innerHTML"
         style="margin: 0;"
@@ -83,8 +84,8 @@
       {% endif %}
       <form
         method="post"
-        action="{% url 'companion:withdraw_shelf_proposal' p.proposal_id %}"
-        hx-post="{% url 'companion:withdraw_shelf_proposal' p.proposal_id %}"
+        action="{% room_url 'withdraw_shelf_proposal' p.proposal_id %}"
+        hx-post="{% room_url 'withdraw_shelf_proposal' p.proposal_id %}"
         hx-target="#drawer-content"
         hx-swap="innerHTML"
         style="margin: 0;"
@@ -102,8 +103,8 @@
   <summary class="card-title" style="cursor: pointer;">+ Draft New Reverse Shelf Proposal</summary>
   <form
     method="post"
-    action="{% url 'companion:create_shelf_proposal' %}"
-    hx-post="{% url 'companion:create_shelf_proposal' %}"
+    action="{% room_url 'create_shelf_proposal' %}"
+    hx-post="{% room_url 'create_shelf_proposal' %}"
     hx-target="#drawer-content"
     hx-swap="innerHTML"
     style="display: flex; flex-direction: column; gap: 8px; margin-top: 8px;"

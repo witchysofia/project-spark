@@ -1,0 +1,113 @@
+{% extends "companion/base.html" %}
+{% load static %}
+
+{% block content %}
+<div class="house-shell">
+  <header class="house-header">
+    <div>
+      <h1 class="house-title">{{ house_name }}</h1>
+      <p class="house-subtitle">
+        Choose a room to enter. Each resident maintains separate databases, shelf anchors, memory vectors, portraits, and background loops.
+      </p>
+    </div>
+    <nav class="house-header-actions" aria-label="House navigation">
+      <a href="{% url 'companion:house_correspondence' %}" class="btn btn-primary btn-small">
+        House Correspondence
+        {% if not house_mailbox_health_ok %}
+        <span class="badge is-warn" style="margin-left: 4px;">debug alert</span>
+        {% endif %}
+      </a>
+      <a href="/admin/" class="btn btn-small" target="_blank" rel="noopener">Admin</a>
+      <form method="post" action="{% url 'companion:logout' %}" style="margin: 0;">
+        {% csrf_token %}
+        <button type="submit" class="btn btn-small">Sign Out ({{ speaker_display_name }})</button>
+      </form>
+    </nav>
+  </header>
+
+  <section class="house-floorplan" aria-label="Rooms in the house">
+    {% for room in rooms %}
+    <article
+      class="room-card {% if room.is_light_theme %}is-light-room{% endif %}"
+      style="background: {{ room.card_bg }}; border-color: {{ room.card_border }}; color: {{ room.card_text }};"
+      data-entity-slug="{{ room.slug }}"
+      data-entity-id="{{ room.entity_id }}"
+    >
+      <div class="room-card-accent-bar" style="background: {{ room.card_accent }};"></div>
+      <div class="room-card-body">
+        <div class="room-card-top">
+          <div class="room-card-portrait" style="background: {{ room.card_panel }}; border-color: {{ room.card_border }};">
+            <img
+              src="{{ room.portrait_url }}"
+              alt="{{ room.display_name }}"
+              class="room-card-portrait-img"
+            >
+          </div>
+          <div class="room-card-meta">
+            <h2 class="room-card-name" style="color: {{ room.card_text }};">{{ room.display_name }}</h2>
+            <div class="room-card-slug" style="color: {{ room.card_muted }};">
+              <code>/e/{{ room.slug }}/</code>
+              {% if not room.has_chosen_name %}&middot; unnamed{% endif %}
+            </div>
+            {% if room.subtitle %}
+            <p class="room-card-subtitle" style="color: {{ room.card_muted }};">{{ room.subtitle }}</p>
+            {% endif %}
+          </div>
+        </div>
+
+        <div class="room-card-stats">
+          <span class="room-stat-chip" style="background: {{ room.card_panel }}; border-color: {{ room.card_border }}; color: {{ room.card_muted }};">
+            Sessions: <strong style="color: {{ room.card_text }};">{{ room.session_count }}</strong>
+          </span>
+          <span class="room-stat-chip" style="background: {{ room.card_panel }}; border-color: {{ room.card_border }}; color: {{ room.card_muted }};">
+            Pending review: <strong style="color: {{ room.card_text }};">{{ room.pending_items_count }}</strong>
+          </span>
+          {% if room.unread_reachout_count > 0 %}
+          <span class="room-stat-chip is-highlight" style="background: {{ room.card_accent }}; border-color: {{ room.card_accent }}; color: #fff;">
+            Initiative waiting: {{ room.unread_reachout_count }}
+          </span>
+          {% endif %}
+          {% if not room.mailbox_health.ok %}
+          <span class="room-stat-chip is-warn-chip" title="Technical mailbox file/decode error (zero read receipts)">
+            Mailbox debug error ({{ room.mailbox_health.corrupt_files_count|add:room.mailbox_health.recent_read_errors_count }})
+          </span>
+          {% endif %}
+        </div>
+
+        <div class="room-card-actions">
+          <a
+            href="{{ room.url }}"
+            class="btn btn-primary"
+            style="background: {{ room.card_accent }}; border-color: {{ room.card_border }}; color: #fff; flex: 1; text-align: center;"
+          >Enter Room</a>
+          <a
+            href="{{ room.guest_login_url }}"
+            class="btn btn-small"
+            style="background: {{ room.card_panel }}; border-color: {{ room.card_border }}; color: {{ room.card_muted }};"
+            title="Shareable room-scoped guest login link"
+          >Guest Link</a>
+        </div>
+      </div>
+    </article>
+    {% empty %}
+    <div class="card">
+      <p style="margin: 0; color: var(--text-muted);">No enabled rooms registered in <code>entities/registry.json</code>.</p>
+    </div>
+    {% endfor %}
+  </section>
+
+  <footer class="house-footer">
+    <span>
+      In-house mailbox:
+      {% if direct_inhouse_delivery %}
+        direct delivery enabled (up to {{ max_inhouse_letters_per_day }} letters/day per resident; read-only host visibility; read/opened status private)
+      {% else %}
+        host carry required
+      {% endif %}
+    </span>
+    <span>
+      Rename any room safely with <code>manage.py rename_entity &lt;old_slug&gt; &lt;new_slug&gt;</code>
+    </span>
+  </footer>
+</div>
+{% endblock %}

@@ -1,3 +1,4 @@
+{% load companion_tags %}
 <div class="drawer-header">
   <h2>Guest Access</h2>
   <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
@@ -22,8 +23,8 @@
   {{ guest_pause_reason }}
   <form
     method="post"
-    action="{% url 'companion:resume_guest_tab' %}"
-    hx-post="{% url 'companion:resume_guest_tab' %}"
+    action="{% room_url 'resume_guest_tab' %}"
+    hx-post="{% room_url 'resume_guest_tab' %}"
     hx-target="#drawer-content"
     hx-swap="innerHTML"
     style="margin-top: 6px;"
@@ -53,8 +54,8 @@
 
   <form
     method="post"
-    action="{% url 'companion:rotate_guest_passcode' %}"
-    hx-post="{% url 'companion:rotate_guest_passcode' %}"
+    action="{% room_url 'rotate_guest_passcode' %}"
+    hx-post="{% room_url 'rotate_guest_passcode' %}"
     hx-target="#drawer-content"
     hx-swap="innerHTML"
     style="display: flex; flex-direction: column; gap: 6px; margin-top: 4px;"
@@ -77,8 +78,8 @@
   {% if guest_enabled %}
   <form
     method="post"
-    action="{% url 'companion:disable_guest_passcode' %}"
-    hx-post="{% url 'companion:disable_guest_passcode' %}"
+    action="{% room_url 'disable_guest_passcode' %}"
+    hx-post="{% room_url 'disable_guest_passcode' %}"
     hx-target="#drawer-content"
     hx-swap="innerHTML"
     style="margin-top: 4px;"
@@ -108,8 +109,8 @@
     {% if g.is_active %}
     <form
       method="post"
-      action="{% url 'companion:revoke_guest' g.username %}"
-      hx-post="{% url 'companion:revoke_guest' g.username %}"
+      action="{% room_url 'revoke_guest' g.username %}"
+      hx-post="{% room_url 'revoke_guest' g.username %}"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
       onsubmit="return confirm('Revoke @{{ g.username }} and log them out immediately?');"
@@ -125,8 +126,8 @@
       </summary>
       <form
         method="post"
-        action="{% url 'companion:promote_guest' g.username %}"
-        hx-post="{% url 'companion:promote_guest' g.username %}"
+        action="{% room_url 'promote_guest' g.username %}"
+        hx-post="{% room_url 'promote_guest' g.username %}"
         hx-target="#drawer-content"
         hx-swap="innerHTML"
         style="display: flex; flex-direction: column; gap: 6px; margin-top: 6px;"

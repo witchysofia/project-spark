@@ -11,14 +11,14 @@
     {% for att in user_turn.attachments %}
     <a
       class="msg-attachment-link"
-      href="{% url 'companion:turn_attachment' user_turn.session_id att.id %}"
+      href="{% room_url 'turn_attachment' user_turn.session_id att.id %}"
       target="_blank"
       rel="noopener"
       title="{{ att.filename }}"
     >
       <img
         class="msg-attachment-img"
-        src="{% url 'companion:turn_attachment' user_turn.session_id att.id %}"
+        src="{% room_url 'turn_attachment' user_turn.session_id att.id %}"
         alt="{{ att.filename }}"
       >
     </a>
@@ -32,7 +32,7 @@
   class="msg msg-assistant msg-streaming"
   id="turn-{{ assistant_turn.turn_id }}"
   hx-ext="sse"
-  sse-connect="{% url 'companion:turn_stream' assistant_turn.turn_id %}{% if output_mode == 'deep' %}?mode=deep{% endif %}"
+  sse-connect="{% room_url 'turn_stream' assistant_turn.turn_id %}{% if output_mode == 'deep' %}?mode=deep{% endif %}"
   sse-close="done"
 >
   <header class="msg-header msg-header-with-portrait">

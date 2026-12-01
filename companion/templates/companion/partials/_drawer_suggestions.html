@@ -1,3 +1,4 @@
+{% load companion_tags %}
 <div class="drawer-header">
   <h2>Suggestions</h2>
   <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
@@ -29,42 +30,42 @@
     <button
       type="button"
       class="btn btn-small {% if not active_class_filter and not active_pref_filter %}btn-primary{% endif %}"
-      hx-get="{% url 'companion:drawer_suggestions' %}"
+      hx-get="{% room_url 'drawer_suggestions' %}"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
     >All</button>
     <button
       type="button"
       class="btn btn-small {% if active_class_filter == 'defect' %}btn-primary{% endif %}"
-      hx-get="{% url 'companion:drawer_suggestions' %}?class=defect"
+      hx-get="{% room_url 'drawer_suggestions' %}?class=defect"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
     >Defect ({{ triage_summary.by_class.defect.open }})</button>
     <button
       type="button"
       class="btn btn-small {% if active_class_filter == 'improvement' %}btn-primary{% endif %}"
-      hx-get="{% url 'companion:drawer_suggestions' %}?class=improvement"
+      hx-get="{% room_url 'drawer_suggestions' %}?class=improvement"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
     >Improvement ({{ triage_summary.by_class.improvement.open }})</button>
     <button
       type="button"
       class="btn btn-small {% if active_class_filter == 'unsure' %}btn-primary{% endif %}"
-      hx-get="{% url 'companion:drawer_suggestions' %}?class=unsure"
+      hx-get="{% room_url 'drawer_suggestions' %}?class=unsure"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
     >Unsure ({{ triage_summary.by_class.unsure.open }})</button>
     <button
       type="button"
       class="btn btn-small {% if active_pref_filter == 'wants_review' %}btn-primary{% endif %}"
-      hx-get="{% url 'companion:drawer_suggestions' %}?pref=wants_review"
+      hx-get="{% room_url 'drawer_suggestions' %}?pref=wants_review"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
     >Wants review</button>
     <button
       type="button"
       class="btn btn-small {% if active_pref_filter == 'trusts_judgment' %}btn-primary{% endif %}"
-      hx-get="{% url 'companion:drawer_suggestions' %}?pref=trusts_judgment"
+      hx-get="{% room_url 'drawer_suggestions' %}?pref=trusts_judgment"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
     >Trusts judgment</button>
@@ -106,8 +107,8 @@
     {% endif %}
     <form
       method="post"
-      action="{% url 'companion:respond_suggestion' sug.suggestion_id %}"
-      hx-post="{% url 'companion:respond_suggestion' sug.suggestion_id %}"
+      action="{% room_url 'respond_suggestion' sug.suggestion_id %}"
+      hx-post="{% room_url 'respond_suggestion' sug.suggestion_id %}"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
       style="display: flex; flex-direction: column; gap: 6px; margin-top: 6px;"

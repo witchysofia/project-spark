@@ -1,3 +1,4 @@
+{% load companion_tags %}
 <div class="drawer-header">
   <h2>Drafts &amp; Changes</h2>
   <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
@@ -38,7 +39,7 @@
       <button
         type="button"
         class="btn btn-primary btn-small"
-        hx-get="{% url 'companion:change_diff' c.change_id %}"
+        hx-get="{% room_url 'change_diff' c.change_id %}"
         hx-target="#modal-root"
         hx-swap="innerHTML"
       >
@@ -46,8 +47,8 @@
       </button>
       <form
         method="post"
-        action="{% url 'companion:acknowledge_change' c.change_id %}"
-        hx-post="{% url 'companion:acknowledge_change' c.change_id %}"
+        action="{% room_url 'acknowledge_change' c.change_id %}"
+        hx-post="{% room_url 'acknowledge_change' c.change_id %}"
         hx-target="#drawer-content"
         hx-swap="innerHTML"
         style="margin: 0;"
@@ -79,7 +80,7 @@
       <button
         type="button"
         class="btn btn-small"
-        hx-get="{% url 'companion:change_diff' c.change_id %}"
+        hx-get="{% room_url 'change_diff' c.change_id %}"
         hx-target="#modal-root"
         hx-swap="innerHTML"
       >
@@ -120,7 +121,7 @@
         <button
           type="button"
           class="btn btn-primary btn-small"
-          hx-get="{% url 'companion:draft_diff' d.draft_id %}"
+          hx-get="{% room_url 'draft_diff' d.draft_id %}"
           hx-target="#modal-root"
           hx-swap="innerHTML"
         >

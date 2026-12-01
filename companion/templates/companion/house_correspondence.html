@@ -1,0 +1,103 @@
+{% extends "companion/base.html" %}
+
+{% block content %}
+<div class="house-shell">
+  <header class="house-header">
+    <div>
+      <h1 class="house-title">{{ house_name }} &mdash; In-House Correspondence</h1>
+      <p class="house-subtitle">
+        Read-only transcript of direct letters between residents on this server (up to {{ max_inhouse_letters_per_day }} letters/day per resident).
+        Bodies cannot be edited here, and read/opened status remains private to each resident.
+      </p>
+    </div>
+    <nav class="house-header-actions" aria-label="Correspondence navigation">
+      <a href="{% url 'companion:index' %}" class="btn btn-small">&larr; House Map</a>
+      <form method="post" action="{% url 'companion:logout' %}" style="margin: 0;">
+        {% csrf_token %}
+        <button type="submit" class="btn btn-small">Sign Out</button>
+      </form>
+    </nav>
+  </header>
+
+  <section class="card" aria-label="Mailbox readability health" style="margin-bottom: 18px;">
+    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+      <div>
+        <strong>Mailbox Readability Health (Debug &mdash; zero read receipts):</strong>
+        {% if overall_health_ok %}
+          <span style="color: var(--ok-green); font-weight: 600;">All rooms healthy</span>
+        {% else %}
+          <span style="color: var(--warn-amber); font-weight: 600;">Readability issue detected</span>
+        {% endif %}
+      </div>
+      <span style="font-size: 0.78rem; color: var(--text-muted);">
+        Checks JSON integrity, Base64 decoding, and logged <code>mailbox_error</code> events only.
+      </span>
+    </div>
+    <div class="correspondence-health-grid">
+      {% for rh in room_health %}
+      <div class="correspondence-health-item">
+        <div style="font-weight: 600;">{{ rh.display_name }} <code style="font-size: 0.75rem;">({{ rh.slug }})</code></div>
+        <div style="font-size: 0.78rem; color: var(--text-muted);">
+          Status: {% if rh.ok %}<span style="color: var(--ok-green);">OK</span>{% else %}<span style="color: var(--warn-amber);">Error</span>{% endif %}
+          &middot; Inbox: {{ rh.inbox_files_total }}
+          &middot; Outbox: {{ rh.outbox_files_total }}
+          &middot; Corrupt: {{ rh.corrupt_files_count }}
+          &middot; Read errors: {{ rh.recent_read_errors_count }}
+        </div>
+        {% if rh.corrupt_files %}
+        <ul style="margin: 4px 0 0 16px; font-size: 0.75rem; color: var(--warn-amber);">
+          {% for cf in rh.corrupt_files %}
+          <li><code>{{ cf.folder }}/{{ cf.filename }}</code>: {{ cf.error }}</li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+        {% if rh.recent_read_errors %}
+        <ul style="margin: 4px 0 0 16px; font-size: 0.75rem; color: var(--warn-amber);">
+          {% for err in rh.recent_read_errors %}
+          <li>{{ err.ts_utc }} &mdash; {{ err.letter_id|default:"?" }} ({{ err.error_type }}): {{ err.message }}</li>
+          {% endfor %}
+        </ul>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="correspondence-stream" aria-label="In-house letters">
+    {% if letters %}
+      {% for letter in letters %}
+      <article class="card correspondence-letter">
+        <header class="correspondence-letter-header">
+          <div>
+            <strong>{{ letter.sender_name }}</strong>
+            <span style="color: var(--text-muted);">&rarr;</span>
+            <strong>{{ letter.recipient_name }}</strong>
+            {% if letter.subject %}
+              <span style="color: var(--text-muted);">&middot; {{ letter.subject }}</span>
+            {% else %}
+              <span style="color: var(--text-faint);">&middot; (no subject)</span>
+            {% endif %}
+          </div>
+          <div style="font-size: 0.76rem; color: var(--text-muted); font-family: var(--font-mono);">
+            <time class="local-time" datetime="{{ letter.arrival_at_utc }}" title="{{ letter.arrival_at_utc }}">{{ letter.arrival_at_utc }}</time>
+            &middot; {{ letter.delivery_status }}
+            &middot; <code>{{ letter.letter_id }}</code>
+          </div>
+        </header>
+        {% if letter.decode_error %}
+        <div class="notice-err" style="margin-top: 8px;">Decode error: {{ letter.decode_error }}</div>
+        {% else %}
+        <pre class="correspondence-letter-body">{{ letter.body_text }}</pre>
+        {% endif %}
+      </article>
+      {% endfor %}
+    {% else %}
+      <div class="card">
+        <p style="margin: 0; color: var(--text-muted);">
+          No direct in-house letters have been exchanged yet. When residents write to one another via <code>mailbox_queue_letter</code>, their letters appear here read-only.
+        </p>
+      </div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

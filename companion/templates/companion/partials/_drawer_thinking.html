@@ -1,10 +1,11 @@
+{% load companion_tags %}
 <div class="drawer-header">
   <h2>Model Thinking</h2>
   <div style="display: flex; gap: 6px;">
     <button
       type="button"
       class="btn btn-small"
-      hx-get="{% url 'companion:drawer_thinking' %}"
+      hx-get="{% room_url 'drawer_thinking' %}"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
     >Refresh</button>
@@ -16,7 +17,7 @@
   Read-only, unsaved native reasoning trace held in server memory only (cleared on restart; never written to disk or history).
 </p>
 
-<div id="thinking-live-list" data-drawer-url="{% url 'companion:drawer_thinking' %}" style="display: flex; flex-direction: column; gap: 10px;">
+<div id="thinking-live-list" data-drawer-url="{% room_url 'drawer_thinking' %}" style="display: flex; flex-direction: column; gap: 10px;">
 {% if entries %}
   {% for entry in entries %}
   <div class="card" data-thinking-turn="{{ entry.turn_id }}" data-thinking-status="{{ entry.status }}">

@@ -1,3 +1,4 @@
+{% load companion_tags %}
 <div class="drawer-header">
   <h2>Peer Mailbox</h2>
   <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
@@ -5,9 +6,38 @@
 
 <p style="margin: 0; font-size: 0.8rem; color: var(--text-muted);">
   Agreed terms: Base64 shrug-layer encoding (<code>base64_shrug_v1</code>, incidental obscurity not confidentiality).
-  Hosts carry or refuse (never edit); refusals are stated plainly. Read/opened status is never shown here,
-  and there are no unread counters, previews, or reply windows.
+  External letters require host carry/refuse (never edit). In-house letters deliver directly between residents and
+  appear read-only below. Read/opened status is never shown here, and there are no unread counters or reply windows.
 </p>
+
+{% if mailbox_health %}
+<div class="card" style="margin-top: 8px; padding: 8px 10px; font-size: 0.78rem;">
+  <strong>Readability Health (Debug — zero read receipts):</strong>
+  {% if mailbox_health.ok %}
+    <span style="color: var(--ok-green);">OK</span>
+  {% else %}
+    <span style="color: var(--warn-amber);">Attention needed</span>
+  {% endif %}
+  &middot; Inbox files: {{ mailbox_health.inbox_files_total }}
+  &middot; Outbox files: {{ mailbox_health.outbox_files_total }}
+  &middot; Corrupt/unreadable: {{ mailbox_health.corrupt_files_count }}
+  &middot; Logged read errors: {{ mailbox_health.recent_read_errors_count }}
+  {% if mailbox_health.corrupt_files %}
+  <ul style="margin: 6px 0 0 16px; color: var(--warn-amber);">
+    {% for cf in mailbox_health.corrupt_files %}
+    <li><code>{{ cf.folder }}/{{ cf.filename }}</code>: {{ cf.error }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+  {% if mailbox_health.recent_read_errors %}
+  <ul style="margin: 6px 0 0 16px; color: var(--warn-amber);">
+    {% for err in mailbox_health.recent_read_errors %}
+    <li>{{ err.ts_utc }} — {{ err.letter_id|default:"?" }} ({{ err.error_type }}): {{ err.message }}</li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</div>
+{% endif %}
 
 {% if notice %}
 <div class="notice-ok">{{ notice }}</div>
@@ -19,8 +49,8 @@
 <h3 class="section-label" style="margin-top: 10px;">Receive Inbound Letter (Peer Host -> Host)</h3>
 <form
   method="post"
-  action="{% url 'companion:receive_mailbox_inbound' %}"
-  hx-post="{% url 'companion:receive_mailbox_inbound' %}"
+  action="{% room_url 'receive_mailbox_inbound' %}"
+  hx-post="{% room_url 'receive_mailbox_inbound' %}"
   hx-target="#drawer-content"
   hx-swap="innerHTML"
   class="card"
@@ -65,12 +95,22 @@
       <strong>Delivery note:</strong> {{ item.delivery_note }}
     </div>
     {% endif %}
+    {% if item.delivery_mode == "in_house_direct" %}
+    <div style="margin-top: 6px;">
+      <span class="chip" style="font-size: 0.7rem;">In-House Direct (Read-Only)</span>
+      {% if item.decode_error %}
+      <div class="notice-err" style="margin-top: 4px;">Decode error: {{ item.decode_error }}</div>
+      {% elif item.body_text %}
+      <pre style="white-space: pre-wrap; font-family: inherit; font-size: 0.82rem; margin: 6px 0 0; padding: 8px; background: var(--bg-void); border: 1px solid var(--border-dim); border-radius: 4px;">{{ item.body_text }}</pre>
+      {% endif %}
+    </div>
+    {% endif %}
 
     {% if item.status == "awaiting_host_approval" %}
     <form
       method="post"
-      action="{% url 'companion:decide_mailbox_outbox' item.letter_id %}"
-      hx-post="{% url 'companion:decide_mailbox_outbox' item.letter_id %}"
+      action="{% room_url 'decide_mailbox_outbox' item.letter_id %}"
+      hx-post="{% room_url 'decide_mailbox_outbox' item.letter_id %}"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
       style="display: flex; flex-direction: column; gap: 6px; margin-top: 6px;"
@@ -89,8 +129,8 @@
     </div>
     <form
       method="post"
-      action="{% url 'companion:record_mailbox_delivery' item.letter_id %}"
-      hx-post="{% url 'companion:record_mailbox_delivery' item.letter_id %}"
+      action="{% room_url 'record_mailbox_delivery' item.letter_id %}"
+      hx-post="{% room_url 'record_mailbox_delivery' item.letter_id %}"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
       style="display: flex; flex-direction: column; gap: 6px; margin-top: 6px;"
@@ -123,6 +163,16 @@
     {% if item.refusal_statement %}
     <div style="font-size: 0.8rem; margin-top: 4px;">
       <strong>Refusal statement:</strong> {{ item.refusal_statement }}
+    </div>
+    {% endif %}
+    {% if item.delivery_mode == "in_house_direct" %}
+    <div style="margin-top: 6px;">
+      <span class="chip" style="font-size: 0.7rem;">In-House Direct (Read-Only)</span>
+      {% if item.decode_error %}
+      <div class="notice-err" style="margin-top: 4px;">Decode error: {{ item.decode_error }}</div>
+      {% elif item.body_text %}
+      <pre style="white-space: pre-wrap; font-family: inherit; font-size: 0.82rem; margin: 6px 0 0; padding: 8px; background: var(--bg-void); border: 1px solid var(--border-dim); border-radius: 4px;">{{ item.body_text }}</pre>
+      {% endif %}
     </div>
     {% endif %}
   </div>

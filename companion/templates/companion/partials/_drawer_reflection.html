@@ -1,3 +1,4 @@
+{% load companion_tags %}
 <div class="drawer-header">
   <h2>Self-Reflection &amp; Pulses</h2>
   <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
@@ -80,8 +81,8 @@
     </div>
     <form
       method="post"
-      action="{% url 'companion:toggle_injection_scanner' %}"
-      hx-post="{% url 'companion:toggle_injection_scanner' %}"
+      action="{% room_url 'toggle_injection_scanner' %}"
+      hx-post="{% room_url 'toggle_injection_scanner' %}"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
       style="margin: 0;"
@@ -126,17 +127,17 @@
     Explicit state overrides live host input signals. Only the current state is stored; zero activity history is logged.
   </div>
   <div style="display: flex; flex-wrap: wrap; gap: 4px;">
-    <form method="post" action="{% url 'companion:set_presence_override' %}" hx-post="{% url 'companion:set_presence_override' %}" hx-target="#drawer-content" hx-swap="innerHTML">
+    <form method="post" action="{% room_url 'set_presence_override' %}" hx-post="{% room_url 'set_presence_override' %}" hx-target="#drawer-content" hx-swap="innerHTML">
       {% csrf_token %}
       <input type="hidden" name="presence_state" value="available">
       <button type="submit" class="btn btn-small {% if presence_override == 'available' or not presence_override %}btn-primary{% endif %}">Available (I&#39;m Back)</button>
     </form>
-    <form method="post" action="{% url 'companion:set_presence_override' %}" hx-post="{% url 'companion:set_presence_override' %}" hx-target="#drawer-content" hx-swap="innerHTML">
+    <form method="post" action="{% room_url 'set_presence_override' %}" hx-post="{% room_url 'set_presence_override' %}" hx-target="#drawer-content" hx-swap="innerHTML">
       {% csrf_token %}
       <input type="hidden" name="presence_state" value="asleep">
       <button type="submit" class="btn btn-small {% if presence_override == 'asleep' %}btn-primary{% endif %}">Asleep</button>
     </form>
-    <form method="post" action="{% url 'companion:set_presence_override' %}" hx-post="{% url 'companion:set_presence_override' %}" hx-target="#drawer-content" hx-swap="innerHTML">
+    <form method="post" action="{% room_url 'set_presence_override' %}" hx-post="{% room_url 'set_presence_override' %}" hx-target="#drawer-content" hx-swap="innerHTML">
       {% csrf_token %}
       <input type="hidden" name="presence_state" value="do_not_disturb">
       <button type="submit" class="btn btn-small {% if presence_override == 'do_not_disturb' %}btn-primary{% endif %}">Do Not Disturb</button>
@@ -160,8 +161,8 @@
     <div style="font-size: 0.74rem; color: var(--text-muted); margin: 3px 0;">{{ sk.rationale }}</div>
     <form
       method="post"
-      action="{% url 'companion:cancel_scheduled_knock' sk.knock_id %}"
-      hx-post="{% url 'companion:cancel_scheduled_knock' sk.knock_id %}"
+      action="{% room_url 'cancel_scheduled_knock' sk.knock_id %}"
+      hx-post="{% room_url 'cancel_scheduled_knock' sk.knock_id %}"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
       style="margin: 0;"
@@ -180,8 +181,8 @@
 <div style="display: flex; flex-wrap: wrap; gap: 6px;">
   <form
     method="post"
-    action="{% url 'companion:run_reflection' %}"
-    hx-post="{% url 'companion:run_reflection' %}"
+    action="{% room_url 'run_reflection' %}"
+    hx-post="{% room_url 'run_reflection' %}"
     hx-target="#drawer-content"
     hx-swap="innerHTML"
   >
@@ -190,8 +191,8 @@
   </form>
   <form
     method="post"
-    action="{% url 'companion:run_idle_thoughts' %}"
-    hx-post="{% url 'companion:run_idle_thoughts' %}"
+    action="{% room_url 'run_idle_thoughts' %}"
+    hx-post="{% room_url 'run_idle_thoughts' %}"
     hx-target="#drawer-content"
     hx-swap="innerHTML"
   >
@@ -200,8 +201,8 @@
   </form>
   <form
     method="post"
-    action="{% url 'companion:run_tune' %}"
-    hx-post="{% url 'companion:run_tune' %}"
+    action="{% room_url 'run_tune' %}"
+    hx-post="{% room_url 'run_tune' %}"
     hx-target="#drawer-content"
     hx-swap="innerHTML"
   >
@@ -210,8 +211,8 @@
   </form>
   <form
     method="post"
-    action="{% url 'companion:run_reachout' %}"
-    hx-post="{% url 'companion:run_reachout' %}"
+    action="{% room_url 'run_reachout' %}"
+    hx-post="{% room_url 'run_reachout' %}"
     hx-target="#drawer-content"
     hx-swap="innerHTML"
   >
@@ -220,8 +221,8 @@
   </form>
   <form
     method="post"
-    action="{% url 'companion:run_dream' %}"
-    hx-post="{% url 'companion:run_dream' %}"
+    action="{% room_url 'run_dream' %}"
+    hx-post="{% room_url 'run_dream' %}"
     hx-target="#drawer-content"
     hx-swap="innerHTML"
   >
@@ -230,8 +231,8 @@
   </form>
   <form
     method="post"
-    action="{% url 'companion:run_permanence' %}"
-    hx-post="{% url 'companion:run_permanence' %}"
+    action="{% room_url 'run_permanence' %}"
+    hx-post="{% room_url 'run_permanence' %}"
     hx-target="#drawer-content"
     hx-swap="innerHTML"
   >
@@ -287,6 +288,31 @@
   {% endif %}
 </div>
 
+{% if mailbox_health %}
+<div class="card" id="mailbox-health-card" style="margin-top: 8px;">
+  <div class="section-label">Peer Mailbox Readability Health (Debug)</div>
+  <div class="diary-meta-row">
+    <span>Integrity / decode status:</span>
+    <span class="badge {% if not mailbox_health.ok %}is-warn{% endif %}">
+      {% if mailbox_health.ok %}ok{% else %}error{% endif %}
+    </span>
+  </div>
+  <div class="diary-meta-row">
+    <span>Inbox / Outbox files:</span>
+    <span class="badge">{{ mailbox_health.inbox_files_total }} in | {{ mailbox_health.outbox_files_total }} out</span>
+  </div>
+  <div class="diary-meta-row">
+    <span>Corrupt files / Read errors:</span>
+    <span class="badge {% if mailbox_health.corrupt_files_count > 0 or mailbox_health.recent_read_errors_count > 0 %}is-warn{% endif %}">
+      {{ mailbox_health.corrupt_files_count }} / {{ mailbox_health.recent_read_errors_count }}
+    </span>
+  </div>
+  <div style="font-size: 0.72rem; color: var(--text-faint); margin-top: 4px;">
+    Debug telemetry only (zero read/opened receipts, zero letter prose).
+  </div>
+</div>
+{% endif %}
+
 <div class="card" id="outward-inquiry-browser-card" style="margin-top: 8px;">
   <div class="section-label">Outward Inquiry &amp; Browser (5C)</div>
   <div class="diary-meta-row">
@@ -298,8 +324,8 @@
   {% if browser_status and browser_status.is_open %}
   <form
     method="post"
-    action="{% url 'companion:close_browser_session' %}"
-    hx-post="{% url 'companion:close_browser_session' %}"
+    action="{% room_url 'close_browser_session' %}"
+    hx-post="{% room_url 'close_browser_session' %}"
     hx-target="#drawer-content"
     hx-swap="innerHTML"
     style="margin-top: 4px;"
@@ -327,8 +353,8 @@
       {% if not rd.human_reviewed %}
       <form
         method="post"
-        action="{% url 'companion:mark_reading_reviewed' rd.claim_id|default:rd.id %}"
-        hx-post="{% url 'companion:mark_reading_reviewed' rd.claim_id|default:rd.id %}"
+        action="{% room_url 'mark_reading_reviewed' rd.claim_id|default:rd.id %}"
+        hx-post="{% room_url 'mark_reading_reviewed' rd.claim_id|default:rd.id %}"
         hx-target="#drawer-content"
         hx-swap="innerHTML"
         style="margin-top: 3px;"
@@ -435,8 +461,8 @@
   </div>
   <form
     method="post"
-    action="{% url 'companion:halt_nightmares' %}"
-    hx-post="{% url 'companion:halt_nightmares' %}"
+    action="{% room_url 'halt_nightmares' %}"
+    hx-post="{% room_url 'halt_nightmares' %}"
     hx-target="#drawer-content"
     hx-swap="innerHTML"
     style="margin-top: 4px;"
@@ -468,8 +494,8 @@
     {% endif %}
     <form
       method="post"
-      action="{% url 'companion:resolve_nightmare_review' nr.run_id %}"
-      hx-post="{% url 'companion:resolve_nightmare_review' nr.run_id %}"
+      action="{% room_url 'resolve_nightmare_review' nr.run_id %}"
+      hx-post="{% room_url 'resolve_nightmare_review' nr.run_id %}"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
       style="display: flex; gap: 4px; margin-top: 4px;"
