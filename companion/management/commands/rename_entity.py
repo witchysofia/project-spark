@@ -49,6 +49,6 @@ class Command(BaseCommand):
         self.stdout.write(
             self.style.SUCCESS(
                 f"{prefix}Entity {res['entity_id']}: {res['old_slug']!r} -> {res['new_slug']!r} "
-                f"({res['old_folder']} -> {res['new_folder']}); aliases={res['aliases']}"
+                f"({res['old_dir']} -> {res['new_dir']}); aliases={res['aliases']}"
             )
         )

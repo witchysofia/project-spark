@@ -320,7 +320,8 @@ def test_lossless_rename_entity_preserves_entity_id_and_alias_redirects(tmp_path
             with entity_context(second):
                 queue_outbound_letter(body="Before rename.", recipient="azoth", now_utc=t0)
 
-            # Dry-run leaves folder untouched
+            # Dry-run leaves folder untouched (verified via both API and manage.py CLI)
+            call_command("rename_entity", "second", "lyra", display_name="Lyra", dry_run=True)
             dry = rename_entity_room("second", "lyra", new_display_name="Lyra", dry_run=True, base_dir=tmp_path)
             assert dry["dry_run"] is True
             assert (tmp_path / "entities" / "second").is_dir()
