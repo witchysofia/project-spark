@@ -1445,3 +1445,42 @@ class TestDreamcycleBoundedRandomness:
         assert events[-1]["spotlight_tier2_write"] is False
         assert events[-1]["spotlight_decision"] == "carryover"
         assert "spotlight_sample" in events[-1]
+
+
+def test_recent_sessions_inventory_includes_both_local_offset_and_utc_unit(tmp_path: Path) -> None:
+    """`recent_sessions:` in Block 3 explicitly displays both local offset and UTC `Z`."""
+    from companion.engine.turn_loop import _build_runtime_inventory
+
+    tdb = tmp_path / "db" / "turns.sqlite"
+    con = open_turns_db(tdb)
+    try:
+        sess = create_session(con, title="Previous Exchange", owner_username="host")
+        create_turn(con, session_id=sess["session_id"], role="user", status="done", content="Hello")
+        ts = dt.datetime(2026, 11, 30, 21, 15, 30, tzinfo=dt.timezone.utc).timestamp()
+        con.execute("UPDATE sessions SET updated_at = ? WHERE session_id = ?", (ts, sess["session_id"]))
+        con.commit()
+
+        from companion.memory.library import materialize_starter_library
+        from companion.memory.shelf import load_shelf, materialize_starter_shelf
+
+        shelf_dir = tmp_path / "shelf"
+        lib_dir = tmp_path / "library"
+        materialize_starter_shelf(shelf_dir)
+        materialize_starter_library(lib_dir)
+
+        inv = _build_runtime_inventory(
+            now_utc=dt.datetime(2026, 12, 1, 0, 0, tzinfo=dt.timezone.utc),
+            active_tools=None,
+            shelf=load_shelf(shelf_dir=shelf_dir),
+            chip_id="cheap",
+            model="fake",
+            speaker=SpeakerIdentity(username="host", display_name="Host", is_primary=True),
+            block_filter=lambda _: True,
+            timezone_name="America/Sao_Paulo",
+            library_dir=lib_dir,
+            turns_con=con,
+        )
+        assert "recent_sessions:" in inv
+        assert "2026-11-30 18:15 -0300 / 2026-11-30T21:15Z" in inv
+    finally:
+        con.close()

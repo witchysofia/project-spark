@@ -107,6 +107,29 @@ def compute_record_age(
     return label, age_hours
 
 
+def format_dual_timestamp(
+    raw_ts: str | float | int | dt.datetime | None,
+    timezone_name: str = "UTC",
+) -> str:
+    """Format a UTC timestamp as both explicit local time (`%Y-%m-%d %H:%M %z`) and UTC (`%Y-%m-%dT%H:%MZ`)."""
+    if isinstance(raw_ts, dt.datetime):
+        utc_dt = (
+            raw_ts.replace(tzinfo=dt.timezone.utc)
+            if raw_ts.tzinfo is None
+            else raw_ts.astimezone(dt.timezone.utc)
+        )
+    else:
+        utc_dt = _parse_utc_timestamp(raw_ts)
+    if utc_dt is None:
+        return ""
+    try:
+        tz = ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError):
+        tz = dt.timezone.utc
+    local_dt = utc_dt.astimezone(tz)
+    return f"{local_dt.strftime('%Y-%m-%d %H:%M %z')} / {utc_dt.strftime('%Y-%m-%dT%H:%MZ')}"
+
+
 def build_clock_block(
     now_utc: dt.datetime,
     timezone_name: str,

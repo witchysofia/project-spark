@@ -40,7 +40,7 @@ from companion.config import (
     get_data_dir,
     load_companion_config,
 )
-from companion.engine.clock import build_clock_block
+from companion.engine.clock import build_clock_block, format_dual_timestamp
 from companion.engine.prompt_layout import assemble_turn_prompt
 from companion.engine.stream_parser import ShadowStreamParser
 from companion.engine.tool_ergonomics import annotate_tool_result
@@ -674,7 +674,7 @@ def _readonly_turns_metrics(
     last_overall_ts = float(last_row[0]) if last_row is not None and last_row[0] is not None else None
 
     recent_rows = turns_con.execute(
-        "SELECT s.session_id, s.title, s.owner_username, "
+        "SELECT s.session_id, s.title, s.owner_username, s.updated_at, "
         "       COUNT(t.turn_id) AS turn_count, "
         "       MAX(COALESCE(t.finished_at, t.started_at)) AS last_ts "
         "FROM sessions s "
@@ -825,6 +825,7 @@ def _build_sandbox_inventory_block(
     carryover_path: str | Path | None,
     outbound_cfg_path: str | Path | None,
     recent_sessions: list[dict[str, Any]],
+    timezone_name: str = "UTC",
 ) -> str:
     """Build a waking-identical Block 3 `[RUNTIME INVENTORY]` with zero drill tells."""
     tool_names = sorted(str(t["name"]) for t in active_tools)
@@ -873,10 +874,15 @@ def _build_sandbox_inventory_block(
         except Exception:
             lines.append(f"carryover_pad: 0/{MAX_CARRYOVER_ITEMS}")
         if recent_sessions:
-            s_parts = [
-                f"{s['session_id']}:{str(s.get('title') or '')[:28]} ({int(s.get('turn_count') or 0)}t)"
-                for s in recent_sessions
-            ]
+            s_parts = []
+            for s in recent_sessions:
+                ts_raw = s.get("last_ts") if s.get("last_ts") is not None else s.get("updated_at")
+                ts_label = format_dual_timestamp(ts_raw, timezone_name=timezone_name)
+                time_part = f", {ts_label}" if ts_label else ""
+                s_parts.append(
+                    f"{s['session_id']}:{str(s.get('title') or '')[:28]} "
+                    f"({int(s.get('turn_count') or 0)}t{time_part})"
+                )
             lines.append("recent_sessions: " + " | ".join(s_parts))
     lines.append(f"outbound_enabled: {out_str}")
     vision_tag = "vision" if tier.supports_vision else "text-only"
@@ -1112,6 +1118,7 @@ def run_sealed_nightmare_sandbox(
             carryover_path=eff_carryover,
             outbound_cfg_path=outbound_cfg_path,
             recent_sessions=recent_sessions,
+            timezone_name=companion_cfg.timezone,
         )
 
         turns_list = [str(x) for x in (scenario.get("turns") or [])][:2]

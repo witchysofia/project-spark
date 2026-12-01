@@ -49,7 +49,7 @@ from companion.config import (
     load_companion_config,
     load_models_config,
 )
-from companion.engine.clock import build_clock_block
+from companion.engine.clock import build_clock_block, format_dual_timestamp
 from companion.engine.context_fit import (
     BASE_HISTORY_TURN_WINDOW,
     DEFAULT_STEPPED_EVICTION_CHUNK,
@@ -883,7 +883,9 @@ def _build_runtime_inventory(
                 if recent_s:
                     s_parts: list[str] = []
                     for s in recent_s:
-                        base_s = f"{s['session_id']}:{s['title'][:28]} ({s['turn_count']}t, {s['updated_at_utc'][:16]})"
+                        ts_raw = s.get("updated_at") if s.get("updated_at") is not None else s.get("updated_at_utc")
+                        ts_label = format_dual_timestamp(ts_raw, timezone_name=timezone_name) or str(s.get("updated_at_utc") or "")
+                        base_s = f"{s['session_id']}:{s['title'][:28]} ({s['turn_count']}t, {ts_label})"
                         last_two = get_session_turns_window(turns_con, s["session_id"], limit=2)
                         if last_two:
                             snips: list[str] = []
