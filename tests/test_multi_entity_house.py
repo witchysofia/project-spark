@@ -597,7 +597,7 @@ def test_batched_backfill_memory_vectors_uses_embed_batch_and_preserves_por_link
                 started_at=base_ts + i * 10.0,
                 finished_at=base_ts + i * 10.0,
             )
-        # Add 1 multimodal turn with a real PNG attachment
+        # Add 1 multimodal turn with a real PNG attachment and 1 image-only turn (empty text)
         att_meta = save_image_attachment(
             session_id=s2,
             filename="sample.png",
@@ -615,6 +615,23 @@ def test_batched_backfill_memory_vectors_uses_embed_batch_and_preserves_por_link
             started_at=base_ts + 200.0,
             finished_at=base_ts + 200.0,
         )
+        att_meta2 = save_image_attachment(
+            session_id=s2,
+            filename="captionless.png",
+            raw_bytes=_TINY_PNG_B,
+            attachments_dir=att_dir,
+        )
+        create_turn(
+            tcon,
+            session_id=s2,
+            role="user",
+            speaker="Host",
+            status="done",
+            content="",
+            attachments_json=json.dumps([att_meta2]),
+            started_at=base_ts + 210.0,
+            finished_at=base_ts + 210.0,
+        )
     finally:
         tcon.close()
 
@@ -629,11 +646,11 @@ def test_batched_backfill_memory_vectors_uses_embed_batch_and_preserves_por_link
         companion_cfg_path=cfg_path,
         embedding_client=rec_client,  # type: ignore[arg-type]
     )
-    assert res["turns_indexed"] == 13
+    assert res["turns_indexed"] == 14
     assert res["embed_batch_calls"] == 3  # 5 + 5 + 2 text turns
-    assert res["embed_single_calls"] == 1  # 1 image-attached turn
+    assert res["embed_single_calls"] == 2  # 2 image-attached turns (1 captioned + 1 image-only)
     assert rec_client.batch_calls == [5, 5, 2]
-    assert rec_client.single_calls == 1
+    assert rec_client.single_calls == 2
 
     # Verify chronological `por_prev_id` / `por_next_id` chains inside S1
     vcon = open_vectors_db(vectors_db)

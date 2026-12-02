@@ -1150,13 +1150,23 @@ def index_turn_to_stm(
     if not parts:
         return None
 
+    stored_text = cleaned_text
+    if not stored_text and attachments:
+        names = ", ".join(
+            str(a.get("filename") or "image").strip() or "image"
+            for a in attachments[:4]
+        )
+        stored_text = f"[Image attachment: {names}]"
+    if not stored_text:
+        return None
+
     embed_res = embedding_client.embed(
         EmbedInput(parts=tuple(parts), task_type="RETRIEVAL_DOCUMENT")
     )
     return _insert_embedded_stm_turn(
         vectors_con,
         turn_row,
-        cleaned_text=cleaned_text,
+        cleaned_text=stored_text,
         owner_scope=owner_scope,
         embed_res=embed_res,
         used_memory_or_write_tool=used_memory_or_write_tool,
