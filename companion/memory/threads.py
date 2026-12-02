@@ -296,7 +296,7 @@ def make_manage_threads_tool_handler(
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     def _ensure_guest_owns_thread(tid: str) -> None:
-        if speaker is None or speaker.is_primary or speaker.is_family:
+        if speaker is None or speaker.is_primary or speaker.is_family or speaker.is_trusted:
             return
         blk = load_library_block("threads", library_dir=library_dir)
         existing = next((c for c in (blk.claims if blk else ()) if c.id == tid), None)
@@ -313,7 +313,10 @@ def make_manage_threads_tool_handler(
         action = str(args.get("action") or "").strip().lower()
         now_utc = now_fn() if now_fn is not None else None
         is_guest_only = (
-            speaker is not None and not speaker.is_primary and not speaker.is_family
+            speaker is not None
+            and not speaker.is_primary
+            and not speaker.is_family
+            and not speaker.is_trusted
         )
         try:
             if action == "list":

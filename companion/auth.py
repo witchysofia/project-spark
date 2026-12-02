@@ -16,6 +16,7 @@ from companion.config import CompanionSettings, ModelsConfig, get_config_dir, lo
 # (never `premium` or local models).
 GUEST_ALLOWED_TIERS: frozenset[str] = frozenset({"cheap"})
 FAMILY_GROUP_NAME = "family"
+TRUSTED_GROUP_NAME = "trusted"
 
 # 3-tier server-verified trust ladder (Clause VII).
 TRUST_PRIMARY = "primary_human"
@@ -36,6 +37,7 @@ class SpeakerIdentity:
     is_primary: bool
     is_authenticated: bool = True
     is_family: bool = False
+    is_trusted: bool = False
     trust_tier: str = TRUST_PRIMARY
     self_reported_name: str = ""
 
@@ -62,6 +64,8 @@ class SpeakerIdentity:
             return "primary_human"
         if self.is_family:
             return "family"
+        if self.is_trusted:
+            return "trusted"
         return "guest"
 
     @property
@@ -157,6 +161,30 @@ def is_family_user(
     return bool(getattr(user, "is_family", False))
 
 
+def is_trusted_user(
+    user: Any,
+    *,
+    companion_cfg: CompanionSettings | None = None,
+    companion_cfg_path: str | Path | None = None,
+) -> bool:
+    """Return True if `user` is an authenticated non-primary user with the `trusted` qualifier."""
+    if user is None or not getattr(user, "is_authenticated", False):
+        return False
+    if is_primary_user(
+        user,
+        companion_cfg=companion_cfg,
+        companion_cfg_path=companion_cfg_path,
+    ):
+        return False
+    groups = getattr(user, "groups", None)
+    if groups is not None and hasattr(groups, "filter"):
+        try:
+            return bool(groups.filter(name=TRUSTED_GROUP_NAME).exists())
+        except Exception:
+            pass
+    return bool(getattr(user, "is_trusted", False))
+
+
 def list_existing_usernames(
     *,
     companion_cfg: CompanionSettings | None = None,
@@ -240,6 +268,7 @@ def resolve_speaker_from_user(
     primary = username == normalize_username(cfg.primary_username)
     ephemeral = (not primary) and _user_in_ephemeral_group(user)
     family = (not primary) and (not ephemeral) and is_family_user(user, companion_cfg=cfg)
+    trusted = (not primary) and (not ephemeral) and (not family) and is_trusted_user(user, companion_cfg=cfg)
 
     full_name = ""
     if hasattr(user, "get_full_name"):
@@ -271,6 +300,7 @@ def resolve_speaker_from_user(
         is_primary=primary,
         is_authenticated=True,
         is_family=family,
+        is_trusted=trusted,
         trust_tier=trust_tier,
         self_reported_name=self_reported_name,
     )

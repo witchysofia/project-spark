@@ -212,6 +212,14 @@ def build_block1_speaker_static(
             f"You may record non-destructive notes about this person in `{speaker.person_block_id}.json` "
             "using `update_person_notes`; they can inspect their own card on request."
         )
+    elif speaker.is_trusted:
+        lines.append(
+            f"Notes: This user is an authenticated trusted user, NOT {host_name}. "
+            "You may read companion blocks and `people/*` cards, while `human.json`, `cosmology.json`, "
+            f"{host_name}'s sessions, diary, drafts, objections, and changelog remain isolated. "
+            f"You may record non-destructive notes about this person in `{speaker.person_block_id}.json` "
+            "using `update_person_notes`; they can inspect their own card on request."
+        )
     elif speaker.trust_tier == TRUST_EPHEMERAL:
         lines.append(
             f"Notes: This user entered via the shared guest passcode (`trust_tier: ephemeral_guest`), NOT {host_name}. "

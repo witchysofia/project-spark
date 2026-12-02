@@ -8,7 +8,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.core.management.base import BaseCommand, CommandError
 
-from companion.auth import FAMILY_GROUP_NAME, normalize_username
+from companion.auth import FAMILY_GROUP_NAME, TRUSTED_GROUP_NAME, normalize_username
 from companion.config import load_companion_config
 
 
@@ -53,6 +53,12 @@ class Command(BaseCommand):
             default=False,
             help="Assign the 'family' qualifier (access to human and all people/* blocks; cosmology stays blocked).",
         )
+        parser.add_argument(
+            "--trusted",
+            action="store_true",
+            default=False,
+            help="Assign the 'trusted' qualifier (like 'family' — access to companion blocks and all people/* blocks — while human.json and cosmology.json stay blocked).",
+        )
 
     def handle(self, *args, **options) -> None:
         username = normalize_username(options["username"])
@@ -61,8 +67,9 @@ class Command(BaseCommand):
 
         is_primary = bool(options["primary"])
         is_family = bool(options["family"])
-        if is_primary and is_family:
-            raise CommandError("cannot combine --primary and --family")
+        is_trusted = bool(options["trusted"])
+        if sum([is_primary, is_family, is_trusted]) > 1:
+            raise CommandError("cannot combine --primary, --family, and --trusted")
 
         password = options["password"]
         if password is None:
@@ -100,16 +107,23 @@ class Command(BaseCommand):
         user.save()
 
         family_group, _ = Group.objects.get_or_create(name=FAMILY_GROUP_NAME)
+        trusted_group, _ = Group.objects.get_or_create(name=TRUSTED_GROUP_NAME)
         if is_family:
             user.groups.add(family_group)
         else:
             user.groups.remove(family_group)
+        if is_trusted:
+            user.groups.add(trusted_group)
+        else:
+            user.groups.remove(trusted_group)
 
         action = "Created" if created else "Updated"
         if is_primary:
             role = "primary (superuser/admin)"
         elif is_family:
             role = "family"
+        elif is_trusted:
+            role = "trusted"
         else:
             role = "guest"
         self.stdout.write(

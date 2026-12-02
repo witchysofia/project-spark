@@ -509,6 +509,15 @@ def _make_block_filter(speaker: SpeakerIdentity) -> Callable[[str], bool]:
 
         return _family_filter
 
+    if speaker.is_trusted:
+        def _trusted_filter(block_id: str) -> bool:
+            norm = normalize_block_id(block_id)
+            if norm is None:
+                return False
+            return norm not in ("cosmology", "human")
+
+        return _trusted_filter
+
     allowed_blocks: frozenset[str] = GUEST_ALLOWED_BLOCKS_BASE | frozenset(
         {speaker.person_block_id}
     )
@@ -545,7 +554,7 @@ def _make_claim_filter(
     Primary and `family` turns keep full access to all threads (each tagged with
     `user:<username|any>` so Azoth knows which user each thread was created for).
     """
-    if speaker.is_primary or speaker.is_family:
+    if speaker.is_primary or speaker.is_family or speaker.is_trusted:
         return None
     speaker_user = speaker.username
     default_user = (primary_username or "host").strip().lower()
@@ -654,6 +663,14 @@ def _build_speaker_block(
         lines.append(
             f"Notes: This user is an authenticated family member, NOT {host_name}. "
             "You may read `human.json` and `people/*` cards, while `cosmology.json`, "
+            f"{host_name}'s sessions, diary, drafts, objections, and changelog remain isolated. "
+            f"You may record non-destructive notes about this person in `{speaker.person_block_id}.json` "
+            "using `update_person_notes`; they can inspect their own card on request."
+        )
+    elif speaker.is_trusted:
+        lines.append(
+            f"Notes: This user is an authenticated trusted user, NOT {host_name}. "
+            "You may read companion blocks and `people/*` cards, while `human.json`, `cosmology.json`, "
             f"{host_name}'s sessions, diary, drafts, objections, and changelog remain isolated. "
             f"You may record non-destructive notes about this person in `{speaker.person_block_id}.json` "
             "using `update_person_notes`; they can inspect their own card on request."
