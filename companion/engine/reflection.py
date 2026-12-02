@@ -148,6 +148,12 @@ from companion.memory.stats import (
     resolve_stats_dir,
 )
 from companion.memory.thinking_store import attach_thinking
+from companion.memory.mailbox import (
+    is_inhouse_letter_id,
+    list_mailbox_summary,
+    open_mailbox_letter,
+)
+from companion.tools.mailbox_tools import MAILBOX_TOOL_SCHEMAS
 from companion.memory.suggestions import (
     READ_SUGGESTIONS_TOOL_SCHEMA,
     file_suggestion,
@@ -471,6 +477,40 @@ def _build_reflection_readonly_tools(
             suggestions_dir=suggestions_dir
         ),
     }
+
+    eff_mailbox_dir = (
+        Path(library_dir).parent / "mailbox"
+        if library_dir is not None
+        else (Path(diary_dir).parent / "mailbox" if diary_dir is not None else None)
+    )
+    for m_schema in MAILBOX_TOOL_SCHEMAS:
+        if m_schema["name"] in ("mailbox_list", "mailbox_open_letter"):
+            schemas.append(m_schema)
+
+    def _refl_mailbox_list(_args: dict[str, Any]) -> dict[str, Any]:
+        return list_mailbox_summary(mailbox_dir=eff_mailbox_dir, inhouse_only=True)
+
+    def _refl_mailbox_open(args: dict[str, Any]) -> dict[str, Any]:
+        lid = str(args.get("letter_id") or "").strip()
+        if not is_inhouse_letter_id(lid, mailbox_dir=eff_mailbox_dir):
+            return {
+                "ok": False,
+                "status": "refused",
+                "error": "self_reflection may only read in-house letters (external letters are excluded).",
+            }
+        try:
+            return open_mailbox_letter(
+                lid,
+                mailbox_dir=eff_mailbox_dir,
+                logs_dir=logs_dir,
+                now_utc=now_fn() if now_fn is not None else None,
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            return {"ok": False, "status": "refused", "error": str(exc)}
+
+    handlers["mailbox_list"] = _refl_mailbox_list
+    handlers["mailbox_open_letter"] = _refl_mailbox_open
+
     assert_engine_tool_allowlist("self_reflection", [s["name"] for s in schemas])
     assert_engine_tool_allowlist("self_reflection", list(handlers.keys()))
     return schemas, handlers

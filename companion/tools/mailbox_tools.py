@@ -163,6 +163,7 @@ def make_mailbox_tool_handlers(
     sender_entity: Any | None = None,
     base_dir: str | Path | None = None,
     include_unopened_flag: bool = False,
+    inhouse_only_fn: Callable[[], bool] | None = None,
 ) -> dict[str, Callable[[dict[str, Any]], dict[str, Any]]]:
     """Build primary-only mailbox tool handlers (hard-refusing guest sessions)."""
     if not is_primary:
@@ -175,6 +176,7 @@ def make_mailbox_tool_handlers(
         return list_mailbox_summary(
             mailbox_dir=mailbox_dir,
             include_unopened_flag=include_unopened_flag,
+            inhouse_only=bool(inhouse_only_fn()) if inhouse_only_fn is not None else False,
         )
 
     def _open(args: dict[str, Any]) -> dict[str, Any]:

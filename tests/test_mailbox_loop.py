@@ -154,6 +154,7 @@ def test_structural_separation_ast_airgap_and_engine_policy() -> None:
             "read_diary",
             "recall_memories",
             "update_housemate_notes",
+            "mailbox_enable_outbound_mode",
         }
     )
     assert ALLOWED_WRITE_SINKS["mailbox"] == frozenset({"mailbox_outbox", "housemate_people_notes"})
@@ -224,6 +225,7 @@ def test_counts_only_wake_payload_and_noop_with_unread_present(tmp_path: Path) -
         sender="azoth",
         subject=secret_subj,
         body=secret_body,
+        delivery_mode="in_house_direct",
         mailbox_dir=env["mailbox_dir"],
         now_utc=t0,
     )
@@ -260,8 +262,9 @@ def test_counts_only_wake_payload_and_noop_with_unread_present(tmp_path: Path) -
     assert res.llm_calls == 1
 
     # Verify wake prompt has counts ONLY — zero sender, zero subject, zero preview/prose!
+    # External outbox letter to "peer" is hidden while outbound.enabled == false.
     wake_user_msg = client.complete_calls[0]["messages"][0]["content"]
-    assert "inbox: 1 letter(s), 1 unread; outbox: 1 letter(s)" in wake_user_msg
+    assert "inbox: 1 letter(s), 1 unread; outbox: 0 letter(s)" in wake_user_msg
     assert "azoth" not in wake_user_msg.lower()
     assert secret_subj not in wake_user_msg
     assert secret_body not in wake_user_msg
@@ -281,6 +284,7 @@ def test_list_unopened_flag_one_inbound_cap_outbox_exempt_and_anti_laundering_gu
         sender="azoth",
         subject="First",
         body=secret_a,
+        delivery_mode="in_house_direct",
         mailbox_dir=env["mailbox_dir"],
         now_utc=t0,
     )
@@ -288,6 +292,7 @@ def test_list_unopened_flag_one_inbound_cap_outbox_exempt_and_anti_laundering_gu
         sender="third_party",
         subject="Second",
         body=secret_b,
+        delivery_mode="in_house_direct",
         mailbox_dir=env["mailbox_dir"],
         now_utc=t0 + dt.timedelta(minutes=5),
     )
@@ -306,16 +311,16 @@ def test_list_unopened_flag_one_inbound_cap_outbox_exempt_and_anti_laundering_gu
     assert flagged_list["inbound"][0]["unopened"] is True
     assert "opened" not in flagged_list["outbox"][0]
 
-    # Scripted wake:
-    # Round 0: list -> opens l1 (azoth) -> tries 2nd inbound open l2 (REFUSED) ->
-    #          rereads own outbox (ALLOWED) -> tries replying to third_party (REFUSED by anti-laundering) ->
-    #          replies to azoth (ALLOWED)
+    # Scripted wake (with outbound.enabled=True so external outbox/reply to single-tenant 'azoth' is allowed):
+    out_cfg = tmp_path / "outbound.json"
+    out_cfg.write_text(json.dumps({"enabled": True}), encoding="utf-8")
     client = StrictScriptedLLMClient(
         [],
         [
             _complete_res(
                 "",
                 tool_calls=(
+                    ToolCall("c0", "mailbox_enable_outbound_mode", {}),
                     ToolCall("c1", "mailbox_list", {}),
                     ToolCall("c2", "mailbox_open_letter", {"letter_id": l1["letter_id"]}),
                     ToolCall("c3", "mailbox_open_letter", {"letter_id": l2["letter_id"]}),
@@ -346,11 +351,12 @@ def test_list_unopened_flag_one_inbound_cap_outbox_exempt_and_anti_laundering_gu
         logs_dir=env["logs_dir"],
         switches_dir=env["switches_dir"],
         companion_cfg_path=env["comp_cfg"],
+        outbound_cfg_path=out_cfg,
         now_fn=lambda: t0,
     )
     assert res.ran is True
     assert res.reason == "acted"
-    assert set(res.actions_taken) == {"listed", "opened", "reread_outbox", "wrote"}
+    assert set(res.actions_taken) == {"enabled_outbound_mode", "listed", "opened", "reread_outbox", "wrote"}
 
     # Inspect tool responses sent back into round 2 messages
     round2_msgs = client.complete_calls[1]["messages"]
@@ -413,15 +419,19 @@ def test_write_without_opening_and_pulse_config_defaults(tmp_path: Path) -> None
         sender="azoth",
         subject="Waiting",
         body="Still unread.",
+        delivery_mode="in_house_direct",
         mailbox_dir=env["mailbox_dir"],
         now_utc=t0,
     )
+    out_cfg = tmp_path / "outbound_w.json"
+    out_cfg.write_text(json.dumps({"enabled": True}), encoding="utf-8")
     client = StrictScriptedLLMClient(
         [],
         [
             _complete_res(
                 "",
                 tool_calls=(
+                    ToolCall("w0", "mailbox_enable_outbound_mode", {}),
                     ToolCall(
                         "w1",
                         "mailbox_queue_letter",
@@ -442,10 +452,11 @@ def test_write_without_opening_and_pulse_config_defaults(tmp_path: Path) -> None
         logs_dir=env["logs_dir"],
         switches_dir=env["switches_dir"],
         companion_cfg_path=env["comp_cfg"],
+        outbound_cfg_path=out_cfg,
         now_fn=lambda: t0,
     )
     assert res.ran is True
-    assert res.actions_taken == ("wrote",)
+    assert res.actions_taken == ("enabled_outbound_mode", "wrote")
     raw_l1 = json.loads((env["mailbox_dir"] / "inbox" / f"{l1['letter_id']}.json").read_text(encoding="utf-8"))
     assert raw_l1["opened"] is False  # wrote without opening anything!
 
@@ -572,6 +583,7 @@ def test_mailbox_spontaneous_wakes_on_empty_and_defers_when_unopened_present(tmp
         sender="second",
         subject="Hi",
         body="Pending inbound letter.",
+        delivery_mode="in_house_direct",
         mailbox_dir=env["mailbox_dir"],
         now_utc=t0,
     )
@@ -648,6 +660,7 @@ def test_inhouse_memory_reads_housemate_card_writes_and_bidirectional_external_w
         sender="second",
         subject="House note",
         body="Let's check positions.",
+        delivery_mode="in_house_direct",
         mailbox_dir=az_ent.data_dir / "mailbox",
         now_utc=t0,
     )
@@ -729,20 +742,74 @@ def test_inhouse_memory_reads_housemate_card_writes_and_bidirectional_external_w
     assert r2_tools["m5"]["status"] == "refused"  # external recipient refused after memory read!
     assert r2_tools["m6"]["status"] == "delivered"  # in-house reply succeeded!
 
-    # 2. Opening an EXTERNAL inbound letter disables memory tools & housemate card writes for the wake!
+    # 2. When outbound.enabled is FALSE (default), external letters are hidden from mailbox_list
+    #    (no subject-line leak!) and mailbox_enable_outbound_mode is NOT mounted.
+    ext_subj = "SECRET_EXTERNAL_SUBJECT_LEAK_TEST"
     ext_in = receive_inbound_letter(
         sender="peer",
-        subject="Outside",
+        subject=ext_subj,
         body="External letter.",
         mailbox_dir=az_ent.data_dir / "mailbox",
         now_utc=t0 + dt.timedelta(minutes=5),
     )
+    out_cfg = az_ent.config_dir / "outbound.json"
+    out_cfg.write_text(json.dumps({"enabled": False}), encoding="utf-8")
+
+    client_hidden = StrictScriptedLLMClient(
+        [],
+        [
+            _complete_res(
+                "",
+                tool_calls=(
+                    ToolCall("h1", "mailbox_list", {}),
+                    ToolCall("h2", "mailbox_open_letter", {"letter_id": ext_in["letter_id"]}),
+                ),
+            ),
+            _complete_res('{"decision": "done"}'),
+        ],
+    )
+    run_mailbox_cycle(
+        trigger="manual",
+        skip_when_no_unopened=False,
+        client=client_hidden,
+        turns_db_path=az_ent.data_dir / "db" / "turns.sqlite",
+        locks_db_path=az_ent.data_dir / "db" / "locks.sqlite",
+        shelf_dir=az_ent.data_dir / "shelf",
+        library_dir=az_ent.data_dir / "library",
+        archive_dir=az_ent.data_dir / "archive",
+        backups_dir=az_ent.data_dir / "backups",
+        changes_dir=az_ent.data_dir / "changes",
+        diary_dir=az_ent.data_dir / "diary",
+        mailbox_dir=az_ent.data_dir / "mailbox",
+        stats_dir=az_ent.data_dir / "stats",
+        logs_dir=az_ent.data_dir / "logs",
+        switches_dir=az_ent.data_dir / "switches",
+        companion_cfg_path=az_ent.config_dir / "companion.json",
+        outbound_cfg_path=out_cfg,
+        sender_entity=az_ent,
+        base_dir=tmp_path,
+        now_fn=lambda: t0 + dt.timedelta(minutes=6),
+    )
+    mounted_when_off = {t["name"] for t in client_hidden.complete_calls[0]["tools"]}
+    assert "mailbox_enable_outbound_mode" not in mounted_when_off
+    hidden_tools = {
+        m["tool_call_id"]: json.loads(m["content"])
+        for m in client_hidden.complete_calls[1]["messages"]
+        if m.get("role") == "tool"
+    }
+    assert ext_subj not in json.dumps(hidden_tools["h1"])
+    assert hidden_tools["h2"]["status"] == "refused"
+
+    # 3. When outbound.enabled is TRUE, mailbox_enable_outbound_mode IS mounted:
+    #    calling it unlocks external mail and locks out memory tools + update_housemate_notes!
+    out_cfg.write_text(json.dumps({"enabled": True}), encoding="utf-8")
     client_ext = StrictScriptedLLMClient(
         [],
         [
             _complete_res(
                 "",
                 tool_calls=(
+                    ToolCall("e0", "mailbox_enable_outbound_mode", {}),
                     ToolCall("e1", "mailbox_open_letter", {"letter_id": ext_in["letter_id"]}),
                     ToolCall("e2", "load_block", {"block_id": "positions"}),
                     ToolCall(
@@ -776,15 +843,136 @@ def test_inhouse_memory_reads_housemate_card_writes_and_bidirectional_external_w
         logs_dir=az_ent.data_dir / "logs",
         switches_dir=az_ent.data_dir / "switches",
         companion_cfg_path=az_ent.config_dir / "companion.json",
+        outbound_cfg_path=out_cfg,
         sender_entity=az_ent,
         base_dir=tmp_path,
-        now_fn=lambda: t0 + dt.timedelta(minutes=6),
+        now_fn=lambda: t0 + dt.timedelta(minutes=7),
     )
+    mounted_when_on = {t["name"] for t in client_ext.complete_calls[0]["tools"]}
+    assert "mailbox_enable_outbound_mode" in mounted_when_on
     ext_tools = {
         m["tool_call_id"]: json.loads(m["content"])
         for m in client_ext.complete_calls[1]["messages"]
         if m.get("role") == "tool"
     }
+    assert ext_tools["e0"]["ok"] is True
     assert ext_tools["e1"]["ok"] is True
     assert ext_tools["e2"]["status"] == "refused"
     assert ext_tools["e3"]["status"] == "refused"
+
+    # 4. self_reflection sees in-house letters only (external excluded)
+    from companion.engine.reflection import _build_reflection_readonly_tools
+
+    _, refl_handlers = _build_reflection_readonly_tools(
+        turns_db_path=az_ent.data_dir / "db" / "turns.sqlite",
+        library_dir=az_ent.data_dir / "library",
+        archive_dir=az_ent.data_dir / "archive",
+        diary_dir=az_ent.data_dir / "diary",
+        objections_dir=az_ent.data_dir / "objections",
+        suggestions_dir=az_ent.data_dir / "suggestions",
+        logs_dir=az_ent.data_dir / "logs",
+        now_fn=lambda: t0,
+    )
+    refl_list = refl_handlers["mailbox_list"]({})
+    assert ext_subj not in json.dumps(refl_list)
+    assert len(refl_list["inbound"]) == 1
+    assert refl_handlers["mailbox_open_letter"]({"letter_id": ext_in["letter_id"]})["status"] == "refused"
+    assert refl_handlers["mailbox_open_letter"]({"letter_id": refl_list["inbound"][0]["letter_id"]})["ok"] is True
+
+
+def test_turn_loop_inhouse_letter_does_not_taint_live_writes(tmp_path: Path) -> None:
+    from companion.auth import SpeakerIdentity
+    from companion.engine.turn_loop import run_turn
+    from companion.guards.db import create_session, create_turn, open_turns_db
+    from companion.llm.client import StreamChunk
+    from tests.test_commit5_engine import StrictScriptedLLMClient
+
+    data_dir = tmp_path / "data"
+    for sub in ("db", "mailbox/inbox", "mailbox/outbox", "stats", "logs", "switches", "diary", "backups", "changes", "archive", "drafts"):
+        (data_dir / sub).mkdir(parents=True, exist_ok=True)
+    shelf_dir = materialize_starter_shelf(data_dir / "shelf")
+    library_dir = materialize_starter_library(data_dir / "library")
+
+    t0 = dt.datetime(2026, 12, 2, 12, 5, 0, tzinfo=dt.timezone.utc)
+    in_letter = receive_inbound_letter(
+        sender="second",
+        subject="House check",
+        body="First-hand note from housemate.",
+        delivery_mode="in_house_direct",
+        mailbox_dir=data_dir / "mailbox",
+        now_utc=t0,
+    )
+
+    turns_db = data_dir / "db" / "turns.sqlite"
+    locks_db = data_dir / "db" / "locks.sqlite"
+    con = open_turns_db(turns_db)
+    try:
+        sess = create_session(con, title="Inhouse Untainted")
+        create_turn(con, session_id=sess["session_id"], role="user", status="done", content="Check your mail and update her card.")
+        pending = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+    finally:
+        con.close()
+
+    rounds = [
+        [
+            StreamChunk(
+                "done",
+                tool_calls=(
+                    ToolCall("t1", "mailbox_open_letter", {"letter_id": in_letter["letter_id"]}),
+                    ToolCall(
+                        "t2",
+                        "update_person_notes",
+                        {
+                            "username": "second",
+                            "operation": "add_claim",
+                            "payload": {"claim": {"id": "inhouse-card-1", "text": "Sent a house note.", "evidence": "TOLD"}},
+                        },
+                    ),
+                ),
+                model="deepseek-chat",
+                endpoint="https://example.invalid",
+            )
+        ],
+        [
+            StreamChunk("text", "<shadow>Opened and updated card.</shadow>Done.<emotion>neutral | steady</emotion>"),
+            StreamChunk("done", model="deepseek-chat", endpoint="https://example.invalid"),
+        ],
+    ]
+    clf = CompletionResult(
+        content="neutral",
+        tool_calls=(),
+        chip_id="local",
+        model="qwen2.5:3b",
+        endpoint="http://127.0.0.1:11434",
+        prompt_tokens=10,
+        completion_tokens=1,
+    )
+    client = StrictScriptedLLMClient(rounds, [clf])
+
+    list(
+        run_turn(
+            session_id=sess["session_id"],
+            turn_id=pending["turn_id"],
+            tier_id="cheap",
+            client=client,
+            turns_db_path=turns_db,
+            locks_db_path=locks_db,
+            shelf_dir=shelf_dir,
+            library_dir=library_dir,
+            drafts_dir=data_dir / "drafts",
+            backups_dir=data_dir / "backups",
+            changes_dir=data_dir / "changes",
+            stats_dir=data_dir / "stats",
+            logs_dir=data_dir / "logs",
+            mailbox_dir=data_dir / "mailbox",
+            switches_dir=data_dir / "switches",
+            speaker=SpeakerIdentity(username="sofia", display_name="Sofia", is_primary=True),
+            now_fn=lambda: t0,
+        )
+    )
+
+    # Verify update_person_notes succeeded in the SAME turn after opening an in_house_direct letter!
+    card_path = library_dir / "people" / "second.json"
+    assert card_path.is_file()
+    card_data = json.loads(card_path.read_text(encoding="utf-8"))
+    assert any(c.get("id") == "inhouse-card-1" for c in card_data.get("claims", []))

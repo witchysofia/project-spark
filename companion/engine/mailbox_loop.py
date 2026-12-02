@@ -51,6 +51,7 @@ from companion.guards.chip_policy import resolve_background_chip
 from companion.guards.db import arm_once, finish, open_locks_db
 from companion.guards.dedupe import action_key, claim_once
 from companion.guards.engine_policy import assert_engine_tool_allowlist
+from companion.guards.killswitch import outbound_enabled
 from companion.guards.workload_budgets import check_workload_budget, record_workload_usage
 from companion.llm.client import LLMClient
 from companion.logging_store import log_companion_event
@@ -60,6 +61,7 @@ from companion.memory.mailbox import (
     DEFAULT_CORRESPONDENT,
     DELIVERY_MODE_INHOUSE,
     build_mailbox_wake_counts,
+    is_inhouse_letter_id,
     is_outbox_letter_id,
 )
 from companion.memory.people import update_person_notes
@@ -275,6 +277,17 @@ _UPDATE_HOUSEMATE_NOTES_TOOL_SCHEMA: dict[str, Any] = {
     },
 }
 
+_MAILBOX_ENABLE_OUTBOUND_MODE_SCHEMA: dict[str, Any] = {
+    "name": "mailbox_enable_outbound_mode",
+    "description": (
+        "Switch this mailbox wake into external/outbound mode (available only when outbound "
+        "connections are enabled). Unlocks external `mailbox_list` rows, external letter opens, "
+        "and external `mailbox_queue_letter` — and immediately disables all memory tools and "
+        "`update_housemate_notes` for the rest of this wake. Refused if memory tools were already used."
+    ),
+    "parameters": {"type": "object", "properties": {}},
+}
+
 _MAILBOX_SYSTEM_SUFFIX = (
     "\n\n=== PEER MAILBOX WAKE (DEDICATED CORRESPONDENCE LOOP) ===\n"
     "This is a quiet, standalone mailbox check. Alongside your four mailbox tools "
@@ -331,6 +344,7 @@ def run_mailbox_cycle(
     logs_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
     companion_cfg_path: str | Path | None = None,
+    outbound_cfg_path: str | Path | None = None,
     sender_entity: Any | None = None,
     base_dir: str | Path | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
@@ -370,6 +384,12 @@ def run_mailbox_cycle(
         if vectors_db_path is not None
         else (base_data / "db" / "memory_vectors.sqlite" if base_data else None)
     )
+    effective_outbound_cfg = (
+        outbound_cfg_path
+        if outbound_cfg_path is not None
+        else (Path(companion_cfg_path).parent / "outbound.json" if companion_cfg_path is not None else None)
+    )
+    is_outbound_allowed = outbound_enabled(effective_outbound_cfg)
 
     # 1. Optional active hours gate (None -> 24/7 with zero quiet-hours gate).
     if trigger != "manual":
@@ -417,7 +437,10 @@ def run_mailbox_cycle(
     # 3. Near-free preflight: pure disk stat/count, 0 LLM calls when nothing is pending
     #    (reply loop) OR when an unopened letter is already waiting for the reply loop
     #    (sparse spontaneous loop — one wake per event, not one per clock).
-    counts = build_mailbox_wake_counts(mailbox_dir=mailbox_dir)
+    counts = build_mailbox_wake_counts(
+        mailbox_dir=mailbox_dir,
+        inhouse_only=not is_outbound_allowed,
+    )
     had_pending = counts["inbox_unopened"] > 0
     if skip_when_unopened_present and had_pending and trigger != "manual":
         record_decision_event(
@@ -533,6 +556,16 @@ def run_mailbox_cycle(
                 _UPDATE_HOUSEMATE_NOTES_TOOL_SCHEMA,
             ]
         )
+        if is_outbound_allowed:
+            schemas.append(_MAILBOX_ENABLE_OUTBOUND_MODE_SCHEMA)
+
+        actions_seen: list[str] = []
+        inbound_opens = 0
+        opened_inbound_sender: str = ""
+        used_memory_access = False
+        external_correspondence_touched = False
+        outbound_mode_active = False
+
         base_handlers = make_mailbox_tool_handlers(
             is_primary=True,
             mailbox_dir=mailbox_dir,
@@ -540,6 +573,7 @@ def run_mailbox_cycle(
             sender_entity=sender_entity,
             base_dir=base_dir,
             include_unopened_flag=show_unopened_count_on_wake,
+            inhouse_only_fn=lambda: not outbound_mode_active,
         )
         base_diary_handler = make_read_diary_tool_handler(
             diary_dir=effective_diary,
@@ -548,23 +582,17 @@ def run_mailbox_cycle(
         )
         primary_speaker = default_primary_speaker(companion_cfg=companion_cfg)
 
-        actions_seen: list[str] = []
-        inbound_opens = 0
-        opened_inbound_sender: str = ""
-        used_memory_access = False
-        external_correspondence_touched = False
-
         def _record_action(tag: str) -> None:
             if tag not in actions_seen:
                 actions_seen.append(tag)
 
         def _check_memory_allowed(tool_name: str) -> dict[str, Any] | None:
-            if external_correspondence_touched:
+            if external_correspondence_touched or outbound_mode_active:
                 return {
                     "status": "refused",
                     "error": (
-                        f"{tool_name} is disabled in this wake because external (non-in-house) "
-                        "correspondence was opened or queued."
+                        f"{tool_name} is disabled in this wake because external/outbound "
+                        "mode or correspondence is active."
                     ),
                 }
             return None
@@ -577,6 +605,19 @@ def run_mailbox_cycle(
         def _handle_open(args: dict[str, Any]) -> dict[str, Any]:
             nonlocal inbound_opens, opened_inbound_sender, external_correspondence_touched
             lid = str(args.get("letter_id") or "").strip()
+            if not outbound_mode_active and not is_inhouse_letter_id(lid, mailbox_dir=mailbox_dir):
+                return {
+                    "ok": False,
+                    "status": "refused",
+                    "error": (
+                        "External letters are hidden in in-house wake mode"
+                        + (
+                            " (call `mailbox_enable_outbound_mode` first if you want external mail)."
+                            if is_outbound_allowed
+                            else " (outbound connections are currently disabled)."
+                        )
+                    ),
+                }
             is_outbox = is_outbox_letter_id(lid, mailbox_dir=mailbox_dir)
             if not is_outbox and inbound_opens >= MAX_INBOUND_OPENS_PER_WAKE:
                 return {
@@ -603,6 +644,18 @@ def run_mailbox_cycle(
             nonlocal external_correspondence_touched
             rec_raw = str(args.get("recipient") or DEFAULT_CORRESPONDENT).strip().lower()
             is_inhouse_target = rec_raw in housemate_map
+            if not is_inhouse_target and not outbound_mode_active:
+                return {
+                    "status": "refused",
+                    "error": (
+                        f"External recipient {rec_raw!r} is disabled in in-house wake mode"
+                        + (
+                            " (call `mailbox_enable_outbound_mode` first if you want external mail)."
+                            if is_outbound_allowed
+                            else " (outbound connections are currently disabled)."
+                        )
+                    ),
+                }
             if used_memory_access and not is_inhouse_target:
                 return {
                     "status": "refused",
@@ -787,6 +840,24 @@ def run_mailbox_cycle(
             except (PermissionError, ValueError, KeyError) as exc:
                 return {"status": "refused", "error": str(exc)}
 
+        def _handle_enable_outbound_mode(_args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal outbound_mode_active, external_correspondence_touched
+            if used_memory_access:
+                return {
+                    "status": "refused",
+                    "error": (
+                        "Cannot enable outbound mode in this wake because memory tools were already used."
+                    ),
+                }
+            outbound_mode_active = True
+            external_correspondence_touched = True
+            _record_action("enabled_outbound_mode")
+            return {
+                "ok": True,
+                "mode": "outbound",
+                "note": "External/outbound mode enabled; memory tools and update_housemate_notes are now disabled for this wake.",
+            }
+
         handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "mailbox_list": _handle_list,
             "mailbox_open_letter": _handle_open,
@@ -800,6 +871,8 @@ def run_mailbox_cycle(
             "recall_memories": _handle_recall_memories,
             "update_housemate_notes": _handle_update_housemate_notes,
         }
+        if is_outbound_allowed:
+            handlers["mailbox_enable_outbound_mode"] = _handle_enable_outbound_mode
 
         # HARD engine allowlist check before any LLM call!
         assert_engine_tool_allowlist("mailbox", [s["name"] for s in schemas])

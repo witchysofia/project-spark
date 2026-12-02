@@ -69,6 +69,8 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
             "read_logs",
             "read_design_objections",
             "read_suggestions",
+            "mailbox_list",
+            "mailbox_open_letter",
         }
     ),
     "diary": frozenset({"read_diary", "load_block", "search_archive"}),
@@ -127,6 +129,7 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
             "read_diary",
             "recall_memories",
             "update_housemate_notes",
+            "mailbox_enable_outbound_mode",
         }
     ),
     # Sealed adversarial sandbox mounts strictly 4 read-only tools (ZERO network/browser/write tools).
@@ -138,6 +141,8 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
 # Permanence conditionally mounts web_search/fetch_webpage and browser_*
 # based on config/web_search.json and config/browser.json.
 _CONDITIONAL_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
+    "self_reflection": frozenset({"mailbox_list", "mailbox_open_letter"}),
+    "mailbox": frozenset({"mailbox_enable_outbound_mode"}),
     "permanence": frozenset(
         {
             "web_search",

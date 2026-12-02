@@ -130,6 +130,7 @@ def receive_inbound_letter(
     carried_by_host: str = "Peer Host -> Host",
     delivery_status: str = "delivered",  # "delivered" | "misdelivered" | "refused"
     host_refusal_statement: str = "",
+    delivery_mode: str = DELIVERY_MODE_EXTERNAL,
     letter_id: str | None = None,
     mailbox_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
@@ -165,6 +166,7 @@ def receive_inbound_letter(
     record: dict[str, Any] = {
         "letter_id": lid,
         "direction": "inbound",
+        "delivery_mode": str(delivery_mode or DELIVERY_MODE_EXTERNAL),
         "sender": clean_sender,
         "subject": str(subject if subject is not None else ""),
         "arrival_at_utc": arrival_iso,
@@ -195,6 +197,7 @@ def list_mailbox_summary(
     *,
     mailbox_dir: str | Path | None = None,
     include_unopened_flag: bool = False,
+    inhouse_only: bool = False,
 ) -> dict[str, Any]:
     """Read-only mailbox listing for the companion obeying Clauses 1, 2, 3, 4, 5, 8, and 9.
 
@@ -204,10 +207,17 @@ def list_mailbox_summary(
       loop so the 1-inbound-open cap is usable without gambling), each inbound entry
       also includes its own-inbox `"unopened": bool` bit; outbox stays untouched
       (zero recipient read receipts).
+    - When `inhouse_only=True`, filters both `inbound` and `outbox` strictly to
+      `delivery_mode == "in_house_direct"` so external subject lines never leak
+      into memory-enabled wakes or `self_reflection`.
     - STRICTLY ZERO preview, ZERO snippet, ZERO badge, ZERO unread counter, ZERO body decoding,
       and ZERO mutation to `opened`.
     """
     inbound_records = _iter_folder_records(_inbox_dir(mailbox_dir))
+    if inhouse_only:
+        inbound_records = [
+            r for r in inbound_records if str(r.get("delivery_mode") or "") == DELIVERY_MODE_INHOUSE
+        ]
     inbound_records.sort(key=lambda r: str(r.get("arrival_at_utc") or ""), reverse=True)
 
     inbound_list: list[dict[str, Any]] = []
@@ -228,6 +238,10 @@ def list_mailbox_summary(
         inbound_list.append(item)
 
     outbox_records = _iter_folder_records(_outbox_dir(mailbox_dir))
+    if inhouse_only:
+        outbox_records = [
+            r for r in outbox_records if str(r.get("delivery_mode") or "") == DELIVERY_MODE_INHOUSE
+        ]
     outbox_records.sort(key=lambda r: str(r.get("queued_at_utc") or ""), reverse=True)
     outbox_list: list[dict[str, Any]] = [
         {
@@ -252,6 +266,7 @@ def list_mailbox_summary(
 def build_mailbox_wake_counts(
     *,
     mailbox_dir: str | Path | None = None,
+    inhouse_only: bool = False,
 ) -> dict[str, int]:
     """Read-only counts for the resident's own dedicated mailbox wake payload.
 
@@ -260,6 +275,13 @@ def build_mailbox_wake_counts(
     """
     inbound_records = _iter_folder_records(_inbox_dir(mailbox_dir))
     outbox_records = _iter_folder_records(_outbox_dir(mailbox_dir))
+    if inhouse_only:
+        inbound_records = [
+            r for r in inbound_records if str(r.get("delivery_mode") or "") == DELIVERY_MODE_INHOUSE
+        ]
+        outbox_records = [
+            r for r in outbox_records if str(r.get("delivery_mode") or "") == DELIVERY_MODE_INHOUSE
+        ]
     delivered_inbound = [
         r for r in inbound_records if str(r.get("delivery_status") or "delivered") == "delivered"
     ]
@@ -269,6 +291,21 @@ def build_mailbox_wake_counts(
         "inbox_unopened": unopened,
         "outbox_total": len(outbox_records),
     }
+
+
+def is_inhouse_letter_id(
+    letter_id: str,
+    *,
+    mailbox_dir: str | Path | None = None,
+) -> bool:
+    """Return True iff `letter_id` is an `in_house_direct` letter in `inbox/` or `outbox/`."""
+    for folder in (_inbox_dir(mailbox_dir), _outbox_dir(mailbox_dir)):
+        try:
+            _, rec = _load_letter_file(folder, letter_id)
+        except (FileNotFoundError, ValueError, OSError):
+            continue
+        return str(rec.get("delivery_mode") or "") == DELIVERY_MODE_INHOUSE
+    return False
 
 
 def is_outbox_letter_id(
