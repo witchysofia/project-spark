@@ -272,4 +272,6 @@ data/house_locks.sqlite*
 entities/*
 !entities/.gitkeep
 !entities/registry.example.json
+shared/*
+!shared/.gitkeep
 

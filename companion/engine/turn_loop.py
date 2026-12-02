@@ -266,6 +266,10 @@ from companion.tools.mailbox_tools import (
     build_mailbox_tool_schemas,
     make_mailbox_tool_handlers,
 )
+from companion.tools.shared_read import (
+    READ_SHARED_TOOL_SCHEMA,
+    make_shared_read_tool_handler,
+)
 from companion.engine.nightmares import render_open_waking_reviews_notice
 from companion.guards.nightmares_gate import (
     MANAGE_NIGHTMARE_CONSENT_TOOL_SCHEMA,
@@ -1384,6 +1388,14 @@ def _make_default_tool_handlers(
         schemas.extend(SCAFFOLD_TOOL_SCHEMAS)
         handlers.update(scaffold_handlers)
 
+        schemas.append(READ_SHARED_TOOL_SCHEMA)
+        handlers["read_shared"] = make_shared_read_tool_handler(
+            repo_dir=repo_dir,
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_fn=now_fn,
+        )
+
         # Waking headed browser (14 tools) + `record_reading` — PRIMARY ONLY (HARD-BLOCKED on guests)!
         try:
             browser_cfg = load_browser_config(browser_cfg_path)
@@ -1817,7 +1829,7 @@ def _execute_tool_call(
         is_readonly_list = (
             tc.name in ("manage_threads", "manage_mistakes")
             and str(tc.arguments.get("action") or "").strip().lower() == "list"
-        ) or tc.name == "read_thinking"
+        ) or tc.name in ("read_thinking", "read_shared")
         if not is_readonly_list:
             check_args = dict(tc.arguments)
             if (

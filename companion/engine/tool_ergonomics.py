@@ -588,6 +588,26 @@ def annotate_tool_result(
             )
         return out
 
+    if tool_name == "read_shared":
+        if out.get("kind") == "directory":
+            dirs = out.get("dirs") or []
+            files = out.get("files") or []
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): listed shared/{out.get('path', '.')} "
+                f"({len(dirs)} dir(s), {len(files)} file(s))"
+            )
+        elif out.get("kind") == "file":
+            ret_lines = int(out.get("returned_lines") or 0)
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): read shared/{out.get('path', '')} "
+                f"L{out.get('start_line', 1)}-L{out.get('end_line', 0)}/{out.get('total_lines', 0)}"
+                if ret_lines > 0
+                else f"RAN BUT FOUND NOTHING / NO-OP: shared/{out.get('path', '')} returned 0 lines"
+            )
+        return out
+
     if tool_name == "lookup_scaffold_symbol":
         cnt = int(out.get("returned") or len(out.get("matches") or []))
         if cnt == 0:
