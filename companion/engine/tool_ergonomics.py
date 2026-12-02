@@ -589,7 +589,22 @@ def annotate_tool_result(
         return out
 
     if tool_name == "read_shared":
-        if out.get("kind") == "directory":
+        if out.get("kind") == "search":
+            total_m = int(out.get("total_matches") or 0)
+            chunks = out.get("matching_chunks") or []
+            if total_m == 0:
+                out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+                out["result_line"] = (
+                    f"RAN BUT FOUND NOTHING / NO-OP: 0 matches for {out.get('query', '')!r} "
+                    f"in shared/{out.get('path', '.')}"
+                )
+            else:
+                out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+                out["result_line"] = (
+                    f"SUCCEEDED (READ-ONLY): found {total_m} match(es) for {out.get('query', '')!r} "
+                    f"across {len(chunks)} chunk(s) in shared/{out.get('path', '.')}"
+                )
+        elif out.get("kind") == "directory":
             dirs = out.get("dirs") or []
             files = out.get("files") or []
             out["outcome_state"] = "SUCCEEDED (READ-ONLY)"

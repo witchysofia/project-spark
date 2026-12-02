@@ -1388,14 +1388,6 @@ def _make_default_tool_handlers(
         schemas.extend(SCAFFOLD_TOOL_SCHEMAS)
         handlers.update(scaffold_handlers)
 
-        schemas.append(READ_SHARED_TOOL_SCHEMA)
-        handlers["read_shared"] = make_shared_read_tool_handler(
-            repo_dir=repo_dir,
-            logs_dir=logs_dir,
-            turn_id=turn_id,
-            now_fn=now_fn,
-        )
-
         # Waking headed browser (14 tools) + `record_reading` — PRIMARY ONLY (HARD-BLOCKED on guests)!
         try:
             browser_cfg = load_browser_config(browser_cfg_path)
@@ -1758,6 +1750,15 @@ def _make_default_tool_handlers(
                     security_cfg=security_cfg,
                 )
             )
+
+    if speaker.is_primary or speaker.is_trusted:
+        schemas.append(READ_SHARED_TOOL_SCHEMA)
+        handlers["read_shared"] = make_shared_read_tool_handler(
+            repo_dir=repo_dir,
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_fn=now_fn,
+        )
 
     return schemas, handlers
 

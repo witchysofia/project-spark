@@ -20,6 +20,7 @@ SHARED_DIR_NAME = "shared"
 MAX_SHARED_LIST_ENTRIES = 200
 MAX_SHARED_SPAN_LINES = 400
 MAX_SHARED_SPAN_CHARS = 48_000
+MAX_SHARED_SEARCH_MATCHES = 100
 
 
 class SharedAccessError(PermissionError):
@@ -82,9 +83,67 @@ def _audit_shared_read(
         pass
 
 
+def _search_file_lines(
+    target: Path,
+    *,
+    rel_path: str,
+    query: str,
+    case_sensitive: bool,
+    remaining_matches: int,
+) -> tuple[int, list[dict[str, Any]], list[dict[str, Any]]] | None:
+    """Search one UTF-8 file for `query`; returns `(total_matches, chunks, matches)` or `None` if binary."""
+    try:
+        text = target.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+
+    needle = query if case_sensitive else query.casefold()
+    lines = text.splitlines()
+    total_lines = len(lines)
+    total_matches = 0
+    chunk_counts: dict[int, int] = {}
+    matches: list[dict[str, Any]] = []
+
+    for idx, line in enumerate(lines, start=1):
+        hay = line if case_sensitive else line.casefold()
+        if needle not in hay:
+            continue
+        total_matches += 1
+        chunk_idx = ((idx - 1) // MAX_SHARED_SPAN_LINES) + 1
+        chunk_counts[chunk_idx] = chunk_counts.get(chunk_idx, 0) + 1
+        if len(matches) < remaining_matches:
+            c_start = (chunk_idx - 1) * MAX_SHARED_SPAN_LINES + 1
+            c_end = min(total_lines, chunk_idx * MAX_SHARED_SPAN_LINES)
+            matches.append(
+                {
+                    "path": rel_path,
+                    "line": idx,
+                    "chunk_index": chunk_idx,
+                    "chunk_start_line": c_start,
+                    "chunk_end_line": c_end,
+                    "snippet": line.strip()[:240],
+                }
+            )
+
+    chunks = [
+        {
+            "path": rel_path,
+            "chunk_index": c_idx,
+            "start_line": (c_idx - 1) * MAX_SHARED_SPAN_LINES + 1,
+            "end_line": min(total_lines, c_idx * MAX_SHARED_SPAN_LINES),
+            "match_count": count,
+        }
+        for c_idx, count in sorted(chunk_counts.items())
+    ]
+    return total_matches, chunks, matches
+
+
 def read_shared(
     path: str = "",
     *,
+    query: str = "",
+    case_sensitive: bool = False,
+    max_matches: int = 50,
     start_line: int = 1,
     end_line: int | None = None,
     recursive: bool = False,
@@ -95,7 +154,7 @@ def read_shared(
     turn_id: str = "",
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Traverse a folder or read a file inside `<base_dir>/shared/`."""
+    """Traverse a folder, read a file, or search for a string (with chunk locations) inside `shared/`."""
     try:
         rel_posix = _normalize_shared_rel_path(path)
     except SharedAccessError as exc:
@@ -163,6 +222,73 @@ def read_shared(
             now_utc=now_utc,
         )
         return {"ok": False, "status": "refused", "error": err}
+
+    clean_query = str(query or "")
+    if clean_query:
+        match_cap = max(1, min(int(max_matches or 50), MAX_SHARED_SEARCH_MATCHES))
+        all_chunks: list[dict[str, Any]] = []
+        all_matches: list[dict[str, Any]] = []
+        total_matches = 0
+        files_searched = 0
+        files_matched = 0
+
+        if target.is_file():
+            search_targets = [target]
+        else:
+            search_targets = []
+            for child in sorted(target.rglob("*")):
+                if child.name == ".gitkeep":
+                    continue
+                try:
+                    rc = child.resolve(strict=True)
+                except OSError:
+                    continue
+                if rc.is_file() and (rc == root or root in rc.parents):
+                    search_targets.append(rc)
+
+        for file_path in search_targets:
+            rel_file = file_path.relative_to(root).as_posix()
+            res = _search_file_lines(
+                file_path,
+                rel_path=rel_file,
+                query=clean_query,
+                case_sensitive=bool(case_sensitive),
+                remaining_matches=max(0, match_cap - len(all_matches)),
+            )
+            if res is None:
+                continue
+            files_searched += 1
+            f_total, f_chunks, f_matches = res
+            if f_total > 0:
+                files_matched += 1
+                total_matches += f_total
+                all_chunks.extend(f_chunks)
+                all_matches.extend(f_matches)
+
+        _audit_shared_read(
+            action="search",
+            rel_path=rel_posix,
+            ok=True,
+            detail=f"query_len={len(clean_query)}, matches={total_matches}, chunks={len(all_chunks)}",
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=now_utc,
+        )
+        return {
+            "ok": True,
+            "kind": "search",
+            "path": rel_posix or ".",
+            "query": clean_query,
+            "case_sensitive": bool(case_sensitive),
+            "chunk_size_lines": MAX_SHARED_SPAN_LINES,
+            "files_searched": files_searched,
+            "files_matched": files_matched,
+            "total_matches": total_matches,
+            "returned_matches": len(all_matches),
+            "truncated": total_matches > len(all_matches),
+            "matching_chunks": all_chunks,
+            "matches": all_matches,
+        }
 
     if target.is_dir():
         limit = max(1, min(int(max_entries or MAX_SHARED_LIST_ENTRIES), MAX_SHARED_LIST_ENTRIES))
@@ -296,10 +422,10 @@ def read_shared(
 READ_SHARED_TOOL_SCHEMA: dict[str, Any] = {
     "name": "read_shared",
     "description": (
-        "Read-only primary-only tool: browse folders or read any text file inside the house "
-        "`shared/` directory. Pass `path=''` (or a subfolder path) to list directories and files "
-        "(optionally `recursive=true`), or pass a file path to read its contents (with optional "
-        "`start_line`/`end_line` pagination)."
+        "Read-only tool (primary & trusted users): browse folders, read text files, or search for a "
+        "string inside the house `shared/` directory. Pass `path=''` (or a subfolder) to list "
+        "directories/files; pass a file path to read lines (`start_line`/`end_line`, 400 lines/chunk); "
+        "or pass `query` (on a file or folder) to find matching lines and which 400-line chunks contain them."
     ),
     "parameters": {
         "type": "object",
@@ -310,6 +436,22 @@ READ_SHARED_TOOL_SCHEMA: dict[str, Any] = {
                     "Relative path inside `shared/` (e.g. '' or '.' for root, "
                     "'notes/subdir' for a folder, or 'notes/file.md' for a file)."
                 ),
+            },
+            "query": {
+                "type": "string",
+                "description": (
+                    "Optional search string. When set, searches the target file (or all text files under "
+                    "the target folder) and returns matching snippets plus the exact `matching_chunks` "
+                    "(`start_line`..`end_line`) to read next."
+                ),
+            },
+            "case_sensitive": {
+                "type": "boolean",
+                "description": "Whether `query` search is case-sensitive (default false).",
+            },
+            "max_matches": {
+                "type": "integer",
+                "description": "Maximum matching line snippets to return when `query` is set (1-100, default 50).",
             },
             "recursive": {
                 "type": "boolean",
@@ -342,6 +484,9 @@ def make_shared_read_tool_handler(
     def _handler(args: dict[str, Any]) -> dict[str, Any]:
         return read_shared(
             path=str(args.get("path") or ""),
+            query=str(args.get("query") or ""),
+            case_sensitive=bool(args.get("case_sensitive", False)),
+            max_matches=int(args.get("max_matches") or 50),
             start_line=int(args.get("start_line") or 1),
             end_line=int(args["end_line"]) if args.get("end_line") is not None else None,
             recursive=bool(args.get("recursive", False)),
