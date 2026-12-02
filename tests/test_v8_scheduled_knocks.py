@@ -327,6 +327,8 @@ def test_overdue_48h_expiry_logs_to_reachout_log(tmp_path: Path) -> None:
 
 def test_active_chat_30m_deferral_and_host_idle_streak_2_and_anchor_preload(tmp_path: Path) -> None:
     env = _setup_env(tmp_path)
+    ro_cfg = tmp_path / "reachout_3h.json"
+    ro_cfg.write_text(json.dumps({"enabled": True, "pause_when_host_idle_after": "3h"}), encoding="utf-8")
     models_cfg = _models_cfg()
     t0 = dt.datetime(2026, 11, 28, 12, 0, tzinfo=dt.timezone.utc)
 
@@ -388,6 +390,7 @@ def test_active_chat_30m_deferral_and_host_idle_streak_2_and_anchor_preload(tmp_
         trigger="pulse",
         client=llm_unused,
         models_cfg=models_cfg,
+        reachout_cfg_path=ro_cfg,
         turns_db_path=env["turns_db"],
         locks_db_path=env["locks_db"],
         shelf_dir=env["shelf_dir"],
@@ -425,6 +428,7 @@ def test_active_chat_30m_deferral_and_host_idle_streak_2_and_anchor_preload(tmp_
         trigger="scheduled",
         client=llm_ok,
         models_cfg=models_cfg,
+        reachout_cfg_path=ro_cfg,
         turns_db_path=env["turns_db"],
         locks_db_path=env["locks_db"],
         shelf_dir=env["shelf_dir"],
@@ -460,6 +464,7 @@ def test_active_chat_30m_deferral_and_host_idle_streak_2_and_anchor_preload(tmp_
         trigger="scheduled",
         client=llm_unused,
         models_cfg=models_cfg,
+        reachout_cfg_path=ro_cfg,
         turns_db_path=env["turns_db"],
         locks_db_path=env["locks_db"],
         shelf_dir=env["shelf_dir"],
@@ -492,6 +497,8 @@ def test_active_chat_30m_deferral_and_host_idle_streak_2_and_anchor_preload(tmp_
 
 def test_pulse_tick_fires_due_scheduled_knock_independently_and_rerolls_next_run(tmp_path: Path) -> None:
     env = _setup_env(tmp_path)
+    ro_cfg = tmp_path / "reachout_3h.json"
+    ro_cfg.write_text(json.dumps({"enabled": True, "pause_when_host_idle_after": "3h"}), encoding="utf-8")
     models_cfg = _models_cfg()
     t0 = dt.datetime(2026, 11, 28, 12, 0, tzinfo=dt.timezone.utc)
 
@@ -600,6 +607,8 @@ def test_pulse_tick_fires_due_scheduled_knock_independently_and_rerolls_next_run
 def test_presence_override_asleep_dnd_and_zero_activity_history(tmp_path: Path) -> None:
     """sug_d30c357bfe45: explicit asleep/DND overrides active keyboard; zero history stored."""
     env = _setup_env(tmp_path)
+    ro_cfg = tmp_path / "reachout_3h.json"
+    ro_cfg.write_text(json.dumps({"enabled": True, "pause_when_host_idle_after": "3h"}), encoding="utf-8")
     models_cfg = _models_cfg()
     t0 = dt.datetime(2026, 11, 28, 12, 0, tzinfo=dt.timezone.utc)
 

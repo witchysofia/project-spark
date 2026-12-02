@@ -33,6 +33,7 @@ Implements all 6 invariants of Azoth's specification (`sug_97bcdf9f38a6.json`):
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import random
@@ -140,6 +141,7 @@ _META_UNREAD_SESSIONS = "reachout_unread_sessions"
 _META_LAST_SENT_TS = "reachout_last_sent_ts"
 _META_PULSE_NEXT_REACHOUT = "pulse:reach_out:next_run_ts"
 _META_IDLE_SCHEDULED_STREAK = "reachout_idle_scheduled_streak"
+_META_SILENCE_CACHE = "reachout_silence_cache"
 _SUPPRESSION_ACTIVE_CHAT_CHANNEL = "reach_out:active_chat"
 
 VALID_GROUNDS_TYPES: frozenset[str] = frozenset(
@@ -180,8 +182,8 @@ class ReachoutConfig:
     after_reachout_max_interval: str
     after_reachout_min_seconds: int
     after_reachout_max_seconds: int
-    pause_when_host_idle_after: str
-    pause_when_host_idle_seconds: int
+    pause_when_host_idle_after: str | None
+    pause_when_host_idle_seconds: int | None
     allow_new_session: bool
     allow_external_notify: bool
     chip: str
@@ -199,6 +201,8 @@ class ReachoutConfig:
     external_reading_enabled: bool = False
     external_min_cooldown: str = "24h"
     external_min_cooldown_seconds: int = 86400
+    silence_cache_max_age: str | None = "8h"
+    silence_cache_max_seconds: int | None = 28800
 
 
 @dataclass(frozen=True)
@@ -273,8 +277,21 @@ def load_reachout_config(cfg_path: str | Path | None = None) -> ReachoutConfig:
     if after_min_s > after_max_s:
         raise ConfigError("reachout.json after_reachout_min_interval > after_reachout_max_interval")
 
-    idle_raw = str(raw.get("pause_when_host_idle_after") or "3h").strip()
-    idle_s = _parse_duration_s(idle_raw)
+    raw_idle = raw.get("pause_when_host_idle_after", "3h")
+    if raw_idle is None or str(raw_idle).strip().lower() in ("", "none", "null", "off", "0"):
+        idle_raw: str | None = None
+        idle_s: int | None = None
+    else:
+        idle_raw = str(raw_idle).strip()
+        idle_s = _parse_duration_s(idle_raw)
+
+    raw_scache = raw.get("silence_cache_max_age", "8h")
+    if raw_scache is None or str(raw_scache).strip().lower() in ("", "none", "null", "off", "0"):
+        scache_raw: str | None = None
+        scache_s: int | None = None
+    else:
+        scache_raw = str(raw_scache).strip()
+        scache_s = _parse_duration_s(scache_raw)
 
     scope_sessions = max(1, min(15, int(raw.get("scope_sessions", 3))))
     scope_msgs = max(1, min(60, int(raw.get("scope_messages_per_session", 20))))
@@ -320,6 +337,8 @@ def load_reachout_config(cfg_path: str | Path | None = None) -> ReachoutConfig:
         external_reading_enabled=bool(raw.get("external_reading_enabled", False)),
         external_min_cooldown=ext_cd_raw,
         external_min_cooldown_seconds=ext_cd_s,
+        silence_cache_max_age=scache_raw,
+        silence_cache_max_seconds=scache_s,
     )
 
 
@@ -544,6 +563,7 @@ def reset_reachout_schedule_on_user_message(
     try:
         set_meta(con, _META_UNANSWERED_COUNT, "0")
         set_meta(con, _META_IDLE_SCHEDULED_STREAK, "0")
+        set_meta(con, _META_SILENCE_CACHE, "")
         mark_session_reachout_read(session_id, turns_con=con)
         set_meta(con, _META_PULSE_NEXT_REACHOUT, str(next_ts))
     finally:
@@ -555,6 +575,38 @@ def reset_reachout_schedule_on_user_message(
         now_utc=dt.datetime.fromtimestamp(now, tz=dt.timezone.utc),
     )
     return next_ts
+
+
+def _compute_reachout_material_fingerprint(
+    *,
+    turns_con: sqlite3.Connection,
+    active_threads: list[dict[str, Any]],
+    carryover_items: list[dict[str, Any]],
+    share_worthy_readings: list[dict[str, Any]],
+) -> str:
+    """Compute a deterministic SHA-256 fingerprint of all material `reach_out` evaluates."""
+    row = turns_con.execute(
+        "SELECT COUNT(*) AS n, COALESCE(MAX(rowid), 0) AS max_rid FROM turns WHERE status = 'done'"
+    ).fetchone()
+    latest_row = turns_con.execute(
+        "SELECT turn_id FROM turns WHERE status = 'done' ORDER BY rowid DESC LIMIT 1"
+    ).fetchone()
+    payload = {
+        "turn_count": int(row["n"] if row else 0),
+        "max_rowid": int(row["max_rid"] if row else 0),
+        "latest_turn_id": str(latest_row["turn_id"] if latest_row else ""),
+        "threads": [
+            (str(t.get("id") or ""), str(t.get("text") or ""), str(t.get("date") or ""))
+            for t in active_threads
+        ],
+        "carryover": [
+            (str(c.get("id") or ""), str(c.get("text") or ""), str(c.get("updated_at") or ""))
+            for c in carryover_items
+        ],
+        "readings": [str(r.get("claim_id") or "") for r in share_worthy_readings],
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _extract_json_dict(raw: str) -> dict[str, Any] | None:
@@ -1172,7 +1224,10 @@ def run_reachout_knock(
         idle_seconds_fn=idle_seconds_fn,
     )
     host_is_idle = (
-        idle_s is not None and idle_s >= float(ro_cfg.pause_when_host_idle_seconds)
+        ro_cfg.pause_when_host_idle_seconds is not None
+        and ro_cfg.pause_when_host_idle_seconds > 0
+        and idle_s is not None
+        and idle_s >= float(ro_cfg.pause_when_host_idle_seconds)
     )
 
     locks_con = open_locks_db(locks_db_path)
@@ -1473,6 +1528,64 @@ def run_reachout_knock(
                 completion_tokens=0,
                 host_idle_seconds=idle_s,
             )
+
+        material_fp = _compute_reachout_material_fingerprint(
+            turns_con=turns_con,
+            active_threads=active_threads,
+            carryover_items=carryover_items,
+            share_worthy_readings=share_worthy_readings,
+        )
+        if not force and scheduled_knock is None and ro_cfg.silence_cache_max_seconds is not None:
+            raw_cache = get_meta(turns_con, _META_SILENCE_CACHE) or ""
+            if raw_cache:
+                try:
+                    cached_obj = json.loads(raw_cache)
+                except ValueError:
+                    cached_obj = None
+                if (
+                    isinstance(cached_obj, dict)
+                    and cached_obj.get("fp") == material_fp
+                    and (now_epoch - float(cached_obj.get("ts") or 0.0))
+                    < float(ro_cfg.silence_cache_max_seconds)
+                ):
+                    why_unchanged = (
+                        f"preflight: unchanged since last SILENCE "
+                        f"(< {ro_cfg.silence_cache_max_age})"
+                    )
+                    record_decision_event(
+                        kind="reach_out",
+                        trigger=trigger,
+                        chip_id=tier.chip_id,
+                        model=tier.model,
+                        offered_actions=[],
+                        chosen_actions=[],
+                        reason="skipped_unchanged",
+                        skip_reason=why_unchanged,
+                        llm_calls=0,
+                        turns_considered=0,
+                        stats_dir=effective_stats_dir,
+                        now_utc=now_utc,
+                    )
+                    return ReachoutResult(
+                        ran=False,
+                        reason="skipped_unchanged",
+                        decision="silence",
+                        skip_reason=why_unchanged,
+                        session_id=None,
+                        turn_id=None,
+                        grounds_type="",
+                        grounds_summary="",
+                        citations=(),
+                        closed_threads=(),
+                        llm_calls=0,
+                        chip_id=tier.chip_id,
+                        model=tier.model,
+                        endpoint=tier.endpoint,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        host_idle_seconds=idle_s,
+                        scheduled_knock_id=sched_knock_id,
+                    )
 
         # Build verified session/turn scope tagged with actual speaker names (NEVER assistant/user).
         session_sections: list[str] = []
@@ -1852,6 +1965,12 @@ def run_reachout_knock(
                 now_utc=now_utc,
             )
             _finalize_scheduled_knock("silence")
+            if scheduled_knock is None:
+                set_meta(
+                    turns_con,
+                    _META_SILENCE_CACHE,
+                    json.dumps({"fp": material_fp, "ts": now_epoch}),
+                )
             return ReachoutResult(
                 ran=True,
                 reason="silence",
@@ -2410,6 +2529,7 @@ def run_reachout_knock(
         new_unanswered = unanswered + 1
         set_meta(turns_con, _META_UNANSWERED_COUNT, str(new_unanswered))
         set_meta(turns_con, _META_LAST_SENT_TS, str(now_epoch))
+        set_meta(turns_con, _META_SILENCE_CACHE, "")
         _add_unread_reachout_session(turns_con, target_sid)
 
         audit_row = {

@@ -792,11 +792,14 @@ class TestReachOutSoftEscalationAndVerification:
         finally:
             con.close()
 
-        # 1. Host PC idle > 3h -> paused with 0 LLM calls!
+        # 1. Host PC idle > 3h -> paused with 0 LLM calls (with explicit 3h threshold config)!
+        ro_3h = tmp_path / "reachout_3h.json"
+        ro_3h.write_text(json.dumps({"enabled": True, "pause_when_host_idle_after": "3h"}), encoding="utf-8")
         never_called = ScriptedLLM([])
         paused = run_reachout_knock(
             trigger="pulse",
             client=never_called,
+            reachout_cfg_path=ro_3h,
             turns_db_path=ws["turns_db"],
             locks_db_path=ws["locks_db"],
             shelf_dir=ws["shelf_dir"],

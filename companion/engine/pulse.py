@@ -951,7 +951,7 @@ def _run_reach_out_pulse_module(
         return res.reason, res.skip_reason or "host paused reach-out", False
     if res.reason == "disabled":
         return "disabled", res.skip_reason or "reachout disabled", False
-    if res.reason == "no_material":
+    if res.reason in ("no_material", "skipped_unchanged"):
         return "skipped_empty", res.skip_reason or "no material for reach-out", False
     if res.reason == "busy":
         return "yielded_busy", "reach_out lock busy", False
