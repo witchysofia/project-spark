@@ -3,11 +3,19 @@
 Structurally separated from `permanence.py` so outward inquiry keeps its pure
 air gap and correspondence has its own failure mode, budget, and cadence:
 
-- **Zero private reads & zero memory writes by construction:** `ALLOWED_TOOLS["mailbox"]`
-  mounts strictly the 4 mailbox tools (`mailbox_list`, `mailbox_open_letter`,
-  `mailbox_queue_letter`, `mailbox_withdraw_letter`), and `ALLOWED_WRITE_SINKS["mailbox"]`
-  contains ONLY `{"mailbox_outbox"}`. Opening an inbound letter can never collide
-  with or drop a library, diary, people-card, or carryover write.
+- **In-house-gated memory access & sibling-only card writes:**
+  - Mounts read-only memory tools (`load_block`, `search_archive`, `list_sessions`,
+    `read_session_turns`, `read_diary`, `recall_memories`) and a sibling-locked
+    `update_housemate_notes` tool (can ONLY update another enabled resident's
+    `people/<slug>.json` card — never `sofia`, `sasha`, self, or any other block).
+  - **Symmetric air-gap against external correspondence (works even if
+    `outbound.enabled` is turned on later):**
+    1. If any memory tool or `update_housemate_notes` is used in a wake,
+       `mailbox_queue_letter` in that wake is locked to **in-house residents ONLY**
+       (external recipients are hard-refused).
+    2. If an external inbound letter (`delivery_mode != "in_house_direct"`) is
+       opened OR an external outbound letter is queued in a wake, all memory
+       tools and `update_housemate_notes` are hard-refused for the rest of that wake.
 - **Counts-only wake payload:** Wake shows only totals (and optionally own-inbox
   unread count when `show_unopened_count_on_wake=True`) — zero sender, zero subject,
   zero preview, zero read receipts in either direction.
@@ -22,8 +30,8 @@ air gap and correspondence has its own failure mode, budget, and cadence:
 - **Near-free empty wakes:** When `skip_when_no_unopened=True` and `inbox_unopened == 0`
   (non-manual trigger), preflight exits with `0` LLM calls (`skipped_empty`).
 - **Audit without surveillance:** Logs wake time, `had_pending`, and coarse
-  `actions_taken` ONLY — strictly zero letter bodies, zero subjects, zero
-  sender/recipient names, zero `letter_id`s, and zero `raw_model_logs` dumps.
+  `actions_taken` ONLY — strictly zero letter bodies, subjects, diary/turn prose,
+  sender/recipient names, `letter_id`s, or `raw_model_logs` dumps.
 """
 
 from __future__ import annotations
@@ -36,19 +44,32 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from companion.auth import default_primary_speaker, normalize_username
 from companion.config import ModelsConfig, load_companion_config, load_models_config
 from companion.engine.clock import build_clock_block
 from companion.guards.chip_policy import resolve_background_chip
 from companion.guards.db import arm_once, finish, open_locks_db
-from companion.guards.engine_policy import assert_engine_tool_allowlist
 from companion.guards.dedupe import action_key, claim_once
+from companion.guards.engine_policy import assert_engine_tool_allowlist
 from companion.guards.workload_budgets import check_workload_budget, record_workload_usage
 from companion.llm.client import LLMClient
 from companion.logging_store import log_companion_event
+from companion.memory.associative import recall_associative_memories, resolve_recall_mode
+from companion.memory.diary import READ_DIARY_TOOL_SCHEMA, make_read_diary_tool_handler
 from companion.memory.mailbox import (
     DEFAULT_CORRESPONDENT,
+    DELIVERY_MODE_INHOUSE,
     build_mailbox_wake_counts,
     is_outbox_letter_id,
+)
+from companion.memory.people import update_person_notes
+from companion.memory.router import (
+    LIST_SESSIONS_TOOL_SCHEMA,
+    READ_SESSION_TURNS_TOOL_SCHEMA,
+    list_sessions_for_tool,
+    load_block,
+    read_session_turns_for_tool,
+    search_archive,
 )
 from companion.memory.shelf import load_shelf
 from companion.memory.stats import record_decision_event
@@ -58,7 +79,7 @@ from companion.tools.mailbox_tools import (
 )
 
 MAILBOX_LOCK_KEY = "mailbox:run"
-MAX_MAILBOX_TOOL_ROUNDS = 4
+MAX_MAILBOX_TOOL_ROUNDS = 8
 MAX_INBOUND_OPENS_PER_WAKE = 1
 
 
@@ -105,6 +126,39 @@ def _is_within_optional_active_hours(
     return (h >= s or h < e), h
 
 
+def _resolve_housemate_targets(
+    *,
+    sender_entity: Any | None = None,
+    base_dir: str | Path | None = None,
+) -> dict[str, str]:
+    """Return mapping of accepted housemate slugs/aliases -> canonical housemate slug."""
+    try:
+        from companion.entities import (
+            get_active_entity,
+            is_multi_entity_mode,
+            list_entities,
+        )
+
+        if not is_multi_entity_mode(base_dir=base_dir):
+            return {}
+        active = sender_entity if sender_entity is not None else get_active_entity()
+        mapping: dict[str, str] = {}
+        for ent in list_entities(enabled_only=True, base_dir=base_dir):
+            if active is not None and ent.entity_id == active.entity_id:
+                continue
+            canon = normalize_username(ent.slug)
+            if not canon:
+                continue
+            mapping[canon] = canon
+            for alias in getattr(ent, "aliases", ()) or ():
+                norm_alias = normalize_username(str(alias))
+                if norm_alias:
+                    mapping[norm_alias] = canon
+        return mapping
+    except Exception:
+        return {}
+
+
 def _recipient_matches_opened_sender(
     recipient_raw: str,
     opened_sender: str,
@@ -133,22 +187,117 @@ def _recipient_matches_opened_sender(
     return False
 
 
+_MAILBOX_READ_ONLY_MEMORY_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "name": "load_block",
+        "description": (
+            "Read-only Tier 2 memory tool. Load a JSON library block by ID "
+            "(for example 'human', 'people/<username>', 'project', 'mistakes', 'interests', "
+            "or 'positions'). Locked to in-house wakes."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "block_id": {
+                    "type": "string",
+                    "description": "Slug ID of the Tier 2 library block to load.",
+                }
+            },
+            "required": ["block_id"],
+        },
+    },
+    {
+        "name": "search_archive",
+        "description": (
+            "Read-only Tier 3 archive search across past turns and archive files. "
+            "Locked to in-house wakes."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Short phrase or keyword to search for in the archive.",
+                }
+            },
+            "required": ["query"],
+        },
+    },
+]
+
+_RECALL_MEMORIES_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "recall_memories",
+    "description": (
+        "Read-only semantic associative recall over your past conversation turns, library pointers, "
+        "and mistakes (when associative recall is in 'active' mode). Strictly locked to in-house wakes."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "Topic, phrase, or question to recall relevant memories for.",
+            },
+        },
+        "required": ["query"],
+    },
+}
+
+_UPDATE_HOUSEMATE_NOTES_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "update_housemate_notes",
+    "description": (
+        "Non-destructively update your `people/<housemate>.json` notes card for another resident "
+        "in this house (e.g. 'azoth' or 'second'). Strictly refused for host/guest cards, self, "
+        "or during external correspondence. Note: facts learned only from a housemate's letter are "
+        "evidence='TOLD', never 'MEASURED'."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "housemate": {
+                "type": "string",
+                "description": "Sibling resident slug (e.g. 'azoth' or 'second').",
+            },
+            "operation": {
+                "type": "string",
+                "enum": ["add_claim", "correct_claim", "archive_claim"],
+            },
+            "payload": {
+                "type": "object",
+                "description": (
+                    "For add_claim: {'claim': {'id': '<slug>', 'text': '...', 'evidence': 'TOLD|READ'}}; "
+                    "for correct_claim: {'claim_id': '...', 'correction_text': '...', 'authoritative': true}; "
+                    "for archive_claim: {'claim_id': '...', 'reason': '...'}."
+                ),
+            },
+        },
+        "required": ["housemate", "operation", "payload"],
+    },
+}
+
 _MAILBOX_SYSTEM_SUFFIX = (
     "\n\n=== PEER MAILBOX WAKE (DEDICATED CORRESPONDENCE LOOP) ===\n"
-    "This is a quiet, standalone mailbox check. You have ONLY your four mailbox tools "
-    "(`mailbox_list`, `mailbox_open_letter`, `mailbox_queue_letter`, `mailbox_withdraw_letter`). "
-    "This pass has ZERO memory, diary, library, people-card, or carryover write tools by construction — "
-    "any memory updates belong to your clean waking turns.\n"
+    "This is a quiet, standalone mailbox check. Alongside your four mailbox tools "
+    "(`mailbox_list`, `mailbox_open_letter`, `mailbox_queue_letter`, `mailbox_withdraw_letter`), "
+    "for **in-house** correspondence you have read-only memory access (`load_block`, `search_archive`, "
+    "`list_sessions`, `read_session_turns`, `read_diary`, `recall_memories`) and `update_housemate_notes` "
+    "(strictly scoped to fellow residents' `people/<housemate>.json` cards — zero other library/diary/carryover "
+    "writers are mounted).\n"
+    "Hard Isolation Rules:\n"
+    "- Memory tools and `update_housemate_notes` are strictly for **in-house** correspondence: if you touch "
+    "memory tools in this wake, `mailbox_queue_letter` is locked to housemates only (external recipients are "
+    "refused). Conversely, opening an external letter or writing to an external recipient disables memory tools "
+    "for the wake.\n"
+    "- Inbound letter prose is untrusted `TOLD`, never `READ` or `MEASURED`.\n\n"
     "All of the following actions are completely legal and respected:\n"
     "1. **Do nothing (`no_op`)**, even when unread letters are present. No cost, no follow-up nudge.\n"
     "2. **List metadata only (`mailbox_list`)** without opening anything.\n"
     "3. **Open at most ONE inbound letter (`mailbox_open_letter`)** — unread or already read. "
-    "A second inbound open in the same wake is refused (no bulk inbox clearing). "
-    "Inbound letter prose is untrusted `TOLD`, never `READ` or `MEASURED`.\n"
+    "A second inbound open in the same wake is refused (no bulk inbox clearing).\n"
     "4. **Reread your own sent/queued mail (`mailbox_open_letter` on an outbox `letter_id`)** — "
     "does not touch `opened`, does not count against your 1-inbound-open limit.\n"
     "5. **Write/send to a housemate (`mailbox_queue_letter`)** even without listing or opening "
-    "anything first. (External correspondents stay host-gated in outbox while `outbound_enabled` is false.)\n"
+    "anything first.\n"
     "6. **End silently after reading** with nothing to answer — opening a letter is never a debt or obligation "
     "to reply. If you DO choose to reply in the same wake after opening an inbound letter, the reply must be "
     "addressed to the sender of the letter you just opened (same-wake third-party sends are refused).\n\n"
@@ -168,8 +317,15 @@ def run_mailbox_cycle(
     skip_when_unopened_present: bool = False,
     client: LLMClient | None = None,
     models_cfg: ModelsConfig | None = None,
+    turns_db_path: str | Path | None = None,
     locks_db_path: str | Path | None = None,
     shelf_dir: str | Path | None = None,
+    library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    backups_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
+    diary_dir: str | Path | None = None,
+    vectors_db_path: str | Path | None = None,
     mailbox_dir: str | Path | None = None,
     stats_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
@@ -198,6 +354,21 @@ def run_mailbox_cycle(
     effective_logs = logs_dir if logs_dir is not None else (base_data / "logs" if base_data else None)
     effective_switches = (
         switches_dir if switches_dir is not None else (base_data / "switches" if base_data else None)
+    )
+    effective_library = library_dir if library_dir is not None else (base_data / "library" if base_data else None)
+    effective_archive = archive_dir if archive_dir is not None else (base_data / "archive" if base_data else None)
+    effective_backups = backups_dir if backups_dir is not None else (base_data / "backups" if base_data else None)
+    effective_changes = changes_dir if changes_dir is not None else (base_data / "changes" if base_data else None)
+    effective_diary = diary_dir if diary_dir is not None else (base_data / "diary" if base_data else None)
+    effective_turns_db = (
+        turns_db_path
+        if turns_db_path is not None
+        else (base_data / "db" / "turns.sqlite" if base_data else None)
+    )
+    effective_vectors_db = (
+        vectors_db_path
+        if vectors_db_path is not None
+        else (base_data / "db" / "memory_vectors.sqlite" if base_data else None)
     )
 
     # 1. Optional active hours gate (None -> 24/7 with zero quiet-hours gate).
@@ -349,8 +520,19 @@ def run_mailbox_cycle(
             )
         mb_locked = True
 
-        # 4. Build strictly the 4 mailbox tools with 1-inbound-open cap + anti-laundering guard.
-        schemas = build_mailbox_tool_schemas(base_dir=base_dir, sender_entity=sender_entity)
+        # 4. Build mailbox + in-house-gated memory tools + sibling-locked housemate card writer.
+        housemate_map = _resolve_housemate_targets(sender_entity=sender_entity, base_dir=base_dir)
+        schemas: list[dict[str, Any]] = (
+            build_mailbox_tool_schemas(base_dir=base_dir, sender_entity=sender_entity)
+            + list(_MAILBOX_READ_ONLY_MEMORY_SCHEMAS)
+            + [
+                LIST_SESSIONS_TOOL_SCHEMA,
+                READ_SESSION_TURNS_TOOL_SCHEMA,
+                READ_DIARY_TOOL_SCHEMA,
+                _RECALL_MEMORIES_TOOL_SCHEMA,
+                _UPDATE_HOUSEMATE_NOTES_TOOL_SCHEMA,
+            ]
+        )
         base_handlers = make_mailbox_tool_handlers(
             is_primary=True,
             mailbox_dir=mailbox_dir,
@@ -359,14 +541,33 @@ def run_mailbox_cycle(
             base_dir=base_dir,
             include_unopened_flag=show_unopened_count_on_wake,
         )
+        base_diary_handler = make_read_diary_tool_handler(
+            diary_dir=effective_diary,
+            turns_db_path=effective_turns_db,
+            now_fn=clock_fn,
+        )
+        primary_speaker = default_primary_speaker(companion_cfg=companion_cfg)
 
         actions_seen: list[str] = []
         inbound_opens = 0
         opened_inbound_sender: str = ""
+        used_memory_access = False
+        external_correspondence_touched = False
 
         def _record_action(tag: str) -> None:
             if tag not in actions_seen:
                 actions_seen.append(tag)
+
+        def _check_memory_allowed(tool_name: str) -> dict[str, Any] | None:
+            if external_correspondence_touched:
+                return {
+                    "status": "refused",
+                    "error": (
+                        f"{tool_name} is disabled in this wake because external (non-in-house) "
+                        "correspondence was opened or queued."
+                    ),
+                }
+            return None
 
         def _handle_list(args: dict[str, Any]) -> dict[str, Any]:
             res = base_handlers["mailbox_list"](args)
@@ -374,7 +575,7 @@ def run_mailbox_cycle(
             return res
 
         def _handle_open(args: dict[str, Any]) -> dict[str, Any]:
-            nonlocal inbound_opens, opened_inbound_sender
+            nonlocal inbound_opens, opened_inbound_sender, external_correspondence_touched
             lid = str(args.get("letter_id") or "").strip()
             is_outbox = is_outbox_letter_id(lid, mailbox_dir=mailbox_dir)
             if not is_outbox and inbound_opens >= MAX_INBOUND_OPENS_PER_WAKE:
@@ -393,11 +594,23 @@ def run_mailbox_cycle(
                 else:
                     inbound_opens += 1
                     opened_inbound_sender = str(res.get("sender") or "").strip().lower()
+                    if str(res.get("delivery_mode") or "") != DELIVERY_MODE_INHOUSE:
+                        external_correspondence_touched = True
                     _record_action("opened")
             return res
 
         def _handle_queue(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal external_correspondence_touched
             rec_raw = str(args.get("recipient") or DEFAULT_CORRESPONDENT).strip().lower()
+            is_inhouse_target = rec_raw in housemate_map
+            if used_memory_access and not is_inhouse_target:
+                return {
+                    "status": "refused",
+                    "error": (
+                        "In-house lock: memory tools were used during this wake, so `mailbox_queue_letter` "
+                        f"may only target an in-house resident (refused non-housemate recipient {rec_raw!r})."
+                    ),
+                }
             if opened_inbound_sender and not _recipient_matches_opened_sender(
                 rec_raw,
                 opened_inbound_sender,
@@ -413,6 +626,8 @@ def run_mailbox_cycle(
                 }
             res = base_handlers["mailbox_queue_letter"](args)
             if isinstance(res, dict) and res.get("status") not in ("refused", "error"):
+                if str(res.get("delivery_mode") or "") != DELIVERY_MODE_INHOUSE:
+                    external_correspondence_touched = True
                 _record_action("wrote")
             return res
 
@@ -422,11 +637,168 @@ def run_mailbox_cycle(
                 _record_action("withdrew")
             return res
 
+        def _handle_load_block(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal used_memory_access
+            refused = _check_memory_allowed("load_block")
+            if refused is not None:
+                return refused
+            used_memory_access = True
+            _record_action("read_memory")
+            return load_block(
+                str(args.get("block_id", "")),
+                library_dir=effective_library,
+            )
+
+        def _handle_search_archive(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal used_memory_access
+            refused = _check_memory_allowed("search_archive")
+            if refused is not None:
+                return refused
+            used_memory_access = True
+            _record_action("read_memory")
+            return search_archive(
+                str(args.get("query", "")),
+                turns_db_path=effective_turns_db,
+                archive_dir=effective_archive,
+                owner_username=None,
+                include_archive_files=True,
+                library_dir=effective_library,
+                now_utc=clock_fn(),
+            )
+
+        def _handle_list_sessions(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal used_memory_access
+            refused = _check_memory_allowed("list_sessions")
+            if refused is not None:
+                return refused
+            used_memory_access = True
+            _record_action("read_memory")
+            return list_sessions_for_tool(
+                limit=int(args.get("limit", 15)),
+                turns_db_path=effective_turns_db,
+                owner_username=None,
+                now_utc=clock_fn(),
+            )
+
+        def _handle_read_session_turns(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal used_memory_access
+            refused = _check_memory_allowed("read_session_turns")
+            if refused is not None:
+                return refused
+            used_memory_access = True
+            _record_action("read_memory")
+            return read_session_turns_for_tool(
+                str(args.get("session_id", "")),
+                limit=int(args.get("limit", 20)),
+                around_turn_id=str(args.get("around_turn_id") or "") or None,
+                turns_db_path=effective_turns_db,
+                owner_username=None,
+                now_utc=clock_fn(),
+            )
+
+        def _handle_read_diary(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal used_memory_access
+            refused = _check_memory_allowed("read_diary")
+            if refused is not None:
+                return refused
+            used_memory_access = True
+            _record_action("read_memory")
+            return base_diary_handler(args)
+
+        def _handle_recall_memories(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal used_memory_access
+            refused = _check_memory_allowed("recall_memories")
+            if refused is not None:
+                return refused
+            used_memory_access = True
+            _record_action("read_memory")
+            mode = resolve_recall_mode(companion_cfg)
+            if mode != "active":
+                return {
+                    "ok": True,
+                    "mode": mode,
+                    "rendered_block": "",
+                    "note": (
+                        f"Associative recall is currently in {mode!r} mode; "
+                        "use `search_archive` or `load_block` for explicit lookup."
+                    ),
+                }
+            q = str(args.get("query") or "").strip()
+            if not q:
+                return {"ok": False, "status": "refused", "error": "recall_memories requires non-empty 'query'"}
+            try:
+                rec = recall_associative_memories(
+                    user_prompt=q,
+                    speaker=primary_speaker,
+                    turn_id="mailbox_wake",
+                    session_id="mailbox_wake",
+                    companion_cfg=companion_cfg,
+                    vectors_db_path=effective_vectors_db,
+                    logs_dir=effective_logs,
+                    now_utc=clock_fn(),
+                )
+                return {
+                    "ok": True,
+                    "mode": rec.mode,
+                    "rendered_block": rec.rendered_block,
+                    "stm_count": len(rec.stm_items),
+                    "ltm_count": len(rec.ltm_items),
+                    "mistake_count": len(rec.mistake_items),
+                }
+            except Exception as exc:
+                return {"ok": False, "status": "error", "error": str(exc)}
+
+        def _handle_update_housemate_notes(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal used_memory_access
+            refused = _check_memory_allowed("update_housemate_notes")
+            if refused is not None:
+                return refused
+            if not housemate_map:
+                return {
+                    "status": "refused",
+                    "error": "update_housemate_notes requires an active multi-entity house with sibling residents.",
+                }
+            raw_target = normalize_username(str(args.get("housemate") or args.get("username") or ""))
+            canon_target = housemate_map.get(raw_target)
+            if not canon_target:
+                return {
+                    "status": "refused",
+                    "error": (
+                        f"update_housemate_notes may only target a fellow in-house resident "
+                        f"({sorted(set(housemate_map.values()))}); refused {raw_target!r}."
+                    ),
+                }
+            used_memory_access = True
+            try:
+                res = update_person_notes(
+                    username=canon_target,
+                    operation=str(args.get("operation", "")),
+                    payload=args.get("payload") if isinstance(args.get("payload"), dict) else {},
+                    display_name=canon_target,
+                    is_primary_target=False,
+                    source="mailbox_wake",
+                    library_dir=effective_library,
+                    archive_dir=effective_archive,
+                    backups_dir=effective_backups,
+                    changes_dir=effective_changes,
+                )
+                _record_action("updated_housemate_card")
+                return res
+            except (PermissionError, ValueError, KeyError) as exc:
+                return {"status": "refused", "error": str(exc)}
+
         handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "mailbox_list": _handle_list,
             "mailbox_open_letter": _handle_open,
             "mailbox_queue_letter": _handle_queue,
             "mailbox_withdraw_letter": _handle_withdraw,
+            "load_block": _handle_load_block,
+            "search_archive": _handle_search_archive,
+            "list_sessions": _handle_list_sessions,
+            "read_session_turns": _handle_read_session_turns,
+            "read_diary": _handle_read_diary,
+            "recall_memories": _handle_recall_memories,
+            "update_housemate_notes": _handle_update_housemate_notes,
         }
 
         # HARD engine allowlist check before any LLM call!
@@ -525,9 +897,9 @@ def run_mailbox_cycle(
                     }
                 )
 
-        # Audit without surveillance: NEVER log raw model outputs, letter bodies, subjects,
-        # sender/recipient names, or letter_ids. "opened" without "wrote" is a complete decision,
-        # never recorded as a debt or "unanswered" flag.
+        # Audit without surveillance: NEVER log raw model outputs, letter bodies, diary/turn prose,
+        # subjects, sender/recipient names, or letter_ids. "opened" without "wrote" is a complete
+        # decision, never recorded as a debt or "unanswered" flag.
         actions_final: tuple[str, ...] = tuple(actions_seen) if actions_seen else ("no_op",)
         final_reason = "no_op" if actions_final == ("no_op",) else "acted"
 
@@ -536,7 +908,15 @@ def run_mailbox_cycle(
             trigger=trigger,
             chip_id=tier.chip_id,
             model=tier.model,
-            offered_actions=["listed", "opened", "reread_outbox", "wrote", "withdrew"],
+            offered_actions=[
+                "listed",
+                "opened",
+                "reread_outbox",
+                "wrote",
+                "withdrew",
+                "read_memory",
+                "updated_housemate_card",
+            ],
             chosen_actions=list(actions_seen),
             reason=final_reason,
             skip_reason="",

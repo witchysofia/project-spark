@@ -540,7 +540,11 @@ def queue_outbound_letter(
     from companion.guards.workload_budgets import is_workload_switched_off
 
     active_sender = sender_entity if sender_entity is not None else get_active_entity()
-    if active_sender is not None and mailbox_dir is None:
+    sender_mailbox_matches = active_sender is not None and (
+        mailbox_dir is None
+        or Path(mailbox_dir).resolve() == (active_sender.data_dir / "mailbox").resolve()
+    )
+    if sender_mailbox_matches:
         target_entity, reg = _resolve_inhouse_recipient(clean_recipient, base_dir=base_dir)
         if target_entity is not None and reg is not None:
             if target_entity.entity_id == active_sender.entity_id:

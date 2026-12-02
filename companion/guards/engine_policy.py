@@ -112,13 +112,21 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
         }
     ),
     # Dedicated Peer Mailbox loop separated from permanence (`sug_8a49400746ca`):
-    # mounts strictly the 4 mailbox tools — ZERO private readers, ZERO memory/house writers.
+    # mounts the 4 mailbox tools plus in-house-gated memory reads & sibling-only card writes
+    # (zero general house/library/diary/carryover writers; symmetric air-gap against external mail).
     "mailbox": frozenset(
         {
             "mailbox_list",
             "mailbox_open_letter",
             "mailbox_queue_letter",
             "mailbox_withdraw_letter",
+            "load_block",
+            "search_archive",
+            "list_sessions",
+            "read_session_turns",
+            "read_diary",
+            "recall_memories",
+            "update_housemate_notes",
         }
     ),
     # Sealed adversarial sandbox mounts strictly 4 read-only tools (ZERO network/browser/write tools).
@@ -192,7 +200,7 @@ ALLOWED_WRITE_SINKS: dict[str, frozenset[str]] = {
     ),
     "dream": frozenset({"memory_vectors", "dream_endorsement_queue"}),
     "permanence": frozenset({"reading_log", "carryover"}),
-    "mailbox": frozenset({"mailbox_outbox"}),
+    "mailbox": frozenset({"mailbox_outbox", "housemate_people_notes"}),
     "nightmares": frozenset(
         {
             "nightmares_sealed",
@@ -520,6 +528,7 @@ def validate_write_sink_payload(
         "memory_vectors",
         "dream_endorsement_queue",
         "mailbox_outbox",
+        "housemate_people_notes",
         "nightmares_sandbox_report",
     ):
         if not payload:

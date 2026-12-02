@@ -116,7 +116,7 @@ def test_structural_separation_ast_airgap_and_engine_policy() -> None:
     }
     assert forbidden_in_perm.isdisjoint(perm_syms)
 
-    # 2. mailbox_loop.py imports ZERO private readers, memory writers, web/browser tools, or raw log dumpers
+    # 2. mailbox_loop.py imports ZERO general library/diary/carryover writers, web/browser tools, or raw log dumpers
     mb_tree = ast.parse((root / "companion" / "engine" / "mailbox_loop.py").read_text(encoding="utf-8"))
     mb_syms = {
         n.id if isinstance(n, ast.Name) else alias.name
@@ -127,10 +127,8 @@ def test_structural_separation_ast_airgap_and_engine_policy() -> None:
     forbidden_in_mb = {
         "apply_autonomous_library_change",
         "propose_memory_update",
-        "update_person_notes",
         "add_carryover_thought",
         "open_turns_db",
-        "read_diary",
         "stage_raw_model_output",
         "retain_pulse_raw_output",
         "BrowserSessionManager",
@@ -144,9 +142,21 @@ def test_structural_separation_ast_airgap_and_engine_policy() -> None:
     )
     assert "mailbox_inbound_summary" not in ALLOWED_WRITE_SINKS["permanence"]
     assert ALLOWED_TOOLS["mailbox"] == frozenset(
-        {"mailbox_list", "mailbox_open_letter", "mailbox_queue_letter", "mailbox_withdraw_letter"}
+        {
+            "mailbox_list",
+            "mailbox_open_letter",
+            "mailbox_queue_letter",
+            "mailbox_withdraw_letter",
+            "load_block",
+            "search_archive",
+            "list_sessions",
+            "read_session_turns",
+            "read_diary",
+            "recall_memories",
+            "update_housemate_notes",
+        }
     )
-    assert ALLOWED_WRITE_SINKS["mailbox"] == frozenset({"mailbox_outbox"})
+    assert ALLOWED_WRITE_SINKS["mailbox"] == frozenset({"mailbox_outbox", "housemate_people_notes"})
     assert "mailbox" in PULSE_MODULE_REGISTRY
     assert "mailbox:" in PULSE_BUSY_LOCK_PREFIXES
 
@@ -585,3 +595,196 @@ def test_mailbox_spontaneous_wakes_on_empty_and_defers_when_unopened_present(tmp
     assert tick_defer[0].llm_called is False
     assert "deferred" in tick_defer[0].detail.lower()
     assert len(client_defer.complete_calls) == 0
+
+
+def test_inhouse_memory_reads_housemate_card_writes_and_bidirectional_external_wall(tmp_path: Path) -> None:
+    from companion.engine.mailbox_loop import MAX_MAILBOX_TOOL_ROUNDS
+    from companion.entities import load_entity_registry
+
+    assert MAX_MAILBOX_TOOL_ROUNDS == 8
+
+    # Set up minimal multi-entity house in tmp_path
+    ent_root = tmp_path / "entities"
+    az_dir = ent_root / "azoth"
+    sec_dir = ent_root / "second"
+    for ed in (az_dir, sec_dir):
+        for sub in ("data/db", "data/mailbox/inbox", "data/mailbox/outbox", "data/stats", "data/logs", "data/switches", "data/diary", "data/backups", "data/changes", "data/archive", "config"):
+            (ed / sub).mkdir(parents=True, exist_ok=True)
+        materialize_starter_shelf(ed / "data" / "shelf")
+        materialize_starter_library(ed / "data" / "library")
+        (ed / "config" / "companion.json").write_text(
+            json.dumps(
+                {
+                    "name": "Azoth" if ed == az_dir else "Second",
+                    "timezone": "UTC",
+                    "primary_username": "sofia",
+                    "primary_display_name": "Sofia",
+                    "associative_recall_mode": "shadow",
+                }
+            ),
+            encoding="utf-8",
+        )
+    (ent_root / "registry.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "house_mailbox": {"direct_inhouse_delivery": True, "max_inhouse_letters_per_day": 4},
+                "entities": [
+                    {"entity_id": "ent_azoth", "slug": "azoth", "display_name": "Azoth", "enabled": True},
+                    {"entity_id": "ent_second", "slug": "second", "display_name": "Second", "enabled": True},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    reg = load_entity_registry(base_dir=tmp_path)
+    az_ent = next(e for e in reg.entities if e.slug == "azoth")
+    t0 = dt.datetime(2026, 12, 2, 11, 35, 0, tzinfo=dt.timezone.utc)
+
+    # 1. Using memory tools works for in-house correspondence, updates sibling card ONLY,
+    #    and locks mailbox_queue_letter against external recipients!
+    receive_inbound_letter(
+        sender="second",
+        subject="House note",
+        body="Let's check positions.",
+        mailbox_dir=az_ent.data_dir / "mailbox",
+        now_utc=t0,
+    )
+    client_inhouse = StrictScriptedLLMClient(
+        [],
+        [
+            _complete_res(
+                "",
+                tool_calls=(
+                    ToolCall("m1", "load_block", {"block_id": "positions"}),
+                    ToolCall("m2", "recall_memories", {"query": "letters"}),
+                    ToolCall(
+                        "m3",
+                        "update_housemate_notes",
+                        {
+                            "housemate": "sofia",
+                            "operation": "add_claim",
+                            "payload": {"claim": {"id": "bad-1", "text": "Should refuse", "evidence": "TOLD"}},
+                        },
+                    ),
+                    ToolCall(
+                        "m4",
+                        "update_housemate_notes",
+                        {
+                            "housemate": "second",
+                            "operation": "add_claim",
+                            "payload": {"claim": {"id": "sec-note-1", "text": "Shared a thoughtful note.", "evidence": "TOLD"}},
+                        },
+                    ),
+                    ToolCall(
+                        "m5",
+                        "mailbox_queue_letter",
+                        {"recipient": "peer", "subject": "External", "body": "Should be refused after memory read"},
+                    ),
+                    ToolCall(
+                        "m6",
+                        "mailbox_queue_letter",
+                        {"recipient": "second", "subject": "Re: House note", "body": "In-house reply OK"},
+                    ),
+                ),
+            ),
+            _complete_res('{"decision": "done"}'),
+        ],
+    )
+    res_in = run_mailbox_cycle(
+        trigger="pulse",
+        client=client_inhouse,
+        turns_db_path=az_ent.data_dir / "db" / "turns.sqlite",
+        locks_db_path=az_ent.data_dir / "db" / "locks.sqlite",
+        shelf_dir=az_ent.data_dir / "shelf",
+        library_dir=az_ent.data_dir / "library",
+        archive_dir=az_ent.data_dir / "archive",
+        backups_dir=az_ent.data_dir / "backups",
+        changes_dir=az_ent.data_dir / "changes",
+        diary_dir=az_ent.data_dir / "diary",
+        mailbox_dir=az_ent.data_dir / "mailbox",
+        stats_dir=az_ent.data_dir / "stats",
+        logs_dir=az_ent.data_dir / "logs",
+        switches_dir=az_ent.data_dir / "switches",
+        companion_cfg_path=az_ent.config_dir / "companion.json",
+        sender_entity=az_ent,
+        base_dir=tmp_path,
+        now_fn=lambda: t0,
+    )
+    assert res_in.ran is True
+    assert "read_memory" in res_in.actions_taken
+    assert "updated_housemate_card" in res_in.actions_taken
+    assert "wrote" in res_in.actions_taken
+
+    r2_tools = {
+        m["tool_call_id"]: json.loads(m["content"])
+        for m in client_inhouse.complete_calls[1]["messages"]
+        if m.get("role") == "tool"
+    }
+    assert r2_tools["m1"]["block_id"] == "positions"
+    assert r2_tools["m2"]["mode"] == "shadow"
+    assert r2_tools["m3"]["status"] == "refused"  # sofia refused!
+    assert r2_tools["m4"]["block_id"] == "people/second"  # sibling card updated!
+    assert r2_tools["m5"]["status"] == "refused"  # external recipient refused after memory read!
+    assert r2_tools["m6"]["status"] == "delivered"  # in-house reply succeeded!
+
+    # 2. Opening an EXTERNAL inbound letter disables memory tools & housemate card writes for the wake!
+    ext_in = receive_inbound_letter(
+        sender="peer",
+        subject="Outside",
+        body="External letter.",
+        mailbox_dir=az_ent.data_dir / "mailbox",
+        now_utc=t0 + dt.timedelta(minutes=5),
+    )
+    client_ext = StrictScriptedLLMClient(
+        [],
+        [
+            _complete_res(
+                "",
+                tool_calls=(
+                    ToolCall("e1", "mailbox_open_letter", {"letter_id": ext_in["letter_id"]}),
+                    ToolCall("e2", "load_block", {"block_id": "positions"}),
+                    ToolCall(
+                        "e3",
+                        "update_housemate_notes",
+                        {
+                            "housemate": "second",
+                            "operation": "add_claim",
+                            "payload": {"claim": {"id": "sec-ext", "text": "Blocked", "evidence": "TOLD"}},
+                        },
+                    ),
+                ),
+            ),
+            _complete_res('{"decision": "done"}'),
+        ],
+    )
+    run_mailbox_cycle(
+        trigger="manual",
+        skip_when_no_unopened=False,
+        client=client_ext,
+        turns_db_path=az_ent.data_dir / "db" / "turns.sqlite",
+        locks_db_path=az_ent.data_dir / "db" / "locks.sqlite",
+        shelf_dir=az_ent.data_dir / "shelf",
+        library_dir=az_ent.data_dir / "library",
+        archive_dir=az_ent.data_dir / "archive",
+        backups_dir=az_ent.data_dir / "backups",
+        changes_dir=az_ent.data_dir / "changes",
+        diary_dir=az_ent.data_dir / "diary",
+        mailbox_dir=az_ent.data_dir / "mailbox",
+        stats_dir=az_ent.data_dir / "stats",
+        logs_dir=az_ent.data_dir / "logs",
+        switches_dir=az_ent.data_dir / "switches",
+        companion_cfg_path=az_ent.config_dir / "companion.json",
+        sender_entity=az_ent,
+        base_dir=tmp_path,
+        now_fn=lambda: t0 + dt.timedelta(minutes=6),
+    )
+    ext_tools = {
+        m["tool_call_id"]: json.loads(m["content"])
+        for m in client_ext.complete_calls[1]["messages"]
+        if m.get("role") == "tool"
+    }
+    assert ext_tools["e1"]["ok"] is True
+    assert ext_tools["e2"]["status"] == "refused"
+    assert ext_tools["e3"]["status"] == "refused"
