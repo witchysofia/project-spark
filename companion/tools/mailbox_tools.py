@@ -162,6 +162,7 @@ def make_mailbox_tool_handlers(
     now_fn: Callable[[], dt.datetime] | None = None,
     sender_entity: Any | None = None,
     base_dir: str | Path | None = None,
+    include_unopened_flag: bool = False,
 ) -> dict[str, Callable[[dict[str, Any]], dict[str, Any]]]:
     """Build primary-only mailbox tool handlers (hard-refusing guest sessions)."""
     if not is_primary:
@@ -171,7 +172,10 @@ def make_mailbox_tool_handlers(
         return now_fn() if now_fn is not None else None
 
     def _list(_args: dict[str, Any]) -> dict[str, Any]:
-        return list_mailbox_summary(mailbox_dir=mailbox_dir)
+        return list_mailbox_summary(
+            mailbox_dir=mailbox_dir,
+            include_unopened_flag=include_unopened_flag,
+        )
 
     def _open(args: dict[str, Any]) -> dict[str, Any]:
         try:

@@ -47,7 +47,18 @@
       "active_start_hour": 9,
       "active_end_hour": 23,
       "chip": "cheap",
-      "description": "Phase 5C air-gapped autonomous outward inquiry (curated feeds, serial reading, world window, study APIs, optional headed browser & peer mailbox metadata; zero private reads, max 2 reading ledger writes/cycle)."
+      "description": "Phase 5C air-gapped autonomous outward inquiry (curated feeds, serial reading, world window, study APIs, optional headed browser; zero private reads, max 2 reading ledger writes/cycle)."
+    },
+    "mailbox": {
+      "enabled": false,
+      "min_interval": "3h",
+      "max_interval": "5h",
+      "active_start_hour": null,
+      "active_end_hour": null,
+      "show_unopened_count_on_wake": true,
+      "skip_when_no_unopened": true,
+      "chip": "cheap",
+      "description": "Dedicated Peer Mailbox loop separated from permanence: counts-only wake, refusal-shaped action set, max 1 inbound open per wake with same-wake reply guard, zero memory writes by construction, 0-call empty preflight, non-surveillance audit logging."
     }
   }
 }

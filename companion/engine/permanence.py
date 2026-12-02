@@ -66,14 +66,8 @@ from companion.tools.browser_session import (
     load_browser_config,
     make_browser_tool_handlers,
 )
-from companion.tools.mailbox_tools import (
-    MAILBOX_TOOL_SCHEMAS,
-    build_mailbox_tool_schemas,
-    make_mailbox_tool_handlers,
-)
 from companion.tools.outward_activities import (
     OUTWARD_ACTIVITY_REGISTRY,
-    build_mailbox_activity_triage_summary,
     collect_outward_safe_seeds,
     run_feed_reading_activity,
     run_music_study_activity,
@@ -149,9 +143,7 @@ _PERMANENCE_SYSTEM_SUFFIX = (
     "2. **Read-Only Outward Posture:** Never claim sensory access you do not have (Clause V: "
     "`music_study` is strictly text-only; `visual_archive` requires a vision-capable chip).\n"
     "3. **Unattended Provenance:** Every `record_reading` write is automatically stamped "
-    "`origin='permanence_unattended'` and `human_reviewed=false` (capped at 2 entries/cycle).\n"
-    "4. **Peer Mailbox (if available):** Listing shows only existence/sender/optional subject/arrival date. "
-    "Leaving a letter unopened indefinitely is respected; queuing a draft never sends without the primary host's approval.\n\n"
+    "`origin='permanence_unattended'` and `human_reviewed=false` (capped at 2 entries/cycle).\n\n"
     "Respond at the end with ONLY a single valid JSON object:\n"
     '- Silence: {"decision": "silence", "activity": "<activity_id|none>", "skip_reason": "honest 1-sentence reason"}\n'
     '- Completed: {"decision": "done", "activity": "<activity_id>", "note": "brief factual note"}'
@@ -494,23 +486,6 @@ def run_permanence_cycle(
             schemas.extend(BROWSER_TOOL_SCHEMAS)
             handlers.update(b_handlers)
 
-        # Optional peer mailbox tools (strictly ZERO send capability; gated by mailbox.OFF).
-        mailbox_available = not is_workload_switched_off("mailbox", switches_dir=effective_switches)
-        mailbox_triage_line = "mailbox: disabled (mailbox.OFF)"
-        if mailbox_available:
-            schemas.extend(build_mailbox_tool_schemas())
-            handlers.update(
-                make_mailbox_tool_handlers(
-                    mailbox_dir=mailbox_dir,
-                    now_fn=clock_fn,
-                )
-            )
-            msum = build_mailbox_activity_triage_summary(mailbox_dir=mailbox_dir)
-            mailbox_triage_line = (
-                f"mailbox: available ({len(msum['letters'])} letter metadata row(s); "
-                "zero bodies opened during triage)"
-            )
-
         # Forced-provenance `record_reading` capped at MAX_LEDGER_ENTRIES_PER_CYCLE = 2!
         def _handle_permanence_record_reading(args: dict[str, Any]) -> dict[str, Any]:
             if len(recorded_ids) >= MAX_LEDGER_ENTRIES_PER_CYCLE:
@@ -577,10 +552,11 @@ def run_permanence_cycle(
         clock_block = build_clock_block(now_utc, companion_cfg.timezone)
         sys_prompt = shelf.rendered_text + clock_block + _PERMANENCE_SYSTEM_SUFFIX
 
-        avail_activities = ", ".join(sorted(OUTWARD_ACTIVITY_REGISTRY.keys()))
+        avail_activities = ", ".join(
+            sorted(k for k in OUTWARD_ACTIVITY_REGISTRY.keys() if k != "mailbox")
+        )
         user_msg = (
             f"available_activities: {avail_activities}\n"
-            f"{mailbox_triage_line}\n"
             f"max_reading_ledger_entries_this_cycle: {MAX_LEDGER_ENTRIES_PER_CYCLE}\n\n"
             "=== OUTWARD-SAFE CURIOSITY SEEDS (STRICTLY NON-PRIVATE) ===\n"
             + "\n".join(seed_lines)

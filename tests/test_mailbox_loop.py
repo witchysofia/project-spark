@@ -1,0 +1,495 @@
+"""Comprehensive tests for the Dedicated Peer Mailbox Pulse Engine (`sug_8a49400746ca`).
+
+Verifies every design invariant from the second resident's 10-point specification
+and her 4 review answers:
+1. Structural separation from `permanence.py` (AST air-gap + `engine_policy.py` allowlists).
+2. Counts-only wake payload (zero sender, subject, preview, or read receipts) +
+   per-entity `show_unopened_count_on_wake` toggle.
+3. Refusal-shaped action set: `no_op` with unread mail present, `mailbox_list` only
+   (with per-letter `unopened` bit when enabled), open 1 inbound letter and end
+   silently, reread own `outbox` (unfenced, doesn't consume 1-open cap), and
+   write a housemate without opening anything first.
+4. Hard-enforced 1-inbound-letter-per-wake cap + same-wake anti-laundering guard
+   (after opening an inbound letter from sender X, same-wake replies must be
+   addressed to X; third-party sends are refused).
+5. Near-free empty wake (`skip_when_no_unopened=True` -> 0 LLM calls) + kill switch (`mailbox.OFF`).
+6. Audit without surveillance: wake time, `had_pending`, coarse `actions_taken` ONLY —
+   strictly zero letter bodies, subjects, sender/recipient names, `letter_id`s, or
+   `raw_model_logs` prose dumps.
+7. 24/7 operation when `active_start_hour` / `active_end_hour` are `None` + pulse
+   module registration & `PULSE_BUSY_LOCK_PREFIXES`.
+"""
+
+from __future__ import annotations
+
+import ast
+import datetime as dt
+import json
+from pathlib import Path
+
+from companion.config import load_models_config
+from companion.engine.mailbox_loop import run_mailbox_cycle
+from companion.engine.pulse import (
+    PULSE_BUSY_LOCK_PREFIXES,
+    PULSE_MODULE_REGISTRY,
+    load_pulse_config,
+    run_pulse_tick,
+)
+from companion.guards.engine_policy import ALLOWED_TOOLS, ALLOWED_WRITE_SINKS
+from companion.llm.client import CompletionResult, ToolCall
+from companion.memory.library import materialize_starter_library
+from companion.memory.mailbox import (
+    build_mailbox_wake_counts,
+    list_mailbox_summary,
+    queue_outbound_letter,
+    receive_inbound_letter,
+)
+from companion.memory.shelf import materialize_starter_shelf
+from companion.memory.stats import load_decision_events
+from tests.test_commit5_engine import StrictScriptedLLMClient
+
+
+def _setup_isolated_env(tmp_path: Path) -> dict[str, Path]:
+    data_dir = tmp_path / "data"
+    shelf_dir = materialize_starter_shelf(data_dir / "shelf")
+    library_dir = materialize_starter_library(data_dir / "library")
+    for sub in ("db", "mailbox", "stats", "logs", "switches"):
+        (data_dir / sub).mkdir(parents=True, exist_ok=True)
+    comp_cfg = tmp_path / "companion.json"
+    comp_cfg.write_text(
+        json.dumps(
+            {
+                "name": "Resident",
+                "timezone": "UTC",
+                "primary_username": "sofia",
+                "primary_display_name": "Sofia",
+            }
+        ),
+        encoding="utf-8",
+    )
+    return {
+        "data_dir": data_dir,
+        "shelf_dir": shelf_dir,
+        "library_dir": library_dir,
+        "mailbox_dir": data_dir / "mailbox",
+        "stats_dir": data_dir / "stats",
+        "logs_dir": data_dir / "logs",
+        "switches_dir": data_dir / "switches",
+        "locks_db": data_dir / "db" / "locks.sqlite",
+        "turns_db": data_dir / "db" / "turns.sqlite",
+        "comp_cfg": comp_cfg,
+    }
+
+
+def _complete_res(
+    content: str = '{"decision": "done"}',
+    tool_calls: tuple[ToolCall, ...] = (),
+) -> CompletionResult:
+    tier = load_models_config().tiers["cheap"]
+    return CompletionResult(
+        content=content,
+        tool_calls=tool_calls,
+        chip_id="cheap",
+        model=tier.model,
+        endpoint=tier.endpoint,
+        prompt_tokens=80,
+        completion_tokens=20,
+    )
+
+
+def test_structural_separation_ast_airgap_and_engine_policy() -> None:
+    root = Path(__file__).resolve().parent.parent
+
+    # 1. permanence.py imports ZERO mailbox symbols
+    perm_tree = ast.parse((root / "companion" / "engine" / "permanence.py").read_text(encoding="utf-8"))
+    perm_syms = {
+        n.id if isinstance(n, ast.Name) else alias.name
+        for n in ast.walk(perm_tree)
+        for alias in (n.names if isinstance(n, ast.ImportFrom) else [None])
+        if isinstance(n, ast.Name) or alias is not None
+    }
+    forbidden_in_perm = {
+        "MAILBOX_TOOL_SCHEMAS",
+        "build_mailbox_tool_schemas",
+        "make_mailbox_tool_handlers",
+        "build_mailbox_activity_triage_summary",
+    }
+    assert forbidden_in_perm.isdisjoint(perm_syms)
+
+    # 2. mailbox_loop.py imports ZERO private readers, memory writers, web/browser tools, or raw log dumpers
+    mb_tree = ast.parse((root / "companion" / "engine" / "mailbox_loop.py").read_text(encoding="utf-8"))
+    mb_syms = {
+        n.id if isinstance(n, ast.Name) else alias.name
+        for n in ast.walk(mb_tree)
+        for alias in (n.names if isinstance(n, ast.ImportFrom) else [None])
+        if isinstance(n, ast.Name) or alias is not None
+    }
+    forbidden_in_mb = {
+        "apply_autonomous_library_change",
+        "propose_memory_update",
+        "update_person_notes",
+        "add_carryover_thought",
+        "open_turns_db",
+        "read_diary",
+        "stage_raw_model_output",
+        "retain_pulse_raw_output",
+        "BrowserSessionManager",
+        "make_web_search_tool_handler",
+    }
+    assert forbidden_in_mb.isdisjoint(mb_syms)
+
+    # 3. Engine policy allowlists & write sinks
+    assert ALLOWED_TOOLS["permanence"].isdisjoint(
+        {"mailbox_list", "mailbox_open_letter", "mailbox_queue_letter", "mailbox_withdraw_letter"}
+    )
+    assert "mailbox_inbound_summary" not in ALLOWED_WRITE_SINKS["permanence"]
+    assert ALLOWED_TOOLS["mailbox"] == frozenset(
+        {"mailbox_list", "mailbox_open_letter", "mailbox_queue_letter", "mailbox_withdraw_letter"}
+    )
+    assert ALLOWED_WRITE_SINKS["mailbox"] == frozenset({"mailbox_outbox"})
+    assert "mailbox" in PULSE_MODULE_REGISTRY
+    assert "mailbox:" in PULSE_BUSY_LOCK_PREFIXES
+
+
+def test_empty_wake_zero_llm_calls_and_kill_switch(tmp_path: Path) -> None:
+    env = _setup_isolated_env(tmp_path)
+    t0 = dt.datetime(2026, 12, 2, 3, 15, 0, tzinfo=dt.timezone.utc)  # 03:15 UTC (24/7 works!)
+    client = StrictScriptedLLMClient([], [])
+
+    # 0 unopened letters -> 0 LLM calls (`skipped_empty`)
+    res = run_mailbox_cycle(
+        trigger="pulse",
+        active_start_hour=None,
+        active_end_hour=None,
+        skip_when_no_unopened=True,
+        client=client,
+        locks_db_path=env["locks_db"],
+        shelf_dir=env["shelf_dir"],
+        mailbox_dir=env["mailbox_dir"],
+        stats_dir=env["stats_dir"],
+        logs_dir=env["logs_dir"],
+        switches_dir=env["switches_dir"],
+        companion_cfg_path=env["comp_cfg"],
+        now_fn=lambda: t0,
+    )
+    assert res.ran is False
+    assert res.reason == "skipped_empty"
+    assert res.had_pending is False
+    assert res.llm_calls == 0
+    assert len(client.complete_calls) == 0
+
+    # Kill switch `mailbox.OFF` halts with 0 LLM calls even when unread mail exists
+    receive_inbound_letter(
+        sender="azoth",
+        subject="Late note",
+        body="Secret prose body.",
+        mailbox_dir=env["mailbox_dir"],
+        now_utc=t0,
+    )
+    (env["switches_dir"] / "mailbox.OFF").write_text("off", encoding="utf-8")
+    res_off = run_mailbox_cycle(
+        trigger="pulse",
+        client=client,
+        locks_db_path=env["locks_db"],
+        shelf_dir=env["shelf_dir"],
+        mailbox_dir=env["mailbox_dir"],
+        stats_dir=env["stats_dir"],
+        logs_dir=env["logs_dir"],
+        switches_dir=env["switches_dir"],
+        companion_cfg_path=env["comp_cfg"],
+        now_fn=lambda: t0,
+    )
+    assert res_off.ran is False
+    assert res_off.reason == "switched_off"
+    assert res_off.llm_calls == 0
+
+
+def test_counts_only_wake_payload_and_noop_with_unread_present(tmp_path: Path) -> None:
+    env = _setup_isolated_env(tmp_path)
+    t0 = dt.datetime(2026, 12, 2, 4, 0, 0, tzinfo=dt.timezone.utc)
+    secret_body = "UNIQUE_SECRET_LETTER_PROSE_9911"
+    secret_subj = "UNIQUE_SUBJECT_TITLE_7722"
+
+    in1 = receive_inbound_letter(
+        sender="azoth",
+        subject=secret_subj,
+        body=secret_body,
+        mailbox_dir=env["mailbox_dir"],
+        now_utc=t0,
+    )
+    queue_outbound_letter(
+        subject="My old letter",
+        body="My own prose.",
+        recipient="peer",
+        mailbox_dir=env["mailbox_dir"],
+        now_utc=t0,
+    )
+
+    counts = build_mailbox_wake_counts(mailbox_dir=env["mailbox_dir"])
+    assert counts == {"inbox_total": 1, "inbox_unopened": 1, "outbox_total": 1}
+
+    # Resident chooses no_op even though 1 unread letter is waiting
+    client = StrictScriptedLLMClient([], [_complete_res('{"decision": "no_op"}')])
+    res = run_mailbox_cycle(
+        trigger="pulse",
+        show_unopened_count_on_wake=True,
+        client=client,
+        locks_db_path=env["locks_db"],
+        shelf_dir=env["shelf_dir"],
+        mailbox_dir=env["mailbox_dir"],
+        stats_dir=env["stats_dir"],
+        logs_dir=env["logs_dir"],
+        switches_dir=env["switches_dir"],
+        companion_cfg_path=env["comp_cfg"],
+        now_fn=lambda: t0,
+    )
+    assert res.ran is True
+    assert res.reason == "no_op"
+    assert res.had_pending is True
+    assert res.actions_taken == ("no_op",)
+    assert res.llm_calls == 1
+
+    # Verify wake prompt has counts ONLY — zero sender, zero subject, zero preview/prose!
+    wake_user_msg = client.complete_calls[0]["messages"][0]["content"]
+    assert "inbox: 1 letter(s), 1 unread; outbox: 1 letter(s)" in wake_user_msg
+    assert "azoth" not in wake_user_msg.lower()
+    assert secret_subj not in wake_user_msg
+    assert secret_body not in wake_user_msg
+
+    # Verify letter stayed unopened
+    raw = json.loads((env["mailbox_dir"] / "inbox" / f"{in1['letter_id']}.json").read_text(encoding="utf-8"))
+    assert raw["opened"] is False
+
+
+def test_list_unopened_flag_one_inbound_cap_outbox_exempt_and_anti_laundering_guard(tmp_path: Path) -> None:
+    env = _setup_isolated_env(tmp_path)
+    t0 = dt.datetime(2026, 12, 2, 5, 0, 0, tzinfo=dt.timezone.utc)
+    secret_a = "SECRET_BODY_ALPHA_3344"
+    secret_b = "SECRET_BODY_BETA_5566"
+
+    l1 = receive_inbound_letter(
+        sender="azoth",
+        subject="First",
+        body=secret_a,
+        mailbox_dir=env["mailbox_dir"],
+        now_utc=t0,
+    )
+    l2 = receive_inbound_letter(
+        sender="third_party",
+        subject="Second",
+        body=secret_b,
+        mailbox_dir=env["mailbox_dir"],
+        now_utc=t0 + dt.timedelta(minutes=5),
+    )
+    own = queue_outbound_letter(
+        subject="Mine",
+        body="My own earlier draft.",
+        recipient="azoth",
+        mailbox_dir=env["mailbox_dir"],
+        now_utc=t0,
+    )
+
+    # Clause 1 default list_mailbox_summary stays strict (no `unopened`), opt-in exposes per-letter `unopened`
+    strict_list = list_mailbox_summary(mailbox_dir=env["mailbox_dir"])
+    assert "unopened" not in strict_list["inbound"][0]
+    flagged_list = list_mailbox_summary(mailbox_dir=env["mailbox_dir"], include_unopened_flag=True)
+    assert flagged_list["inbound"][0]["unopened"] is True
+    assert "opened" not in flagged_list["outbox"][0]
+
+    # Scripted wake:
+    # Round 0: list -> opens l1 (azoth) -> tries 2nd inbound open l2 (REFUSED) ->
+    #          rereads own outbox (ALLOWED) -> tries replying to third_party (REFUSED by anti-laundering) ->
+    #          replies to azoth (ALLOWED)
+    client = StrictScriptedLLMClient(
+        [],
+        [
+            _complete_res(
+                "",
+                tool_calls=(
+                    ToolCall("c1", "mailbox_list", {}),
+                    ToolCall("c2", "mailbox_open_letter", {"letter_id": l1["letter_id"]}),
+                    ToolCall("c3", "mailbox_open_letter", {"letter_id": l2["letter_id"]}),
+                    ToolCall("c4", "mailbox_open_letter", {"letter_id": own["letter_id"]}),
+                    ToolCall(
+                        "c5",
+                        "mailbox_queue_letter",
+                        {"recipient": "third_party", "subject": "Laundered", "body": "Nope"},
+                    ),
+                    ToolCall(
+                        "c6",
+                        "mailbox_queue_letter",
+                        {"recipient": "azoth", "subject": "Re: First", "body": "Replying to you."},
+                    ),
+                ),
+            ),
+            _complete_res('{"decision": "done"}'),
+        ],
+    )
+    res = run_mailbox_cycle(
+        trigger="pulse",
+        show_unopened_count_on_wake=True,
+        client=client,
+        locks_db_path=env["locks_db"],
+        shelf_dir=env["shelf_dir"],
+        mailbox_dir=env["mailbox_dir"],
+        stats_dir=env["stats_dir"],
+        logs_dir=env["logs_dir"],
+        switches_dir=env["switches_dir"],
+        companion_cfg_path=env["comp_cfg"],
+        now_fn=lambda: t0,
+    )
+    assert res.ran is True
+    assert res.reason == "acted"
+    assert set(res.actions_taken) == {"listed", "opened", "reread_outbox", "wrote"}
+
+    # Inspect tool responses sent back into round 2 messages
+    round2_msgs = client.complete_calls[1]["messages"]
+    tool_results = {
+        m["tool_call_id"]: json.loads(m["content"])
+        for m in round2_msgs
+        if m.get("role") == "tool"
+    }
+    # c1: mailbox_list included per-letter `unopened`
+    assert all("unopened" in row for row in tool_results["c1"]["inbound"])
+    # c2: first inbound open succeeded
+    assert tool_results["c2"]["ok"] is True
+    assert tool_results["c2"]["folder"] == "inbox"
+    # c3: 2nd inbound open HARD-REFUSED
+    assert tool_results["c3"]["ok"] is False
+    assert tool_results["c3"]["status"] == "refused"
+    assert "limit reached" in tool_results["c3"]["error"].lower()
+    # c4: own outbox reread SUCCEEDED even after inbound open cap hit!
+    assert tool_results["c4"]["ok"] is True
+    assert tool_results["c4"]["folder"] == "outbox"
+    assert tool_results["c4"]["body"] == "My own earlier draft."
+    # c5: third-party send after opening azoth's letter HARD-REFUSED by anti-laundering guard!
+    assert tool_results["c5"]["status"] == "refused"
+    assert "anti-laundering" in tool_results["c5"]["error"].lower()
+    # c6: reply to azoth (sender of opened letter) SUCCEEDED!
+    assert tool_results["c6"]["status"] == "awaiting_host_approval"
+
+    # Verify l2 remained unopened on disk
+    raw_l2 = json.loads((env["mailbox_dir"] / "inbox" / f"{l2['letter_id']}.json").read_text(encoding="utf-8"))
+    assert raw_l2["opened"] is False
+
+    # Audit without surveillance: ZERO letter bodies, subjects, sender names, or letter_ids in logs/stats!
+    events = load_decision_events(stats_dir=env["stats_dir"])
+    assert len(events) == 1
+    ev_blob = json.dumps(events[0])
+    assert events[0]["kind"] == "mailbox"
+    assert events[0]["had_pending"] is True
+    assert secret_a not in ev_blob
+    assert secret_b not in ev_blob
+    assert l1["letter_id"] not in ev_blob
+    assert "azoth" not in ev_blob.lower()
+
+    log_files = list(env["logs_dir"].rglob("*"))
+    for lf in log_files:
+        if lf.is_file():
+            txt = lf.read_text(encoding="utf-8", errors="replace")
+            assert secret_a not in txt
+            assert secret_b not in txt
+            assert l1["letter_id"] not in txt
+    # Raw model logs directory must NOT contain mailbox prose dumps
+    assert not (env["logs_dir"] / "raw_model_logs").exists()
+
+
+def test_write_without_opening_and_pulse_config_defaults(tmp_path: Path) -> None:
+    env = _setup_isolated_env(tmp_path)
+    t0 = dt.datetime(2026, 12, 2, 6, 0, 0, tzinfo=dt.timezone.utc)
+
+    # Unread mail from azoth sits unopened; resident writes directly to another correspondent without opening!
+    l1 = receive_inbound_letter(
+        sender="azoth",
+        subject="Waiting",
+        body="Still unread.",
+        mailbox_dir=env["mailbox_dir"],
+        now_utc=t0,
+    )
+    client = StrictScriptedLLMClient(
+        [],
+        [
+            _complete_res(
+                "",
+                tool_calls=(
+                    ToolCall(
+                        "w1",
+                        "mailbox_queue_letter",
+                        {"recipient": "peer", "subject": "Unprompted", "body": "Writing without opening."},
+                    ),
+                ),
+            ),
+            _complete_res('{"decision": "done"}'),
+        ],
+    )
+    res = run_mailbox_cycle(
+        trigger="pulse",
+        client=client,
+        locks_db_path=env["locks_db"],
+        shelf_dir=env["shelf_dir"],
+        mailbox_dir=env["mailbox_dir"],
+        stats_dir=env["stats_dir"],
+        logs_dir=env["logs_dir"],
+        switches_dir=env["switches_dir"],
+        companion_cfg_path=env["comp_cfg"],
+        now_fn=lambda: t0,
+    )
+    assert res.ran is True
+    assert res.actions_taken == ("wrote",)
+    raw_l1 = json.loads((env["mailbox_dir"] / "inbox" / f"{l1['letter_id']}.json").read_text(encoding="utf-8"))
+    assert raw_l1["opened"] is False  # wrote without opening anything!
+
+    # Starter config/pulse.json has mailbox disabled by default, 3h..5h, 24/7 (None active hours)
+    cfg = load_pulse_config()
+    assert "mailbox" in cfg.modules
+    mb_mod = cfg.modules["mailbox"]
+    assert mb_mod.enabled is False
+    assert mb_mod.min_interval == "3h"
+    assert mb_mod.max_interval == "5h"
+    assert mb_mod.active_start_hour is None
+    assert mb_mod.active_end_hour is None
+    assert mb_mod.show_unopened_count_on_wake is True
+    assert mb_mod.skip_when_no_unopened is True
+
+    # Pulse tick dispatches `"mailbox"` cleanly
+    pulse_cfg_path = tmp_path / "pulse.json"
+    pulse_cfg_path.write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "poll_interval_seconds": 60,
+                "modules": {
+                    "mailbox": {
+                        "enabled": True,
+                        "min_interval": "3h",
+                        "max_interval": "5h",
+                        "active_start_hour": None,
+                        "active_end_hour": None,
+                        "show_unopened_count_on_wake": True,
+                        "skip_when_no_unopened": True,
+                        "chip": "cheap",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    client_pulse = StrictScriptedLLMClient([], [_complete_res('{"decision": "no_op"}')])
+    tick_res = run_pulse_tick(
+        force_module="mailbox",
+        pulse_cfg_path=pulse_cfg_path,
+        client=client_pulse,
+        turns_db_path=env["turns_db"],
+        locks_db_path=env["locks_db"],
+        shelf_dir=env["shelf_dir"],
+        library_dir=env["library_dir"],
+        stats_dir=env["stats_dir"],
+        logs_dir=env["logs_dir"],
+        switches_dir=env["switches_dir"],
+        companion_cfg_path=env["comp_cfg"],
+        now_fn=lambda: t0,
+    )
+    assert len(tick_res) == 1
+    assert tick_res[0].module == "mailbox"
+    assert tick_res[0].status == "executed"
+    assert tick_res[0].llm_called is True

@@ -110,6 +110,7 @@ PULSE_BUSY_LOCK_PREFIXES: tuple[str, ...] = (
     "reach_out:",
     "nightmares:",
     "permanence:",
+    "mailbox:",
     "browser:",
 )
 PULSE_RATE_LIMIT_BACKOFF_SECONDS: float = 300.0
@@ -196,8 +197,10 @@ class PulseModuleConfig:
     quiet_idle_minutes: int = 30
     quiet_night_start_hour: int = 2
     quiet_night_end_hour: int = 8
-    active_start_hour: int = 9
-    active_end_hour: int = 23
+    active_start_hour: int | None = 9
+    active_end_hour: int | None = 23
+    show_unopened_count_on_wake: bool = True
+    skip_when_no_unopened: bool = True
 
 
 class PulseModulesDict(dict[str, PulseModuleConfig]):
@@ -286,6 +289,8 @@ def load_pulse_config(cfg_path: str | Path | None = None) -> PulseConfig:
             entry.get("chip", "cheap"),
             allow_premium=(str(name) in PREMIUM_CAPABLE_PULSE_MODULES),
         )
+        raw_act_start = entry.get("active_start_hour", None if str(name) == "mailbox" else 9)
+        raw_act_end = entry.get("active_end_hour", None if str(name) == "mailbox" else 23)
         modules[str(name)] = PulseModuleConfig(
             name=str(name),
             enabled=bool(entry.get("enabled", True)),
@@ -298,8 +303,10 @@ def load_pulse_config(cfg_path: str | Path | None = None) -> PulseConfig:
             quiet_idle_minutes=max(1, int(entry.get("quiet_idle_minutes", 30))),
             quiet_night_start_hour=int(entry.get("quiet_night_start_hour", 2)) % 24,
             quiet_night_end_hour=int(entry.get("quiet_night_end_hour", 8)) % 24,
-            active_start_hour=int(entry.get("active_start_hour", 9)) % 24,
-            active_end_hour=int(entry.get("active_end_hour", 23)) % 24,
+            active_start_hour=(int(raw_act_start) % 24) if raw_act_start is not None else None,
+            active_end_hour=(int(raw_act_end) % 24) if raw_act_end is not None else None,
+            show_unopened_count_on_wake=bool(entry.get("show_unopened_count_on_wake", True)),
+            skip_when_no_unopened=bool(entry.get("skip_when_no_unopened", True)),
         )
 
     return PulseConfig(
@@ -1111,6 +1118,74 @@ def _run_permanence_pulse_module(
 register_pulse_module("permanence", _run_permanence_pulse_module)
 
 
+def _run_mailbox_pulse_module(
+    *,
+    mod_cfg: PulseModuleConfig,
+    client: LLMClient | None,
+    models_cfg: ModelsConfig | None,
+    turns_db_path: str | Path | None,
+    locks_db_path: str | Path | None,
+    shelf_dir: str | Path | None,
+    companion_cfg_path: str | Path | None,
+    now_fn: Callable[[], dt.datetime],
+    library_dir: str | Path | None = None,
+    mailbox_dir: str | Path | None = None,
+    stats_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    switches_dir: str | Path | None = None,
+    **_extra: Any,
+) -> tuple[str, str, bool]:
+    from companion.engine.mailbox_loop import run_mailbox_cycle
+
+    eff_mailbox_dir = mailbox_dir
+    if eff_mailbox_dir is None and library_dir is not None:
+        eff_mailbox_dir = Path(library_dir).parent / "mailbox"
+    elif eff_mailbox_dir is None and shelf_dir is not None:
+        eff_mailbox_dir = Path(shelf_dir).parent / "mailbox"
+
+    res = run_mailbox_cycle(
+        trigger="pulse",
+        chip_override=mod_cfg.chip,
+        active_start_hour=mod_cfg.active_start_hour,
+        active_end_hour=mod_cfg.active_end_hour,
+        show_unopened_count_on_wake=mod_cfg.show_unopened_count_on_wake,
+        skip_when_no_unopened=mod_cfg.skip_when_no_unopened,
+        client=client,
+        models_cfg=models_cfg,
+        locks_db_path=locks_db_path,
+        shelf_dir=shelf_dir,
+        mailbox_dir=eff_mailbox_dir,
+        stats_dir=stats_dir,
+        logs_dir=logs_dir,
+        switches_dir=switches_dir,
+        companion_cfg_path=companion_cfg_path,
+        now_fn=now_fn,
+    )
+    if res.reason == "outside_active_hours":
+        return "outside_active_hours", "outside active hours", False
+    if res.reason in ("switched_off", "budget_halted"):
+        return "skipped_empty", f"mailbox {res.reason}", False
+    if res.reason == "busy":
+        return "yielded_busy", "mailbox lock busy", False
+    if res.reason == "skipped_empty":
+        return "skipped_empty", "mailbox: 0 unopened (0 calls)", False
+
+    acted = 0 if res.actions_taken == ("no_op",) else len(res.actions_taken)
+    summary = f"mailbox: {','.join(res.actions_taken)} ({res.llm_calls} call)"
+    _record_pulse_outcome_meta(
+        turns_db_path,
+        "mailbox",
+        event_ts=now_fn().timestamp(),
+        action_count=acted,
+        color=pulse_attention_color(acted),
+        summary=summary,
+    )
+    return "executed", summary, res.llm_calls > 0
+
+
+register_pulse_module("mailbox", _run_mailbox_pulse_module)
+
+
 def run_pulse_tick(
     *,
     force_module: str | None = None,
@@ -1528,7 +1603,7 @@ def run_pulse_tick(
             status = "error"
             detail = _format_pulse_exception_detail(exc)
             llm_called = True
-            if name in ("self_reflection", "tune", "dreamcycle", "idle_thoughts", "reach_out", "dream", "permanence"):
+            if name in ("self_reflection", "tune", "dreamcycle", "idle_thoughts", "reach_out", "dream", "permanence", "mailbox"):
                 try:
                     _record_pulse_outcome_meta(
                         turns_db_path,
@@ -1587,7 +1662,7 @@ def run_pulse_tick(
                 # Gently re-check in 30m without advancing last_run_ts or burning calls.
                 new_next_ts = now_epoch + 1800.0
                 set_meta(turns_con, _meta_next_key(name), str(new_next_ts))
-            elif name == "permanence" and status == "outside_active_hours":
+            elif name in ("permanence", "mailbox") and status == "outside_active_hours":
                 new_next_ts = now_epoch + 1800.0
                 set_meta(turns_con, _meta_next_key(name), str(new_next_ts))
             else:

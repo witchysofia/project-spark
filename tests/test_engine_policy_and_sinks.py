@@ -52,6 +52,7 @@ def test_engine_tool_allowlists_cover_all_engines_and_exclude_house_write_tools(
         "tune",
         "dream",
         "permanence",
+        "mailbox",
         "nightmares",
     }
     assert set(ALLOWED_TOOLS.keys()) == expected_engines

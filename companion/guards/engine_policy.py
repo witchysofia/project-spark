@@ -109,6 +109,12 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
             "browser_screenshot",
             "browser_bookmark",
             "browser_session_control",
+        }
+    ),
+    # Dedicated Peer Mailbox loop separated from permanence (`sug_8a49400746ca`):
+    # mounts strictly the 4 mailbox tools — ZERO private readers, ZERO memory/house writers.
+    "mailbox": frozenset(
+        {
             "mailbox_list",
             "mailbox_open_letter",
             "mailbox_queue_letter",
@@ -121,8 +127,8 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
     ),
 }
 
-# Permanence conditionally mounts web_search/fetch_webpage, browser_*, and mailbox_*
-# based on config/web_search.json, config/browser.json, and data/switches/mailbox.OFF.
+# Permanence conditionally mounts web_search/fetch_webpage and browser_*
+# based on config/web_search.json and config/browser.json.
 _CONDITIONAL_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
     "permanence": frozenset(
         {
@@ -142,10 +148,6 @@ _CONDITIONAL_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
             "browser_screenshot",
             "browser_bookmark",
             "browser_session_control",
-            "mailbox_list",
-            "mailbox_open_letter",
-            "mailbox_queue_letter",
-            "mailbox_withdraw_letter",
         }
     )
 }
@@ -189,7 +191,8 @@ ALLOWED_WRITE_SINKS: dict[str, frozenset[str]] = {
         }
     ),
     "dream": frozenset({"memory_vectors", "dream_endorsement_queue"}),
-    "permanence": frozenset({"reading_log", "carryover", "mailbox_inbound_summary"}),
+    "permanence": frozenset({"reading_log", "carryover"}),
+    "mailbox": frozenset({"mailbox_outbox"}),
     "nightmares": frozenset(
         {
             "nightmares_sealed",
@@ -516,7 +519,7 @@ def validate_write_sink_payload(
     if clean_sink in (
         "memory_vectors",
         "dream_endorsement_queue",
-        "mailbox_inbound_summary",
+        "mailbox_outbox",
         "nightmares_sandbox_report",
     ):
         if not payload:

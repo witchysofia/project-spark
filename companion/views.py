@@ -96,6 +96,7 @@ from companion.engine.reachout import (
     run_reachout_knock,
 )
 from companion.engine.dream import run_biological_sleep
+from companion.engine.mailbox_loop import run_mailbox_cycle
 from companion.engine.permanence import run_permanence_cycle
 from companion.engine.reflection import run_self_reflection
 from companion.engine.session_titles import maybe_spawn_session_title_thread
@@ -2943,6 +2944,48 @@ def run_permanence_view(request: HttpRequest) -> HttpResponse:
             )
         else:
             notice = f"Permanence Cycle skipped ({res.reason}): {res.skip_reason}"
+    except Exception as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        _reflection_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def run_mailbox_view(request: HttpRequest) -> HttpResponse:
+    companion_cfg = load_companion_config()
+    notice = ""
+    error = ""
+    try:
+        show_unopened = True
+        chip_override = "cheap"
+        try:
+            pcfg = load_pulse_config()
+            if "mailbox" in pcfg.modules:
+                show_unopened = pcfg.modules["mailbox"].show_unopened_count_on_wake
+                chip_override = pcfg.modules["mailbox"].chip
+        except Exception:
+            pass
+        res = run_mailbox_cycle(
+            trigger="manual",
+            chip_override=chip_override,
+            show_unopened_count_on_wake=show_unopened,
+            skip_when_no_unopened=False,
+            client=get_llm_client(),
+        )
+        if res.ran:
+            actions_csv = ", ".join(res.actions_taken)
+            notice = (
+                f"{companion_cfg.effective_name} ran Mailbox Wake: "
+                f"actions=[{actions_csv}] ({res.llm_calls} call(s), chip={res.chip_id})."
+            )
+        else:
+            notice = f"Mailbox Wake skipped ({res.reason})."
     except Exception as exc:
         error = str(exc)
 

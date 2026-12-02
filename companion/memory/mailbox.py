@@ -194,11 +194,16 @@ def receive_inbound_letter(
 def list_mailbox_summary(
     *,
     mailbox_dir: str | Path | None = None,
+    include_unopened_flag: bool = False,
 ) -> dict[str, Any]:
     """Read-only mailbox listing for the companion obeying Clauses 1, 2, 3, 4, 5, 8, and 9.
 
     - Inbound entries contain ONLY `letter_id`, `sender`, `subject`, `arrival_at_utc`
       (plus explicit `delivery_status`/`refusal_statement` if misdelivered/refused).
+      When `include_unopened_flag=True` (resident-configured for the dedicated mailbox
+      loop so the 1-inbound-open cap is usable without gambling), each inbound entry
+      also includes its own-inbox `"unopened": bool` bit; outbox stays untouched
+      (zero recipient read receipts).
     - STRICTLY ZERO preview, ZERO snippet, ZERO badge, ZERO unread counter, ZERO body decoding,
       and ZERO mutation to `opened`.
     """
@@ -213,6 +218,8 @@ def list_mailbox_summary(
             "subject": str(rec.get("subject", "")),  # Clause 2: "" is valid first-class state
             "arrival_at_utc": str(rec.get("arrival_at_utc") or ""),  # Clause 3: arrival, never sent_at
         }
+        if include_unopened_flag:
+            item["unopened"] = not bool(rec.get("opened", False))
         dstat = str(rec.get("delivery_status") or "delivered")
         if dstat != "delivered":
             item["delivery_status"] = dstat
@@ -240,6 +247,42 @@ def list_mailbox_summary(
         "inbound": inbound_list,
         "outbox": outbox_list,
     }
+
+
+def build_mailbox_wake_counts(
+    *,
+    mailbox_dir: str | Path | None = None,
+) -> dict[str, int]:
+    """Read-only counts for the resident's own dedicated mailbox wake payload.
+
+    Strictly zero sender, zero subject, zero preview, zero prose, zero mutation to `opened`.
+    Never expose `inbox_unopened` to host UI views, `/api/menu-status/`, or other residents.
+    """
+    inbound_records = _iter_folder_records(_inbox_dir(mailbox_dir))
+    outbox_records = _iter_folder_records(_outbox_dir(mailbox_dir))
+    delivered_inbound = [
+        r for r in inbound_records if str(r.get("delivery_status") or "delivered") == "delivered"
+    ]
+    unopened = sum(1 for r in delivered_inbound if not bool(r.get("opened", False)))
+    return {
+        "inbox_total": len(delivered_inbound),
+        "inbox_unopened": unopened,
+        "outbox_total": len(outbox_records),
+    }
+
+
+def is_outbox_letter_id(
+    letter_id: str,
+    *,
+    mailbox_dir: str | Path | None = None,
+) -> bool:
+    """Return True iff `letter_id` corresponds to an existing file in `outbox/` (strictly read-only)."""
+    lid = (letter_id or "").strip()
+    if not _LETTER_ID_RE.fullmatch(lid):
+        return False
+    base = _outbox_dir(mailbox_dir).resolve()
+    target = (base / f"{lid}.json").resolve()
+    return target.parent == base and target.is_file()
 
 
 def _default_logs_dir_for_mailbox(

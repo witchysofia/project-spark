@@ -95,6 +95,7 @@ _ROOM_ROUTE_SPECS: tuple[tuple[str, Callable[..., Any], str], ...] = (
         "resolve_nightmare_review",
     ),
     ("reflection/permanence/", views.run_permanence_view, "run_permanence"),
+    ("reflection/mailbox/", views.run_mailbox_view, "run_mailbox"),
     ("reflection/browser/close/", views.close_browser_session_view, "close_browser_session"),
     (
         "reading-log/<str:claim_id>/mark-reviewed/",
