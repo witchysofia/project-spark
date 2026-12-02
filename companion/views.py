@@ -1495,7 +1495,7 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                 models_cfg=models_cfg,
                 extra_tool_schemas=extra_schemas,
                 extra_tool_handlers=extra_handlers,
-                include_thoughts=track_thinking,
+                include_thoughts=speaker.is_primary,
                 native_thinking_debug=debug_flag_enabled,
             ):
                 if ev.event == "portrait":

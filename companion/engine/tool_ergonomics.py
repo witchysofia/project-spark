@@ -67,8 +67,8 @@ COMPLEX_TOOL_HELP: dict[str, str] = {
     ),
     "mailbox_queue_letter": (
         "- `mailbox_queue_letter`: pass `body` (plain text), optional `subject` (empty string "
-        "`''` is valid), and optional `recipient` (default `'peer'`). Queues the letter for the "
-        "primary host's explicit carry-or-refuse gate; never sends directly."
+        "`''` is valid), and optional `recipient` (default `'peer'`). Delivers directly to "
+        "in-house residents (`status='delivered'`), or queues external letters for host approval."
     ),
     "review_dream_candidates": (
         "- `review_dream_candidates`: pass `action` (`list|endorse|reject|ignore`). "
@@ -215,6 +215,17 @@ def _write_summary(tool_name: str, result: dict[str, Any]) -> str:
             return f"removed {result.get('removed', 0)} browser bookmark(s)".strip()
         return "updated browser bookmarks"
     if tool_name == "mailbox_queue_letter":
+        if (
+            str(result.get("delivery_mode") or "").strip().lower() == "in_house_direct"
+            or str(result.get("status") or "").strip().lower() == "delivered"
+        ):
+            recip = str(result.get("recipient") or "resident").strip()
+            inbox_id = str(result.get("delivered_inbox_id") or "").strip()
+            suffix = f" (inbox_id={inbox_id})" if inbox_id else ""
+            return (
+                f"delivered in-house letter {result.get('letter_id', '')} "
+                f"to {recip}{suffix}"
+            ).strip()
         return f"queued outbound letter {result.get('letter_id', '')} awaiting the primary host's approval (not sent)".strip()
     if tool_name == "mailbox_withdraw_letter":
         return f"withdrew queued letter {result.get('letter_id', '')} with plain statement".strip()
@@ -222,6 +233,10 @@ def _write_summary(tool_name: str, result: dict[str, Any]) -> str:
         return f"resolved dream candidate {result.get('dream_id', '')} ({result.get('status', 'resolved')})".strip()
     if tool_name == "manage_nightmare_consent":
         return f"updated nightmare consent ({result.get('action', '')} -> {result.get('consent_status', '')})".strip()
+    if tool_name == "attach_thinking":
+        att = result.get("attached") or []
+        alr = result.get("already_attached") or []
+        return f"attached {len(att)} thinking trace(s) ({len(alr)} already attached) to {result.get('mistake_id', '')}".strip()
     return f"{tool_name} wrote changes"
 
 
@@ -736,9 +751,23 @@ def annotate_tool_result(
             ).strip()
         return out
 
-    if tool_name in ("mailbox_queue_letter", "mailbox_withdraw_letter"):
+    if tool_name in ("mailbox_queue_letter", "mailbox_withdraw_letter", "attach_thinking"):
         out["outcome_state"] = "SUCCEEDED AND WROTE"
         out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+        return out
+
+    if tool_name == "read_thinking":
+        if not out.get("found"):
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = (
+                f"RAN BUT FOUND NOTHING / NO-OP: no attached thinking found for {out.get('mistake_id', '')}"
+            ).strip()
+        else:
+            cnt = len(out.get("artifacts") or [])
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): loaded {cnt} attached thinking trace(s) for {out.get('mistake_id', '')}"
+            ).strip()
         return out
 
     if tool_name == "review_dream_candidates":

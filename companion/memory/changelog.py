@@ -50,6 +50,7 @@ _REDACTED_PATH_PREFIXES: tuple[str, ...] = (
     "data/diary/",
     "data/attachments/",
     "data/nightmares/",
+    "data/thinking/",
     "data/mailbox/",
     "data/browser_profile/",
 )

@@ -147,6 +147,7 @@ from companion.memory.stats import (
     record_decision_event,
     resolve_stats_dir,
 )
+from companion.memory.thinking_store import attach_thinking
 from companion.memory.suggestions import (
     READ_SUGGESTIONS_TOOL_SCHEMA,
     file_suggestion,
@@ -1779,6 +1780,9 @@ def _execute_library_draft_action(
             "If `trigger_type` is `'topical'`, set `behavioral_triggers` to `[]` (topical mistakes "
             "are retrieved semantically by LTM pointers; manual `context_words` is RETIRED and MUST "
             "NOT be emitted). "
+            "Optional: if you want to pin any recent turn's raw native thinking trace (within the 7-day "
+            "retention window) permanently onto this mistake record, include "
+            '`"attach_thinking_turn_ids": ["<turn_id>", ...]` at the top level of your JSON response. '
         )
 
     sys_prompt = (
@@ -2027,6 +2031,32 @@ def _execute_library_draft_action(
         }
         if applied.get("evicted_text"):
             out_item["evicted_text"] = applied["evicted_text"]
+        if target_block_id == "mistakes":
+            raw_pin_ids = obj.get("attach_thinking_turn_ids")
+            if isinstance(raw_pin_ids, str) and raw_pin_ids.strip():
+                raw_pin_ids = [raw_pin_ids.strip()]
+            if isinstance(raw_pin_ids, list) and raw_pin_ids:
+                pin_mid = ""
+                if isinstance(payload.get("claim"), dict):
+                    pin_mid = str(payload["claim"].get("id") or "").strip()
+                if not pin_mid:
+                    pin_mid = str(payload.get("claim_id") or "").strip()
+                if pin_mid:
+                    eff_thinking_dir = (
+                        Path(library_dir).parent / "thinking"
+                        if library_dir is not None
+                        else None
+                    )
+                    try:
+                        out_item["thinking_attachment"] = attach_thinking(
+                            pin_mid,
+                            [str(x) for x in raw_pin_ids if str(x or "").strip()],
+                            thinking_dir=eff_thinking_dir,
+                            library_dir=library_dir,
+                            now_utc=now_utc,
+                        )
+                    except Exception as exc:
+                        out_item["thinking_attachment"] = {"status": "error", "error": str(exc)}
         return out_item
 
     return _complete_and_apply_json_action(

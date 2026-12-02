@@ -801,13 +801,13 @@ class TestTurnLoopOrchestrator:
         assert "measured_at_utc: 2026-11-22T07:48:43Z" in ctx_r1
         assert ctx_r1 == ctx_r2
         assert (
-            "active_tools (33): consider_diary, fetch_webpage, file_design_objection, "
+            "active_tools (35): attach_thinking, consider_diary, fetch_webpage, file_design_objection, "
             "file_suggestion, list_env_var_names, list_scaffold_files, list_sessions, "
             "load_block, lookup_scaffold_symbol, mailbox_list, mailbox_open_letter, "
             "mailbox_queue_letter, mailbox_withdraw_letter, manage_mistakes, manage_nightmare_consent, "
             "manage_threads, "
             "read_changelog, read_design_objections, read_diary, read_logs, read_scaffold_span, "
-            "read_session_turns, read_suggestions, read_telemetry_summary, "
+            "read_session_turns, read_suggestions, read_telemetry_summary, read_thinking, "
             "review_dream_candidates, review_shelf_proposal, schedule_knock, search_archive, "
             "self_reflect, update_emotions, update_person_notes, verify_plan_citations, web_search"
             in ctx_r1

@@ -215,6 +215,12 @@ from companion.memory.mistakes import (
     match_behavioral_mistakes,
     render_mistake_indicatives_block,
 )
+from companion.memory.thinking_store import (
+    ATTACH_THINKING_TOOL_SCHEMA,
+    READ_THINKING_TOOL_SCHEMA,
+    make_thinking_tool_handlers,
+    save_ephemeral_thinking,
+)
 from companion.memory.threads import (
     MANAGE_THREADS_TOOL_SCHEMA,
     make_manage_threads_tool_handler,
@@ -1152,6 +1158,7 @@ def _make_default_tool_handlers(
     carryover_path: str | Path | None = None,
     nightmares_dir: str | Path | None = None,
     nightmares_cfg_path: str | Path | None = None,
+    thinking_dir: str | Path | None = None,
     turn_id: str = "",
     url_allowlist: UrlProvenanceAllowlist | None = None,
     turn_taint: TurnTaintState | None = None,
@@ -1336,6 +1343,17 @@ def _make_default_tool_handlers(
             backups_dir=backups_dir,
             changes_dir=changes_dir,
             now_fn=now_fn,
+        )
+
+        # Mistake-gated 7-day native thinking tools (`sug_d754e4361c95`) — PRIMARY ONLY.
+        schemas.extend([ATTACH_THINKING_TOOL_SCHEMA, READ_THINKING_TOOL_SCHEMA])
+        handlers.update(
+            make_thinking_tool_handlers(
+                is_primary=speaker.is_primary,
+                thinking_dir=thinking_dir,
+                library_dir=library_dir,
+                now_fn=now_fn,
+            )
         )
 
         # Read-only scaffold source inspection, telemetry summary, & citation verifier (`sug_0522f367dc2c`).
@@ -1781,7 +1799,7 @@ def _execute_tool_call(
         is_readonly_list = (
             tc.name in ("manage_threads", "manage_mistakes")
             and str(tc.arguments.get("action") or "").strip().lower() == "list"
-        )
+        ) or tc.name == "read_thinking"
         if not is_readonly_list:
             check_args = dict(tc.arguments)
             if (
@@ -1939,6 +1957,7 @@ def run_turn(
     vectors_db_path: str | Path | None = None,
     nightmares_dir: str | Path | None = None,
     nightmares_cfg_path: str | Path | None = None,
+    thinking_dir: str | Path | None = None,
     embedding_client: Any = None,
     security_cfg_path: str | Path | None = None,
     extra_tool_schemas: list[dict[str, Any]] | None = None,
@@ -2043,6 +2062,10 @@ def run_turn(
     effective_mailbox_dir: str | Path | None = mailbox_dir
     if effective_mailbox_dir is None and base_data_dir is not None:
         effective_mailbox_dir = base_data_dir / "mailbox"
+
+    effective_thinking_dir: str | Path | None = thinking_dir
+    if effective_thinking_dir is None and base_data_dir is not None:
+        effective_thinking_dir = base_data_dir / "thinking"
 
     effective_browser_state_path: str | Path | None = browser_state_path
     if effective_browser_state_path is None:
@@ -2330,6 +2353,7 @@ def run_turn(
             browser_state_dir=browser_state_dir,
             mailbox_dir=effective_mailbox_dir,
             dreams_dir=effective_dreams_dir,
+            thinking_dir=effective_thinking_dir,
             carryover_path=effective_carryover_path,
             url_allowlist=url_allowlist,
             turn_taint=taint_state,
@@ -2366,6 +2390,7 @@ def run_turn(
         tool_rounds_executed = 0
         round_shadow_notes: list[str] = []
         native_thoughts: list[str] = []
+        per_round_thoughts: list[dict[str, Any]] = []
         last_shadow_emitted: str = ""
         turn_opened_raw: str = ""
         last_round_now_utc = turn_now_utc
@@ -2851,7 +2876,15 @@ def run_turn(
                 pass
 
             if round_thought_parts:
-                native_thoughts.append("".join(round_thought_parts))
+                joined_thought = "".join(round_thought_parts)
+                native_thoughts.append(joined_thought)
+                per_round_thoughts.append(
+                    {
+                        "round_index": round_index,
+                        "round_number": round_index + 1,
+                        "text": joined_thought,
+                    }
+                )
 
             if round_tool_calls and allow_tools:
                 for parsed in round_parser.finish():
@@ -3320,6 +3353,25 @@ def run_turn(
             completion_tokens=total_completion_tokens,
             finished_at=time.time(),
         )
+
+        # Persist primary-user native thinking for 7 days (`sug_d754e4361c95`), retrievable only via mistakes.
+        if active_speaker.is_primary and per_round_thoughts:
+            try:
+                save_ephemeral_thinking(
+                    turn_id=turn_id,
+                    session_id=session_id,
+                    chip_id=tier.chip_id,
+                    model=actual_model,
+                    turn_mode=effective_mode,
+                    rounds=per_round_thoughts,
+                    is_summary=(tier.provider == "gemini"),
+                    created_at=float(completed.get("started_at") or time.time()),
+                    created_at_utc=str(completed.get("created_at_utc") or ""),
+                    thinking_dir=effective_thinking_dir,
+                    now_utc=clock_fn(),
+                )
+            except Exception:
+                pass
 
         # Only mark changelog events seen after the turn completes cleanly.
         if unseen_changelog_ids:

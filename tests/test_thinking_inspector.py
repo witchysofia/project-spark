@@ -459,7 +459,8 @@ class TestThinkingSidebarInspector:
         assert 'data-thinking-summary-badge' in drawer_html
         assert ">summary<" in drawer_html
 
-        # 2. Debug disabled: Gemini does NOT receive includeThoughts
+        # 2. Debug disabled: primary turns still request includeThoughts for 7-day persistence
+        # (`sug_d754e4361c95`), while SSE thought events and the thinking drawer remain hidden.
         with override_settings(COMPANION_NATIVE_THINKING_DEBUG=False):
             client.post(
                 f"/sessions/{sess['session_id']}/messages/",
@@ -474,10 +475,13 @@ class TestThinkingSidebarInspector:
             finally:
                 con.close()
 
-            b"".join(client.get(f"/turns/{tid_off}/stream/?mode=deep").streaming_content)
+            sse_off = b"".join(client.get(f"/turns/{tid_off}/stream/?mode=deep").streaming_content).decode("utf-8")
+            frames_off = _parse_sse_frames(sse_off)
             assert seen_payloads[-1]["generationConfig"]["thinkingConfig"] == {
                 "thinkingLevel": "high",
+                "includeThoughts": True,
             }
+            assert not any(ev == "thought" for ev, _ in frames_off)
 
     def test_turn_context_exposes_measured_flag_and_logs_transitions_with_turn_id(
         self, tmp_path: Path

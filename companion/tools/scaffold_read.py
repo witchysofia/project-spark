@@ -58,6 +58,7 @@ DENIED_PATH_PREFIXES: tuple[str, ...] = (
     "entities",
     "data/diary",
     "data/nightmares",
+    "data/thinking",
     "data/db",
     "data/backups",
     "data/browser_profile",
