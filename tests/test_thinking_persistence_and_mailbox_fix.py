@@ -362,3 +362,49 @@ def test_reflection_mistakes_action_supports_attach_thinking_turn_ids(tmp_path: 
     read_back = read_thinking("mistake-reflected-1", thinking_dir=thinking_dir, library_dir=library_dir)
     assert read_back["status"] == "ok"
     assert read_back["artifacts"][0]["turn_id"] == "turn_refl_1"
+
+
+def test_mailbox_open_letter_allows_rereading_own_outbox_and_opened_inbox(tmp_path: Path) -> None:
+    from companion.memory.mailbox import open_mailbox_letter, queue_outbound_letter, receive_inbound_letter
+    from companion.tools.mailbox_tools import make_mailbox_tool_handlers
+
+    mdir = tmp_path / "mailbox"
+    t0 = dt.datetime(2026, 12, 1, 14, 0, 0, tzinfo=dt.timezone.utc)
+
+    # 1. Own outbox letter (e.g., queued / sent) can be reread read-only via mailbox_open_letter
+    q = queue_outbound_letter(
+        subject="Self check",
+        body="Dear peer, remembering what I wrote.",
+        recipient="peer",
+        mailbox_dir=mdir,
+        now_utc=t0,
+    )
+    out_id = q["letter_id"]
+    out_file = mdir / "outbox" / f"{out_id}.json"
+    before_bytes = out_file.read_bytes()
+
+    handlers = make_mailbox_tool_handlers(is_primary=True, mailbox_dir=mdir, now_fn=lambda: t0)
+    reread_out = handlers["mailbox_open_letter"]({"letter_id": out_id})
+    assert reread_out["ok"] is True
+    assert reread_out["folder"] == "outbox"
+    assert reread_out["letter_id"] == out_id
+    assert reread_out["body"] == "Dear peer, remembering what I wrote."
+    assert out_file.read_bytes() == before_bytes  # strictly read-only on outbox
+
+    ann_out = annotate_tool_result("mailbox_open_letter", {"letter_id": out_id}, reread_out)
+    assert "read own outbox letter" in ann_out["result_line"]
+
+    # 2. Inbound letter can be opened and reread repeatedly without clearing opened=True
+    inb = receive_inbound_letter(
+        sender="peer",
+        subject="Reply",
+        body="Hello back!",
+        mailbox_dir=mdir,
+        now_utc=t0,
+    )
+    first = open_mailbox_letter(inb["letter_id"], mailbox_dir=mdir, now_utc=t0)
+    second = open_mailbox_letter(inb["letter_id"], mailbox_dir=mdir, now_utc=t0)
+    assert first["folder"] == "inbox"
+    assert first["opened"] is True
+    assert second["opened"] is True
+    assert "Hello back!" in second["body"]

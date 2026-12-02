@@ -1523,6 +1523,7 @@ def _make_default_tool_handlers(
                             and res.get("status") not in ("error", "refused")
                             and res.get("ok") is not False
                             and res.get("found") is not False
+                            and res.get("folder", "inbox") != "outbox"
                         ):
                             turn_taint.mark_tainted("mailbox_open_letter")
                         return res
@@ -1880,6 +1881,7 @@ def _execute_tool_call(
                 and result.get("status") not in ("error", "refused")
                 and result.get("ok") is not False
                 and result.get("found") is not False
+                and result.get("folder", "inbox") != "outbox"
             ):
                 taint_state.mark_tainted("mailbox_open_letter")
         elif tc.name.startswith("browser_") and result.get("ok") is not False:

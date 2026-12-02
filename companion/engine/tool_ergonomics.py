@@ -742,6 +742,12 @@ def annotate_tool_result(
         if out.get("found") is False or status == "not_found":
             out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
             out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: letter not found"
+        elif out.get("folder") == "outbox":
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): read own outbox letter {out.get('letter_id', '')} "
+                f"to {out.get('recipient', '')} ({out.get('status', '')})"
+            ).strip()
         else:
             arrived = out.get("arrival_at_utc") or out.get("arrived_at_utc") or ""
             out["outcome_state"] = "SUCCEEDED (READ-ONLY)"

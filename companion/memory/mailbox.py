@@ -294,10 +294,24 @@ def open_mailbox_letter(
     - NEVER auto-trusts URLs inside the letter for `fetch_webpage`.
     - Logs corrupt JSON / Base64 decode errors under `category="mailbox_error"` (zero prose, zero `opened`).
     """
+    folder = "inbox"
     try:
         path, rec = _load_letter_file(_inbox_dir(mailbox_dir), letter_id)
     except FileNotFoundError:
-        raise
+        try:
+            path, rec = _load_letter_file(_outbox_dir(mailbox_dir), letter_id)
+            folder = "outbox"
+        except FileNotFoundError:
+            raise
+        except (OSError, ValueError) as exc:
+            _log_mailbox_read_error(
+                letter_id=letter_id,
+                exc=exc,
+                mailbox_dir=mailbox_dir,
+                logs_dir=logs_dir,
+                now_utc=now_utc,
+            )
+            raise ValueError(f"failed to read letter {letter_id!r}: {exc}") from exc
     except (OSError, ValueError) as exc:
         _log_mailbox_read_error(
             letter_id=letter_id,
@@ -307,6 +321,33 @@ def open_mailbox_letter(
             now_utc=now_utc,
         )
         raise ValueError(f"failed to read letter {letter_id!r}: {exc}") from exc
+
+    if folder == "outbox":
+        try:
+            raw_body = decode_shrug_body(str(rec.get("body_b64") or ""))
+        except Exception as exc:
+            _log_mailbox_read_error(
+                letter_id=str(rec.get("letter_id") or letter_id),
+                exc=exc,
+                mailbox_dir=mailbox_dir,
+                logs_dir=logs_dir,
+                now_utc=now_utc,
+            )
+            raise ValueError(f"failed to decode letter {letter_id!r} body: {exc}") from exc
+        return {
+            "ok": True,
+            "folder": "outbox",
+            "letter_id": str(rec["letter_id"]),
+            "recipient": str(rec.get("recipient") or DEFAULT_CORRESPONDENT).strip().lower(),
+            "subject": str(rec.get("subject", "")),
+            "queued_at_utc": str(rec.get("queued_at_utc") or ""),
+            "status": str(rec.get("status") or ""),
+            "delivery_mode": str(rec.get("delivery_mode") or DELIVERY_MODE_EXTERNAL),
+            "delivered_inbox_id": str(rec.get("delivered_inbox_id") or ""),
+            "encoding": str(rec.get("encoding") or MAILBOX_ENCODING),
+            "body": raw_body,
+            "url_auto_trust": False,
+        }
 
     dstat = str(rec.get("delivery_status") or "delivered")
     if dstat != "delivered":
@@ -346,6 +387,7 @@ def open_mailbox_letter(
     )
     return {
         "ok": True,
+        "folder": "inbox",
         "letter_id": str(rec["letter_id"]),
         "sender": sender,
         "subject": str(rec.get("subject", "")),
