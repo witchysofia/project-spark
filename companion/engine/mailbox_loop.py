@@ -65,7 +65,7 @@ MAX_INBOUND_OPENS_PER_WAKE = 1
 @dataclass(frozen=True)
 class MailboxCycleResult:
     ran: bool
-    reason: str  # "acted" | "no_op" | "skipped_empty" | "switched_off" | "budget_halted" | "busy" | "outside_active_hours"
+    reason: str  # "acted" | "no_op" | "skipped_empty" | "deferred_pending_reply" | "switched_off" | "budget_halted" | "busy" | "outside_active_hours"
     had_pending: bool
     actions_taken: tuple[str, ...]
     llm_calls: int
@@ -165,6 +165,7 @@ def run_mailbox_cycle(
     active_end_hour: int | None = None,
     show_unopened_count_on_wake: bool = True,
     skip_when_no_unopened: bool = True,
+    skip_when_unopened_present: bool = False,
     client: LLMClient | None = None,
     models_cfg: ModelsConfig | None = None,
     locks_db_path: str | Path | None = None,
@@ -242,9 +243,52 @@ def run_mailbox_cycle(
             completion_tokens=0,
         )
 
-    # 3. Near-free preflight: pure disk stat/count, 0 LLM calls when nothing is pending.
+    # 3. Near-free preflight: pure disk stat/count, 0 LLM calls when nothing is pending
+    #    (reply loop) OR when an unopened letter is already waiting for the reply loop
+    #    (sparse spontaneous loop — one wake per event, not one per clock).
     counts = build_mailbox_wake_counts(mailbox_dir=mailbox_dir)
     had_pending = counts["inbox_unopened"] > 0
+    if skip_when_unopened_present and had_pending and trigger != "manual":
+        record_decision_event(
+            kind="mailbox",
+            trigger=trigger,
+            chip_id=tier.chip_id,
+            model=tier.model,
+            offered_actions=["listed", "opened", "reread_outbox", "wrote", "withdrew"],
+            chosen_actions=[],
+            reason="deferred_pending_reply",
+            skip_reason="",
+            llm_calls=0,
+            turns_considered=0,
+            stats_dir=effective_stats,
+            now_utc=now_utc,
+            extra={"had_pending": True, "actions_taken": ["deferred_pending_reply"]},
+        )
+        log_companion_event(
+            category="mailbox",
+            level="info",
+            message=f"Mailbox wake ({trigger}) -> deferred_pending_reply (pending=True, calls=0)",
+            detail={
+                "trigger": trigger,
+                "had_pending": True,
+                "actions_taken": ["deferred_pending_reply"],
+                "llm_calls": 0,
+            },
+            logs_dir=effective_logs,
+            now_utc=now_utc,
+        )
+        return MailboxCycleResult(
+            ran=False,
+            reason="deferred_pending_reply",
+            had_pending=True,
+            actions_taken=("deferred_pending_reply",),
+            llm_calls=0,
+            chip_id=tier.chip_id,
+            model=tier.model,
+            endpoint=tier.endpoint,
+            prompt_tokens=0,
+            completion_tokens=0,
+        )
     if skip_when_no_unopened and not had_pending and trigger != "manual":
         record_decision_event(
             kind="mailbox",

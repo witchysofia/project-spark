@@ -493,3 +493,95 @@ def test_write_without_opening_and_pulse_config_defaults(tmp_path: Path) -> None
     assert tick_res[0].module == "mailbox"
     assert tick_res[0].status == "executed"
     assert tick_res[0].llm_called is True
+
+
+def test_mailbox_spontaneous_wakes_on_empty_and_defers_when_unopened_present(tmp_path: Path) -> None:
+    env = _setup_isolated_env(tmp_path)
+    t0 = dt.datetime(2026, 12, 2, 7, 0, 0, tzinfo=dt.timezone.utc)
+
+    assert "mailbox_spontaneous" in PULSE_MODULE_REGISTRY
+    starter = load_pulse_config().modules["mailbox_spontaneous"]
+    assert starter.enabled is False
+    assert starter.min_interval == "60h"
+    assert starter.max_interval == "84h"
+    assert starter.active_start_hour is None
+    assert starter.active_end_hour is None
+    assert starter.show_unopened_count_on_wake is False
+    assert starter.skip_when_no_unopened is False
+    assert starter.skip_when_unopened_present is True
+
+    pulse_cfg_path = tmp_path / "pulse_spont.json"
+    pulse_cfg_path.write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "poll_interval_seconds": 60,
+                "modules": {
+                    "mailbox_spontaneous": {
+                        "enabled": True,
+                        "min_interval": "60h",
+                        "max_interval": "84h",
+                        "active_start_hour": None,
+                        "active_end_hour": None,
+                        "show_unopened_count_on_wake": False,
+                        "skip_when_no_unopened": False,
+                        "skip_when_unopened_present": True,
+                        "chip": "cheap",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. With 0 unopened letters, sparse wake DOES fire (strict Clause 1 totals, no unread count!)
+    client_empty = StrictScriptedLLMClient([], [_complete_res('{"decision": "no_op"}')])
+    tick_empty = run_pulse_tick(
+        force_module="mailbox_spontaneous",
+        pulse_cfg_path=pulse_cfg_path,
+        client=client_empty,
+        turns_db_path=env["turns_db"],
+        locks_db_path=env["locks_db"],
+        shelf_dir=env["shelf_dir"],
+        library_dir=env["library_dir"],
+        stats_dir=env["stats_dir"],
+        logs_dir=env["logs_dir"],
+        switches_dir=env["switches_dir"],
+        companion_cfg_path=env["comp_cfg"],
+        now_fn=lambda: t0,
+    )
+    assert len(tick_empty) == 1
+    assert tick_empty[0].status == "executed"
+    assert tick_empty[0].llm_called is True
+    wake_msg = client_empty.complete_calls[0]["messages"][0]["content"]
+    assert "inbox: 0 letter(s); outbox: 0 letter(s)" in wake_msg
+    assert "unread" not in wake_msg.lower()
+
+    # 2. When an unopened letter IS waiting, sparse wake defers with 0 LLM calls so the reply loop handles it!
+    receive_inbound_letter(
+        sender="second",
+        subject="Hi",
+        body="Pending inbound letter.",
+        mailbox_dir=env["mailbox_dir"],
+        now_utc=t0,
+    )
+    client_defer = StrictScriptedLLMClient([], [])
+    tick_defer = run_pulse_tick(
+        force_module="mailbox_spontaneous",
+        pulse_cfg_path=pulse_cfg_path,
+        client=client_defer,
+        turns_db_path=env["turns_db"],
+        locks_db_path=env["locks_db"],
+        shelf_dir=env["shelf_dir"],
+        library_dir=env["library_dir"],
+        stats_dir=env["stats_dir"],
+        logs_dir=env["logs_dir"],
+        switches_dir=env["switches_dir"],
+        companion_cfg_path=env["comp_cfg"],
+        now_fn=lambda: t0 + dt.timedelta(minutes=5),
+    )
+    assert len(tick_defer) == 1
+    assert tick_defer[0].status == "skipped_empty"
+    assert tick_defer[0].llm_called is False
+    assert "deferred" in tick_defer[0].detail.lower()
+    assert len(client_defer.complete_calls) == 0
