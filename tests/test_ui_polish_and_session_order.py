@@ -403,37 +403,38 @@ class TestUiUxOverhaulPhases1To3:
     def test_typewriter_and_mobile_sticky_portrait_config_persistence(
         self, isolated_ui_env: dict[str, Any]
     ) -> None:
-        client = Client()
-        assert client.login(username="sofia", password="sofia-test-password") is True
+        with override_settings(COMPANION_ENTITIES_DIR=isolated_ui_env["data_dir"] / "entities"):
+            client = Client()
+            assert client.login(username="sofia", password="sofia-test-password") is True
 
-        resp = client.post(
-            "/config/companion/save/",
-            {
-                "crop_x": "-98",
-                "crop_y": "-56",
-                "crop_zoom": "1.0",
-                "portrait_scale": "1",
-                "timezone": "UTC",
-                "shelf_token_cap": "5000",
-                "max_cue_autoload": "2",
-                "associative_recall_mode": "shadow",
-                "associative_min_cosine": "0.62",
-                "associative_cold_min_cosine": "0.78",
-                "associative_max_stm": "2",
-                "associative_max_ltm": "3",
-                "associative_max_tokens": "500",
-                "associative_warm_turns": "6",
-                "associative_dim_turns": "20",
-                "mobile_sticky_portrait": "on",
-                # omit typewriter_enabled -> False
-            },
-        )
-        assert resp.status_code == 200
-        page_resp = client.get("/", follow=True)
-        assert page_resp.status_code == 200
-        page_html = page_resp.content.decode("utf-8")
-        assert 'data-typewriter-enabled="0"' in page_html
-        assert "is-sticky-mobile-portrait" in page_html
+            resp = client.post(
+                "/config/companion/save/",
+                {
+                    "crop_x": "-98",
+                    "crop_y": "-56",
+                    "crop_zoom": "1.0",
+                    "portrait_scale": "1",
+                    "timezone": "UTC",
+                    "shelf_token_cap": "5000",
+                    "max_cue_autoload": "2",
+                    "associative_recall_mode": "shadow",
+                    "associative_min_cosine": "0.62",
+                    "associative_cold_min_cosine": "0.78",
+                    "associative_max_stm": "2",
+                    "associative_max_ltm": "3",
+                    "associative_max_tokens": "500",
+                    "associative_warm_turns": "6",
+                    "associative_dim_turns": "20",
+                    "mobile_sticky_portrait": "on",
+                    # omit typewriter_enabled -> False
+                },
+            )
+            assert resp.status_code == 200
+            page_resp = client.get("/", follow=True)
+            assert page_resp.status_code == 200
+            page_html = page_resp.content.decode("utf-8")
+            assert 'data-typewriter-enabled="0"' in page_html
+            assert "is-sticky-mobile-portrait" in page_html
 
     def test_session_turns_after_skips_orphaned_pending_and_unicode_header(
         self, isolated_ui_env: dict[str, Any]
