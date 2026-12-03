@@ -1,0 +1,350 @@
+{% load companion_tags %}
+<div class="drawer-header">
+  <h2>Room Config &amp; Portrait</h2>
+  <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
+</div>
+
+{% if notice %}
+<div class="notice-ok">{{ notice }}</div>
+{% endif %}
+{% if error %}
+<div class="notice-err">{{ error }}</div>
+{% endif %}
+
+<form
+  id="companion-config-form"
+  method="post"
+  hx-post="{% room_url 'save_companion_config' %}"
+  hx-target="#drawer-content"
+  hx-swap="innerHTML"
+>
+  {% csrf_token %}
+
+  <div class="card">
+    <div class="card-title" style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
+      <span>Chat Message Portrait Alignment</span>
+      <select id="crop-preview-state" class="config-select-sm" aria-label="Preview portrait expression">
+        {% for item in preview_states %}
+        <option value="{{ item.url }}">{{ item.state }}</option>
+        {% endfor %}
+      </select>
+    </div>
+    <p style="margin: 4px 0 10px; font-size: 0.76rem; color: var(--text-muted);">
+      Applies only to chat message avatars for <strong>{{ companion_name }}</strong> (not the sidebar portrait).
+      Drag either preview or adjust sliders — live chat avatars behind this drawer update immediately.
+    </p>
+
+    <div class="portrait-crop-studio">
+      <div class="portrait-crop-col">
+        <span class="section-label">Chat Message Preview (96&times;96)</span>
+        <div class="msg msg-assistant portrait-crop-mock-msg">
+          <div class="msg-header msg-header-with-portrait" style="border-bottom: none; padding-bottom: 0; margin-bottom: 0;">
+            <div class="msg-mini-portrait">
+              <div
+                id="crop-live-mini-frame"
+                class="msg-mini-portrait-frame"
+                style="cursor: grab;"
+                title="Drag to align chat avatar crop"
+              >
+                <img
+                  id="crop-live-mini-img"
+                  class="portrait-img"
+                  src="{{ default_preview_url }}"
+                  alt="{{ companion_name }} chat avatar preview"
+                  width="256"
+                  height="256"
+                  draggable="false"
+                >
+              </div>
+            </div>
+            <div class="msg-header-text">
+              <div class="msg-header-top">
+                <span class="msg-role">{{ companion_name }}</span>
+                <span class="msg-meta">preview</span>
+              </div>
+              <div style="font-size: 0.78rem; color: var(--text-muted); margin-top: 6px;">
+                Exact crop used beside each reply.
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="portrait-crop-col">
+        <span class="section-label">Full 256&times;256 Cut Map</span>
+        <div
+          id="crop-viewfinder"
+          class="portrait-crop-viewfinder"
+          title="Drag to move the 96x96 cut box"
+        >
+          <img
+            id="crop-viewfinder-img"
+            src="{{ default_preview_url }}"
+            alt="{{ companion_name }} full portrait map"
+            draggable="false"
+          >
+          <div id="crop-viewfinder-box" class="portrait-crop-box" aria-hidden="true"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="crop-controls">
+      <label class="crop-slider-row">
+        <span class="crop-label">Horizontal (X)</span>
+        <input type="range" id="crop-x-range" min="-256" max="128" step="1" value="{{ crop.x }}">
+        <input type="number" id="crop-x-input" name="crop_x" min="-256" max="256" step="1" value="{{ crop.x }}" class="crop-num-input">
+        <span class="crop-unit">px</span>
+      </label>
+
+      <label class="crop-slider-row">
+        <span class="crop-label">Vertical (Y)</span>
+        <input type="range" id="crop-y-range" min="-256" max="128" step="1" value="{{ crop.y }}">
+        <input type="number" id="crop-y-input" name="crop_y" min="-256" max="256" step="1" value="{{ crop.y }}" class="crop-num-input">
+        <span class="crop-unit">px</span>
+      </label>
+
+      <label class="crop-slider-row">
+        <span class="crop-label">Zoom</span>
+        <input type="range" id="crop-zoom-range" min="0.5" max="2.0" step="0.05" value="{{ crop.zoom }}">
+        <input type="number" id="crop-zoom-input" name="crop_zoom" min="0.5" max="2.5" step="0.05" value="{{ crop.zoom }}" class="crop-num-input">
+        <span class="crop-unit">&times;</span>
+      </label>
+
+      <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 6px;">
+        <button type="button" id="crop-reset-btn" class="btn btn-small">Reset Default ({{ default_crop.x }}, {{ default_crop.y }}, {{ default_crop.zoom }}&times;)</button>
+        <button type="submit" class="btn btn-small btn-primary">Save Config</button>
+      </div>
+    </div>
+  </div>
+
+  <details class="card" open>
+    <summary class="card-title" style="cursor: pointer;">Companion Config (<code>config/companion.json</code>)</summary>
+    <div class="config-grid" style="margin-top: 10px;">
+      <label class="config-field">
+        <span>Sidebar Portrait Scale</span>
+        <input type="number" name="portrait_scale" min="1" max="4" step="1" value="{{ companion_cfg.portrait_scale }}">
+      </label>
+
+      <label class="config-field">
+        <span>Timezone (IANA)</span>
+        <input type="text" name="timezone" value="{{ companion_cfg.timezone }}">
+      </label>
+
+      <label class="config-field">
+        <span>Shelf Token Cap</span>
+        <input type="number" name="shelf_token_cap" min="100" step="100" value="{{ companion_cfg.shelf_token_cap }}">
+      </label>
+
+      <label class="config-field">
+        <span>Max Cue Auto-Load</span>
+        <input type="number" name="max_cue_autoload" min="0" max="10" step="1" value="{{ companion_cfg.max_cue_autoload }}">
+      </label>
+
+      <label class="config-field">
+        <span>Associative Recall Mode</span>
+        <select name="associative_recall_mode">
+          <option value="off" {% if companion_cfg.associative_recall_mode == "off" %}selected{% endif %}>off</option>
+          <option value="shadow" {% if companion_cfg.associative_recall_mode == "shadow" %}selected{% endif %}>shadow</option>
+          <option value="active" {% if companion_cfg.associative_recall_mode == "active" %}selected{% endif %}>active</option>
+        </select>
+      </label>
+
+      <label class="config-field">
+        <span>Associative Min Cosine</span>
+        <input type="number" name="associative_min_cosine" min="0" max="1" step="0.01" value="{{ companion_cfg.associative_min_cosine }}">
+      </label>
+
+      <label class="config-field">
+        <span>Associative Cold Min Cosine</span>
+        <input type="number" name="associative_cold_min_cosine" min="0" max="1" step="0.01" value="{{ companion_cfg.associative_cold_min_cosine }}">
+      </label>
+
+      <label class="config-field">
+        <span>Associative Max Tokens</span>
+        <input type="number" name="associative_max_tokens" min="0" step="25" value="{{ companion_cfg.associative_max_tokens }}">
+      </label>
+
+      <label class="config-field">
+        <span>Associative Max STM</span>
+        <input type="number" name="associative_max_stm" min="0" max="10" step="1" value="{{ companion_cfg.associative_max_stm }}">
+      </label>
+
+      <label class="config-field">
+        <span>Associative Max LTM</span>
+        <input type="number" name="associative_max_ltm" min="0" max="10" step="1" value="{{ companion_cfg.associative_max_ltm }}">
+      </label>
+
+      <label class="config-field">
+        <span>Warm Turns</span>
+        <input type="number" name="associative_warm_turns" min="1" max="100" step="1" value="{{ companion_cfg.associative_warm_turns }}">
+      </label>
+
+      <label class="config-field">
+        <span>Dim Turns</span>
+        <input type="number" name="associative_dim_turns" min="1" max="200" step="1" value="{{ companion_cfg.associative_dim_turns }}">
+      </label>
+    </div>
+
+    <div class="config-toggles">
+      <label class="config-check">
+        <input type="checkbox" name="associative_adaptive_gating" {% if companion_cfg.associative_adaptive_gating %}checked{% endif %}>
+        <span>Adaptive Associative Gating (STM cold-wall + bounded LTM exclusion)</span>
+      </label>
+      <label class="config-check">
+        <input type="checkbox" name="shadow_claim_anchor_trial" {% if companion_cfg.shadow_claim_anchor_trial %}checked{% endif %}>
+        <span>Claim-Anchored Shadow Trial (<code>sug_c564c0c39f4b</code>)</span>
+      </label>
+      <label class="config-check">
+        <input type="checkbox" name="guest_readable_human_profile" {% if companion_cfg.guest_readable_human_profile %}checked{% endif %}>
+        <span>Guest-Readable Human Profile</span>
+      </label>
+    </div>
+
+    <div style="margin-top: 10px; display: flex; justify-content: flex-end;">
+      <button type="submit" class="btn btn-small btn-primary">Save Config</button>
+    </div>
+  </details>
+</form>
+
+<script>
+  (function () {
+    var xRange = document.getElementById("crop-x-range");
+    var xInput = document.getElementById("crop-x-input");
+    var yRange = document.getElementById("crop-y-range");
+    var yInput = document.getElementById("crop-y-input");
+    var zRange = document.getElementById("crop-zoom-range");
+    var zInput = document.getElementById("crop-zoom-input");
+    var stateSel = document.getElementById("crop-preview-state");
+    var miniFrame = document.getElementById("crop-live-mini-frame");
+    var miniImg = document.getElementById("crop-live-mini-img");
+    var vf = document.getElementById("crop-viewfinder");
+    var vfImg = document.getElementById("crop-viewfinder-img");
+    var vfBox = document.getElementById("crop-viewfinder-box");
+    var resetBtn = document.getElementById("crop-reset-btn");
+    if (!xInput || !yInput || !zInput || !vfBox) return;
+
+    var DEFAULT_X = {{ default_crop.x }};
+    var DEFAULT_Y = {{ default_crop.y }};
+    var DEFAULT_ZOOM = {{ default_crop.zoom }};
+    var VF_SIZE = 160;
+
+    function clamp(v, lo, hi) {
+      return Math.max(lo, Math.min(hi, v));
+    }
+
+    function applyCrop(x, y, zoom) {
+      var cx = Math.round(clamp(Number(x) || 0, -256, 256));
+      var cy = Math.round(clamp(Number(y) || 0, -256, 256));
+      var cz = Math.round(clamp(Number(zoom) || 1, 0.5, 2.5) * 100) / 100;
+
+      xInput.value = cx;
+      yInput.value = cy;
+      zInput.value = cz;
+      xRange.value = clamp(cx, -256, 128);
+      yRange.value = clamp(cy, -256, 128);
+      zRange.value = clamp(cz, 0.5, 2.0);
+
+      // Live-update :root CSS custom properties so actual chat messages reflect changes immediately.
+      var rootStyle = document.documentElement.style;
+      rootStyle.setProperty("--msg-portrait-x", cx + "px");
+      rootStyle.setProperty("--msg-portrait-y", cy + "px");
+      rootStyle.setProperty("--msg-portrait-zoom", String(cz));
+
+      // Update the 160x160 viewfinder cut rectangle (maps 96px desktop frame onto 256*zoom portrait space).
+      var scaleToVf = VF_SIZE / (256 * cz);
+      var boxSize = 96 * scaleToVf;
+      var boxLeft = (-cx) * scaleToVf;
+      var boxTop = (-cy) * scaleToVf;
+      vfBox.style.width = boxSize.toFixed(1) + "px";
+      vfBox.style.height = boxSize.toFixed(1) + "px";
+      vfBox.style.left = boxLeft.toFixed(1) + "px";
+      vfBox.style.top = boxTop.toFixed(1) + "px";
+    }
+
+    function onRangeInput() {
+      applyCrop(xRange.value, yRange.value, zRange.value);
+    }
+    function onNumberInput() {
+      applyCrop(xInput.value, yInput.value, zInput.value);
+    }
+
+    xRange.addEventListener("input", onRangeInput);
+    yRange.addEventListener("input", onRangeInput);
+    zRange.addEventListener("input", onRangeInput);
+    xInput.addEventListener("input", onNumberInput);
+    yInput.addEventListener("input", onNumberInput);
+    zInput.addEventListener("input", onNumberInput);
+
+    if (stateSel && miniImg && vfImg) {
+      stateSel.addEventListener("change", function () {
+        miniImg.src = stateSel.value;
+        vfImg.src = stateSel.value;
+      });
+    }
+
+    if (resetBtn) {
+      resetBtn.addEventListener("click", function () {
+        applyCrop(DEFAULT_X, DEFAULT_Y, DEFAULT_ZOOM);
+      });
+    }
+
+    // Drag directly on the 96x96 mini preview to pan the portrait image.
+    if (miniFrame) {
+      miniFrame.addEventListener("pointerdown", function (ev) {
+        ev.preventDefault();
+        miniFrame.setPointerCapture(ev.pointerId);
+        miniFrame.style.cursor = "grabbing";
+        var startX = ev.clientX;
+        var startY = ev.clientY;
+        var origX = Number(xInput.value) || 0;
+        var origY = Number(yInput.value) || 0;
+
+        function onMove(mEv) {
+          applyCrop(origX + (mEv.clientX - startX), origY + (mEv.clientY - startY), zInput.value);
+        }
+        function onUp(uEv) {
+          miniFrame.style.cursor = "grab";
+          miniFrame.releasePointerCapture(uEv.pointerId);
+          miniFrame.removeEventListener("pointermove", onMove);
+          miniFrame.removeEventListener("pointerup", onUp);
+          miniFrame.removeEventListener("pointercancel", onUp);
+        }
+        miniFrame.addEventListener("pointermove", onMove);
+        miniFrame.addEventListener("pointerup", onUp);
+        miniFrame.addEventListener("pointercancel", onUp);
+      });
+    }
+
+    // Drag directly on the 160x160 full viewfinder to move the 96x96 cut box.
+    if (vf) {
+      vf.addEventListener("pointerdown", function (ev) {
+        ev.preventDefault();
+        vf.setPointerCapture(ev.pointerId);
+        var startX = ev.clientX;
+        var startY = ev.clientY;
+        var origX = Number(xInput.value) || 0;
+        var origY = Number(yInput.value) || 0;
+        var cz = Number(zInput.value) || 1;
+        var vfToPortrait = (256 * cz) / VF_SIZE;
+
+        function onMove(mEv) {
+          var dx = (mEv.clientX - startX) * vfToPortrait;
+          var dy = (mEv.clientY - startY) * vfToPortrait;
+          // Moving cut box right/down corresponds to shifting image left/up (negative x/y).
+          applyCrop(origX - dx, origY - dy, cz);
+        }
+        function onUp(uEv) {
+          vf.releasePointerCapture(uEv.pointerId);
+          vf.removeEventListener("pointermove", onMove);
+          vf.removeEventListener("pointerup", onUp);
+          vf.removeEventListener("pointercancel", onUp);
+        }
+        vf.addEventListener("pointermove", onMove);
+        vf.addEventListener("pointerup", onUp);
+        vf.addEventListener("pointercancel", onUp);
+      });
+    }
+
+    applyCrop(xInput.value, yInput.value, zInput.value);
+  })();
+</script>

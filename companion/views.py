@@ -241,9 +241,15 @@ def _room_redirect(view_name: str, **kwargs: Any) -> HttpResponse:
 
 
 def _theme_context(companion_cfg: Any | None = None) -> dict[str, Any]:
+    from companion.config import DEFAULT_MESSAGE_PORTRAIT_CROP
+
     ctx = get_active_entity()
     theme_dict = getattr(companion_cfg, "theme", None) or {}
-    css_vars = theme_to_css_vars(theme_dict)
+    css_vars = dict(theme_to_css_vars(theme_dict))
+    crop = getattr(companion_cfg, "message_portrait_crop", None) or DEFAULT_MESSAGE_PORTRAIT_CROP
+    css_vars["--msg-portrait-x"] = f"{int(crop.get('x', DEFAULT_MESSAGE_PORTRAIT_CROP['x']))}px"
+    css_vars["--msg-portrait-y"] = f"{int(crop.get('y', DEFAULT_MESSAGE_PORTRAIT_CROP['y']))}px"
+    css_vars["--msg-portrait-zoom"] = f"{float(crop.get('zoom', DEFAULT_MESSAGE_PORTRAIT_CROP['zoom'])):g}"
     multi = is_multi_entity_mode()
     house_name = ""
     if multi:
@@ -1935,6 +1941,112 @@ def drawer_shelf_view(request: HttpRequest) -> HttpResponse:
         request,
         "companion/partials/_drawer_shelf.html",
         _shelf_drawer_context(),
+    )
+
+
+def _config_drawer_context(*, notice: str = "", error: str = "") -> dict[str, Any]:
+    from companion.config import DEFAULT_MESSAGE_PORTRAIT_CROP
+    from companion.memory.shelf import parse_emotions_shelf
+
+    cfg = load_companion_config()
+    crop = dict(getattr(cfg, "message_portrait_crop", None) or DEFAULT_MESSAGE_PORTRAIT_CROP)
+
+    # Collect previewable portrait states (neutral first, then talking_1, then allowed shelf emotions).
+    state_order: list[str] = ["neutral", "talking_1"]
+    try:
+        for label in parse_emotions_shelf().keys():
+            if label not in state_order:
+                state_order.append(label)
+    except Exception:
+        pass
+
+    preview_states: list[dict[str, str]] = []
+    for st in state_order:
+        url = resolve_portrait_url(st)
+        if st == "neutral" or "no_portrait.png" not in url:
+            preview_states.append({"state": st, "url": url})
+    if not preview_states:
+        preview_states.append({"state": "neutral", "url": resolve_portrait_url("neutral")})
+
+    return {
+        "companion_cfg": cfg,
+        "companion_name": cfg.effective_name,
+        "crop": crop,
+        "default_crop": dict(DEFAULT_MESSAGE_PORTRAIT_CROP),
+        "preview_states": preview_states,
+        "default_preview_url": preview_states[0]["url"],
+        "notice": notice,
+        "error": error,
+    }
+
+
+@login_required
+@require_primary_user
+@require_GET
+def drawer_config_view(request: HttpRequest) -> HttpResponse:
+    return render(
+        request,
+        "companion/partials/_drawer_config.html",
+        _config_drawer_context(),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def save_companion_config_view(request: HttpRequest) -> HttpResponse:
+    from companion.config import (
+        ConfigError,
+        save_companion_config_updates,
+        validate_message_portrait_crop,
+    )
+
+    notice = ""
+    error = ""
+    try:
+        crop = validate_message_portrait_crop(
+            {
+                "x": int(round(float(request.POST.get("crop_x", -98)))),
+                "y": int(round(float(request.POST.get("crop_y", -56)))),
+                "zoom": float(request.POST.get("crop_zoom", 1.0)),
+            }
+        )
+        updates: dict[str, Any] = {
+            "message_portrait_crop": crop,
+            "portrait_scale": int(request.POST.get("portrait_scale", 1)),
+            "timezone": (request.POST.get("timezone") or "UTC").strip(),
+            "shelf_token_cap": int(request.POST.get("shelf_token_cap", 5000)),
+            "max_cue_autoload": int(request.POST.get("max_cue_autoload", 2)),
+            "associative_recall_mode": (
+                request.POST.get("associative_recall_mode") or "shadow"
+            ).strip().lower(),
+            "associative_min_cosine": float(request.POST.get("associative_min_cosine", 0.62)),
+            "associative_cold_min_cosine": float(
+                request.POST.get("associative_cold_min_cosine", 0.78)
+            ),
+            "associative_max_stm": int(request.POST.get("associative_max_stm", 2)),
+            "associative_max_ltm": int(request.POST.get("associative_max_ltm", 3)),
+            "associative_max_tokens": int(request.POST.get("associative_max_tokens", 500)),
+            "associative_warm_turns": int(request.POST.get("associative_warm_turns", 6)),
+            "associative_dim_turns": int(request.POST.get("associative_dim_turns", 20)),
+            "associative_adaptive_gating": request.POST.get("associative_adaptive_gating") == "on",
+            "shadow_claim_anchor_trial": request.POST.get("shadow_claim_anchor_trial") == "on",
+            "guest_readable_human_profile": (
+                request.POST.get("guest_readable_human_profile") == "on"
+            ),
+        }
+        saved = save_companion_config_updates(updates)
+        notice = (
+            f"Saved config/companion.json for {saved.effective_name} "
+            f"(message portrait crop: x={crop['x']}px, y={crop['y']}px, zoom={crop['zoom']:g}x)."
+        )
+    except (ValueError, TypeError, ConfigError) as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_config.html",
+        _config_drawer_context(notice=notice, error=error),
     )
 
 

@@ -50,6 +50,8 @@ _ROOM_ROUTE_SPECS: tuple[tuple[str, Callable[..., Any], str], ...] = (
     ("drawers/diary/", views.drawer_diary_view, "drawer_diary"),
     ("diary/write/", views.write_diary_view, "write_diary"),
     ("drawers/shelf/", views.drawer_shelf_view, "drawer_shelf"),
+    ("drawers/config/", views.drawer_config_view, "drawer_config"),
+    ("config/companion/save/", views.save_companion_config_view, "save_companion_config"),
     ("drawers/thinking/", views.drawer_thinking_view, "drawer_thinking"),
     ("shelf/proposals/create/", views.create_shelf_proposal_view, "create_shelf_proposal"),
     (

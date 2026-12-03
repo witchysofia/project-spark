@@ -642,15 +642,15 @@ body {
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
 }
 
-/* True 1:1 native-pixel face crop (256x256 unscaled; zero pixel dropping) */
+/* Native-pixel face crop (256x256 at zoom=1; configurable per entity via --msg-portrait-x/y/zoom) */
 .msg-mini-portrait-frame .portrait-img {
   position: absolute;
-  top: -56px;
-  left: -98px;
-  width: 256px;
-  height: 256px;
+  top: var(--msg-portrait-y, -56px);
+  left: var(--msg-portrait-x, -98px);
+  width: calc(256px * var(--msg-portrait-zoom, 1));
+  height: calc(256px * var(--msg-portrait-zoom, 1));
   max-width: none;
-  object-fit: none;
+  object-fit: fill;
   image-rendering: -moz-crisp-edges;
   image-rendering: crisp-edges;
   image-rendering: pixelated;
@@ -1475,8 +1475,8 @@ body {
   }
 
   .msg-mini-portrait-frame .portrait-img {
-    top: -64px;
-    left: -104px;
+    top: calc(var(--msg-portrait-y, -56px) - 6px);
+    left: calc(var(--msg-portrait-x, -98px) - 6px);
   }
 
   .msg-attachment-img {
@@ -1861,4 +1861,134 @@ body.is-light-theme .drawer-tab-btn.is-attention-green {
 body.is-light-theme .drawer-tab-btn.is-attention-blue {
   background: #e0ecfa;
   border-color: #548bd4;
+}
+
+/* =====================================================================
+   Room Config Drawer & Live Chat Message Portrait Crop Editor
+   ===================================================================== */
+
+.portrait-crop-studio {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 168px;
+  gap: 12px;
+  align-items: start;
+  margin-bottom: 12px;
+}
+
+.portrait-crop-col {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.portrait-crop-mock-msg {
+  margin: 0;
+  padding: 10px 12px;
+}
+
+.portrait-crop-viewfinder {
+  position: relative;
+  width: 160px;
+  height: 160px;
+  border: 1px solid var(--border-accent);
+  border-radius: 5px;
+  background: #0b0910;
+  overflow: hidden;
+  cursor: move;
+  user-select: none;
+  touch-action: none;
+}
+
+.portrait-crop-viewfinder img {
+  display: block;
+  width: 160px;
+  height: 160px;
+  image-rendering: -moz-crisp-edges;
+  image-rendering: crisp-edges;
+  image-rendering: pixelated;
+  pointer-events: none;
+}
+
+.portrait-crop-box {
+  position: absolute;
+  border: 2px dashed var(--accent-soft, #d95c78);
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+}
+
+.crop-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.crop-slider-row {
+  display: grid;
+  grid-template-columns: 100px minmax(0, 1fr) 64px 22px;
+  gap: 8px;
+  align-items: center;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.crop-label {
+  color: var(--text-main);
+}
+
+.crop-num-input,
+.config-select-sm,
+.config-field input,
+.config-field select {
+  background: var(--bg-void);
+  color: var(--text-main);
+  border: 1px solid var(--border-dim);
+  border-radius: 4px;
+  padding: 4px 6px;
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+}
+
+.crop-unit {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--text-faint);
+}
+
+.config-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 10px;
+}
+
+.config-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+
+.config-toggles {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.config-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.76rem;
+  color: var(--text-main);
+  cursor: pointer;
+}
+
+@media (max-width: 640px) {
+  .portrait-crop-studio {
+    grid-template-columns: 1fr;
+  }
+  .config-grid {
+    grid-template-columns: 1fr;
+  }
 }

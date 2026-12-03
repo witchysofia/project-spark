@@ -220,6 +220,18 @@
           </span>
         </button>
 
+        <button
+          type="button"
+          class="btn drawer-tab-btn"
+          data-menu-tab="config"
+          hx-get="{% room_url 'drawer_config' %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+        >
+          <span class="drawer-tab-label">Room Config</span>
+          <span class="badge" data-menu-badge="config">portrait</span>
+        </button>
+
         {% if native_thinking_debug %}
         <button
           type="button"
