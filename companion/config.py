@@ -121,6 +121,7 @@ class CompanionSettings:
     associative_dim_turns: int = 20
     shadow_claim_anchor_trial: bool = False
     guest_readable_human_profile: bool = False
+    slug: str = ""
     theme: dict[str, str] = field(default_factory=dict)
 
     @property
@@ -129,7 +130,7 @@ class CompanionSettings:
 
     @property
     def effective_name(self) -> str:
-        return self.name.strip() or "Digital Being"
+        return self.name.strip() or self.slug.strip() or "Digital Being"
 
     @property
     def full_name(self) -> str:
@@ -371,6 +372,36 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     except ValueError as exc:
         raise ConfigError(f"companion.json 'theme' invalid: {exc}") from exc
 
+    raw_slug = raw.get("slug", "")
+    if raw_slug is None:
+        raw_slug = ""
+    if not isinstance(raw_slug, str):
+        raise ConfigError("companion.json 'slug' must be a string")
+    slug = raw_slug.strip()
+    if not slug:
+        from companion.entities import get_active_entity
+
+        active_ent = get_active_entity()
+        if cfg_path is None and active_ent is not None and active_ent.slug:
+            slug = active_ent.slug.strip()
+        else:
+            try:
+                resolved = path.resolve()
+                if (
+                    active_ent is not None
+                    and active_ent.slug
+                    and resolved.parent == active_ent.config_dir.resolve()
+                ):
+                    slug = active_ent.slug.strip()
+                elif (
+                    resolved.parent.name == "config"
+                    and len(resolved.parents) >= 3
+                    and resolved.parents[2].name == "entities"
+                ):
+                    slug = resolved.parents[1].name.strip()
+            except OSError:
+                pass
+
     return CompanionSettings(
         name=name.strip(),
         last_name=last_name.strip(),
@@ -391,6 +422,7 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         associative_dim_turns=assoc_dim_turns,
         shadow_claim_anchor_trial=shadow_claim_anchor_trial,
         guest_readable_human_profile=guest_readable_human,
+        slug=slug,
         theme=theme,
     )
 

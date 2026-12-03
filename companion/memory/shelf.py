@@ -243,7 +243,7 @@ def load_shelf(
         raw_text = file_path.read_text(encoding="utf-8")
         rendered = _substitute_names(
             raw_text,
-            name=cfg.name,
+            name=(cfg.name.strip() or cfg.slug.strip()),
             last_name=cfg.last_name,
             full_name=cfg.full_name,
         )
@@ -301,7 +301,7 @@ def load_stance_summary(
         return ""
     text = _substitute_names(
         stance_path.read_text(encoding="utf-8"),
-        name=cfg.name,
+        name=(cfg.name.strip() or cfg.slug.strip()),
         last_name=cfg.last_name,
         full_name=cfg.full_name,
     ).strip()
