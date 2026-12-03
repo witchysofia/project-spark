@@ -304,6 +304,8 @@
         method="post"
         enctype="multipart/form-data"
         hx-encoding="multipart/form-data"
+        hx-sync="this:drop"
+        hx-disabled-elt="#composer-send-btn"
         action="{% room_url 'post_message' active_session.session_id %}"
         hx-post="{% room_url 'post_message' active_session.session_id %}"
         hx-target="#chat-stream"

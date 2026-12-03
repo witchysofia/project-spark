@@ -25,15 +25,21 @@
   {% block content %}{% endblock %}
   <script>
     (function () {
-      function scrollChatToBottom() {
+      function isNearChatBottom(stream) {
+        if (!stream) return true;
+        return (stream.scrollHeight - stream.scrollTop - stream.clientHeight) < 88;
+      }
+
+      function scrollChatToBottom(force) {
         var stream = document.getElementById("chat-stream");
-        if (stream) {
+        if (stream && (force || isNearChatBottom(stream))) {
           stream.scrollTop = stream.scrollHeight;
         }
       }
 
       // Per-turn spoken-cadence typewriter controller synchronized with portrait talking state.
       var turnControllers = new WeakMap();
+      var activeStreamingArticle = null;
       var htmlDecoder = document.createElement("textarea");
 
       function decodeTokenHtmlToText(rawHtml) {
@@ -123,7 +129,7 @@
 
       function setPortraitHtml(html, ctrl) {
         var stage = document.getElementById("portrait-stage");
-        if (stage && html) {
+        if (stage && html && (!ctrl || !activeStreamingArticle || ctrl.article === activeStreamingArticle)) {
           stage.innerHTML = html;
         }
         if (ctrl && html) {
@@ -133,8 +139,10 @@
 
       function setTalkingPaused(paused, ctrl) {
         var frames = [];
-        var stageFrame = document.querySelector("#portrait-stage .portrait-frame.is-talking");
-        if (stageFrame) frames.push(stageFrame);
+        if (!ctrl || !activeStreamingArticle || ctrl.article === activeStreamingArticle) {
+          var stageFrame = document.querySelector("#portrait-stage .portrait-frame.is-talking");
+          if (stageFrame) frames.push(stageFrame);
+        }
         if (ctrl && ctrl.miniPortraitEl) {
           var miniFrame = ctrl.miniPortraitEl.querySelector(".msg-mini-portrait-frame.is-talking");
           if (miniFrame) frames.push(miniFrame);
@@ -173,6 +181,13 @@
       }
 
       function finalizeTurnIfComplete(ctrl) {
+        if (!ctrl.article || !ctrl.article.isConnected) {
+          if (ctrl.timerId !== null) {
+            window.clearTimeout(ctrl.timerId);
+            ctrl.timerId = null;
+          }
+          return;
+        }
         if (ctrl.queue.length > 0 || ctrl.timerId !== null) {
           return;
         }
@@ -203,13 +218,22 @@
         }
         if (ctrl.sseClosed) {
           ctrl.article.classList.remove("msg-streaming");
+          if (activeStreamingArticle === ctrl.article) {
+            activeStreamingArticle = null;
+          }
+          var sendBtn = document.getElementById("composer-send-btn");
+          if (sendBtn) sendBtn.disabled = false;
           var chatInput = document.getElementById("chat-input");
           if (chatInput) {
             chatInput.disabled = false;
-            chatInput.focus();
+            if (document.visibilityState === "visible") {
+              chatInput.focus();
+            }
           }
-          scrollChatToBottom();
-          if (window.notifyMessageArrival && !(ctrl.metaEl && ctrl.metaEl.textContent && ctrl.metaEl.textContent.indexOf("system error") === 0)) {
+          scrollChatToBottom(false);
+          var isErrTurn = ctrl.article.classList.contains("msg-error") ||
+            Boolean(ctrl.metaEl && ctrl.metaEl.textContent && ctrl.metaEl.textContent.indexOf("system error") === 0);
+          if (window.notifyMessageArrival && !isErrTurn) {
             window.notifyMessageArrival("Reply ready", "A new reply finished in chat.", true);
           }
           if (window.refreshCompanionMenuStatus) {
@@ -233,12 +257,44 @@
         return base;
       }
 
+      function flushTypewriterImmediate(ctrl) {
+        if (ctrl.timerId !== null) {
+          window.clearTimeout(ctrl.timerId);
+          ctrl.timerId = null;
+        }
+        if (!ctrl.article || !ctrl.article.isConnected) {
+          ctrl.queue = "";
+          return;
+        }
+        if (ctrl.queue.length > 0) {
+          ctrl.renderedText += ctrl.queue;
+          ctrl.queue = "";
+          if (ctrl.bodyEl) {
+            ctrl.bodyEl.textContent = ctrl.renderedText;
+          }
+          scrollChatToBottom(false);
+        }
+        finalizeTurnIfComplete(ctrl);
+      }
+
       function pumpTypewriter(ctrl) {
+        if (!ctrl.article || !ctrl.article.isConnected) {
+          if (ctrl.timerId !== null) {
+            window.clearTimeout(ctrl.timerId);
+            ctrl.timerId = null;
+          }
+          return;
+        }
         if (ctrl.timerId !== null) {
           return;
         }
         if (ctrl.queue.length === 0) {
           finalizeTurnIfComplete(ctrl);
+          return;
+        }
+        // In background tabs, flush immediately so desktop notifications aren't throttled by 1Hz setTimeout.
+        if (document.hidden) {
+          flushTypewriterImmediate(ctrl);
           return;
         }
         if (ctrl.talkingHtml && !ctrl.talkingActive) {
@@ -247,19 +303,25 @@
         }
         setTalkingPaused(false, ctrl);
 
-        var ch = ctrl.queue.charAt(0);
-        var nextCh = ctrl.queue.length > 1 ? ctrl.queue.charAt(1) : "";
-        ctrl.queue = ctrl.queue.slice(1);
+        var cp = ctrl.queue.codePointAt(0);
+        var charLen = cp !== undefined && cp > 0xffff ? 2 : 1;
+        var ch = ctrl.queue.slice(0, charLen);
+        var nextCp = ctrl.queue.length > charLen ? ctrl.queue.codePointAt(charLen) : undefined;
+        var nextCh = nextCp !== undefined ? String.fromCodePoint(nextCp) : "";
+        ctrl.queue = ctrl.queue.slice(charLen);
         ctrl.renderedText += ch;
 
         if (ctrl.bodyEl) {
           ctrl.bodyEl.textContent = ctrl.renderedText;
         }
-        scrollChatToBottom();
+        scrollChatToBottom(false);
 
         var delay = computeCharDelayMs(ch, nextCh, ctrl.queue.length);
         ctrl.timerId = window.setTimeout(function () {
           ctrl.timerId = null;
+          if (!ctrl.article || !ctrl.article.isConnected) {
+            return;
+          }
           if (ctrl.queue.length > 0) {
             pumpTypewriter(ctrl);
           } else {
@@ -274,16 +336,29 @@
         if (!elt || !sseEvent) {
           return;
         }
-        var turnArticle = elt.closest(".msg-assistant");
+        var turnArticle = elt.closest(".msg-assistant, .msg-error");
         if (!turnArticle) {
           return;
         }
         var swapType = elt.getAttribute("sse-swap");
         var ctrl = getTurnController(turnArticle);
+        if (turnArticle.classList.contains("msg-streaming")) {
+          activeStreamingArticle = turnArticle;
+        }
 
         if (swapType === "token") {
           ev.preventDefault();
-          var textChunk = decodeTokenHtmlToText(sseEvent.data);
+          var rawToken = String(sseEvent.data || "");
+          if (rawToken.indexOf('data-replay="1"') !== -1) {
+            ctrl.queue = "";
+            ctrl.renderedText = "";
+            if (ctrl.timerId !== null) {
+              window.clearTimeout(ctrl.timerId);
+              ctrl.timerId = null;
+            }
+            if (ctrl.bodyEl) ctrl.bodyEl.textContent = "";
+          }
+          var textChunk = decodeTokenHtmlToText(rawToken);
           if (textChunk) {
             ctrl.queue += textChunk;
             pumpTypewriter(ctrl);
@@ -336,16 +411,43 @@
           if (ctrl.queue.length > 0 || ctrl.timerId !== null) {
             ev.preventDefault();
             ctrl.pendingDoneMetaHtml = doneMeta;
-          } else if (doneMeta.indexOf("system error") === 0) {
-            ctrl.article.classList.remove("msg-assistant");
-            ctrl.article.classList.add("msg-error");
-            var errAuthorEl = ctrl.article.querySelector(".msg-author");
-            if (errAuthorEl) {
-              errAuthorEl.textContent = "System Error";
+          } else {
+            // Apply synchronously before `sse-close="done"` runs finalizeTurnIfComplete().
+            ev.preventDefault();
+            if (ctrl.metaEl) {
+              ctrl.metaEl.innerHTML = doneMeta;
+              formatLocalTimestamps(ctrl.metaEl);
+            }
+            if (doneMeta.indexOf("system error") === 0) {
+              ctrl.article.classList.remove("msg-assistant");
+              ctrl.article.classList.add("msg-error");
+              var errAuthorEl = ctrl.article.querySelector(".msg-author");
+              if (errAuthorEl) {
+                errAuthorEl.textContent = "System Error";
+              }
             }
           }
           return;
         }
+      });
+
+      document.body.addEventListener("htmx:sseError", function (ev) {
+        var elt = ev.target;
+        var turnArticle = elt && elt.closest ? elt.closest(".msg-assistant, .msg-error") : null;
+        if (!turnArticle) return;
+        var ctrl = getTurnController(turnArticle);
+        if (window.htmx && elt._htmx_internal_data) {
+          elt._htmx_internal_data.sseStopRetry = true;
+        }
+        if (ctrl.metaEl && ctrl.metaEl.textContent.indexOf("thinking") !== -1) {
+          ctrl.metaEl.textContent = "stream interrupted — reload to check saved status";
+        }
+        ctrl.article.classList.remove("msg-streaming");
+        if (activeStreamingArticle === ctrl.article) {
+          activeStreamingArticle = null;
+        }
+        var sendBtn = document.getElementById("composer-send-btn");
+        if (sendBtn) sendBtn.disabled = false;
       });
 
       var SIDEBAR_COLLAPSED_KEY = "companion_sidebar_collapsed_v1";
@@ -750,6 +852,11 @@
           });
 
           function canSubmitComposer() {
+            var streamEl = document.getElementById("chat-stream");
+            if (streamEl && streamEl.querySelector(".msg-streaming[sse-connect]")) {
+              setAttachmentError("Please wait for the current reply to finish.");
+              return false;
+            }
             var hasText = Boolean(chatInput.value.trim());
             var hasImages = stagedAttachments.length > 0;
             if (!hasText && !hasImages) {
@@ -775,10 +882,25 @@
             }
           });
 
+          function extractPlainErrorText(raw) {
+            var text = String(raw || "");
+            if (text.indexOf("<") !== -1) {
+              var tmp = document.createElement("div");
+              tmp.innerHTML = text;
+              text = (tmp.textContent || tmp.innerText || "").replace(/\s+/g, " ").trim();
+            }
+            return text.slice(0, 240) || "Message could not be sent.";
+          }
+
           chatForm.addEventListener("htmx:responseError", function (ev) {
             var xhr = ev.detail && ev.detail.xhr;
-            var msg = (xhr && xhr.responseText) ? String(xhr.responseText).slice(0, 240) : "Message could not be sent.";
-            setAttachmentError(msg);
+            setAttachmentError(extractPlainErrorText(xhr && xhr.responseText));
+          });
+          chatForm.addEventListener("htmx:sendError", function () {
+            setAttachmentError("Network error — could not reach server.");
+          });
+          chatForm.addEventListener("htmx:timeout", function () {
+            setAttachmentError("Request timed out — please try again.");
           });
 
           chatInput.addEventListener("keydown", function (ev) {
@@ -804,14 +926,18 @@
           var empty = document.getElementById("chat-empty-placeholder");
           if (empty) empty.remove();
           bumpActiveSessionToTop();
-          scrollChatToBottom();
+          scrollChatToBottom(true);
         }
         if (ev.detail && ev.detail.target && ev.detail.target.id === "drawer-content") {
+          if (drawerClosedGen !== drawerOpenGen) {
+            return;
+          }
           var panel = document.getElementById("drawer-panel");
           if (panel) panel.classList.add("is-open");
           if (isMobileViewport()) {
             closeMobileSidebar();
           }
+          tickPulseCountdown();
           if (window.refreshCompanionMenuStatus) {
             window.refreshCompanionMenuStatus(true);
           }
@@ -822,11 +948,11 @@
         if (ev.target) {
           formatLocalTimestamps(ev.target);
         }
-        scrollChatToBottom();
+        scrollChatToBottom(false);
       });
 
       document.body.addEventListener("htmx:sseClose", function (ev) {
-        var turnArticle = ev.target && ev.target.closest ? ev.target.closest(".msg-assistant") : null;
+        var turnArticle = ev.target && ev.target.closest ? ev.target.closest(".msg-assistant, .msg-error") : null;
         if (turnArticle && turnControllers.has(turnArticle)) {
           var ctrl = turnControllers.get(turnArticle);
           ctrl.sseClosed = true;
@@ -839,18 +965,31 @@
         var chatInput = document.getElementById("chat-input");
         if (chatInput) {
           chatInput.disabled = false;
-          chatInput.focus();
+          if (document.visibilityState === "visible") {
+            chatInput.focus();
+          }
         }
-        scrollChatToBottom();
+        scrollChatToBottom(false);
         if (window.refreshCompanionMenuStatus) {
           window.refreshCompanionMenuStatus();
         }
       });
 
+      var drawerOpenGen = 0;
+      var drawerClosedGen = -1;
       window.closeCompanionDrawer = function () {
+        drawerClosedGen = drawerOpenGen;
         var panel = document.getElementById("drawer-panel");
         if (panel) panel.classList.remove("is-open");
         activeDrawerTab = null;
+        var btns = document.querySelectorAll("#drawer-tabs [data-menu-tab]");
+        for (var i = 0; i < btns.length; i++) {
+          btns[i].classList.remove("is-active");
+          btns[i].removeAttribute("aria-current");
+        }
+        if (window._revertUnsavedCropPreview) {
+          window._revertUnsavedCropPreview();
+        }
       };
 
       window.closeCompanionModal = function () {
@@ -920,10 +1059,14 @@
       };
 
       // --- Live sidebar menu status, unseen attention indicators, & pulse countdown ---
-      var SEEN_STORAGE_KEY = "companion_menu_seen_v1";
+      var ENTITY_SLUG_KEY = "{{ entity_ctx.slug|default:'default'|escapejs }}";
+      var SEEN_STORAGE_KEY = "companion_menu_seen_v1:" + ENTITY_SLUG_KEY;
       var activeDrawerTab = null;
       var latestMenuStatus = null;
       var serverClockOffsetMs = 0;
+      var currentUnreadSet = {};
+      var menuRefreshAbort = null;
+      var menuRefreshSeq = 0;
 
       function playNotificationChime() {
         try {
@@ -1036,12 +1179,138 @@
           else if (tabKey === "diary") seen.diary = latestMenuStatus.diary_sig || "";
           else if (tabKey === "shelf") seen.shelf = latestMenuStatus.shelf_sig || "";
           else if (tabKey === "my_card") seen.my_card = latestMenuStatus.my_card_sig || "";
+          else if (tabKey === "thinking") seen.thinking = latestMenuStatus.thinking_sig || "";
           else if (tabKey === "reflection" && latestMenuStatus.pulse && latestMenuStatus.pulse.last_event_ts) {
             seen.reflection_event_ts = Number(latestMenuStatus.pulse.last_event_ts);
           }
           saveSeenState(seen);
         }
         clearTabAttention(getTabButton(tabKey));
+      }
+
+      function applyUnreadSessionStyles() {
+        var sessionRows = document.querySelectorAll(".session-row[data-session-id]");
+        for (var sr = 0; sr < sessionRows.length; sr++) {
+          var sid = sessionRows[sr].getAttribute("data-session-id");
+          var linkEl = sessionRows[sr].querySelector(".session-link");
+          var pillEl = sessionRows[sr].querySelector(".session-unread-pill");
+          var isUnread = Boolean(sid && currentUnreadSet[sid]);
+          if (linkEl) linkEl.classList.toggle("is-unread-reachout", isUnread);
+          if (pillEl) pillEl.hidden = !isUnread;
+        }
+      }
+
+      function syncActiveSessionLiveTurns(markReadNow) {
+        var chatStreamEl = document.getElementById("chat-stream");
+        var turnsAfterUrl = chatStreamEl ? (chatStreamEl.getAttribute("data-turns-after-url") || "") : "";
+        var activeSessionId = chatStreamEl ? (chatStreamEl.getAttribute("data-active-session-id") || "") : "";
+        if (!chatStreamEl || !turnsAfterUrl) return;
+        if (window._liveTurnsFetchInFlight) {
+          if (markReadNow) {
+            window._pendingLiveMarkRead = true;
+          }
+          return;
+        }
+        if (chatStreamEl.querySelector(".msg-streaming[sse-connect]")) return;
+        var articles = chatStreamEl.querySelectorAll("article.msg[id^='turn-']");
+        var lastTurnId = "";
+        if (articles.length > 0) {
+          lastTurnId = (articles[articles.length - 1].id || "").replace(/^turn-/, "");
+        }
+        window._liveTurnsFetchInFlight = true;
+        var url = turnsAfterUrl +
+          "?after_turn_id=" + encodeURIComponent(lastTurnId) +
+          "&mark_read=" + (markReadNow ? "1" : "0");
+        fetch(url, { credentials: "same-origin", headers: { "X-Requested-With": "XMLHttpRequest" } })
+          .then(function (resp) { return resp.ok ? resp.text() : ""; })
+          .then(function (html) {
+            if (!html) return;
+            var probe = document.createElement("div");
+            probe.innerHTML = html;
+            var portraitTpl = probe.querySelector("template.live-portrait-template");
+            if (portraitTpl && portraitTpl.innerHTML) {
+              setPortraitHtml(portraitTpl.innerHTML, null);
+            }
+            var newArticles = probe.querySelectorAll("article.msg[id]");
+            var appended = 0;
+            for (var idx = 0; idx < newArticles.length; idx++) {
+              var art = newArticles[idx];
+              if (art.id && document.getElementById(art.id)) continue;
+              var emptyEl = document.getElementById("chat-empty-placeholder");
+              if (emptyEl && emptyEl.parentNode) emptyEl.parentNode.removeChild(emptyEl);
+              chatStreamEl.appendChild(art);
+              if (window.htmx && window.htmx.process) {
+                window.htmx.process(art);
+              }
+              formatLocalTimestamps(art);
+              appended += 1;
+            }
+            if (appended > 0) {
+              scrollChatToBottom(false);
+            }
+            if (markReadNow && activeSessionId) {
+              delete currentUnreadSet[activeSessionId];
+              applyUnreadSessionStyles();
+              window._pendingLiveMarkRead = false;
+            }
+          })
+          .catch(function () {})
+          .finally(function () {
+            window._liveTurnsFetchInFlight = false;
+            if (window._pendingLiveMarkRead && document.visibilityState === "visible") {
+              syncActiveSessionLiveTurns(true);
+            }
+          });
+      }
+
+      function refreshSidebarSessionsList(sessionsPartialUrl, activeSessionId, targetSig) {
+        var sessionListEl = document.getElementById("session-list");
+        if (!sessionListEl || !sessionsPartialUrl) return;
+        if (window._sessionsListFetchInFlight) {
+          window._queuedSessionsSig = targetSig;
+          return;
+        }
+        window._sessionsListFetchInFlight = true;
+        var sessUrl = sessionsPartialUrl + "?active_session_id=" + encodeURIComponent(activeSessionId || "");
+        fetch(sessUrl, { credentials: "same-origin", headers: { "X-Requested-With": "XMLHttpRequest" } })
+          .then(function (resp) {
+            var encodedTitle = resp.headers.get("X-Active-Session-Title-Url") || "";
+            var nextTitle = "";
+            if (encodedTitle) {
+              try { nextTitle = decodeURIComponent(encodedTitle); } catch (_e) { nextTitle = ""; }
+            }
+            return resp.ok ? resp.text().then(function (txt) { return { txt: txt, title: nextTitle }; }) : null;
+          })
+          .then(function (res) {
+            if (!res || !res.txt) return;
+            window._lastSessionsSig = targetSig;
+            sessionListEl.innerHTML = res.txt;
+            if (window.htmx && window.htmx.process) {
+              window.htmx.process(sessionListEl);
+            }
+            applyUnreadSessionStyles();
+            var resolvedTitle = res.title;
+            if (!resolvedTitle) {
+              var activeTitleEl = sessionListEl.querySelector(".session-link.is-active .session-title-text");
+              if (activeTitleEl) resolvedTitle = activeTitleEl.textContent || "";
+            }
+            if (resolvedTitle) {
+              var topTitle = document.querySelector(".chat-topbar-title");
+              if (topTitle) {
+                topTitle.textContent = resolvedTitle;
+                topTitle.title = resolvedTitle;
+              }
+            }
+          })
+          .catch(function () {})
+          .finally(function () {
+            window._sessionsListFetchInFlight = false;
+            if (window._queuedSessionsSig && window._queuedSessionsSig !== window._lastSessionsSig) {
+              var qSig = window._queuedSessionsSig;
+              window._queuedSessionsSig = "";
+              refreshSidebarSessionsList(sessionsPartialUrl, activeSessionId, qSig);
+            }
+          });
       }
 
       function applyMenuStatus(data, acknowledgeActiveTab) {
@@ -1123,80 +1392,22 @@
           }
 
           // Update unread initiative indicators on sidebar sessions & live-render active session turns
-          var unreadSet = {};
+          var nextUnread = {};
           var unreadList = Array.isArray(data.unread_reachout_sessions) ? data.unread_reachout_sessions : [];
           for (var u = 0; u < unreadList.length; u++) {
-            unreadSet[unreadList[u]] = true;
+            nextUnread[unreadList[u]] = true;
           }
+          currentUnreadSet = nextUnread;
           var chatStreamEl = document.getElementById("chat-stream");
           var activeSessionId = chatStreamEl ? (chatStreamEl.getAttribute("data-active-session-id") || "") : "";
           var turnsAfterUrl = chatStreamEl ? (chatStreamEl.getAttribute("data-turns-after-url") || "") : "";
           var sessionListEl = document.getElementById("session-list");
           var sessionsPartialUrl = sessionListEl ? (sessionListEl.getAttribute("data-sessions-partial-url") || "") : "";
 
-          function applyUnreadSessionStyles() {
-            var sessionRows = document.querySelectorAll(".session-row[data-session-id]");
-            for (var sr = 0; sr < sessionRows.length; sr++) {
-              var sid = sessionRows[sr].getAttribute("data-session-id");
-              var linkEl = sessionRows[sr].querySelector(".session-link");
-              var pillEl = sessionRows[sr].querySelector(".session-unread-pill");
-              var isUnread = Boolean(sid && unreadSet[sid]);
-              if (linkEl) linkEl.classList.toggle("is-unread-reachout", isUnread);
-              if (pillEl) pillEl.hidden = !isUnread;
-            }
-          }
           applyUnreadSessionStyles();
 
-          function syncActiveSessionLiveTurns(markReadNow) {
-            if (!chatStreamEl || !turnsAfterUrl || window._liveTurnsFetchInFlight) return;
-            if (chatStreamEl.querySelector(".msg-streaming[sse-connect]")) return;
-            var articles = chatStreamEl.querySelectorAll("article.msg[id^='turn-']");
-            var lastTurnId = "";
-            if (articles.length > 0) {
-              lastTurnId = (articles[articles.length - 1].id || "").replace(/^turn-/, "");
-            }
-            window._liveTurnsFetchInFlight = true;
-            var url = turnsAfterUrl +
-              "?after_turn_id=" + encodeURIComponent(lastTurnId) +
-              "&mark_read=" + (markReadNow ? "1" : "0");
-            fetch(url, { credentials: "same-origin", headers: { "X-Requested-With": "XMLHttpRequest" } })
-              .then(function (resp) { return resp.ok ? resp.text() : ""; })
-              .then(function (html) {
-                if (!html) return;
-                var probe = document.createElement("div");
-                probe.innerHTML = html;
-                var portraitTpl = probe.querySelector("template.live-portrait-template");
-                if (portraitTpl && portraitTpl.innerHTML) {
-                  setPortraitHtml(portraitTpl.innerHTML, null);
-                }
-                var newArticles = probe.querySelectorAll("article.msg[id]");
-                var appended = 0;
-                for (var idx = 0; idx < newArticles.length; idx++) {
-                  var art = newArticles[idx];
-                  if (art.id && document.getElementById(art.id)) continue;
-                  var emptyEl = document.getElementById("chat-empty-placeholder");
-                  if (emptyEl && emptyEl.parentNode) emptyEl.parentNode.removeChild(emptyEl);
-                  chatStreamEl.appendChild(art);
-                  formatLocalTimestamps(art);
-                  appended += 1;
-                }
-                if (appended > 0) {
-                  scrollChatToBottom();
-                }
-                if (markReadNow && activeSessionId) {
-                  delete unreadSet[activeSessionId];
-                  applyUnreadSessionStyles();
-                  window._pendingLiveMarkRead = false;
-                }
-              })
-              .catch(function () {})
-              .finally(function () {
-                window._liveTurnsFetchInFlight = false;
-              });
-          }
-
           // If a new initiative arrived in the currently open session, fetch & append it live!
-          if (activeSessionId && unreadSet[activeSessionId]) {
+          if (activeSessionId && currentUnreadSet[activeSessionId]) {
             var isVisible = document.visibilityState === "visible";
             if (!isVisible) {
               window._pendingLiveMarkRead = true;
@@ -1217,30 +1428,8 @@
           if (typeof data.sessions_sig === "string" && sessionListEl && sessionsPartialUrl) {
             if (window._lastSessionsSig === undefined) {
               window._lastSessionsSig = data.sessions_sig;
-            } else if (data.sessions_sig !== window._lastSessionsSig && !window._sessionsListFetchInFlight) {
-              window._lastSessionsSig = data.sessions_sig;
-              window._sessionsListFetchInFlight = true;
-              var sessUrl = sessionsPartialUrl + "?active_session_id=" + encodeURIComponent(activeSessionId);
-              fetch(sessUrl, { credentials: "same-origin", headers: { "X-Requested-With": "XMLHttpRequest" } })
-                .then(function (resp) {
-                  var nextTitle = resp.headers.get("X-Active-Session-Title") || "";
-                  return resp.ok ? resp.text().then(function (txt) { return { txt: txt, title: nextTitle }; }) : null;
-                })
-                .then(function (res) {
-                  if (!res || !res.txt) return;
-                  sessionListEl.innerHTML = res.txt;
-                  if (res.title) {
-                    var topTitle = document.querySelector(".chat-topbar-title");
-                    if (topTitle) {
-                      topTitle.textContent = res.title;
-                      topTitle.title = res.title;
-                    }
-                  }
-                })
-                .catch(function () {})
-                .finally(function () {
-                  window._sessionsListFetchInFlight = false;
-                });
+            } else if (data.sessions_sig !== window._lastSessionsSig) {
+              refreshSidebarSessionsList(sessionsPartialUrl, activeSessionId, data.sessions_sig);
             }
           }
 
@@ -1344,7 +1533,8 @@
             seenChanged = true;
             var thList = document.getElementById("thinking-live-list");
             var thUrl = thList ? thList.getAttribute("data-drawer-url") : "";
-            if (thUrl && window.htmx && !window._thinkingDrawerRefreshing) {
+            var isActivelyStreamingTurn = Boolean(document.querySelector("#chat-stream .msg-streaming[sse-connect]"));
+            if (thUrl && window.htmx && !window._thinkingDrawerRefreshing && !isActivelyStreamingTurn) {
               window._thinkingDrawerRefreshing = true;
               window.htmx.ajax("GET", thUrl, { target: "#drawer-content", swap: "innerHTML" }).finally(function () {
                 window._thinkingDrawerRefreshing = false;
@@ -1392,21 +1582,15 @@
 
         if (!enabled) {
           badge.textContent = "pulse off";
-          return;
-        }
-        if (nextTs === null || !isFinite(nextTs)) {
+        } else if (nextTs === null || !isFinite(nextTs)) {
           badge.textContent = "pulse";
-          return;
+        } else {
+          var nowSec0 = (Date.now() + serverClockOffsetMs) / 1000;
+          var remaining = nextTs - nowSec0;
+          badge.textContent = remaining > 0 ? formatCountdown(remaining) : "due...";
         }
 
         var nowSec = (Date.now() + serverClockOffsetMs) / 1000;
-        var remaining = nextTs - nowSec;
-        if (remaining > 0) {
-          badge.textContent = formatCountdown(remaining);
-        } else {
-          badge.textContent = "due...";
-        }
-
         // Also update per-module countdowns inside the Self-Reflection & Pulses drawer (excluding reach_out).
         var modEls = document.querySelectorAll(".pulse-mod-countdown[data-pulse-mod]");
         var modMap = latestMenuStatus && latestMenuStatus.pulse_modules ? latestMenuStatus.pulse_modules : null;
@@ -1437,13 +1621,22 @@
         if (!tabsEl) return;
         var url = tabsEl.getAttribute("data-menu-status-url");
         if (!url) return;
-        window.fetch(url, { credentials: "same-origin", headers: { "Accept": "application/json" } })
+        if (menuRefreshAbort) {
+          try { menuRefreshAbort.abort(); } catch (_aErr) {}
+        }
+        menuRefreshAbort = "AbortController" in window ? new window.AbortController() : null;
+        var seq = ++menuRefreshSeq;
+        var fetchOpts = { credentials: "same-origin", headers: { "Accept": "application/json" } };
+        if (menuRefreshAbort) {
+          fetchOpts.signal = menuRefreshAbort.signal;
+        }
+        window.fetch(url, fetchOpts)
           .then(function (resp) {
             if (!resp.ok) return null;
             return resp.json();
           })
           .then(function (data) {
-            if (data) {
+            if (data && seq === menuRefreshSeq) {
               applyMenuStatus(data, Boolean(acknowledgeActiveTab));
             }
           })
@@ -1463,26 +1656,52 @@
           var btn = ev.target && ev.target.closest ? ev.target.closest("[data-menu-tab]") : null;
           if (!btn) return;
           var tabKey = btn.getAttribute("data-menu-tab");
+          drawerOpenGen += 1;
           activeDrawerTab = tabKey;
           markTabSeen(tabKey);
         });
         tickPulseCountdown();
         var streamUrl = tabsEl.getAttribute("data-menu-status-stream-url");
-        if (streamUrl && "EventSource" in window) {
-          var menuSse = new window.EventSource(streamUrl);
-          menuSse.addEventListener("menu_status", function (ev) {
+        var activeMenuSse = null;
+        function connectMenuSse() {
+          if (!streamUrl || !("EventSource" in window)) {
+            refreshCompanionMenuStatus(false);
+            return;
+          }
+          if (activeMenuSse) {
+            try { activeMenuSse.close(); } catch (_e) {}
+          }
+          activeMenuSse = new window.EventSource(streamUrl);
+          activeMenuSse.addEventListener("menu_status", function (ev) {
             try {
               var data = JSON.parse(ev.data);
               applyMenuStatus(data, false);
             } catch (_pErr) {}
           });
-          window.addEventListener("pagehide", function () {
-            try { menuSse.close(); } catch (_cErr) {}
-          });
-        } else {
-          refreshCompanionMenuStatus(false);
+          activeMenuSse.onerror = function () {
+            if (activeMenuSse && activeMenuSse.readyState === window.EventSource.CLOSED) {
+              refreshCompanionMenuStatus(false);
+            }
+          };
         }
-        window.setInterval(tickPulseCountdown, 1000);
+        connectMenuSse();
+        window.addEventListener("pagehide", function () {
+          if (activeMenuSse) {
+            try { activeMenuSse.close(); } catch (_cErr) {}
+            activeMenuSse = null;
+          }
+        });
+        window.addEventListener("pageshow", function (ev) {
+          if (ev.persisted && !activeMenuSse) {
+            connectMenuSse();
+            refreshCompanionMenuStatus(false);
+          }
+        });
+        window.setInterval(function () {
+          if (!document.hidden) {
+            tickPulseCountdown();
+          }
+        }, 1000);
         {% if is_primary_user %}
         var notifyBtn = document.getElementById("reachout-notify-toggle");
         if (notifyBtn) {

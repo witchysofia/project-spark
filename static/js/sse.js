@@ -43,7 +43,11 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
       switch (name) {
         case 'htmx:beforeCleanupElement':
           var internalData = api.getInternalData(parent)
-          // Try to remove remove an EventSource when elements are removed
+          if (internalData.sseReconnectTimer) {
+            window.clearTimeout(internalData.sseReconnectTimer)
+            internalData.sseReconnectTimer = null
+          }
+          // Try to remove an EventSource when elements are removed
           var source = internalData.sseEventSource
           if (source) {
             api.triggerEvent(parent, 'htmx:sseClose', {
@@ -51,6 +55,7 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
               type: 'nodeReplaced',
             })
             internalData.sseEventSource.close()
+            internalData.sseEventSource = null
           }
 
           return
@@ -176,7 +181,7 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
    * @returns {EventSource | null}
    */
   function ensureEventSourceOnElement(elt, retryCount) {
-    if (elt == null) {
+    if (elt == null || !api.bodyContains(elt)) {
       return null
     }
 
@@ -194,6 +199,18 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
   }
 
   function ensureEventSource(elt, url, retryCount) {
+    var internalData = api.getInternalData(elt)
+    if (internalData.sseReconnectTimer) {
+      window.clearTimeout(internalData.sseReconnectTimer)
+      internalData.sseReconnectTimer = null
+    }
+    if (internalData.sseEventSource) {
+      try {
+        internalData.sseEventSource.close()
+      } catch (_e) {}
+      internalData.sseEventSource = null
+    }
+
     var source = htmx.createEventSource(url)
 
     source.onerror = function(err) {
@@ -205,13 +222,16 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
         return
       }
 
-      // Otherwise, try to reconnect the EventSource
-      if (source.readyState === EventSource.CLOSED) {
+      // Otherwise, try to reconnect the EventSource (unless listener stopped retries)
+      if (source.readyState === EventSource.CLOSED && !internalData.sseStopRetry) {
         retryCount = retryCount || 0
         retryCount = Math.max(Math.min(retryCount * 2, 128), 1)
         var timeout = retryCount * 500
-        window.setTimeout(function() {
-          ensureEventSourceOnElement(elt, retryCount)
+        internalData.sseReconnectTimer = window.setTimeout(function() {
+          internalData.sseReconnectTimer = null
+          if (api.bodyContains(elt) && !internalData.sseStopRetry) {
+            ensureEventSourceOnElement(elt, retryCount)
+          }
         }, timeout)
       }
     }
@@ -229,7 +249,7 @@ This extension adds support for Server Sent Events to htmx.  See /www/extensions
       }
     }
 
-    api.getInternalData(elt).sseEventSource = source
+    internalData.sseEventSource = source
 
 
     var closeAttribute = api.getAttributeValue(elt, "sse-close");
