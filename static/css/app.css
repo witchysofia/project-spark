@@ -922,14 +922,21 @@ body {
 .composer-row {
   display: flex;
   gap: 10px;
-  align-items: flex-end;
+  align-items: stretch;
+}
+
+.composer-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .btn-attach {
   white-space: nowrap;
-  padding: 9px 11px;
+  padding: 5px 10px;
   font-family: var(--font-mono);
-  font-size: 0.78rem;
+  font-size: 0.74rem;
 }
 
 .btn-attach:disabled {
@@ -1531,9 +1538,13 @@ body {
     gap: 6px;
   }
 
+  .composer-actions {
+    gap: 4px;
+  }
+
   .btn-attach {
-    padding: 8px 8px;
-    font-size: 0.74rem;
+    padding: 5px 8px;
+    font-size: 0.72rem;
   }
 
   .composer-input {

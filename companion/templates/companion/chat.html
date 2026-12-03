@@ -281,13 +281,6 @@
             multiple
             hidden
           >
-          <button
-            type="button"
-            id="attach-image-btn"
-            class="btn btn-attach"
-            title="Attach image (PNG, JPEG, GIF, WebP) or paste with Ctrl+V"
-            aria-label="Attach image"
-          >+ Image</button>
           <textarea
             id="chat-input"
             name="message"
@@ -296,7 +289,16 @@
             rows="2"
             autofocus
           ></textarea>
-          <button type="submit" id="composer-send-btn" class="btn btn-primary">Send</button>
+          <div class="composer-actions">
+            <button
+              type="button"
+              id="attach-image-btn"
+              class="btn btn-attach"
+              title="Attach image (PNG, JPEG, GIF, WebP) or paste with Ctrl+V"
+              aria-label="Attach image"
+            >+ Image</button>
+            <button type="submit" id="composer-send-btn" class="btn btn-primary">Send</button>
+          </div>
         </div>
       </form>
     </section>
