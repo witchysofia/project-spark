@@ -929,9 +929,8 @@ def run_mailbox_cycle(
             "read_diary": _handle_read_diary,
             "recall_memories": _handle_recall_memories,
             "update_housemate_notes": _handle_update_housemate_notes,
+            "mailbox_enable_outbound_mode": _handle_enable_outbound_mode,
         }
-        if is_outbound_allowed:
-            handlers["mailbox_enable_outbound_mode"] = _handle_enable_outbound_mode
 
         # HARD engine allowlist check before any LLM call!
         assert_engine_tool_allowlist("mailbox", [s["name"] for s in schemas])
