@@ -116,6 +116,7 @@ from companion.memory.attachments import (
 )
 from companion.memory.associative import (
     AssociativeRecallResult,
+    compute_topic_warmth_context,
     post_turn_associative_update,
     recall_associative_memories,
 )
@@ -2337,6 +2338,28 @@ def run_turn(
             else []
         )
         try:
+            prior_user_prompts = [
+                str(r.get("content") or "")
+                for r in reversed(selected_turns)
+                if r.get("role") == "user"
+                and r.get("status") == "done"
+                and str(r.get("turn_id") or "") != (last_user_turn_id or "")
+            ]
+            recent_assistant_emos = [
+                str(r.get("emotion") or "")
+                for r in reversed(completed_assistant_before[-3:])
+                if r.get("emotion")
+            ]
+            warmth_context = compute_topic_warmth_context(
+                current_matched_cues=matched_cues,
+                recent_user_prompts=prior_user_prompts,
+                recent_assistant_emotions=recent_assistant_emos,
+                shelf_dir=shelf_dir,
+                primary_username=companion_cfg.primary_username,
+                is_primary=active_speaker.is_primary,
+                warm_turns=companion_cfg.associative_warm_turns,
+                dim_turns=companion_cfg.associative_dim_turns,
+            )
             associative_recall_result = recall_associative_memories(
                 user_prompt=last_user_prompt,
                 speaker=active_speaker,
@@ -2346,6 +2369,7 @@ def run_turn(
                 user_images=trailing_user_images,
                 exclude_turn_ids=[str(r["turn_id"]) for r in selected_turns if r.get("turn_id")],
                 exclude_block_ids=[item.id for item in matched_cues if item.loaded],
+                warmth_context=warmth_context,
                 companion_cfg=companion_cfg,
                 vectors_db_path=effective_vectors_db_path,
                 embedding_client=embedding_client,
@@ -3427,9 +3451,23 @@ def run_turn(
         if unseen_changelog_ids:
             mark_changelog_events_seen(turns_con, unseen_changelog_ids)
 
-        # Non-fatal post-turn STM indexing, spaced LTP, LTM sync, & workspace utilization metrics.
+        # Non-fatal post-turn STM indexing, spaced LTP, LTM sync, expanded-rate & workspace utilization metrics.
         try:
             executed_tool_names = sorted({k[0] for k in seen_tools.keys() if k})
+            executed_tool_calls: list[tuple[str, dict[str, Any]]] = []
+            for tool_key in seen_tools.keys():
+                if not tool_key:
+                    continue
+                t_name = str(tool_key[0] or "")
+                t_args: dict[str, Any] = {}
+                if len(tool_key) > 1 and tool_key[1]:
+                    try:
+                        parsed_args = json.loads(str(tool_key[1]))
+                        if isinstance(parsed_args, dict):
+                            t_args = parsed_args
+                    except Exception:
+                        t_args = {}
+                executed_tool_calls.append((t_name, t_args))
             post_turn_associative_update(
                 turns_con=turns_con,
                 session_id=session_id,
@@ -3438,6 +3476,7 @@ def run_turn(
                 speaker=active_speaker,
                 recall_result=associative_recall_result,
                 executed_tool_names=executed_tool_names,
+                executed_tool_calls=executed_tool_calls,
                 carryover_block=carryover_block,
                 carryover_count=len(carryover_items_list),
                 matched_cues_block=matched_cues_block,

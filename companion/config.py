@@ -115,6 +115,10 @@ class CompanionSettings:
     associative_max_stm: int = 2
     associative_max_ltm: int = 3
     associative_max_tokens: int = 500
+    associative_adaptive_gating: bool = True
+    associative_cold_min_cosine: float = 0.78
+    associative_warm_turns: int = 6
+    associative_dim_turns: int = 20
     guest_readable_human_profile: bool = False
     theme: dict[str, str] = field(default_factory=dict)
 
@@ -319,6 +323,38 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     ):
         raise ConfigError("companion.json 'associative_max_tokens' must be a non-negative integer")
 
+    assoc_adaptive_gating = raw.get("associative_adaptive_gating", True)
+    if not isinstance(assoc_adaptive_gating, bool):
+        raise ConfigError("companion.json 'associative_adaptive_gating' must be a boolean")
+
+    assoc_cold_min_cos = raw.get("associative_cold_min_cosine", 0.78)
+    if (
+        not isinstance(assoc_cold_min_cos, (int, float))
+        or isinstance(assoc_cold_min_cos, bool)
+        or not (float(assoc_min_cos) <= float(assoc_cold_min_cos) <= 1.0)
+    ):
+        raise ConfigError(
+            "companion.json 'associative_cold_min_cosine' must be a float in [associative_min_cosine, 1.0]"
+        )
+
+    assoc_warm_turns = raw.get("associative_warm_turns", 6)
+    if (
+        not isinstance(assoc_warm_turns, int)
+        or isinstance(assoc_warm_turns, bool)
+        or assoc_warm_turns < 1
+    ):
+        raise ConfigError("companion.json 'associative_warm_turns' must be a positive integer")
+
+    assoc_dim_turns = raw.get("associative_dim_turns", 20)
+    if (
+        not isinstance(assoc_dim_turns, int)
+        or isinstance(assoc_dim_turns, bool)
+        or assoc_dim_turns < assoc_warm_turns
+    ):
+        raise ConfigError(
+            "companion.json 'associative_dim_turns' must be an integer >= associative_warm_turns"
+        )
+
     guest_readable_human = raw.get("guest_readable_human_profile", False)
     if not isinstance(guest_readable_human, bool):
         raise ConfigError("companion.json 'guest_readable_human_profile' must be a boolean")
@@ -344,6 +380,10 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         associative_max_stm=assoc_max_stm,
         associative_max_ltm=assoc_max_ltm,
         associative_max_tokens=assoc_max_tokens,
+        associative_adaptive_gating=assoc_adaptive_gating,
+        associative_cold_min_cosine=float(assoc_cold_min_cos),
+        associative_warm_turns=assoc_warm_turns,
+        associative_dim_turns=assoc_dim_turns,
         guest_readable_human_profile=guest_readable_human,
         theme=theme,
     )

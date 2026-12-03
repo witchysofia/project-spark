@@ -28,7 +28,7 @@ import statistics
 import threading
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -67,6 +67,10 @@ VALID_RECALL_MODES: frozenset[str] = frozenset({"off", "shadow", "active"})
 
 MIN_RECALL_COSINE: float = 0.62
 DEFAULT_LIKELY_RELEVANT_COSINE: float = 0.70
+DEFAULT_DIM_MIN_COSINE: float = 0.70
+DEFAULT_COLD_MIN_COSINE: float = 0.78
+DEFAULT_WARM_TURNS: int = 6
+DEFAULT_DIM_TURNS: int = 20
 MIN_INDEX_TEXT_CHARS: int = 25
 SHORT_QUERY_CONTEXT_THRESHOLD: int = 40
 PRIOR_REPLY_PREFIX_CHARS: int = 200
@@ -86,6 +90,22 @@ HIGH_SALIENCE_EMOTIONS: frozenset[str] = frozenset(
     {"angry", "sad", "awe", "flustered", "flustered_happy", "guarded"}
 )
 LOW_SALIENCE_EMOTIONS: frozenset[str] = frozenset({"bored"})
+DISTRESS_EMOTIONS: frozenset[str] = frozenset({"sad", "guarded", "angry"})
+RELATIONAL_FLOOR_BLOCKS: frozenset[str] = frozenset({"human"})
+ESCAPE_HATCH_EXCLUDED_BLOCKS: frozenset[str] = frozenset({"cosmology", "beliefs", "origin"})
+ESCAPE_HATCH_MIN_SALIENCE: float = 0.80
+ESCAPE_HATCH_COSINE_OFFSET: float = 0.08
+DISTRESS_RELATIONAL_MULTIPLIER: float = 1.08
+
+CLASS_BUDGET_SHARES: dict[str, float] = {
+    "mistake": 0.30,
+    "ltm": 0.40,
+    "stm": 0.30,
+}
+MISTAKE_WHOLE_CHARS: int = 200
+PREVIEW_FLOOR_CHARS: int = 280
+PREVIEW_MIN_CHARS: int = 120
+LINK_NOTE_MAX_CHARS: int = 140
 
 SOURCE_WEIGHTS: dict[str, float] = {
     "ltm_mistake": 1.10,
@@ -222,6 +242,123 @@ class AttentionClipStats:
 
 
 @dataclass(frozen=True)
+class TopicWarmthContext:
+    """Session-derived topic warmth, matched cue words, and distress signal (zero-LLM)."""
+
+    block_states: dict[str, dict[str, Any]] = field(default_factory=dict)
+    distress_boost_active: bool = False
+    distress_emotions_seen: tuple[str, ...] = ()
+    relational_floor_blocks: frozenset[str] = frozenset()
+
+    def block_state(self, block_id: str) -> str:
+        entry = self.block_states.get((block_id or "").strip().lower())
+        if not entry:
+            return "cold"
+        return str(entry.get("state") or "cold")
+
+    def to_telemetry_dict(self) -> dict[str, Any]:
+        return {
+            "warm_blocks": {
+                bid: {
+                    "state": str(info.get("state") or "warm"),
+                    "turns_ago": int(info.get("turns_ago", 0)),
+                    "matched_cues": list(info.get("matched_cues") or ()),
+                }
+                for bid, info in sorted(self.block_states.items())
+            },
+            "distress_boost_active": bool(self.distress_boost_active),
+            "distress_emotions_seen": list(self.distress_emotions_seen),
+            "relational_floor_blocks": sorted(self.relational_floor_blocks),
+        }
+
+
+def compute_topic_warmth_context(
+    *,
+    current_matched_cues: Sequence[Any] = (),
+    recent_user_prompts: Sequence[str] = (),
+    recent_assistant_emotions: Sequence[str] = (),
+    shelf_dir: str | Path | None = None,
+    primary_username: str = "host",
+    is_primary: bool = True,
+    warm_turns: int = DEFAULT_WARM_TURNS,
+    dim_turns: int = DEFAULT_DIM_TURNS,
+) -> TopicWarmthContext:
+    """Compute per-block topic warmth (`warm`/`cooling`) + matched cue words + distress signal.
+
+    `recent_user_prompts` should be ordered newest-first (turn age 1, 2, ... prior to the
+    current turn). Uses `route_phrase` deterministically against `cue_index.md` with zero LLM calls.
+    """
+    from companion.memory.router import _normalize_text, load_cue_index
+
+    w_turns = max(1, int(warm_turns))
+    d_turns = max(w_turns, int(dim_turns))
+    block_states: dict[str, dict[str, Any]] = {}
+
+    def _record_hit(block_id: str, turns_ago: int, cues: Sequence[str]) -> None:
+        bid = str(block_id or "").strip().lower()
+        if not bid or turns_ago > d_turns:
+            return
+        state = "warm" if turns_ago <= w_turns else "cooling"
+        cue_list = [str(c).strip() for c in cues if str(c).strip()]
+        existing = block_states.get(bid)
+        if existing is None or turns_ago < int(existing["turns_ago"]):
+            merged_cues = list(dict.fromkeys(cue_list + list(existing["matched_cues"] if existing else ())))
+            block_states[bid] = {
+                "state": state,
+                "turns_ago": turns_ago,
+                "matched_cues": tuple(merged_cues),
+            }
+        elif cue_list:
+            merged_cues = list(dict.fromkeys(list(existing["matched_cues"]) + cue_list))
+            existing["matched_cues"] = tuple(merged_cues)
+
+    for item in current_matched_cues:
+        bid = getattr(item, "id", None)
+        cues = getattr(item, "matched_cues", ())
+        if bid:
+            _record_hit(str(bid), 0, cues)
+
+    if recent_user_prompts:
+        try:
+            entries = load_cue_index(shelf_dir=shelf_dir)
+        except Exception:
+            entries = []
+        if entries:
+            for idx, prompt_text in enumerate(recent_user_prompts[:d_turns], start=1):
+                norm_prompt = _normalize_text(str(prompt_text or ""))
+                if not norm_prompt:
+                    continue
+                for entry in entries:
+                    matched_entry_cues: list[str] = []
+                    for cue in entry.cues:
+                        norm_cue = _normalize_text(cue)
+                        if norm_cue and re.search(
+                            rf"(?:^|\s){re.escape(norm_cue)}(?:\s|$)", norm_prompt
+                        ):
+                            matched_entry_cues.append(cue)
+                    if matched_entry_cues:
+                        _record_hit(entry.id, idx, matched_entry_cues)
+
+    distress_seen: list[str] = []
+    for raw_emo in recent_assistant_emotions[:3]:
+        emo = str(raw_emo or "").strip().lower()
+        if emo in DISTRESS_EMOTIONS and emo not in distress_seen:
+            distress_seen.append(emo)
+
+    floor_blocks: frozenset[str] = frozenset()
+    if is_primary:
+        p_user = (primary_username or "host").strip().lower()
+        floor_blocks = RELATIONAL_FLOOR_BLOCKS | {f"people/{p_user}"}
+
+    return TopicWarmthContext(
+        block_states=block_states,
+        distress_boost_active=bool(distress_seen),
+        distress_emotions_seen=tuple(distress_seen),
+        relational_floor_blocks=floor_blocks,
+    )
+
+
+@dataclass(frozen=True)
 class AssociativeRecallResult:
     """Structured output of pre-turn associative recall (shadow or active)."""
 
@@ -233,6 +370,11 @@ class AssociativeRecallResult:
     clip_stats: AttentionClipStats
     query_latency_ms: float
     error: str = ""
+    gating_summary: dict[str, Any] = field(default_factory=dict)
+    flat_arm_comparison: dict[str, Any] = field(default_factory=dict)
+    class_tokens: dict[str, int] = field(default_factory=dict)
+    token_trimmed_count: int = 0
+    dropped_count: int = 0
 
     @property
     def recalled_stm_ids(self) -> tuple[str, ...]:
@@ -470,14 +612,22 @@ def log_associative_shadow_event(
         ts_dt = ts_dt.astimezone(dt.timezone.utc)
 
     def _compact_item(item: dict[str, Any]) -> dict[str, Any]:
-        return {
+        entry: dict[str, Any] = {
             "id": str(item.get("id") or ""),
             "kind": str(item.get("kind") or item.get("source_kind") or ""),
             "block_id": str(item.get("source_block_id") or ""),
             "cosine": round(float(item.get("cosine", 0.0)), 4),
             "bio_score": round(float(item.get("bio_score", 0.0)), 4),
+            "gate_tier": str(item.get("gate_tier") or "flat"),
             "preview": " ".join(str(item.get("text") or "").split())[:160],
         }
+        if item.get("source_turn_id"):
+            entry["turn_id"] = str(item.get("source_turn_id") or "")
+        if item.get("source_session_id") or item.get("session_id"):
+            entry["session_id"] = str(item.get("source_session_id") or item.get("session_id") or "")
+        if item.get("_trimmed"):
+            entry["trimmed"] = True
+        return entry
 
     record: dict[str, Any] = {
         "timestamp_utc": ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -488,6 +638,11 @@ def log_associative_shadow_event(
         "mode": result.mode,
         "query_latency_ms": round(float(result.query_latency_ms), 2),
         "clip_stats": result.clip_stats.to_dict(),
+        "class_tokens": dict(result.class_tokens),
+        "token_trimmed_count": int(result.token_trimmed_count),
+        "dropped_count": int(result.dropped_count),
+        "gating_summary": dict(result.gating_summary),
+        "flat_arm_comparison": dict(result.flat_arm_comparison),
         "stm_recalled": [_compact_item(x) for x in result.stm_items],
         "ltm_recalled": [_compact_item(x) for x in result.ltm_items],
         "mistakes_recalled": [_compact_item(x) for x in result.mistake_items],
@@ -496,6 +651,83 @@ def log_associative_shadow_event(
     log_path = resolve_logs_dir(logs_dir) / SHADOW_LOG_FILENAME
     _append_jsonl(log_path, record)
     return record
+
+
+def detect_expanded_recall_items(
+    recall_result: AssociativeRecallResult | None,
+    executed_tool_calls: Sequence[tuple[str, dict[str, Any]]] = (),
+) -> list[dict[str, Any]]:
+    """Return recalled items that the turn actually expanded via `load_block` or `read_session_turns`.
+
+    Catches both Tier 2 block loads (LTM / mistake pointers) and session turn reads
+    (STM pointers, capturing both `session_id` and recalled `turn_id`s).
+    """
+    if recall_result is None or not executed_tool_calls:
+        return []
+
+    loaded_blocks: set[str] = set()
+    read_session_args: list[str] = []
+    for raw_name, raw_args in executed_tool_calls:
+        tname = str(raw_name or "").strip().lower()
+        args = raw_args if isinstance(raw_args, dict) else {}
+        if tname == "load_block":
+            bid = str(args.get("block_id") or "").strip().lower()
+            if bid:
+                loaded_blocks.add(bid)
+        elif tname == "read_session_turns":
+            sid = str(args.get("session_id") or "").strip().lower()
+            if sid:
+                read_session_args.append(sid)
+
+    expanded: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+
+    for kind_group, items in (
+        ("mistake", recall_result.mistake_items),
+        ("ltm", recall_result.ltm_items),
+    ):
+        for item in items:
+            bid = str(item.get("source_block_id") or "").strip().lower()
+            if not bid and kind_group == "mistake":
+                bid = "mistakes"
+            if bid and bid in loaded_blocks:
+                key = (kind_group, str(item.get("id") or bid))
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                expanded.append(
+                    {
+                        "kind": kind_group,
+                        "tool": "load_block",
+                        "id": str(item.get("id") or ""),
+                        "block_id": bid,
+                        "claim_id": str(item.get("source_claim_id") or ""),
+                    }
+                )
+
+    if read_session_args:
+        for item in recall_result.stm_items:
+            sid = str(item.get("source_session_id") or item.get("session_id") or "").strip().lower()
+            tid = str(item.get("source_turn_id") or item.get("turn_id") or "").strip()
+            if not sid:
+                continue
+            matched = any(arg == sid or (len(arg) >= 8 and sid.startswith(arg)) for arg in read_session_args)
+            if matched:
+                key = ("stm", str(item.get("id") or tid or sid))
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                expanded.append(
+                    {
+                        "kind": "stm",
+                        "tool": "read_session_turns",
+                        "id": str(item.get("id") or ""),
+                        "session_id": sid,
+                        "turn_id": tid,
+                    }
+                )
+
+    return expanded
 
 
 def record_workspace_utilization(
@@ -509,6 +741,7 @@ def record_workspace_utilization(
     matched_cues_block: str = "",
     cue_autoload_count: int = 0,
     recall_result: AssociativeRecallResult | None = None,
+    expanded_items: Sequence[dict[str, Any]] = (),
     stats_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -519,22 +752,36 @@ def record_workspace_utilization(
     else:
         ts_dt = ts_dt.astimezone(dt.timezone.utc)
 
+    ct = recall_result.class_tokens if (recall_result is not None and recall_result.class_tokens) else {}
     stm_tokens = (
-        sum(_estimate_tokens(str(x.get("text") or "")) for x in recall_result.stm_items)
-        if recall_result is not None
-        else 0
+        int(ct["stm"])
+        if "stm" in ct
+        else (
+            sum(_estimate_tokens(str(x.get("text") or "")) for x in recall_result.stm_items)
+            if recall_result is not None
+            else 0
+        )
     )
     ltm_tokens = (
-        sum(_estimate_tokens(str(x.get("text") or "")) for x in recall_result.ltm_items)
-        if recall_result is not None
-        else 0
+        int(ct["ltm"])
+        if "ltm" in ct
+        else (
+            sum(_estimate_tokens(str(x.get("text") or "")) for x in recall_result.ltm_items)
+            if recall_result is not None
+            else 0
+        )
     )
     mistake_tokens = (
-        sum(_estimate_tokens(str(x.get("text") or "")) for x in recall_result.mistake_items)
-        if recall_result is not None
-        else 0
+        int(ct["mistake"])
+        if "mistake" in ct
+        else (
+            sum(_estimate_tokens(str(x.get("text") or "")) for x in recall_result.mistake_items)
+            if recall_result is not None
+            else 0
+        )
     )
     clips = recall_result.clip_stats if recall_result is not None else AttentionClipStats()
+    exp_list = list(expanded_items)
 
     record: dict[str, Any] = {
         "timestamp_utc": ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -544,6 +791,10 @@ def record_workspace_utilization(
             getattr(speaker, "trust_tier", "primary_human" if speaker.is_primary else "guest")
         ),
         "recall_mode": recall_mode,
+        "token_trimmed_count": int(recall_result.token_trimmed_count) if recall_result is not None else 0,
+        "dropped_count": int(recall_result.dropped_count) if recall_result is not None else 0,
+        "expanded_count": len(exp_list),
+        "expanded_items": exp_list,
         "channels": {
             "carryover": {
                 "count": int(carryover_count),
@@ -606,6 +857,16 @@ def _build_query_embed_input(
 _RECALL_KIND_ORDER: dict[str, int] = {"mistake": 0, "ltm": 1, "stm": 2}
 
 
+def _trim_preview_body(text: str, *, max_chars: int | None, hint: str) -> tuple[str, bool]:
+    """Trim item body to `max_chars` without altering pointer metadata, returning `(body, was_trimmed)`."""
+    clean = str(text or "").strip()
+    if max_chars is None or max_chars <= 0 or len(clean) <= max_chars:
+        return clean, False
+    suffix = f"… [{hint}]" if hint else "…"
+    keep = max(24, max_chars - len(suffix))
+    return clean[:keep].rstrip() + suffix, True
+
+
 def _format_associative_recall_item(
     kind_group: str,
     item: dict[str, Any],
@@ -614,18 +875,34 @@ def _format_associative_recall_item(
     primary_username: str,
     bullet_prefix: str,
     link_indent: str,
+    max_body_chars: int | None = None,
+    max_link_chars: int | None = None,
 ) -> list[str]:
-    """Render one retrieved STM, LTM, or mistake-watch item with its similarity score."""
+    """Render one retrieved STM, LTM, or mistake-watch item with its similarity score.
+
+    Always preserves pointer metadata (`block_id`, `claim_id`, `turn_id`, `sim`) on any trim.
+    """
     cos = float(item.get("cosine", 0.0))
+    eff_body_chars = max_body_chars if max_body_chars is not None else item.get("_preview_max_chars")
+    eff_link_chars = max_link_chars if max_link_chars is not None else item.get("_link_max_chars")
+
     if kind_group == "mistake":
         cid = str(item.get("source_claim_id") or item.get("id") or "")
-        text = str(item.get("text") or "").strip()
+        text, _ = _trim_preview_body(
+            str(item.get("text") or "").strip(),
+            max_chars=eff_body_chars,
+            hint='use load_block("mistakes")',
+        )
         return [f"{bullet_prefix} [mistake_watch | mistakes:{cid} | sim={cos:.2f}] {text}"]
 
     if kind_group == "ltm":
         bid = str(item.get("source_block_id") or "ltm")
         cid = str(item.get("source_claim_id") or item.get("id") or "")
-        raw_text = str(item.get("text") or "").strip()
+        raw_text, _ = _trim_preview_body(
+            str(item.get("text") or "").strip(),
+            max_chars=eff_body_chars,
+            hint=f'use load_block("{bid}")',
+        )
         src_kind = str(item.get("source_kind") or "").lower()
         rendered_text = (
             fence_recalled_external_data(
@@ -640,17 +917,24 @@ def _format_associative_recall_item(
         for lnk in linked_notes_by_ltm_id.get(str(item.get("id") or ""), []):
             ltype = str(lnk.get("link_type") or "related").upper()
             lnote = str(lnk.get("note") or "").strip()
-            ltext = str(lnk.get("text") or "").strip()
+            ltext_raw = str(lnk.get("text") or "").strip()
+            ltext, _ = _trim_preview_body(ltext_raw, max_chars=eff_link_chars, hint="")
             out.append(
                 f"{link_indent}-> [{ltype}] {ltext}" + (f" (note: {lnote})" if lnote else "")
             )
         return out
 
     tid = str(item.get("source_turn_id") or item.get("id") or "")
+    sid = str(item.get("source_session_id") or item.get("session_id") or "").strip()
     ts = str(item.get("created_at_utc") or "")
     src_kind = str(item.get("source_kind") or "").lower()
     owner = str(item.get("owner_scope") or "").strip().lower()
-    raw_text = str(item.get("text") or "").strip()
+    stm_hint = f'read_session_turns("{sid}")' if sid else "use read_session_turns"
+    raw_text, _ = _trim_preview_body(
+        str(item.get("text") or "").strip(),
+        max_chars=eff_body_chars,
+        hint=stm_hint,
+    )
     if src_kind == "external":
         body = fence_recalled_external_data(
             raw_text,
@@ -668,6 +952,151 @@ def _format_associative_recall_item(
         body = raw_text
     meta = f"stm | {tid} | {ts} | sim={cos:.2f}" if ts else f"stm | {tid} | sim={cos:.2f}"
     return [f"{bullet_prefix} [{meta}] {body}"]
+
+
+def _item_rendered_tokens(
+    kind_group: str,
+    item: dict[str, Any],
+    *,
+    linked_notes_by_ltm_id: dict[str, list[dict[str, Any]]],
+    primary_username: str,
+    max_body_chars: int | None = None,
+    max_link_chars: int | None = None,
+) -> int:
+    """Measure full rendered tokens (header + body + linked-note lines) for one item."""
+    lines = _format_associative_recall_item(
+        kind_group,
+        item,
+        linked_notes_by_ltm_id=linked_notes_by_ltm_id,
+        primary_username=primary_username,
+        bullet_prefix="-",
+        link_indent="  ",
+        max_body_chars=max_body_chars,
+        max_link_chars=max_link_chars,
+    )
+    return _estimate_tokens("\n".join(lines))
+
+
+def _enforce_per_class_token_budgets(
+    *,
+    mistake_items: list[dict[str, Any]],
+    ltm_items: list[dict[str, Any]],
+    stm_items: list[dict[str, Any]],
+    linked_notes_by_ltm_id: dict[str, list[dict[str, Any]]],
+    primary_username: str,
+    max_tokens: int,
+) -> tuple[
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    list[dict[str, Any]],
+    dict[str, int],
+    int,
+    int,
+]:
+    """Enforce `associative_max_tokens` over FULL rendered lines using 30/40/30 sub-budgets.
+
+    Rollover order: mistakes -> LTM -> STM.
+    Within each class:
+    1. Measure full rendered lines (headers + linked notes).
+    2. If over class budget, trim previews toward per-class floors (mistakes kept whole
+       when <= 200 chars; LTM/STM trimmed to 280 chars then stepped down to 120 chars;
+       linked notes capped to 140 chars) while NEVER removing pointer addresses.
+    3. Only if overflow still survives trimming, drop items by ascending cosine.
+    """
+    def _total_class_tokens(kind_group: str, items: list[dict[str, Any]]) -> int:
+        return sum(
+            _item_rendered_tokens(
+                kind_group,
+                it,
+                linked_notes_by_ltm_id=linked_notes_by_ltm_id,
+                primary_username=primary_username,
+            )
+            for it in items
+        )
+
+    if max_tokens <= 0:
+        m_tok = _total_class_tokens("mistake", mistake_items)
+        l_tok = _total_class_tokens("ltm", ltm_items)
+        s_tok = _total_class_tokens("stm", stm_items)
+        return (
+            mistake_items,
+            ltm_items,
+            stm_items,
+            {"mistake": m_tok, "ltm": l_tok, "stm": s_tok, "total": m_tok + l_tok + s_tok},
+            0,
+            0,
+        )
+
+    base_mistake = int(round(max_tokens * CLASS_BUDGET_SHARES["mistake"]))
+    base_ltm = int(round(max_tokens * CLASS_BUDGET_SHARES["ltm"]))
+    base_stm = max(0, max_tokens - base_mistake - base_ltm)
+
+    trimmed_total = 0
+    dropped_total = 0
+
+    def _fit_class(
+        kind_group: str,
+        raw_items: list[dict[str, Any]],
+        budget: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        nonlocal trimmed_total, dropped_total
+        items = [dict(x) for x in raw_items]
+        if not items:
+            return [], 0
+
+        used = _total_class_tokens(kind_group, items)
+        if used <= budget:
+            return items, used
+
+        # Step 1: Trim previews (and linked-note text) before dropping any pointer.
+        char_steps = (
+            (MISTAKE_WHOLE_CHARS, 160, PREVIEW_MIN_CHARS)
+            if kind_group == "mistake"
+            else (PREVIEW_FLOOR_CHARS, 200, PREVIEW_MIN_CHARS)
+        )
+        for step_chars in char_steps:
+            for it in items:
+                raw_len = len(str(it.get("text") or "").strip())
+                if kind_group == "mistake" and raw_len <= MISTAKE_WHOLE_CHARS:
+                    continue
+                if raw_len > step_chars:
+                    it["_preview_max_chars"] = step_chars
+                    it["_trimmed"] = True
+                if kind_group == "ltm" and linked_notes_by_ltm_id.get(str(it.get("id") or "")):
+                    it["_link_max_chars"] = LINK_NOTE_MAX_CHARS
+            used = _total_class_tokens(kind_group, items)
+            if used <= budget:
+                break
+
+        # Step 2: If overflow survives trimming, drop lowest-cosine items first.
+        while items and used > budget:
+            drop_idx = min(
+                range(len(items)),
+                key=lambda i: (float(items[i].get("cosine", 0.0)), float(items[i].get("bio_score", 0.0))),
+            )
+            items.pop(drop_idx)
+            dropped_total += 1
+            used = _total_class_tokens(kind_group, items)
+
+        trimmed_total += sum(1 for it in items if it.get("_trimmed"))
+        return items, used
+
+    final_mistakes, m_used = _fit_class("mistake", mistake_items, base_mistake)
+    rollover_to_ltm = max(0, base_mistake - m_used)
+    ltm_budget = base_ltm + rollover_to_ltm
+
+    final_ltm, l_used = _fit_class("ltm", ltm_items, ltm_budget)
+    rollover_to_stm = max(0, ltm_budget - l_used)
+    stm_budget = base_stm + rollover_to_stm
+
+    final_stm, s_used = _fit_class("stm", stm_items, stm_budget)
+    class_tokens = {
+        "mistake": m_used,
+        "ltm": l_used,
+        "stm": s_used,
+        "total": m_used + l_used + s_used,
+    }
+    return final_mistakes, final_ltm, final_stm, class_tokens, trimmed_total, dropped_total
 
 
 def _render_associative_recall_block(
@@ -764,13 +1193,14 @@ def recall_associative_memories(
     exclude_block_ids: Sequence[str] = (),
     allowed_evidences: Sequence[str] | None = None,
     include_beliefs: bool = True,
+    warmth_context: TopicWarmthContext | None = None,
     companion_cfg: CompanionSettings | None = None,
     vectors_db_path: str | Path | None = None,
     embedding_client: EmbeddingClient | None = None,
     logs_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> AssociativeRecallResult:
-    """Run pre-turn associative recall respecting visibility wall, evidence filter, bio-scoring, and shadow mode."""
+    """Run pre-turn associative recall with visibility wall, adaptive gating, per-class token budgets, and counterfactual flat-arm logging."""
     cfg = companion_cfg if companion_cfg is not None else load_companion_config()
     mode = resolve_recall_mode(cfg)
     if mode == "off":
@@ -808,6 +1238,17 @@ def recall_associative_memories(
 
     raw_min_cos = getattr(cfg, "associative_min_cosine", None)
     min_cosine = MIN_RECALL_COSINE if raw_min_cos is None else float(raw_min_cos)
+    raw_cold_cos = getattr(cfg, "associative_cold_min_cosine", None)
+    cold_min_cosine = max(
+        min_cosine,
+        DEFAULT_COLD_MIN_COSINE if raw_cold_cos is None else float(raw_cold_cos),
+    )
+    dim_min_cosine = max(min_cosine, min(cold_min_cosine, DEFAULT_DIM_MIN_COSINE))
+    escape_min_cosine = max(
+        min_cosine,
+        min(cold_min_cosine, min_cosine + ESCAPE_HATCH_COSINE_OFFSET),
+    )
+    adaptive_enabled = bool(getattr(cfg, "associative_adaptive_gating", True))
     raw_max_stm = getattr(cfg, "associative_max_stm", None)
     max_stm = DEFAULT_MAX_STM_RECALL if raw_max_stm is None else int(raw_max_stm)
     raw_max_ltm = getattr(cfg, "associative_max_ltm", None)
@@ -816,9 +1257,24 @@ def recall_associative_memories(
     max_mistakes = (
         DEFAULT_MAX_MISTAKE_WATCH if raw_max_mistakes is None else int(raw_max_mistakes)
     )
+    raw_max_tokens = getattr(cfg, "associative_max_tokens", None)
+    max_tokens = 500 if raw_max_tokens is None else int(raw_max_tokens)
+
+    eff_warmth = (
+        warmth_context
+        if warmth_context is not None
+        else TopicWarmthContext(
+            relational_floor_blocks=(
+                RELATIONAL_FLOOR_BLOCKS | {f"people/{cfg.primary_username.strip().lower()}"}
+                if speaker.is_primary
+                else frozenset()
+            )
+        )
+    )
 
     excl_turns = {str(x) for x in exclude_turn_ids if x}
     excl_blocks = {str(x).strip().lower() for x in exclude_block_ids if x}
+    primary_lower = cfg.primary_username.strip().lower()
 
     client = embedding_client if embedding_client is not None else EmbeddingClient()
     vec_res = client.embed(embed_input)
@@ -841,7 +1297,11 @@ def recall_associative_memories(
             include_beliefs=include_beliefs,
         )
 
-        scored_stm: list[dict[str, Any]] = []
+        # Evaluate both flat-threshold counterfactual arm and adaptive gated arm on the exact same candidates.
+        flat_stm: list[dict[str, Any]] = []
+        gated_stm: list[dict[str, Any]] = []
+        stm_gate_meta: dict[str, tuple[str, float]] = {}
+
         for row in visible_stm:
             src_turn = str(row.get("source_turn_id") or "")
             if src_turn and src_turn in excl_turns:
@@ -854,14 +1314,16 @@ def recall_associative_memories(
                 continue
             created_at = float(row.get("created_at") or now_epoch)
             age_days = max(0.0, (now_epoch - created_at) / 86400.0)
+            salience = float(row.get("salience") or 0.50)
             src_kind = str(row.get("source_kind") or "turn").lower()
+            owner = str(row.get("owner_scope") or "").strip().lower()
             bucket = "external" if src_kind == "external" else "stm_personal"
             bio = compute_bio_score(
                 cosine=cos,
                 weight_bucket=bucket,
                 age_days=age_days,
                 stability_days=float(row.get("stability_days") or DEFAULT_STM_STABILITY_DAYS),
-                salience=float(row.get("salience") or 0.50),
+                salience=salience,
                 source_kind=src_kind,
                 evidence=str(row.get("evidence") or ""),
                 distinct_session_hits=int(row.get("distinct_session_hits") or 1),
@@ -869,10 +1331,39 @@ def recall_associative_memories(
             enriched = dict(row)
             enriched["cosine"] = cos
             enriched["bio_score"] = bio
-            scored_stm.append(enriched)
+            flat_stm.append(enriched)
 
-        scored_ltm: list[dict[str, Any]] = []
+            if not adaptive_enabled:
+                g_row = dict(enriched)
+                g_row["gate_tier"] = "flat"
+                gated_stm.append(g_row)
+                continue
+
+            row_sess = str(row.get("source_session_id") or row.get("session_id") or "").strip()
+            is_primary_owned = (not owner) or (owner == primary_lower)
+            if row_sess == session_id or age_days <= 7.0:
+                req_cos, gate_tier = min_cosine, "warm_stm"
+            elif eff_warmth.distress_boost_active and src_kind != "external" and is_primary_owned:
+                req_cos, gate_tier = min_cosine, "distress_stm"
+            elif age_days <= 30.0 or (salience >= 0.75 and src_kind != "external" and is_primary_owned):
+                req_cos, gate_tier = dim_min_cosine, "cooling_stm"
+            elif src_kind != "external" and is_primary_owned and salience >= ESCAPE_HATCH_MIN_SALIENCE:
+                req_cos, gate_tier = escape_min_cosine, "escape_hatch_stm"
+            else:
+                req_cos, gate_tier = cold_min_cosine, "cold_stm"
+
+            stm_gate_meta[str(row.get("id") or "")] = (gate_tier, req_cos)
+            if cos >= req_cos:
+                g_row = dict(enriched)
+                g_row["gate_tier"] = gate_tier
+                g_row["required_cosine"] = req_cos
+                gated_stm.append(g_row)
+
+        flat_ltm: list[dict[str, Any]] = []
+        gated_ltm: list[dict[str, Any]] = []
         scored_mistakes: list[dict[str, Any]] = []
+        ltm_gate_meta: dict[str, tuple[str, float]] = {}
+
         for row in visible_ltm:
             bid = str(row.get("source_block_id") or "").strip().lower()
             if bid and bid in excl_blocks:
@@ -885,8 +1376,10 @@ def recall_associative_memories(
                 continue
             created_at = float(row.get("created_at") or now_epoch)
             age_days = max(0.0, (now_epoch - created_at) / 86400.0)
+            salience = float(row.get("salience") or 0.65)
             kind = str(row.get("kind") or "").strip().lower()
             src_kind = str(row.get("source_kind") or "library").lower()
+            owner = str(row.get("owner_scope") or "").strip().lower()
             if kind == "mistake_pointer" or bid == "mistakes":
                 bucket = "ltm_mistake"
             elif src_kind == "external":
@@ -898,7 +1391,7 @@ def recall_associative_memories(
                 weight_bucket=bucket,
                 age_days=age_days,
                 stability_days=float(row.get("stability_days") or DEFAULT_LTM_STABILITY_DAYS),
-                salience=float(row.get("salience") or 0.65),
+                salience=salience,
                 source_kind=src_kind,
                 block_id=bid,
                 evidence=str(row.get("evidence") or ""),
@@ -907,32 +1400,95 @@ def recall_associative_memories(
             enriched = dict(row)
             enriched["cosine"] = cos
             enriched["bio_score"] = bio
+
             if bucket == "ltm_mistake":
-                scored_mistakes.append(enriched)
+                m_row = dict(enriched)
+                m_row["gate_tier"] = "mistake_always"
+                scored_mistakes.append(m_row)
+                continue
+
+            flat_ltm.append(enriched)
+            if not adaptive_enabled:
+                g_row = dict(enriched)
+                g_row["gate_tier"] = "flat"
+                gated_ltm.append(g_row)
+                continue
+
+            b_state = eff_warmth.block_state(bid)
+            is_rel_floor = bid in eff_warmth.relational_floor_blocks
+            is_sealed_excluded = bid in ESCAPE_HATCH_EXCLUDED_BLOCKS
+            is_guest_only = bool(owner) and owner != primary_lower and str(row.get("visibility") or "") not in ("shared",)
+            bio_mult = 1.0
+
+            if is_rel_floor and eff_warmth.distress_boost_active:
+                req_cos, gate_tier, bio_mult = min_cosine, "distress_floor", DISTRESS_RELATIONAL_MULTIPLIER
+            elif b_state == "warm":
+                req_cos, gate_tier = min_cosine, "warm"
+            elif b_state == "cooling":
+                req_cos, gate_tier = dim_min_cosine, "cooling"
+            elif is_rel_floor:
+                req_cos, gate_tier = dim_min_cosine, "floor"
+            elif (
+                not is_sealed_excluded
+                and src_kind != "external"
+                and not is_guest_only
+                and (salience >= ESCAPE_HATCH_MIN_SALIENCE or bid == "threads")
+            ):
+                req_cos, gate_tier = escape_min_cosine, "escape_hatch"
             else:
-                scored_ltm.append(enriched)
+                req_cos, gate_tier = cold_min_cosine, "cold"
 
-        scored_stm.sort(key=lambda r: (-r["bio_score"], -r["cosine"], str(r.get("id") or "")))
-        scored_ltm.sort(key=lambda r: (-r["bio_score"], -r["cosine"], str(r.get("id") or "")))
-        scored_mistakes.sort(
-            key=lambda r: (-r["bio_score"], -r["cosine"], str(r.get("id") or ""))
-        )
+            ltm_gate_meta[str(row.get("id") or "")] = (gate_tier, req_cos)
+            if cos >= req_cos:
+                g_row = dict(enriched)
+                g_row["bio_score"] = bio * bio_mult
+                g_row["gate_tier"] = gate_tier
+                g_row["required_cosine"] = req_cos
+                gated_ltm.append(g_row)
 
-        selected_stm = scored_stm[: max(0, max_stm)]
-        selected_ltm = scored_ltm[: max(0, max_ltm)]
+        sort_key = lambda r: (-r["bio_score"], -r["cosine"], str(r.get("id") or ""))
+        flat_stm.sort(key=sort_key)
+        flat_ltm.sort(key=sort_key)
+        gated_stm.sort(key=sort_key)
+        gated_ltm.sort(key=sort_key)
+        scored_mistakes.sort(key=sort_key)
+
+        flat_selected_stm = flat_stm[: max(0, max_stm)]
+        flat_selected_ltm = flat_ltm[: max(0, max_ltm)]
+
+        # Apply per-cold-block cap (1) and escape-hatch cap (1) during gated selection.
+        selected_stm: list[dict[str, Any]] = []
+        stm_escape_used = 0
+        for row in gated_stm:
+            if len(selected_stm) >= max(0, max_stm):
+                break
+            if row.get("gate_tier") == "escape_hatch_stm":
+                if stm_escape_used >= 1:
+                    continue
+                stm_escape_used += 1
+            selected_stm.append(row)
+
+        selected_ltm: list[dict[str, Any]] = []
+        cold_block_counts: dict[str, int] = {}
+        ltm_escape_used = 0
+        for row in gated_ltm:
+            if len(selected_ltm) >= max(0, max_ltm):
+                break
+            gt = str(row.get("gate_tier") or "")
+            bid = str(row.get("source_block_id") or "").strip().lower()
+            if gt == "escape_hatch":
+                if ltm_escape_used >= 1:
+                    continue
+                ltm_escape_used += 1
+            elif gt == "cold" and bid:
+                if cold_block_counts.get(bid, 0) >= 1:
+                    continue
+                cold_block_counts[bid] = cold_block_counts.get(bid, 0) + 1
+            selected_ltm.append(row)
+
         selected_mistakes = scored_mistakes[: max(0, max_mistakes)]
 
-        # Zero-LLM Seam #1: strictly post-SQL-visibility clip stats.
-        clip_stats = AttentionClipStats(
-            stm_candidates=len(scored_stm),
-            stm_injected=len(selected_stm),
-            ltm_candidates=len(scored_ltm),
-            ltm_injected=len(selected_ltm),
-            mistake_candidates=len(scored_mistakes),
-            mistake_injected=len(selected_mistakes),
-        )
-
-        # Fetch 1-hop visible linked LTM items (e.g., `contradicts` from Core L1).
+        # Fetch 1-hop visible linked LTM items BEFORE token-budget accounting so linked lines are counted!
         linked_notes: dict[str, list[dict[str, Any]]] = {}
         for item in selected_ltm:
             lid = str(item.get("id") or "")
@@ -948,6 +1504,89 @@ def recall_associative_memories(
                 linked_notes[lid] = list(links)
     finally:
         vcon.close()
+
+    # Enforce per-class rendered-line token sub-budgets (30% mistakes / 40% LTM / 30% STM + rollover).
+    (
+        selected_mistakes,
+        selected_ltm,
+        selected_stm,
+        class_tokens,
+        token_trimmed_count,
+        dropped_count,
+    ) = _enforce_per_class_token_budgets(
+        mistake_items=selected_mistakes,
+        ltm_items=selected_ltm,
+        stm_items=selected_stm,
+        linked_notes_by_ltm_id=linked_notes,
+        primary_username=cfg.primary_username,
+        max_tokens=max_tokens,
+    )
+
+    # Zero-LLM Seam #1: strictly post-SQL-visibility clip stats (reflecting final injected counts).
+    clip_stats = AttentionClipStats(
+        stm_candidates=len(gated_stm),
+        stm_injected=len(selected_stm),
+        ltm_candidates=len(gated_ltm),
+        ltm_injected=len(selected_ltm),
+        mistake_candidates=len(scored_mistakes),
+        mistake_injected=len(selected_mistakes),
+    )
+
+    # Counterfactual flat-arm comparison: what would flat min_cosine have selected that adaptive gating suppressed?
+    gated_stm_ids = {str(x.get("id") or "") for x in selected_stm}
+    gated_ltm_ids = {str(x.get("id") or "") for x in selected_ltm}
+    suppressed_by_gate: list[dict[str, Any]] = []
+    for row in flat_selected_stm:
+        rid = str(row.get("id") or "")
+        if rid and rid not in gated_stm_ids:
+            gt, req = stm_gate_meta.get(rid, ("cold_stm", cold_min_cosine))
+            suppressed_by_gate.append(
+                {
+                    "id": rid,
+                    "kind": "stm",
+                    "block_id": "",
+                    "turn_id": str(row.get("source_turn_id") or ""),
+                    "cosine": round(float(row.get("cosine", 0.0)), 4),
+                    "bio_score": round(float(row.get("bio_score", 0.0)), 4),
+                    "gate_tier": gt,
+                    "required_cosine": round(float(req), 4),
+                    "preview": " ".join(str(row.get("text") or "").split())[:120],
+                }
+            )
+    for row in flat_selected_ltm:
+        rid = str(row.get("id") or "")
+        if rid and rid not in gated_ltm_ids:
+            gt, req = ltm_gate_meta.get(rid, ("cold", cold_min_cosine))
+            suppressed_by_gate.append(
+                {
+                    "id": rid,
+                    "kind": "ltm",
+                    "block_id": str(row.get("source_block_id") or ""),
+                    "cosine": round(float(row.get("cosine", 0.0)), 4),
+                    "bio_score": round(float(row.get("bio_score", 0.0)), 4),
+                    "gate_tier": gt,
+                    "required_cosine": round(float(req), 4),
+                    "preview": " ".join(str(row.get("text") or "").split())[:120],
+                }
+            )
+
+    flat_arm_comparison: dict[str, Any] = {
+        "flat_stm_candidates": len(flat_stm),
+        "flat_ltm_candidates": len(flat_ltm),
+        "flat_stm_ids": [str(x.get("id") or "") for x in flat_selected_stm],
+        "flat_ltm_ids": [str(x.get("id") or "") for x in flat_selected_ltm],
+        "suppressed_count": len(suppressed_by_gate),
+        "suppressed_by_gate": suppressed_by_gate,
+    }
+    gating_summary: dict[str, Any] = {
+        "adaptive_enabled": adaptive_enabled,
+        "min_cosine": min_cosine,
+        "dim_min_cosine": dim_min_cosine,
+        "cold_min_cosine": cold_min_cosine,
+        "escape_min_cosine": escape_min_cosine,
+        "max_tokens": max_tokens,
+        **eff_warmth.to_telemetry_dict(),
+    }
 
     latency_ms = (time.perf_counter() - t0) * 1000.0
     rendered = (
@@ -970,6 +1609,11 @@ def recall_associative_memories(
         mistake_items=tuple(selected_mistakes),
         clip_stats=clip_stats,
         query_latency_ms=latency_ms,
+        gating_summary=gating_summary,
+        flat_arm_comparison=flat_arm_comparison,
+        class_tokens=class_tokens,
+        token_trimmed_count=token_trimmed_count,
+        dropped_count=dropped_count,
     )
     try:
         log_associative_shadow_event(
@@ -1522,6 +2166,7 @@ def post_turn_associative_update(
     speaker: SpeakerIdentity,
     recall_result: AssociativeRecallResult | None,
     executed_tool_names: Sequence[str] = (),
+    executed_tool_calls: Sequence[tuple[str, dict[str, Any]]] = (),
     carryover_block: str = "",
     carryover_count: int = 0,
     matched_cues_block: str = "",
@@ -1538,14 +2183,16 @@ def post_turn_associative_update(
     models_cfg: Any = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Post-turn STM indexing, spaced LTP, library pointer sync, and workspace metrics."""
+    """Post-turn STM indexing, spaced LTP, library pointer sync, expanded-rate tracking, and workspace metrics."""
     cfg = companion_cfg if companion_cfg is not None else load_companion_config()
     mode = resolve_recall_mode(cfg)
     now_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
     if now_dt.tzinfo is None:
         now_dt = now_dt.replace(tzinfo=dt.timezone.utc)
 
-    # Zero-LLM Seam #2: always record zero-prose workspace utilization metrics.
+    expanded_items = detect_expanded_recall_items(recall_result, executed_tool_calls)
+
+    # Zero-LLM Seam #2: always record zero-prose workspace utilization metrics (+ expanded-rate tracking).
     try:
         record_workspace_utilization(
             turn_id=assistant_turn_id,
@@ -1557,6 +2204,7 @@ def post_turn_associative_update(
             matched_cues_block=matched_cues_block,
             cue_autoload_count=cue_autoload_count,
             recall_result=recall_result,
+            expanded_items=expanded_items,
             stats_dir=stats_dir,
             now_utc=now_dt,
         )
@@ -1564,7 +2212,7 @@ def post_turn_associative_update(
         pass
 
     if mode == "off":
-        return {"indexed_stm": [], "ltp_updated": 0, "ltm_synced": 0}
+        return {"indexed_stm": [], "ltp_updated": 0, "ltm_synced": 0, "expanded_items": expanded_items}
 
     used_write = any(name in MEMORY_OR_WRITE_TOOLS for name in executed_tool_names)
     client = embedding_client if embedding_client is not None else EmbeddingClient()
@@ -1640,4 +2288,5 @@ def post_turn_associative_update(
         "indexed_stm": indexed_stm,
         "ltp_updated": ltp_updated,
         "ltm_synced": int(ltm_sync_res.get("synced", 0)),
+        "expanded_items": expanded_items,
     }

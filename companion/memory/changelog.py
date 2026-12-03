@@ -176,6 +176,10 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "associative_max_stm": raw.get("associative_max_stm", 2),
             "associative_max_ltm": raw.get("associative_max_ltm", 3),
             "associative_max_tokens": raw.get("associative_max_tokens", 500),
+            "associative_adaptive_gating": bool(raw.get("associative_adaptive_gating", True)),
+            "associative_cold_min_cosine": raw.get("associative_cold_min_cosine", 0.78),
+            "associative_warm_turns": raw.get("associative_warm_turns", 6),
+            "associative_dim_turns": raw.get("associative_dim_turns", 20),
             "guest_readable_human_profile": bool(raw.get("guest_readable_human_profile", False)),
         }
     if filename == "outbound.json":
