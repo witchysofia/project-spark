@@ -92,7 +92,11 @@ HIGH_SALIENCE_EMOTIONS: frozenset[str] = frozenset(
 LOW_SALIENCE_EMOTIONS: frozenset[str] = frozenset({"bored"})
 DISTRESS_EMOTIONS: frozenset[str] = frozenset({"sad", "guarded", "angry"})
 RELATIONAL_FLOOR_BLOCKS: frozenset[str] = frozenset({"human"})
-ESCAPE_HATCH_EXCLUDED_BLOCKS: frozenset[str] = frozenset({"cosmology", "beliefs", "origin"})
+# Bounded/framed LTM domains that remain behind the off-topic cold cosine wall unless cued warm.
+# All other durable curated LTM blocks and unattributed LTM rows (e.g. sleep-consolidated summaries
+# with empty `source_block_id`) stay at `min_cosine` (selection governed by class cap + bio-scoring).
+BOUNDED_LTM_BLOCKS: frozenset[str] = frozenset({"cosmology", "beliefs", "origin"})
+ESCAPE_HATCH_EXCLUDED_BLOCKS: frozenset[str] = BOUNDED_LTM_BLOCKS
 ESCAPE_HATCH_MIN_SALIENCE: float = 0.80
 ESCAPE_HATCH_COSINE_OFFSET: float = 0.08
 DISTRESS_RELATIONAL_MULTIPLIER: float = 1.08
@@ -1416,27 +1420,40 @@ def recall_associative_memories(
 
             b_state = eff_warmth.block_state(bid)
             is_rel_floor = bid in eff_warmth.relational_floor_blocks
-            is_sealed_excluded = bid in ESCAPE_HATCH_EXCLUDED_BLOCKS
-            is_guest_only = bool(owner) and owner != primary_lower and str(row.get("visibility") or "") not in ("shared",)
+            is_bounded_domain = (bid in BOUNDED_LTM_BLOCKS) or (src_kind == "external")
             bio_mult = 1.0
 
-            if is_rel_floor and eff_warmth.distress_boost_active:
-                req_cos, gate_tier, bio_mult = min_cosine, "distress_floor", DISTRESS_RELATIONAL_MULTIPLIER
+            # LTM gating contract (`sug_e6420145e2d1`):
+            # - High-volume cold cosine gating (0.78) is reserved for older episodic STM and the
+            #   bounded/framed LTM exclusion list (`cosmology`, `origin`, `beliefs`, `external`)
+            #   when off-topic.
+            # - Primary relational blocks (`human`, `people/<primary>`) stay pinned at `min_cosine`
+            #   unconditionally while `is_primary=True`; distress boost acts strictly as a bio-score
+            #   multiplier, never raising the floor above baseline.
+            # - Unattributed LTM rows (`bid == ""`, e.g. sleep-consolidated summaries) stay at
+            #   `min_cosine` because topicality is unknown by construction, never proven cold.
+            # - All other durable curated LTM blocks stay at `min_cosine` (governed by `max_ltm` cap
+            #   and bio-scoring rather than a lexical-cue cold wall).
+            if is_rel_floor:
+                req_cos = min_cosine
+                if eff_warmth.distress_boost_active:
+                    gate_tier = "distress_floor"
+                    bio_mult = DISTRESS_RELATIONAL_MULTIPLIER
+                else:
+                    gate_tier = "floor"
+            elif is_bounded_domain:
+                if b_state == "warm":
+                    req_cos, gate_tier = min_cosine, "warm_bounded"
+                elif b_state == "cooling":
+                    req_cos, gate_tier = dim_min_cosine, "cooling_bounded"
+                else:
+                    req_cos, gate_tier = cold_min_cosine, "bounded_cold"
+            elif not bid:
+                req_cos, gate_tier = min_cosine, "unattributed_base"
             elif b_state == "warm":
                 req_cos, gate_tier = min_cosine, "warm"
-            elif b_state == "cooling":
-                req_cos, gate_tier = dim_min_cosine, "cooling"
-            elif is_rel_floor:
-                req_cos, gate_tier = dim_min_cosine, "floor"
-            elif (
-                not is_sealed_excluded
-                and src_kind != "external"
-                and not is_guest_only
-                and (salience >= ESCAPE_HATCH_MIN_SALIENCE or bid == "threads")
-            ):
-                req_cos, gate_tier = escape_min_cosine, "escape_hatch"
             else:
-                req_cos, gate_tier = cold_min_cosine, "cold"
+                req_cos, gate_tier = min_cosine, "durable_base"
 
             ltm_gate_meta[str(row.get("id") or "")] = (gate_tier, req_cos)
             if cos >= req_cos:
@@ -1480,7 +1497,7 @@ def recall_associative_memories(
                 if ltm_escape_used >= 1:
                     continue
                 ltm_escape_used += 1
-            elif gt == "cold" and bid:
+            elif gt in ("cold", "bounded_cold") and bid:
                 if cold_block_counts.get(bid, 0) >= 1:
                     continue
                 cold_block_counts[bid] = cold_block_counts.get(bid, 0) + 1

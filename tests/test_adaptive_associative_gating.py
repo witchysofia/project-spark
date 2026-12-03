@@ -57,7 +57,7 @@ def test_adaptive_gating_warm_cooling_cold_escape_hatch_and_flat_arm_telemetry(t
     embedder = _FixedEmbedder(qvec)
 
     vcon = open_vectors_db(vectors_db)
-    # 1. Warm block (`project`) at cos=0.66 -> SHOULD pass (warm threshold=0.62)
+    # 1. Warm cued block (`project`) at cos=0.66 -> PASSES (`warm`, threshold=0.62)
     insert_ltm_memory(
         vcon,
         memory_id="ltm_warm_proj",
@@ -73,10 +73,10 @@ def test_adaptive_gating_warm_cooling_cold_escape_hatch_and_flat_arm_telemetry(t
         embedding_dim=8,
         created_at=now_ts - 86400,
     )
-    # 2. Cold ordinary block (`interests`) at cos=0.72 -> SUPPRESSED by gate (cold threshold=0.78)
+    # 2. Durable uncued block (`interests`) at cos=0.68 -> PASSES (`durable_base`, threshold=0.62; not cold-gated!)
     insert_ltm_memory(
         vcon,
-        memory_id="ltm_cold_int",
+        memory_id="ltm_durable_int",
         owner_scope="sofia",
         visibility="shared",
         kind="library_pointer",
@@ -84,28 +84,28 @@ def test_adaptive_gating_warm_cooling_cold_escape_hatch_and_flat_arm_telemetry(t
         source_claim_id="int-1",
         text="Old mechanical clocks and horology notes.",
         salience=0.60,
-        vector=pack_f32_vector(_vec_with_cosine(0.72)),
+        vector=pack_f32_vector(_vec_with_cosine(0.68)),
         embedding_model=embedder.model,
         embedding_dim=8,
         created_at=now_ts - 86400,
     )
-    # 3. Cold high-salience `threads` at cos=0.72 -> PASSES via escape hatch (0.70)
+    # 3. Unattributed sleep-consolidated LTM (`source_block_id=""`) at cos=0.67 -> PASSES (`unattributed_base`, threshold=0.62!)
     insert_ltm_memory(
         vcon,
-        memory_id="ltm_escape_thread",
+        memory_id="ltm_unattributed_sleep",
         owner_scope="sofia",
         visibility="private_to_owner",
-        kind="library_pointer",
-        source_block_id="threads",
-        source_claim_id="thr-1",
-        text="Open commitment to check the mailbox contract.",
-        salience=0.85,
-        vector=pack_f32_vector(_vec_with_cosine(0.72)),
+        kind="episodic_summary",
+        source_block_id="",
+        source_claim_id="",
+        text="Sleep-consolidated summary of an earlier evening conversation.",
+        salience=0.65,
+        vector=pack_f32_vector(_vec_with_cosine(0.67)),
         embedding_model=embedder.model,
         embedding_dim=8,
         created_at=now_ts - 86400,
     )
-    # 4. Sealed-excluded cold block (`cosmology`) with high salience at cos=0.74 -> MUST NOT escape-hatch!
+    # 4. Bounded exclusion block (`cosmology`) uncued at cos=0.74 -> SUPPRESSED (`bounded_cold`, threshold=0.78!)
     insert_ltm_memory(
         vcon,
         memory_id="ltm_sealed_cosmo",
@@ -121,7 +121,7 @@ def test_adaptive_gating_warm_cooling_cold_escape_hatch_and_flat_arm_telemetry(t
         embedding_dim=8,
         created_at=now_ts - 86400,
     )
-    # 5. External LTM with high salience at cos=0.74 -> MUST NOT escape-hatch!
+    # 5. External LTM uncued at cos=0.74 -> SUPPRESSED (`bounded_cold`, threshold=0.78!)
     insert_ltm_memory(
         vcon,
         memory_id="ltm_external_high",
@@ -137,6 +137,22 @@ def test_adaptive_gating_warm_cooling_cold_escape_hatch_and_flat_arm_telemetry(t
         embedding_model=embedder.model,
         embedding_dim=8,
         created_at=now_ts - 86400,
+    )
+    # 6. Older low-salience episodic STM (>30 days) at cos=0.72 -> SUPPRESSED (`cold_stm`, threshold=0.78!)
+    insert_stm_memory(
+        vcon,
+        memory_id="stm_old_cold",
+        owner_scope="sofia",
+        visibility="private_to_owner",
+        source_kind="turn",
+        source_turn_id="t_ancient",
+        source_session_id="sess_ancient",
+        text="Old episodic chatter from two months ago.",
+        salience=0.45,
+        vector=pack_f32_vector(_vec_with_cosine(0.72)),
+        embedding_model=embedder.model,
+        embedding_dim=8,
+        created_at=now_ts - (45 * 86400),
     )
     vcon.close()
 
@@ -182,21 +198,27 @@ def test_adaptive_gating_warm_cooling_cold_escape_hatch_and_flat_arm_telemetry(t
         now_utc=now_dt,
     )
 
-    recalled_ltm_ids = {x["id"] for x in res.ltm_items}
-    assert "ltm_warm_proj" in recalled_ltm_ids
-    assert "ltm_escape_thread" in recalled_ltm_ids
-    assert "ltm_cold_int" not in recalled_ltm_ids
-    assert "ltm_sealed_cosmo" not in recalled_ltm_ids
-    assert "ltm_external_high" not in recalled_ltm_ids
+    recalled_ltm_by_id = {x["id"]: x for x in res.ltm_items}
+    assert "ltm_warm_proj" in recalled_ltm_by_id
+    assert recalled_ltm_by_id["ltm_warm_proj"]["gate_tier"] == "warm"
+    assert "ltm_durable_int" in recalled_ltm_by_id
+    assert recalled_ltm_by_id["ltm_durable_int"]["gate_tier"] == "durable_base"
+    assert "ltm_unattributed_sleep" in recalled_ltm_by_id
+    assert recalled_ltm_by_id["ltm_unattributed_sleep"]["gate_tier"] == "unattributed_base"
+    assert "ltm_sealed_cosmo" not in recalled_ltm_by_id
+    assert "ltm_external_high" not in recalled_ltm_by_id
+    # Old episodic STM (>30d, low salience) IS cold-gated!
+    assert res.stm_items == ()
 
     # Verify exact matched cue words logged in gating_summary
     warm_blocks = res.gating_summary["warm_blocks"]
     assert warm_blocks["project"]["state"] == "warm"
     assert warm_blocks["project"]["matched_cues"] == ["sqlite", "scaffold"]
 
-    # Verify counterfactual flat arm recorded what the gate suppressed!
+    # Verify counterfactual flat arm recorded what the gate suppressed (bounded LTM + cold STM)!
     suppressed_ids = {x["id"] for x in res.flat_arm_comparison["suppressed_by_gate"]}
-    assert "ltm_sealed_cosmo" in suppressed_ids or "ltm_cold_int" in suppressed_ids
+    assert "ltm_sealed_cosmo" in suppressed_ids
+    assert "stm_old_cold" in suppressed_ids
     assert res.flat_arm_comparison["flat_ltm_candidates"] == 5
 
     # Verify shadow JSONL file carries all new audit fields
@@ -220,7 +242,8 @@ def test_distress_emotion_boosts_relational_floor_blocks(tmp_path: Path) -> None
     embedder = _FixedEmbedder(_vec_with_cosine(1.0))
 
     vcon = open_vectors_db(vectors_db)
-    # `human` at cos=0.65: below normal floor (0.70), ABOVE distress-boosted floor (0.62)
+    # `human` and `people/sofia` at cos=0.65: MUST pass unconditionally for primary speaker at min_cosine (0.62),
+    # and receive a bio-score boost (1.08x) when distress_boost_active is True!
     insert_ltm_memory(
         vcon,
         memory_id="ltm_human_rel",
@@ -230,6 +253,21 @@ def test_distress_emotion_boosts_relational_floor_blocks(tmp_path: Path) -> None
         source_block_id="human",
         source_claim_id="hum-1",
         text="Sofia prefers steady presence without rushed advice when exhausted.",
+        salience=0.65,
+        vector=pack_f32_vector(_vec_with_cosine(0.65)),
+        embedding_model=embedder.model,
+        embedding_dim=8,
+        created_at=now_ts - 86400,
+    )
+    insert_ltm_memory(
+        vcon,
+        memory_id="ltm_sofia_card",
+        owner_scope="sofia",
+        visibility="private_to_owner",
+        kind="library_pointer",
+        source_block_id="people/sofia",
+        source_claim_id="sof-1",
+        text="Sofia's own conduct note.",
         salience=0.65,
         vector=pack_f32_vector(_vec_with_cosine(0.65)),
         embedding_model=embedder.model,
@@ -270,7 +308,9 @@ def test_distress_emotion_boosts_relational_floor_blocks(tmp_path: Path) -> None
         logs_dir=tmp_path / "logs",
         now_utc=now_dt,
     )
-    assert res_calm.ltm_items == ()
+    assert len(res_calm.ltm_items) == 2
+    assert all(x["gate_tier"] == "floor" for x in res_calm.ltm_items)
+    calm_bio = res_calm.ltm_items[0]["bio_score"]
 
     distress_warmth = compute_topic_warmth_context(
         recent_assistant_emotions=["sad"],
@@ -290,8 +330,9 @@ def test_distress_emotion_boosts_relational_floor_blocks(tmp_path: Path) -> None
         logs_dir=tmp_path / "logs",
         now_utc=now_dt,
     )
-    assert len(res_distress.ltm_items) == 1
-    assert res_distress.ltm_items[0]["gate_tier"] == "distress_floor"
+    assert len(res_distress.ltm_items) == 2
+    assert all(x["gate_tier"] == "distress_floor" for x in res_distress.ltm_items)
+    assert res_distress.ltm_items[0]["bio_score"] > calm_bio
 
 
 def test_per_class_token_subbudgets_count_headers_and_links_and_trim_before_dropping(tmp_path: Path) -> None:
