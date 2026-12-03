@@ -1013,11 +1013,32 @@ def read_telemetry_summary(
         import statistics
 
         from companion.logging_store import resolve_logs_dir
-        from companion.memory.associative import SHADOW_LOG_FILENAME
+        from companion.memory.associative import (
+            SHADOW_LOG_FILENAME,
+            WORKSPACE_UTILIZATION_FILENAME,
+        )
+        from companion.memory.stats import resolve_stats_dir
 
         shadow_path = resolve_logs_dir(logs_dir) / SHADOW_LOG_FILENAME
         all_events = _load_jsonl_records(shadow_path)
         total_turns = len(all_events)
+
+        # Cross-read post-turn expansion counters from workspace_utilization.jsonl so
+        # flat-vs-gated + budget + expansion counters are legible in a single associative query.
+        util_events = _load_jsonl_records(resolve_stats_dir(stats_dir) / WORKSPACE_UTILIZATION_FILENAME)
+        exp_total = 0
+        exp_turns = 0
+        exp_by_tool: dict[str, int] = {}
+        for uev in util_events:
+            u_items = uev.get("expanded_items") if isinstance(uev.get("expanded_items"), list) else []
+            u_cnt = int(uev.get("expanded_count") or len(u_items))
+            exp_total += u_cnt
+            if u_cnt > 0:
+                exp_turns += 1
+            for ei in u_items:
+                if isinstance(ei, dict):
+                    tn = str(ei.get("tool") or "unknown")
+                    exp_by_tool[tn] = exp_by_tool.get(tn, 0) + 1
 
         by_mode: dict[str, int] = {}
         gate_tier_dist: dict[str, int] = {}
@@ -1185,6 +1206,13 @@ def read_telemetry_summary(
                 "dropped_total": dropped_tot,
                 "turns_with_trim": turns_with_trim,
                 "turns_with_drop": turns_with_drop,
+            },
+            "expansion_counters": {
+                "utilization_turns": len(util_events),
+                "expanded_total": exp_total,
+                "turns_with_expansion": exp_turns,
+                "expanded_rate": round(exp_turns / len(util_events), 4) if util_events else 0.0,
+                "expanded_by_tool": exp_by_tool,
             },
         }
         recent = [_compact_recent_assoc(ev) for ev in all_events[-limit:]]

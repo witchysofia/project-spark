@@ -456,6 +456,12 @@ def test_read_telemetry_summary_associative_and_utilization_streams_zero_prose(t
     assert assoc_out["summary"]["gate_tier_distribution"]["warm_stm"] == 2
     assert assoc_out["summary"]["gate_tier_distribution"]["escape_hatch"] == 1
     assert assoc_out["summary"]["budget_counters"]["token_trimmed_total"] == 1
+    assert assoc_out["summary"]["expansion_counters"]["expanded_total"] == 2
+    assert assoc_out["summary"]["expansion_counters"]["expanded_rate"] == 1.0
+    assert assoc_out["summary"]["expansion_counters"]["expanded_by_tool"] == {
+        "load_block": 1,
+        "read_session_turns": 1,
+    }
     assert assoc_out["recent"][0]["warm_blocks"]["project"]["matched_cues"] == ["sqlite"]
     assert secret_preview not in json.dumps(assoc_out)
 
