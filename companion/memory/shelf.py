@@ -78,6 +78,7 @@ class ShelfFile:
     path: Path
     content: str
     token_estimate: int
+    is_example_fallback: bool = False
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,7 @@ class ShelfBundle:
     warning: str | None
     companion_full_name: str = ""
     has_chosen_name: bool = True
+    substituted_files: tuple[str, ...] = ()
 
     def get_file(self, filename: str) -> ShelfFile | None:
         for f in self.files:
@@ -124,9 +126,9 @@ def resolve_shelf_file(
     filename: str,
     *,
     shelf_dir: str | Path | None = None,
-    fallback_to_example: bool = True,
+    fallback_to_example: bool = False,
 ) -> Path:
-    """Resolve `<shelf_dir>/<filename>`, optionally falling back to `.example.md`."""
+    """Resolve `<shelf_dir>/<filename>`, failing closed unless `fallback_to_example=True`."""
     base_dir = resolve_shelf_dir(shelf_dir)
     primary = base_dir / filename
     if primary.is_file() or not fallback_to_example:
@@ -135,6 +137,56 @@ def resolve_shelf_file(
     if example.is_file():
         return example
     return primary
+
+
+def validate_live_shelf_files(*, shelf_dir: str | Path | None = None) -> list[Path]:
+    """Return missing required live Tier 1 shelf file paths (never falling back to `.example.md`)."""
+    base_dir = resolve_shelf_dir(shelf_dir)
+    missing: list[Path] = []
+    for filename in SHELF_FILENAMES:
+        primary = base_dir / filename
+        if not primary.is_file():
+            missing.append(primary)
+    return missing
+
+
+def check_all_live_shelves(*, base_dir: str | Path | None = None) -> list[tuple[str, Path]]:
+    """Return `(entity_label, missing_path)` for all missing Tier 1 shelf files in live instances.
+
+    Template-only checkouts (no `entities/registry.json` and no live `config/companion.json`)
+    return an empty list so `manage.py check` stays clean in `project-spark`.
+    """
+    from companion.config import get_base_dir
+    from companion.entities import is_multi_entity_mode, load_entity_registry
+
+    root = Path(base_dir) if base_dir is not None else get_base_dir()
+    missing: list[tuple[str, Path]] = []
+
+    if is_multi_entity_mode(base_dir=root):
+        reg = load_entity_registry(base_dir=root)
+        for ent in reg.entities:
+            if not ent.enabled:
+                continue
+            for mpath in validate_live_shelf_files(shelf_dir=ent.shelf_dir):
+                missing.append((ent.slug, mpath))
+        return missing
+
+    if (root / "config" / "companion.json").is_file():
+        for mpath in validate_live_shelf_files(shelf_dir=root / "data" / "shelf"):
+            missing.append(("default", mpath))
+    return missing
+
+
+def assert_live_shelves_present(*, base_dir: str | Path | None = None) -> None:
+    """Fail closed at boot if any live Tier 1 shelf file is missing."""
+    missing = check_all_live_shelves(base_dir=base_dir)
+    if not missing:
+        return
+    details = ", ".join(f"{label}:{path}" for label, path in missing)
+    raise FileNotFoundError(
+        f"Refusing to boot: required live Tier 1 shelf file(s) missing ({details}). "
+        "Restore the live file(s) or run materialize_starter_shelf explicitly."
+    )
 
 
 def materialize_starter_shelf(
@@ -162,18 +214,32 @@ def load_shelf(
     *,
     shelf_dir: str | Path | None = None,
     companion_cfg_path: str | Path | None = None,
+    fallback_to_example: bool = False,
 ) -> ShelfBundle:
-    """Load all Tier 1 shelf files fresh from disk and substitute {{COMPANION_NAME}}."""
+    """Load all Tier 1 shelf files fresh from disk and substitute {{COMPANION_NAME}}.
+
+    Fails closed (`FileNotFoundError`) if any live file is missing unless
+    `fallback_to_example=True` is passed explicitly.
+    """
     cfg = load_companion_config(companion_cfg_path)
     base_dir = resolve_shelf_dir(shelf_dir)
 
     loaded_files: list[ShelfFile] = []
+    substituted_files: list[str] = []
     sections: list[str] = []
 
     for filename in SHELF_FILENAMES:
-        file_path = resolve_shelf_file(filename, shelf_dir=base_dir, fallback_to_example=True)
+        expected_path = base_dir / filename
+        file_path = resolve_shelf_file(
+            filename,
+            shelf_dir=base_dir,
+            fallback_to_example=fallback_to_example,
+        )
         if not file_path.is_file():
-            raise FileNotFoundError(f"required Tier 1 shelf file missing: {base_dir / filename}")
+            raise FileNotFoundError(f"required Tier 1 shelf file missing: {expected_path}")
+        is_fallback = file_path != expected_path
+        if is_fallback:
+            substituted_files.append(filename)
         raw_text = file_path.read_text(encoding="utf-8")
         rendered = _substitute_names(
             raw_text,
@@ -188,6 +254,7 @@ def load_shelf(
                 path=file_path,
                 content=rendered,
                 token_estimate=tok,
+                is_example_fallback=is_fallback,
             )
         )
         sections.append(f"=== SHELF: {filename} ===\n{rendered.strip()}")
@@ -212,6 +279,7 @@ def load_shelf(
         token_cap=cfg.shelf_token_cap,
         over_cap=over_cap,
         warning=warning,
+        substituted_files=tuple(substituted_files),
     )
 
 
@@ -220,10 +288,15 @@ def load_stance_summary(
     shelf_dir: str | Path | None = None,
     companion_cfg_path: str | Path | None = None,
     max_chars: int = 800,
+    fallback_to_example: bool = False,
 ) -> str:
     """Return a compact resolved excerpt of `stance.md` for background jobs."""
     cfg = load_companion_config(companion_cfg_path)
-    stance_path = resolve_shelf_file("stance.md", shelf_dir=shelf_dir, fallback_to_example=True)
+    stance_path = resolve_shelf_file(
+        "stance.md",
+        shelf_dir=shelf_dir,
+        fallback_to_example=fallback_to_example,
+    )
     if not stance_path.is_file():
         return ""
     text = _substitute_names(
@@ -241,12 +314,15 @@ def parse_emotions_shelf(
     text: str | None = None,
     *,
     shelf_dir: str | Path | None = None,
+    fallback_to_example: bool = False,
 ) -> dict[str, str]:
     """Parse allowed emotion labels and one-line descriptions from `emotions.md`."""
     raw = text
     if raw is None:
         emo_path = resolve_shelf_file(
-            EMOTIONS_SHELF_FILENAME, shelf_dir=shelf_dir, fallback_to_example=True
+            EMOTIONS_SHELF_FILENAME,
+            shelf_dir=shelf_dir,
+            fallback_to_example=fallback_to_example,
         )
         if emo_path.is_file():
             raw = emo_path.read_text(encoding="utf-8")

@@ -21,6 +21,9 @@ _TEST_DJANGO_DB = _TEST_TMP_ROOT / "db" / "django.sqlite"
 _TEST_DJANGO_DB.parent.mkdir(parents=True, exist_ok=True)
 _TEST_CONFIG_DIR = _TEST_TMP_ROOT / "config"
 shutil.copytree(_REPO_ROOT / "config", _TEST_CONFIG_DIR)
+_TEST_DATA_DIR = _TEST_TMP_ROOT / "data"
+shutil.copytree(_REPO_ROOT / "data" / "shelf", _TEST_DATA_DIR / "shelf")
+shutil.copytree(_REPO_ROOT / "data" / "library", _TEST_DATA_DIR / "library")
 (_TEST_CONFIG_DIR / "companion.json").write_text(
     json.dumps(
         {
@@ -66,6 +69,10 @@ from django.db import connections  # noqa: E402
 from django.test.utils import setup_test_environment  # noqa: E402
 
 settings.COMPANION_CONFIG_DIR = _TEST_CONFIG_DIR
+settings.COMPANION_DATA_DIR = _TEST_DATA_DIR
+from companion.memory.shelf import materialize_starter_shelf  # noqa: E402
+
+materialize_starter_shelf(_TEST_DATA_DIR / "shelf", src_dir=_REPO_ROOT / "data" / "shelf")
 setup_test_environment()
 call_command("migrate", verbosity=0)
 

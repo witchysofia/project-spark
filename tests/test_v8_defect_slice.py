@@ -263,7 +263,7 @@ def test_runtime_inventory_emits_full_session_id_and_router_supports_safe_prefix
     from companion.engine.turn_loop import _build_runtime_inventory, _make_block_filter
     from companion.guards.db import create_session, create_turn, open_turns_db
     from companion.memory.router import read_session_turns_for_tool
-    from companion.memory.shelf import load_shelf
+    from companion.memory.shelf import load_shelf, materialize_starter_shelf
 
     turns_db = tmp_path / "turns.sqlite"
     lib_dir = tmp_path / "library"
@@ -290,11 +290,12 @@ def test_runtime_inventory_emits_full_session_id_and_router_supports_safe_prefix
         create_session(con, title="Dup A", owner_username="sofia", session_id="abcdef12000000000000000000000001")
         create_session(con, title="Dup B", owner_username="sofia", session_id="abcdef12000000000000000000000002")
 
+        shelf_dir = materialize_starter_shelf(tmp_path / "shelf")
         speaker = SpeakerIdentity(username="sofia", display_name="Sofia", is_primary=True)
         inv = _build_runtime_inventory(
             now_utc=t0,
             active_tools=[],
-            shelf=load_shelf(),
+            shelf=load_shelf(shelf_dir=shelf_dir),
             chip_id="cheap",
             model="deepseek-chat",
             speaker=speaker,

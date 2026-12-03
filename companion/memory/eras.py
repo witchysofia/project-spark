@@ -180,9 +180,9 @@ def create_era_snapshot(
             f"era snapshot directory already exists and is immutable: {snapshot_dir}"
         )
 
-    # Verify all required shelf files exist (falling back to .example.md templates).
+    # Verify all required live shelf files exist (fail closed; never snapshot .example.md).
     resolved_files = {
-        f: resolve_shelf_file(f, shelf_dir=src_shelf, fallback_to_example=True)
+        f: resolve_shelf_file(f, shelf_dir=src_shelf, fallback_to_example=False)
         for f in SHELF_FILENAMES
     }
     missing = [f for f, p in resolved_files.items() if not p.is_file()]

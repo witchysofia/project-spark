@@ -702,9 +702,11 @@ def _check_anchor_hashes(
     """Hash protected identity anchors at turn start against `turns.sqlite -> meta`."""
     base_dir = resolve_shelf_dir(shelf_dir)
     changed: list[str] = []
+    missing: list[str] = []
     for filename in sorted(PROTECTED_SHELF_FILES):
         path = base_dir / filename
         if not path.is_file():
+            missing.append(filename)
             continue
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         meta_key = f"anchor_sha256:{filename}"
@@ -715,13 +717,18 @@ def _check_anchor_hashes(
             set_meta(turns_con, meta_key, digest)
             changed.append(filename)
 
-    if not changed:
+    if not changed and not missing:
         return ""
-    joined = ", ".join(changed)
-    return (
-        "\n\n=== ANCHOR NOTICE ===\n"
-        f"Protected identity anchor file(s) changed on disk since the previous turn: {joined}."
-    )
+    notice_lines = ["\n\n=== ANCHOR NOTICE ==="]
+    if missing:
+        notice_lines.append(
+            f"Protected identity anchor file(s) MISSING on disk: {', '.join(missing)}."
+        )
+    if changed:
+        notice_lines.append(
+            f"Protected identity anchor file(s) changed on disk since the previous turn: {', '.join(changed)}."
+        )
+    return "\n".join(notice_lines)
 
 
 def _format_turn_edge_snippet(text: str, *, edge_chars: int = 42) -> str:
@@ -798,6 +805,8 @@ def _build_runtime_inventory(
         f"library_blocks: {blocks_str}",
         f"shelf_tokens: {shelf.token_estimate}/{shelf.token_cap}",
     ]
+    if shelf.substituted_files:
+        lines.append(f"shelf_example_fallbacks: {', '.join(shelf.substituted_files)}")
     if speaker.is_primary:
         try:
             pending_str = str(len(list_drafts(drafts_dir=drafts_dir, status="pending")))
