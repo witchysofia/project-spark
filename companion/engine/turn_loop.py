@@ -120,6 +120,7 @@ from companion.memory.associative import (
     post_turn_associative_update,
     recall_associative_memories,
 )
+from companion.memory.stats import record_decision_event
 from companion.memory.cache_telemetry import (
     build_prompt_segments,
     record_cache_telemetry_event,
@@ -596,6 +597,68 @@ def _build_output_format_reminder(
         f"<emotion>label | brief reason</emotion> (labels: {labels_str})"
         f"{drift_note}"
     )
+
+
+_SHADOW_INLINE_CLAIM_RE = re.compile(
+    r"claim\s*:\s*(?P<claim>[^|\n]+?)\s*\|\s*record\s*:\s*(?P<record>[^|\n]+?)\s*\|\s*checked\s*:\s*(?P<checked>yes|no)\b(?P<detail>[^\n]*)",
+    re.IGNORECASE,
+)
+_SHADOW_MULTILINE_CLAIM_RE = re.compile(
+    r"claim\s*:\s*(?P<claim>[^\n]+?)\s*\n\s*record\s*:\s*(?P<record>[^\n]+?)\s*\n\s*checked\s*:\s*(?P<checked>yes|no)\b(?P<detail>[^\n]*)",
+    re.IGNORECASE,
+)
+_SHADOW_BARE_CHECKED_RE = re.compile(
+    r"(?im)^\s*checked\s*:\s*(?P<checked>yes|no)\b(?P<detail>[^\n]*)$"
+)
+
+
+def parse_shadow_claim_anchors(shadow_note: str) -> list[dict[str, Any]]:
+    """Machine-parse `claim / record / checked: yes|no` entries inside `<shadow>` (`sug_c564c0c39f4b`).
+
+    Supports both single-line pipe-delimited and 3-line block formats, plus bare `checked: yes|no`
+    fallback lines so an explicit `checked: no` is never silently dropped.
+    """
+    text = str(shadow_note or "")
+    if not text.strip():
+        return []
+
+    anchors: list[dict[str, Any]] = []
+    matched_spans: list[tuple[int, int]] = []
+
+    def _clean_detail(raw: str) -> str:
+        return raw.strip().lstrip("—–-:").strip()
+
+    for rx in (_SHADOW_INLINE_CLAIM_RE, _SHADOW_MULTILINE_CLAIM_RE):
+        for m in rx.finditer(text):
+            matched_spans.append(m.span())
+            raw_chk = m.group("checked").strip().lower()
+            anchors.append(
+                {
+                    "claim": m.group("claim").strip().strip('"').strip("'"),
+                    "record": m.group("record").strip(),
+                    "checked": raw_chk == "yes",
+                    "raw_checked": raw_chk,
+                    "detail": _clean_detail(m.group("detail") or ""),
+                }
+            )
+
+    # Catch any standalone `checked: yes|no` lines not already inside a full structured block.
+    for m in _SHADOW_BARE_CHECKED_RE.finditer(text):
+        s, e = m.span()
+        if any(ms <= s and e <= me for ms, me in matched_spans):
+            continue
+        raw_chk = m.group("checked").strip().lower()
+        anchors.append(
+            {
+                "claim": "",
+                "record": "",
+                "checked": raw_chk == "yes",
+                "raw_checked": raw_chk,
+                "detail": _clean_detail(m.group("detail") or ""),
+            }
+        )
+
+    return anchors
 
 
 def _build_system_prompt(
@@ -2672,6 +2735,7 @@ def run_turn(
             onboarding_notice=onboarding_notice,
             instruction_style=getattr(tier, "instruction_style", "standard"),
             history_window_trimmed_note=trim_note,
+            shadow_claim_anchor_trial=companion_cfg.shadow_claim_anchor_trial,
         )
         stable_system_prompt = assembled.system_prompt
         messages = assembled.messages
@@ -3444,6 +3508,58 @@ def run_turn(
                     thinking_dir=effective_thinking_dir,
                     now_utc=clock_fn(),
                 )
+            except Exception:
+                pass
+
+        # Machine-parse claim-anchored `<shadow>` trial telemetry (`sug_c564c0c39f4b`).
+        if companion_cfg.shadow_claim_anchor_trial and shadow_note:
+            try:
+                parsed_anchors = parse_shadow_claim_anchors(shadow_note)
+                if parsed_anchors:
+                    checked_yes = sum(1 for a in parsed_anchors if a["checked"])
+                    checked_no = sum(1 for a in parsed_anchors if not a["checked"])
+                    chosen_tags = (
+                        (["checked_yes"] if checked_yes else [])
+                        + (["checked_no"] if checked_no else [])
+                    )
+                    record_decision_event(
+                        kind="shadow_claim_anchor",
+                        trigger="turn",
+                        chip_id=tier.chip_id,
+                        model=actual_model,
+                        offered_actions=["checked_yes", "checked_no"],
+                        chosen_actions=chosen_tags,
+                        reason="unchecked_claim_logged" if checked_no > 0 else "checked_claim_logged",
+                        skip_reason="",
+                        llm_calls=0,
+                        turns_considered=1,
+                        stats_dir=effective_stats_dir,
+                        now_utc=clock_fn(),
+                        extra={
+                            "turn_id": turn_id,
+                            "session_id": session_id,
+                            "checked_yes": checked_yes,
+                            "checked_no": checked_no,
+                            "anchors": parsed_anchors,
+                        },
+                    )
+                    log_companion_event(
+                        category="turn",
+                        level="warning" if checked_no > 0 else "info",
+                        message=(
+                            f"[{turn_id}] Shadow claim-anchor trial: "
+                            f"checked_yes={checked_yes}, checked_no={checked_no}"
+                        ),
+                        detail={
+                            "turn_id": turn_id,
+                            "session_id": session_id,
+                            "checked_yes": checked_yes,
+                            "checked_no": checked_no,
+                            "anchors": parsed_anchors,
+                        },
+                        logs_dir=effective_logs_dir,
+                        now_utc=clock_fn(),
+                    )
             except Exception:
                 pass
 

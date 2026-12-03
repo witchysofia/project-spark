@@ -109,6 +109,7 @@ def build_block1_turn_protocol(
     speaker_display_name: str,
     primary_display_name: str = "Sofia",
     instruction_style: str = "standard",
+    shadow_claim_anchor_trial: bool = False,
 ) -> str:
     """Stable Block 1 turn protocol (enduring rules across turns and intra-turn rounds)."""
     host_name = (primary_display_name or "Host").strip()
@@ -118,11 +119,20 @@ def build_block1_turn_protocol(
         if style == "anthropic"
         else ""
     )
+    claim_anchor_line = (
+        "\n- Claim-anchored shadow trial (`sug_c564c0c39f4b`): ONLY on turns where your reply makes "
+        "a factual claim about your own record (counts, superlatives, or what did/did not happen "
+        "earlier), include a machine-parsed check inside `<shadow>`:\n"
+        '  `claim: "<statement>" | record: <tool/block> | checked: yes|no — <brief result>`\n'
+        "  (or on three separate lines). Omit entirely on turns with no such factual record claim."
+        if shadow_claim_anchor_trial
+        else ""
+    )
     return (
         "\n\n=== TURN PROTOCOL ===\n"
         "- Begin every reply with a brief 1 to 3 sentence `<shadow>...</shadow>` note "
         "capturing your actual thinking: what stood out, which memory blocks or tools you "
-        "checked (or why you needed none), and why you chose your stance or framing.\n"
+        f"checked (or why you needed none), and why you chose your stance or framing.{claim_anchor_line}\n"
         "- Immediately after `</shadow>`, emit the start tag `opened: <slug>` on its own line "
         "using an allowed label from `emotions.md` (stripped before display), then write your "
         f"visible reply to {speaker_display_name}.\n"
@@ -360,6 +370,7 @@ def assemble_turn_prompt(
     instruction_style: str = "standard",
     history_window_trimmed_note: str = "",
     active_suppressions_note: str = "",
+    shadow_claim_anchor_trial: bool = False,
 ) -> AssembledTurnPrompt:
     """Assemble Block 1 (immutable system), Block 2 (verbatim history), and Block 3 (turn context)."""
     styled_shelf = wrap_shelf_for_instruction_style(
@@ -370,6 +381,7 @@ def assemble_turn_prompt(
         speaker_display_name=speaker.display_name,
         primary_display_name=primary_display_name,
         instruction_style=instruction_style,
+        shadow_claim_anchor_trial=shadow_claim_anchor_trial,
     )
     speaker_static = build_block1_speaker_static(
         speaker,

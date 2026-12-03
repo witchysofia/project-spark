@@ -119,6 +119,7 @@ class CompanionSettings:
     associative_cold_min_cosine: float = 0.78
     associative_warm_turns: int = 6
     associative_dim_turns: int = 20
+    shadow_claim_anchor_trial: bool = False
     guest_readable_human_profile: bool = False
     theme: dict[str, str] = field(default_factory=dict)
 
@@ -355,6 +356,10 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
             "companion.json 'associative_dim_turns' must be an integer >= associative_warm_turns"
         )
 
+    shadow_claim_anchor_trial = raw.get("shadow_claim_anchor_trial", False)
+    if not isinstance(shadow_claim_anchor_trial, bool):
+        raise ConfigError("companion.json 'shadow_claim_anchor_trial' must be a boolean")
+
     guest_readable_human = raw.get("guest_readable_human_profile", False)
     if not isinstance(guest_readable_human, bool):
         raise ConfigError("companion.json 'guest_readable_human_profile' must be a boolean")
@@ -384,6 +389,7 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         associative_cold_min_cosine=float(assoc_cold_min_cos),
         associative_warm_turns=assoc_warm_turns,
         associative_dim_turns=assoc_dim_turns,
+        shadow_claim_anchor_trial=shadow_claim_anchor_trial,
         guest_readable_human_profile=guest_readable_human,
         theme=theme,
     )

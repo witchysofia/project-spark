@@ -180,6 +180,7 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "associative_cold_min_cosine": raw.get("associative_cold_min_cosine", 0.78),
             "associative_warm_turns": raw.get("associative_warm_turns", 6),
             "associative_dim_turns": raw.get("associative_dim_turns", 20),
+            "shadow_claim_anchor_trial": bool(raw.get("shadow_claim_anchor_trial", False)),
             "guest_readable_human_profile": bool(raw.get("guest_readable_human_profile", False)),
         }
     if filename == "outbound.json":
