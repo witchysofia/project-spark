@@ -401,9 +401,12 @@ class TestUiUxOverhaulPhases1To3:
             assert resp.status_code == 200
 
     def test_typewriter_and_mobile_sticky_portrait_config_persistence(
-        self, isolated_ui_env: dict[str, Any]
+        self, isolated_ui_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        with override_settings(COMPANION_ENTITIES_DIR=isolated_ui_env["data_dir"] / "entities"):
+        cfg_dir = isolated_ui_env["data_dir"].parent / "config"
+        shutil.copytree(Path(settings.COMPANION_CONFIG_DIR), cfg_dir)
+        monkeypatch.setattr(companion_views, "is_multi_entity_mode", lambda: False)
+        with override_settings(COMPANION_CONFIG_DIR=cfg_dir):
             client = Client()
             assert client.login(username="sofia", password="sofia-test-password") is True
 
