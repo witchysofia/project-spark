@@ -353,6 +353,124 @@ def test_read_telemetry_summary_returns_aggregates_without_raw_prose(
     assert bad["status"] == "refused"
 
 
+def test_read_telemetry_summary_associative_and_utilization_streams_zero_prose(tmp_path: Path) -> None:
+    """Regression for sug_a778e740009d: counter-only associative & utilization streams with zero leaked previews."""
+    stats_dir = tmp_path / "stats"
+    logs_dir = tmp_path / "logs"
+    stats_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir.mkdir(parents=True, exist_ok=True)
+
+    secret_preview = "PRIVATE_RECALLED_SNIPPET_PROSE_778899"
+    shadow_rec = {
+        "timestamp_utc": "2026-12-03T01:00:00Z",
+        "turn_id": "t_assoc_1",
+        "session_id": "s_assoc_1",
+        "speaker_username": "sofia",
+        "speaker_is_primary": True,
+        "mode": "shadow",
+        "query_latency_ms": 420.5,
+        "clip_stats": {
+            "stm_candidates": 40,
+            "stm_injected": 2,
+            "stm_clipped": 38,
+            "ltm_candidates": 8,
+            "ltm_injected": 2,
+            "ltm_clipped": 6,
+            "mistake_candidates": 1,
+            "mistake_injected": 1,
+            "mistake_clipped": 0,
+            "total_clipped": 44,
+        },
+        "class_tokens": {"mistake": 40, "ltm": 180, "stm": 110, "total": 330},
+        "token_trimmed_count": 1,
+        "dropped_count": 0,
+        "gating_summary": {
+            "adaptive_enabled": True,
+            "warm_blocks": {"project": {"state": "warm", "turns_ago": 0, "matched_cues": ["sqlite"]}},
+            "distress_boost_active": False,
+        },
+        "flat_arm_comparison": {
+            "flat_stm_candidates": 510,
+            "flat_ltm_candidates": 14,
+            "flat_stm_ids": ["stm_1", "stm_2"],
+            "flat_ltm_ids": ["ltm_1", "ltm_cold"],
+            "suppressed_count": 1,
+            "suppressed_by_gate": [
+                {
+                    "id": "ltm_cold",
+                    "kind": "ltm",
+                    "block_id": "interests",
+                    "turn_id": "",
+                    "cosine": 0.71,
+                    "gate_tier": "cold",
+                    "required_cosine": 0.78,
+                    "preview": secret_preview,
+                }
+            ],
+        },
+        "stm_recalled": [
+            {"id": "stm_1", "kind": "turn_pair", "block_id": "", "cosine": 0.81, "bio_score": 0.75, "gate_tier": "warm_stm", "preview": secret_preview},
+            {"id": "stm_2", "kind": "turn_pair", "block_id": "", "cosine": 0.79, "bio_score": 0.72, "gate_tier": "warm_stm", "preview": secret_preview},
+        ],
+        "ltm_recalled": [
+            {"id": "ltm_1", "kind": "library_pointer", "block_id": "project", "cosine": 0.74, "bio_score": 0.71, "gate_tier": "warm", "preview": secret_preview},
+            {"id": "ltm_2", "kind": "library_pointer", "block_id": "threads", "cosine": 0.72, "bio_score": 0.69, "gate_tier": "escape_hatch", "preview": secret_preview},
+        ],
+        "mistakes_recalled": [
+            {"id": "ltm_m1", "kind": "mistake_pointer", "block_id": "mistakes", "cosine": 0.68, "bio_score": 0.70, "gate_tier": "mistake_always", "preview": secret_preview},
+        ],
+        "error": "",
+    }
+    (logs_dir / "associative_shadow.jsonl").write_text(json.dumps(shadow_rec) + "\n", encoding="utf-8")
+
+    util_rec = {
+        "timestamp_utc": "2026-12-03T01:00:05Z",
+        "turn_id": "t_assoc_1",
+        "session_id": "s_assoc_1",
+        "speaker_trust_tier": "primary_human",
+        "recall_mode": "shadow",
+        "token_trimmed_count": 1,
+        "dropped_count": 0,
+        "expanded_count": 2,
+        "expanded_items": [
+            {"kind": "ltm", "tool": "load_block", "id": "ltm_1", "block_id": "project", "claim_id": "proj-1"},
+            {"kind": "stm", "tool": "read_session_turns", "id": "stm_1", "session_id": "s_old", "turn_id": "t_old"},
+        ],
+        "channels": {
+            "carryover": {"count": 1, "est_tokens": 200},
+            "cue_autoload": {"count": 1, "est_tokens": 150},
+            "associative_stm": {"count": 2, "est_tokens": 0, "shadow_est_tokens": 110, "clipped": 38},
+            "associative_ltm": {"count": 2, "est_tokens": 0, "shadow_est_tokens": 180, "clipped": 6},
+            "mistake_watch": {"count": 1, "est_tokens": 0, "shadow_est_tokens": 40, "clipped": 0},
+        },
+    }
+    (stats_dir / "workspace_utilization.jsonl").write_text(json.dumps(util_rec) + "\n", encoding="utf-8")
+
+    assoc_out = read_telemetry_summary("associative", recent_limit=5, stats_dir=stats_dir, logs_dir=logs_dir)
+    assert assoc_out["ok"] is True
+    assert assoc_out["stream"] == "associative"
+    assert assoc_out["summary"]["total_turns"] == 1
+    assert assoc_out["summary"]["adaptive_gating_turns"] == 1
+    assert assoc_out["summary"]["flat_arm_selected"]["suppressed_total"] == 1
+    assert assoc_out["summary"]["clipped"]["stm_clipped_total"] == 38
+    assert assoc_out["summary"]["gate_tier_distribution"]["warm_stm"] == 2
+    assert assoc_out["summary"]["gate_tier_distribution"]["escape_hatch"] == 1
+    assert assoc_out["summary"]["budget_counters"]["token_trimmed_total"] == 1
+    assert assoc_out["recent"][0]["warm_blocks"]["project"]["matched_cues"] == ["sqlite"]
+    assert secret_preview not in json.dumps(assoc_out)
+
+    util_out = read_telemetry_summary("utilization", recent_limit=5, stats_dir=stats_dir, logs_dir=logs_dir)
+    assert util_out["ok"] is True
+    assert util_out["stream"] == "utilization"
+    assert util_out["summary"]["total_turns"] == 1
+    assert util_out["summary"]["avg_shadow_est_tokens"]["total_associative"] == 330.0
+    assert util_out["summary"]["expanded_total"] == 2
+    assert util_out["summary"]["expanded_rate"] == 1.0
+    assert util_out["summary"]["expanded_by_tool"] == {"load_block": 1, "read_session_turns": 1}
+    assert util_out["recent"][0]["expanded_items"][1]["turn_id"] == "t_old"
+    assert secret_preview not in json.dumps(util_out)
+
+
 def test_verify_plan_citations_detects_drifted_and_missing_spans(tmp_path: Path) -> None:
     repo = _seed_mini_repo(tmp_path)
     logs_dir = tmp_path / "logs"

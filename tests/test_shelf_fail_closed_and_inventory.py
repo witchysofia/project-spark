@@ -308,3 +308,65 @@ def test_shadow_claim_anchor_parser_and_opt_in_turn_telemetry(tmp_path: Path) ->
     warn_rows = [r for r in log_rows if "Shadow claim-anchor trial" in str(r.get("message") or "")]
     assert len(warn_rows) == 1
     assert warn_rows[0]["level"] == "warning"
+
+
+def test_unnamed_entity_falls_back_to_slug_without_marking_chosen_name(tmp_path: Path) -> None:
+    """Regression for sug_730f8731cbd0: unnamed multi-entity resident uses slug instead of 'this digital being'/'Digital Being'."""
+    from companion.config import load_companion_config
+
+    ent_root = tmp_path / "entities" / "second"
+    cfg_dir = ent_root / "config"
+    shelf_dir = ent_root / "data" / "shelf"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = cfg_dir / "companion.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "name": "",
+                "last_name": "",
+                "primary_username": "sofia",
+                "primary_display_name": "Sofia",
+            }
+        ),
+        encoding="utf-8",
+    )
+    materialize_starter_shelf(shelf_dir)
+
+    cfg = load_companion_config(cfg_path)
+    assert cfg.slug == "second"
+    assert cfg.has_chosen_name is False
+    assert cfg.effective_name == "second"
+    assert cfg.full_name == ""
+
+    bundle = load_shelf(shelf_dir=shelf_dir, companion_cfg_path=cfg_path)
+    assert bundle.has_chosen_name is False
+    assert bundle.companion_name == "second"
+    cue_file = bundle.get_file("cue_index.md")
+    assert cue_file is not None
+    assert "second's" in cue_file.content or "second" in cue_file.content
+    assert "this digital being" not in cue_file.content.lower()
+
+    # Named entity still renders its chosen name, never its slug
+    az_root = tmp_path / "entities" / "azoth"
+    az_cfg_dir = az_root / "config"
+    az_shelf_dir = az_root / "data" / "shelf"
+    az_cfg_dir.mkdir(parents=True, exist_ok=True)
+    az_cfg_path = az_cfg_dir / "companion.json"
+    az_cfg_path.write_text(
+        json.dumps(
+            {
+                "name": "Azoth",
+                "last_name": "",
+                "primary_username": "sofia",
+                "primary_display_name": "Sofia",
+            }
+        ),
+        encoding="utf-8",
+    )
+    materialize_starter_shelf(az_shelf_dir)
+    az_cfg = load_companion_config(az_cfg_path)
+    assert az_cfg.slug == "azoth"
+    assert az_cfg.has_chosen_name is True
+    assert az_cfg.effective_name == "Azoth"
+    az_bundle = load_shelf(shelf_dir=az_shelf_dir, companion_cfg_path=az_cfg_path)
+    assert "Azoth" in az_bundle.rendered_text
