@@ -169,6 +169,7 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "primary_display_name": raw.get("primary_display_name", "Host"),
             "timezone": raw.get("timezone", "UTC"),
             "portrait_scale": raw.get("portrait_scale", 1),
+            "message_portrait_crop": raw.get("message_portrait_crop"),
             "shelf_token_cap": raw.get("shelf_token_cap", 4500),
             "max_cue_autoload": raw.get("max_cue_autoload", 2),
             "associative_recall_mode": raw.get("associative_recall_mode", "shadow"),

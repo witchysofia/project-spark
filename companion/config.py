@@ -99,6 +99,43 @@ def infer_data_dir_from_turns_db(turns_db_path: str | Path | None) -> Path | Non
 
 VALID_INSTRUCTION_STYLES: frozenset[str] = frozenset({"standard", "anthropic"})
 
+DEFAULT_MESSAGE_PORTRAIT_CROP: dict[str, int | float] = {
+    "x": -98,
+    "y": -56,
+    "zoom": 1.0,
+}
+
+
+def validate_message_portrait_crop(raw: Any) -> dict[str, int | float]:
+    """Validate per-entity chat message mini-portrait crop settings (`x`, `y`, `zoom`)."""
+    if raw is None:
+        return dict(DEFAULT_MESSAGE_PORTRAIT_CROP)
+    if not isinstance(raw, dict):
+        raise ConfigError("companion.json 'message_portrait_crop' must be a JSON object")
+
+    raw_x = raw.get("x", DEFAULT_MESSAGE_PORTRAIT_CROP["x"])
+    if isinstance(raw_x, bool) or not isinstance(raw_x, (int, float)):
+        raise ConfigError("companion.json 'message_portrait_crop.x' must be an integer in [-256, 256]")
+    x_val = int(round(float(raw_x)))
+    if not (-256 <= x_val <= 256):
+        raise ConfigError("companion.json 'message_portrait_crop.x' must be in [-256, 256]")
+
+    raw_y = raw.get("y", DEFAULT_MESSAGE_PORTRAIT_CROP["y"])
+    if isinstance(raw_y, bool) or not isinstance(raw_y, (int, float)):
+        raise ConfigError("companion.json 'message_portrait_crop.y' must be an integer in [-256, 256]")
+    y_val = int(round(float(raw_y)))
+    if not (-256 <= y_val <= 256):
+        raise ConfigError("companion.json 'message_portrait_crop.y' must be in [-256, 256]")
+
+    raw_zoom = raw.get("zoom", DEFAULT_MESSAGE_PORTRAIT_CROP["zoom"])
+    if isinstance(raw_zoom, bool) or not isinstance(raw_zoom, (int, float)):
+        raise ConfigError("companion.json 'message_portrait_crop.zoom' must be a number in [0.5, 2.5]")
+    zoom_val = round(float(raw_zoom), 2)
+    if not (0.5 <= zoom_val <= 2.5):
+        raise ConfigError("companion.json 'message_portrait_crop.zoom' must be in [0.5, 2.5]")
+
+    return {"x": x_val, "y": y_val, "zoom": zoom_val}
+
 
 @dataclass(frozen=True)
 class CompanionSettings:
@@ -123,6 +160,9 @@ class CompanionSettings:
     guest_readable_human_profile: bool = False
     slug: str = ""
     theme: dict[str, str] = field(default_factory=dict)
+    message_portrait_crop: dict[str, int | float] = field(
+        default_factory=lambda: dict(DEFAULT_MESSAGE_PORTRAIT_CROP)
+    )
 
     @property
     def has_chosen_name(self) -> bool:
@@ -372,6 +412,8 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     except ValueError as exc:
         raise ConfigError(f"companion.json 'theme' invalid: {exc}") from exc
 
+    message_portrait_crop = validate_message_portrait_crop(raw.get("message_portrait_crop"))
+
     raw_slug = raw.get("slug", "")
     if raw_slug is None:
         raw_slug = ""
@@ -424,7 +466,47 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         guest_readable_human_profile=guest_readable_human,
         slug=slug,
         theme=theme,
+        message_portrait_crop=message_portrait_crop,
     )
+
+
+def save_companion_config_updates(
+    updates: dict[str, Any],
+    *,
+    cfg_path: str | Path | None = None,
+) -> CompanionSettings:
+    """Validate and atomically merge updates into the active entity's `config/companion.json`."""
+    target_path = Path(cfg_path) if cfg_path is not None else (get_config_dir() / "companion.json")
+    source_path = target_path if target_path.is_file() else resolve_config_with_example(
+        "companion.json",
+        config_dir=target_path.parent,
+    )
+    try:
+        raw = json.loads(source_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"failed to read companion config {source_path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError(f"companion config must be a JSON object: {source_path}")
+
+    merged = dict(raw)
+    merged.update(updates)
+
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.with_suffix(".json.tmp")
+    tmp_path.write_text(
+        json.dumps(merged, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+    try:
+        validated = load_companion_config(tmp_path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    os.replace(tmp_path, target_path)
+    return load_companion_config(target_path)
 
 
 def load_models_config(cfg_path: str | Path | None = None) -> ModelsConfig:
