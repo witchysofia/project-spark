@@ -351,3 +351,22 @@ class TestChatUiPolishAndLocalTime:
         assert ".app-shell.is-sidebar-collapsed" in css
         assert "@media (max-width: 860px)" in css
         assert "height: 100dvh;" in css
+
+    def test_base_js_drawer_open_and_initial_scroll_invariants(self) -> None:
+        base_path = (
+            Path(__file__).resolve().parent.parent
+            / "companion"
+            / "templates"
+            / "companion"
+            / "base.html"
+        )
+        html_src = base_path.read_text(encoding="utf-8")
+        # Opening a session must force-scroll to the bottom on DOMContentLoaded.
+        assert "scrollChatToBottom(true);" in html_src
+        assert "formatLocalTimestamps(document);\n        scrollChatToBottom(true);" in html_src
+        # Drawer stale-close guard must skip only when closed at the SAME open generation.
+        assert "if (drawerClosedGen === drawerOpenGen)" in html_src
+        assert "if (drawerClosedGen !== drawerOpenGen)" not in html_src
+        # Do not reference block-scoped appShell from top-level drawer open/close handlers.
+        assert 'if (appShell) appShell.classList.add("is-drawer-open")' not in html_src
+        assert 'if (appShell) appShell.classList.remove("is-drawer-open")' not in html_src

@@ -486,7 +486,7 @@
 
       document.addEventListener("DOMContentLoaded", function () {
         formatLocalTimestamps(document);
-        scrollChatToBottom();
+        scrollChatToBottom(true);
 
         var appShell = document.getElementById("app-shell");
         var sidebarToggleBtn = document.getElementById("sidebar-toggle-btn");
@@ -935,12 +935,13 @@
           scrollChatToBottom(true);
         }
         if (ev.detail && ev.detail.target && ev.detail.target.id === "drawer-content") {
-          if (drawerClosedGen !== drawerOpenGen) {
+          if (drawerClosedGen === drawerOpenGen) {
             return;
           }
           var panel = document.getElementById("drawer-panel");
           if (panel) panel.classList.add("is-open");
-          if (appShell) appShell.classList.add("is-drawer-open");
+          var shellEl = document.getElementById("app-shell");
+          if (shellEl) shellEl.classList.add("is-drawer-open");
           if (isMobileViewport()) {
             closeMobileSidebar();
           }
@@ -988,7 +989,8 @@
         drawerClosedGen = drawerOpenGen;
         var panel = document.getElementById("drawer-panel");
         if (panel) panel.classList.remove("is-open");
-        if (appShell) appShell.classList.remove("is-drawer-open");
+        var shellEl = document.getElementById("app-shell");
+        if (shellEl) shellEl.classList.remove("is-drawer-open");
         activeDrawerTab = null;
         var btns = document.querySelectorAll("#drawer-tabs [data-menu-tab]");
         for (var i = 0; i < btns.length; i++) {
@@ -1666,6 +1668,15 @@
           var tabKey = btn.getAttribute("data-menu-tab");
           drawerOpenGen += 1;
           activeDrawerTab = tabKey;
+          var allBtns = tabsEl.querySelectorAll("[data-menu-tab]");
+          for (var i = 0; i < allBtns.length; i++) {
+            allBtns[i].classList.toggle("is-active", allBtns[i] === btn);
+            if (allBtns[i] === btn) {
+              allBtns[i].setAttribute("aria-current", "true");
+            } else {
+              allBtns[i].removeAttribute("aria-current");
+            }
+          }
           markTabSeen(tabKey);
         });
         tickPulseCountdown();
