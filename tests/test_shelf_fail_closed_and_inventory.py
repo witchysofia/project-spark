@@ -63,6 +63,30 @@ def test_load_shelf_fails_closed_even_when_example_twin_exists_and_boot_check_ca
     with pytest.raises(FileNotFoundError, match="emotions.md"):
         assert_live_shelves_present(base_dir=base_dir)
 
+    # 2b. Multi-entity house check reports missing live shelf file by exact entity slug + filename
+    me_base = tmp_path / "house"
+    ent_a_shelf = me_base / "entities" / "azoth" / "data" / "shelf"
+    ent_b_shelf = me_base / "entities" / "second" / "data" / "shelf"
+    materialize_starter_shelf(ent_a_shelf)
+    materialize_starter_shelf(ent_b_shelf)
+    (ent_b_shelf / "stance.md").unlink()
+    (me_base / "entities" / "registry.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "entities": [
+                    {"entity_id": "ent_azoth", "slug": "azoth", "enabled": True},
+                    {"entity_id": "ent_second", "slug": "second", "enabled": True},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    me_missing = check_all_live_shelves(base_dir=me_base)
+    assert len(me_missing) == 1
+    assert me_missing[0][0] == "second"
+    assert me_missing[0][1].name == "stance.md"
+
     # 3. create_era_snapshot MUST fail closed too
     with pytest.raises(FileNotFoundError, match="emotions.md"):
         create_era_snapshot(

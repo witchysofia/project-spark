@@ -167,7 +167,7 @@ def check_all_live_shelves(*, base_dir: str | Path | None = None) -> list[tuple[
         for ent in reg.entities:
             if not ent.enabled:
                 continue
-            for mpath in validate_live_shelf_files(shelf_dir=ent.shelf_dir):
+            for mpath in validate_live_shelf_files(shelf_dir=ent.data_dir / "shelf"):
                 missing.append((ent.slug, mpath))
         return missing
 
