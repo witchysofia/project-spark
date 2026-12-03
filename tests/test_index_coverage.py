@@ -165,5 +165,6 @@ def test_match_cue_blocks_caps_autoload_and_marks_overflow_not_loaded(tmp_path: 
         assert f"LIBRARY BLOCK: {m.id}" in rendered
     for m in overflow:
         assert f"[CUE: {m.id} |" in rendered
-        assert f'NOT LOADED — use `load_block("{m.id}")` to get it if you want.' in rendered
+        assert "] NOT LOADED" in rendered
+        assert f'— use `load_block("{m.id}")` to get it if you want.' in rendered
         assert f"LIBRARY BLOCK: {m.id}" not in rendered

@@ -841,12 +841,19 @@ def _build_sandbox_inventory_block(
     except Exception:
         out_str = "false"
 
+    file_breakdown = ", ".join(
+        f"{f.filename.removesuffix('.md')} {f.token_estimate}" for f in shelf.files
+    )
+    shelf_tokens_line = (
+        f"shelf_tokens (len/4 est): {shelf.token_estimate}/{shelf.token_cap}"
+        + (f" ({file_breakdown})" if file_breakdown else "")
+    )
     lines = [
         "=== RUNTIME INVENTORY (MEASURED) ===",
         f"measured_at_utc: {_format_utc(now_utc)}",
         f"active_tools ({len(tool_names)}): {', '.join(tool_names) if tool_names else 'none'}",
         f"library_blocks: {blocks_str}",
-        f"shelf_tokens: {shelf.token_estimate}/{shelf.token_cap}",
+        shelf_tokens_line,
     ]
     if speaker.is_primary:
         try:

@@ -367,10 +367,19 @@ def match_cue_blocks(
     return results
 
 
+def _clip_cue_summary(summary: str, *, max_chars: int = 120) -> str:
+    """Normalize whitespace and ellipsize a cue summary without ever touching cue lists."""
+    clean = " ".join(str(summary or "").split())
+    if not clean or len(clean) <= max_chars:
+        return clean
+    return clean[: max(1, max_chars - 1)].rstrip() + "…"
+
+
 def render_cue_matches_block(
     items: list[CueAutoLoadItem],
     *,
     max_auto_load: int = 2,
+    summary_max_chars: int = 120,
 ) -> str:
     """Format deterministic cue matches with LOADED contents and NOT LOADED pointers."""
     if not items:
@@ -384,14 +393,16 @@ def render_cue_matches_block(
 
     for item in items:
         cues_label = ", ".join(item.matched_cues)
+        clipped_summary = _clip_cue_summary(item.summary, max_chars=summary_max_chars)
+        summary_part = f" | {clipped_summary}" if clipped_summary else ""
         if item.loaded and item.block is not None:
             lines.append("")
-            lines.append(f"[CUE: {item.id} | matched: {cues_label}] LOADED")
+            lines.append(f"[CUE: {item.id} | matched: {cues_label}] LOADED{summary_part}")
             lines.append(render_block_for_context(item.block))
         else:
             lines.append("")
             lines.append(
-                f'[CUE: {item.id} | matched: {cues_label}] NOT LOADED — use `load_block("{item.id}")` to get it if you want.'
+                f'[CUE: {item.id} | matched: {cues_label}] NOT LOADED{summary_part} — use `load_block("{item.id}")` to get it if you want.'
             )
 
     return "\n".join(lines)

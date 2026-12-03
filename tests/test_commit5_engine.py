@@ -989,8 +989,9 @@ def test_turn_loop_injects_deterministic_cues_with_cap_and_guest_isolation(
         "Tell me about me, your sqlite portraits, your interests, and your past stance."
     )
     assert "=== MATCHED CUES (DETERMINISTIC) ===" in primary_prompt
-    assert primary_prompt.count("] LOADED\n") == 2
-    assert primary_prompt.count("] NOT LOADED — use `load_block(") == 2
+    assert primary_prompt.count("] LOADED") == 2
+    assert primary_prompt.count("] NOT LOADED") == 2
+    assert primary_prompt.count('— use `load_block("') == 2
 
     # Guest turn mentioning primary cues -> human block must NEVER load or leak!
     guest = SpeakerIdentity(username="alice", display_name="Alice", is_primary=False)

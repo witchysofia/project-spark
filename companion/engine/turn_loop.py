@@ -798,12 +798,19 @@ def _build_runtime_inventory(
     except Exception:
         out_str = "unavailable"
 
+    file_breakdown = ", ".join(
+        f"{f.filename.removesuffix('.md')} {f.token_estimate}" for f in shelf.files
+    )
+    shelf_tokens_line = (
+        f"shelf_tokens (len/4 est): {shelf.token_estimate}/{shelf.token_cap}"
+        + (f" ({file_breakdown})" if file_breakdown else "")
+    )
     lines = [
         "\n\n=== RUNTIME INVENTORY (MEASURED) ===",
         f"measured_at_utc: {measured_at}",
         f"active_tools ({len(tool_names)}): {tools_str}",
         f"library_blocks: {blocks_str}",
-        f"shelf_tokens: {shelf.token_estimate}/{shelf.token_cap}",
+        shelf_tokens_line,
     ]
     if shelf.substituted_files:
         lines.append(f"shelf_example_fallbacks: {', '.join(shelf.substituted_files)}")
