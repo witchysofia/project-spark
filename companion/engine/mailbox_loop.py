@@ -61,8 +61,11 @@ from companion.memory.mailbox import (
     DEFAULT_CORRESPONDENT,
     DELIVERY_MODE_INHOUSE,
     build_mailbox_wake_counts,
+    compute_hidden_external_fingerprint,
+    get_surfaced_external_fingerprint,
     is_inhouse_letter_id,
     is_outbox_letter_id,
+    set_surfaced_external_fingerprint,
 )
 from companion.memory.people import update_person_notes
 from companion.memory.router import (
@@ -248,10 +251,11 @@ _RECALL_MEMORIES_TOOL_SCHEMA: dict[str, Any] = {
 _UPDATE_HOUSEMATE_NOTES_TOOL_SCHEMA: dict[str, Any] = {
     "name": "update_housemate_notes",
     "description": (
-        "Non-destructively update your `people/<housemate>.json` notes card for another resident "
-        "in this house (e.g. 'azoth' or 'second'). Strictly refused for host/guest cards, self, "
-        "or during external correspondence. Note: facts learned only from a housemate's letter are "
-        "evidence='TOLD', never 'MEASURED'."
+        "Non-destructively update ONLY another enabled housemate's `people/<housemate>.json` card "
+        "(e.g. 'azoth' or 'second') via `update_person_notes(..., is_primary_target=False, "
+        "source='mailbox_wake')` with automatic out-of-band backup and `data/changes/` audit trail. "
+        "Cannot touch host/guest cards, your own blocks, diary, or carryover; hard-refused during "
+        "external/outbound mode. Facts learned only from a housemate's letter are evidence='TOLD', never 'MEASURED'."
     ),
     "parameters": {
         "type": "object",
@@ -277,16 +281,33 @@ _UPDATE_HOUSEMATE_NOTES_TOOL_SCHEMA: dict[str, Any] = {
     },
 }
 
-_MAILBOX_ENABLE_OUTBOUND_MODE_SCHEMA: dict[str, Any] = {
-    "name": "mailbox_enable_outbound_mode",
-    "description": (
-        "Switch this mailbox wake into external/outbound mode (available only when outbound "
-        "connections are enabled). Unlocks external `mailbox_list` rows, external letter opens, "
-        "and external `mailbox_queue_letter` — and immediately disables all memory tools and "
-        "`update_housemate_notes` for the rest of this wake. Refused if memory tools were already used."
-    ),
-    "parameters": {"type": "object", "properties": {}},
-}
+
+def _build_enable_outbound_mode_schema(*, outbound_allowed: bool) -> dict[str, Any]:
+    if outbound_allowed:
+        desc = (
+            "Switch this mailbox wake into external/outbound mode. Unlocks external `mailbox_list` rows, "
+            "external letter opens, and external `mailbox_queue_letter` — and immediately disables all "
+            "memory tools and `update_housemate_notes` for the rest of this wake. Refused if memory tools "
+            "were already used."
+        )
+    else:
+        desc = (
+            "Switch this mailbox wake into READ-ONLY external inbox mode (outbound sends remain disabled "
+            "in config/outbound.json). Unlocks external `mailbox_list` rows and external `mailbox_open_letter` "
+            "for already-delivered inbox letters, while keeping external `mailbox_queue_letter` refused — "
+            "and immediately disables all memory tools and `update_housemate_notes` for the rest of this wake. "
+            "Refused if memory tools were already used."
+        )
+    return {
+        "name": "mailbox_enable_outbound_mode",
+        "description": desc,
+        "parameters": {"type": "object", "properties": {}},
+    }
+
+
+_MAILBOX_ENABLE_OUTBOUND_MODE_SCHEMA: dict[str, Any] = _build_enable_outbound_mode_schema(
+    outbound_allowed=True
+)
 
 _MAILBOX_SYSTEM_SUFFIX = (
     "\n\n=== PEER MAILBOX WAKE (DEDICATED CORRESPONDENCE LOOP) ===\n"
@@ -437,11 +458,26 @@ def run_mailbox_cycle(
     # 3. Near-free preflight: pure disk stat/count, 0 LLM calls when nothing is pending
     #    (reply loop) OR when an unopened letter is already waiting for the reply loop
     #    (sparse spontaneous loop — one wake per event, not one per clock).
+    #    Counts ALWAYS use the same `inhouse_only=True` filter as the initial in-house wake
+    #    listing, plus a bare `external_unopened_hidden` count (zero sender/subject/taint)
+    #    deduplicated after a `no_op` so the same hidden letter never re-pages every cycle.
     counts = build_mailbox_wake_counts(
         mailbox_dir=mailbox_dir,
-        inhouse_only=not is_outbound_allowed,
+        inhouse_only=True,
     )
-    had_pending = counts["inbox_unopened"] > 0
+    ext_hidden = int(counts.get("external_unopened_hidden", 0))
+    ext_fp = compute_hidden_external_fingerprint(mailbox_dir=mailbox_dir) if ext_hidden > 0 else ""
+
+    def _read_surfaced_ext_fp() -> str:
+        return get_surfaced_external_fingerprint(mailbox_dir=mailbox_dir)
+
+    def _write_surfaced_ext_fp(value: str) -> None:
+        set_surfaced_external_fingerprint(value, mailbox_dir=mailbox_dir)
+
+    last_surfaced_ext_fp = _read_surfaced_ext_fp() if ext_hidden > 0 else ""
+    ext_hidden_is_new = ext_hidden > 0 and ext_fp != last_surfaced_ext_fp
+    inhouse_unopened = int(counts["inbox_unopened"])
+    had_pending = (inhouse_unopened > 0) or ext_hidden_is_new
     if skip_when_unopened_present and had_pending and trigger != "manual":
         record_decision_event(
             kind="mailbox",
@@ -456,7 +492,12 @@ def run_mailbox_cycle(
             turns_considered=0,
             stats_dir=effective_stats,
             now_utc=now_utc,
-            extra={"had_pending": True, "actions_taken": ["deferred_pending_reply"]},
+            extra={
+                "had_pending": True,
+                "inhouse_unopened": inhouse_unopened,
+                "external_unopened_hidden": ext_hidden,
+                "actions_taken": ["deferred_pending_reply"],
+            },
         )
         log_companion_event(
             category="mailbox",
@@ -465,6 +506,8 @@ def run_mailbox_cycle(
             detail={
                 "trigger": trigger,
                 "had_pending": True,
+                "inhouse_unopened": inhouse_unopened,
+                "external_unopened_hidden": ext_hidden,
                 "actions_taken": ["deferred_pending_reply"],
                 "llm_calls": 0,
             },
@@ -497,7 +540,12 @@ def run_mailbox_cycle(
             turns_considered=0,
             stats_dir=effective_stats,
             now_utc=now_utc,
-            extra={"had_pending": False, "actions_taken": ["skipped_empty"]},
+            extra={
+                "had_pending": False,
+                "inhouse_unopened": inhouse_unopened,
+                "external_unopened_hidden": ext_hidden,
+                "actions_taken": ["skipped_empty"],
+            },
         )
         log_companion_event(
             category="mailbox",
@@ -506,6 +554,8 @@ def run_mailbox_cycle(
             detail={
                 "trigger": trigger,
                 "had_pending": False,
+                "inhouse_unopened": inhouse_unopened,
+                "external_unopened_hidden": ext_hidden,
                 "actions_taken": ["skipped_empty"],
                 "llm_calls": 0,
             },
@@ -554,10 +604,9 @@ def run_mailbox_cycle(
                 READ_DIARY_TOOL_SCHEMA,
                 _RECALL_MEMORIES_TOOL_SCHEMA,
                 _UPDATE_HOUSEMATE_NOTES_TOOL_SCHEMA,
+                _build_enable_outbound_mode_schema(outbound_allowed=is_outbound_allowed),
             ]
         )
-        if is_outbound_allowed:
-            schemas.append(_MAILBOX_ENABLE_OUTBOUND_MODE_SCHEMA)
 
         actions_seen: list[str] = []
         inbound_opens = 0
@@ -610,12 +659,9 @@ def run_mailbox_cycle(
                     "ok": False,
                     "status": "refused",
                     "error": (
-                        "External letters are hidden in in-house wake mode"
-                        + (
-                            " (call `mailbox_enable_outbound_mode` first if you want external mail)."
-                            if is_outbound_allowed
-                            else " (outbound connections are currently disabled)."
-                        )
+                        "External letters are hidden in in-house wake mode "
+                        "(call `mailbox_enable_outbound_mode` first to inspect external mail — "
+                        "disables memory tools and `update_housemate_notes` for this wake)."
                     ),
                 }
             is_outbox = is_outbox_letter_id(lid, mailbox_dir=mailbox_dir)
@@ -644,16 +690,20 @@ def run_mailbox_cycle(
             nonlocal external_correspondence_touched
             rec_raw = str(args.get("recipient") or DEFAULT_CORRESPONDENT).strip().lower()
             is_inhouse_target = rec_raw in housemate_map
+            if not is_inhouse_target and not is_outbound_allowed:
+                return {
+                    "status": "refused",
+                    "error": (
+                        f"External recipient {rec_raw!r} is disabled: outbound connections are "
+                        "off in config/outbound.json (external inbox mode is read-only)."
+                    ),
+                }
             if not is_inhouse_target and not outbound_mode_active:
                 return {
                     "status": "refused",
                     "error": (
-                        f"External recipient {rec_raw!r} is disabled in in-house wake mode"
-                        + (
-                            " (call `mailbox_enable_outbound_mode` first if you want external mail)."
-                            if is_outbound_allowed
-                            else " (outbound connections are currently disabled)."
-                        )
+                        f"External recipient {rec_raw!r} is disabled in in-house wake mode "
+                        "(call `mailbox_enable_outbound_mode` first if you want external mail)."
                     ),
                 }
             if used_memory_access and not is_inhouse_target:
@@ -852,10 +902,19 @@ def run_mailbox_cycle(
             outbound_mode_active = True
             external_correspondence_touched = True
             _record_action("enabled_outbound_mode")
+            if is_outbound_allowed:
+                return {
+                    "ok": True,
+                    "mode": "outbound",
+                    "note": "External/outbound mode enabled; memory tools and update_housemate_notes are now disabled for this wake.",
+                }
             return {
                 "ok": True,
-                "mode": "outbound",
-                "note": "External/outbound mode enabled; memory tools and update_housemate_notes are now disabled for this wake.",
+                "mode": "external_readonly",
+                "note": (
+                    "Read-only external inbox mode enabled (outbound sends remain disabled); "
+                    "memory tools and update_housemate_notes are now disabled for this wake."
+                ),
             }
 
         handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
@@ -892,6 +951,12 @@ def run_mailbox_cycle(
             wake_line = (
                 f"mailbox_wake_counts: inbox: {counts['inbox_total']} letter(s); "
                 f"outbox: {counts['outbox_total']} letter(s)"
+            )
+        if ext_hidden > 0:
+            wake_line += (
+                f"; external_unopened_hidden: {ext_hidden} "
+                "(bare count only, no taint; call `mailbox_enable_outbound_mode` to inspect — "
+                "disables memory tools and `update_housemate_notes` for this wake)"
             )
         user_msg = (
             f"{wake_line}\n\n"
@@ -975,6 +1040,17 @@ def run_mailbox_cycle(
         # decision, never recorded as a debt or "unanswered" flag.
         actions_final: tuple[str, ...] = tuple(actions_seen) if actions_seen else ("no_op",)
         final_reason = "no_op" if actions_final == ("no_op",) else "acted"
+
+        # Deduplicate bare hidden-external wakes after a no_op (or non-external wake) until a new
+        # external letter arrives; clear deduplication once opened so remaining letters aren't lost.
+        post_ext_fp = compute_hidden_external_fingerprint(mailbox_dir=mailbox_dir)
+        if not post_ext_fp:
+            if last_surfaced_ext_fp:
+                _write_surfaced_ext_fp("")
+        elif outbound_mode_active and "opened" in actions_seen:
+            _write_surfaced_ext_fp("")
+        elif ext_hidden > 0:
+            _write_surfaced_ext_fp(post_ext_fp)
 
         record_decision_event(
             kind="mailbox",

@@ -63,7 +63,8 @@ def test_peer_mailbox_all_eleven_agreed_clauses(tmp_path: Path) -> None:
     assert secret_prose not in json.dumps(summary)
     assert len(summary["inbound"]) == 1
     entry = summary["inbound"][0]
-    assert set(entry.keys()) == {"letter_id", "sender", "subject", "arrival_at_utc"}
+    assert set(entry.keys()) == {"letter_id", "sender", "subject", "arrival_at_utc", "opened_by_me"}
+    assert entry["opened_by_me"] is False
 
     # Clause 2: empty subject "" is a valid first-class state
     assert entry["subject"] == ""

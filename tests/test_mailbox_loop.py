@@ -238,7 +238,12 @@ def test_counts_only_wake_payload_and_noop_with_unread_present(tmp_path: Path) -
     )
 
     counts = build_mailbox_wake_counts(mailbox_dir=env["mailbox_dir"])
-    assert counts == {"inbox_total": 1, "inbox_unopened": 1, "outbox_total": 1}
+    assert counts == {
+        "inbox_total": 1,
+        "inbox_unopened": 1,
+        "outbox_total": 1,
+        "external_unopened_hidden": 0,
+    }
 
     # Resident chooses no_op even though 1 unread letter is waiting
     client = StrictScriptedLLMClient([], [_complete_res('{"decision": "no_op"}')])
@@ -790,8 +795,9 @@ def test_inhouse_memory_reads_housemate_card_writes_and_bidirectional_external_w
         base_dir=tmp_path,
         now_fn=lambda: t0 + dt.timedelta(minutes=6),
     )
-    mounted_when_off = {t["name"] for t in client_hidden.complete_calls[0]["tools"]}
-    assert "mailbox_enable_outbound_mode" not in mounted_when_off
+    mounted_when_off = {t["name"]: t["description"] for t in client_hidden.complete_calls[0]["tools"]}
+    assert "mailbox_enable_outbound_mode" in mounted_when_off
+    assert "READ-ONLY" in mounted_when_off["mailbox_enable_outbound_mode"]
     hidden_tools = {
         m["tool_call_id"]: json.loads(m["content"])
         for m in client_hidden.complete_calls[1]["messages"]

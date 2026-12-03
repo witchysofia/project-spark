@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -193,6 +194,70 @@ def receive_inbound_letter(
     }
 
 
+def filter_mailbox_records(
+    records: list[dict[str, Any]],
+    *,
+    inhouse_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Shared filter used by both `list_mailbox_summary` and `build_mailbox_wake_counts`."""
+    if not inhouse_only:
+        return list(records)
+    return [r for r in records if str(r.get("delivery_mode") or "") == DELIVERY_MODE_INHOUSE]
+
+
+def compute_hidden_external_fingerprint(
+    *,
+    mailbox_dir: str | Path | None = None,
+) -> str:
+    """Return an opaque SHA-256 fingerprint of delivered unopened non-inhouse inbox letters (or '')."""
+    inbound_records = _iter_folder_records(_inbox_dir(mailbox_dir))
+    hidden_ids = sorted(
+        str(r.get("letter_id") or "")
+        for r in inbound_records
+        if str(r.get("delivery_mode") or "") != DELIVERY_MODE_INHOUSE
+        and str(r.get("delivery_status") or "delivered") == "delivered"
+        and not bool(r.get("opened", False))
+        and str(r.get("letter_id") or "")
+    )
+    if not hidden_ids:
+        return ""
+    return hashlib.sha256("\n".join(hidden_ids).encode("utf-8")).hexdigest()
+
+
+def _wake_state_path(mailbox_dir: str | Path | None = None) -> Path:
+    return resolve_mailbox_dir(mailbox_dir) / ".wake_state.json"
+
+
+def get_surfaced_external_fingerprint(*, mailbox_dir: str | Path | None = None) -> str:
+    """Return the last deduplicated hidden-external-inbox fingerprint recorded after a wake."""
+    path = _wake_state_path(mailbox_dir)
+    if not path.is_file():
+        return ""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return str(raw.get("surfaced_external_fp") or "")
+    except Exception:
+        pass
+    return ""
+
+
+def set_surfaced_external_fingerprint(
+    fingerprint: str,
+    *,
+    mailbox_dir: str | Path | None = None,
+) -> None:
+    """Persist the opaque hidden-external-inbox fingerprint (zero prose, zero letter IDs)."""
+    path = _wake_state_path(mailbox_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(
+        json.dumps({"surfaced_external_fp": str(fingerprint or "")}, indent=2),
+        encoding="utf-8",
+    )
+    os.replace(tmp, path)
+
+
 def list_mailbox_summary(
     *,
     mailbox_dir: str | Path | None = None,
@@ -201,35 +266,33 @@ def list_mailbox_summary(
 ) -> dict[str, Any]:
     """Read-only mailbox listing for the companion obeying Clauses 1, 2, 3, 4, 5, 8, and 9.
 
-    - Inbound entries contain ONLY `letter_id`, `sender`, `subject`, `arrival_at_utc`
-      (plus explicit `delivery_status`/`refusal_statement` if misdelivered/refused).
-      When `include_unopened_flag=True` (resident-configured for the dedicated mailbox
-      loop so the 1-inbound-open cap is usable without gambling), each inbound entry
-      also includes its own-inbox `"unopened": bool` bit; outbox stays untouched
-      (zero recipient read receipts).
-    - When `inhouse_only=True`, filters both `inbound` and `outbox` strictly to
-      `delivery_mode == "in_house_direct"` so external subject lines never leak
+    - Inbound entries contain `letter_id`, `sender`, `subject`, `arrival_at_utc`, and the
+      resident's own read-only `opened_by_me: bool` bit (plus `unopened: bool` when
+      `include_unopened_flag=True`, and `delivery_status`/`refusal_statement` if applicable).
+      Outbox stays strictly untouched (zero recipient read receipts).
+    - When `inhouse_only=True`, filters both `inbound` and `outbox` strictly via
+      `filter_mailbox_records(..., inhouse_only=True)` so external subject lines never leak
       into memory-enabled wakes or `self_reflection`.
-    - STRICTLY ZERO preview, ZERO snippet, ZERO badge, ZERO unread counter, ZERO body decoding,
-      and ZERO mutation to `opened`.
+    - STRICTLY ZERO preview, ZERO snippet, ZERO badge, ZERO body decoding, and ZERO mutation to `opened`.
     """
-    inbound_records = _iter_folder_records(_inbox_dir(mailbox_dir))
-    if inhouse_only:
-        inbound_records = [
-            r for r in inbound_records if str(r.get("delivery_mode") or "") == DELIVERY_MODE_INHOUSE
-        ]
+    inbound_records = filter_mailbox_records(
+        _iter_folder_records(_inbox_dir(mailbox_dir)),
+        inhouse_only=inhouse_only,
+    )
     inbound_records.sort(key=lambda r: str(r.get("arrival_at_utc") or ""), reverse=True)
 
     inbound_list: list[dict[str, Any]] = []
     for rec in inbound_records:
+        opened_flag = bool(rec.get("opened", False))
         item: dict[str, Any] = {
             "letter_id": str(rec["letter_id"]),
             "sender": str(rec.get("sender") or DEFAULT_CORRESPONDENT),
             "subject": str(rec.get("subject", "")),  # Clause 2: "" is valid first-class state
             "arrival_at_utc": str(rec.get("arrival_at_utc") or ""),  # Clause 3: arrival, never sent_at
+            "opened_by_me": opened_flag,
         }
         if include_unopened_flag:
-            item["unopened"] = not bool(rec.get("opened", False))
+            item["unopened"] = not opened_flag
         dstat = str(rec.get("delivery_status") or "delivered")
         if dstat != "delivered":
             item["delivery_status"] = dstat
@@ -237,11 +300,10 @@ def list_mailbox_summary(
                 item["refusal_statement"] = str(rec["refusal_statement"])
         inbound_list.append(item)
 
-    outbox_records = _iter_folder_records(_outbox_dir(mailbox_dir))
-    if inhouse_only:
-        outbox_records = [
-            r for r in outbox_records if str(r.get("delivery_mode") or "") == DELIVERY_MODE_INHOUSE
-        ]
+    outbox_records = filter_mailbox_records(
+        _iter_folder_records(_outbox_dir(mailbox_dir)),
+        inhouse_only=inhouse_only,
+    )
     outbox_records.sort(key=lambda r: str(r.get("queued_at_utc") or ""), reverse=True)
     outbox_list: list[dict[str, Any]] = [
         {
@@ -270,26 +332,37 @@ def build_mailbox_wake_counts(
 ) -> dict[str, int]:
     """Read-only counts for the resident's own dedicated mailbox wake payload.
 
-    Strictly zero sender, zero subject, zero preview, zero prose, zero mutation to `opened`.
-    Never expose `inbox_unopened` to host UI views, `/api/menu-status/`, or other residents.
+    Uses the exact same `filter_mailbox_records` helper as `list_mailbox_summary`.
+    When `inhouse_only=True`, also returns a bare `external_unopened_hidden` integer count
+    (zero sender, zero subject, zero preview, zero mutation to `opened`).
+    Never expose `inbox_unopened` or `external_unopened_hidden` to host UI views,
+    `/api/menu-status/`, or other residents.
     """
-    inbound_records = _iter_folder_records(_inbox_dir(mailbox_dir))
-    outbox_records = _iter_folder_records(_outbox_dir(mailbox_dir))
-    if inhouse_only:
-        inbound_records = [
-            r for r in inbound_records if str(r.get("delivery_mode") or "") == DELIVERY_MODE_INHOUSE
-        ]
-        outbox_records = [
-            r for r in outbox_records if str(r.get("delivery_mode") or "") == DELIVERY_MODE_INHOUSE
-        ]
+    all_inbound = _iter_folder_records(_inbox_dir(mailbox_dir))
+    all_outbox = _iter_folder_records(_outbox_dir(mailbox_dir))
+    inbound_records = filter_mailbox_records(all_inbound, inhouse_only=inhouse_only)
+    outbox_records = filter_mailbox_records(all_outbox, inhouse_only=inhouse_only)
+
     delivered_inbound = [
         r for r in inbound_records if str(r.get("delivery_status") or "delivered") == "delivered"
     ]
     unopened = sum(1 for r in delivered_inbound if not bool(r.get("opened", False)))
+
+    external_unopened_hidden = 0
+    if inhouse_only:
+        external_unopened_hidden = sum(
+            1
+            for r in all_inbound
+            if str(r.get("delivery_mode") or "") != DELIVERY_MODE_INHOUSE
+            and str(r.get("delivery_status") or "delivered") == "delivered"
+            and not bool(r.get("opened", False))
+        )
+
     return {
         "inbox_total": len(delivered_inbound),
         "inbox_unopened": unopened,
         "outbox_total": len(outbox_records),
+        "external_unopened_hidden": external_unopened_hidden,
     }
 
 
