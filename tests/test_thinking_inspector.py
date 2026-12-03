@@ -205,16 +205,12 @@ class TestThinkingSidebarInspector:
         client = Client()
         assert client.login(username="sofia", password="sofia-test-password") is True
 
-        # Sidebar renders the Room Settings hub which houses the read-only Model Thinking sub-tab
+        # Sidebar renders the read-only Model Thinking tab
         page_resp = client.get(f"/sessions/{sess['session_id']}/")
         assert page_resp.status_code == 200
         page_html = page_resp.content.decode("utf-8")
-        assert 'data-menu-tab="room"' in page_html
-        hub_resp = client.get("/drawers/hub/room/")
-        assert hub_resp.status_code == 200
-        hub_html = hub_resp.content.decode("utf-8")
-        assert 'data-hub-subtab="thinking"' in hub_html
-        assert "/drawers/thinking/" in hub_html
+        assert 'data-menu-tab="thinking"' in page_html
+        assert "/drawers/thinking/" in page_html
 
         # Post message -> get pending SSE URL -> consume SSE stream
         post_resp = client.post(

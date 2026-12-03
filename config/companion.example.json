@@ -22,7 +22,5 @@
   "associative_warm_turns": 6,
   "associative_dim_turns": 20,
   "shadow_claim_anchor_trial": false,
-  "guest_readable_human_profile": false,
-  "typewriter_enabled": true,
-  "mobile_sticky_portrait": false
+  "guest_readable_human_profile": false
 }
