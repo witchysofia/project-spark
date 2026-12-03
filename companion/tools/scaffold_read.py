@@ -834,6 +834,26 @@ def _aggregate_cache_slice(events: Sequence[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _load_jsonl_records(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        for raw_line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                out.append(obj)
+    except OSError:
+        return []
+    return out
+
+
 def read_telemetry_summary(
     stream: str = "cache",
     recent_limit: int = 10,
@@ -845,8 +865,11 @@ def read_telemetry_summary(
 ) -> dict[str, Any]:
     """Return measured aggregate statistics + recent numeric/label rows (zero raw prose)."""
     clean_stream = str(stream or "").strip().lower()
-    if clean_stream not in ("cache", "emotion"):
-        err = f"unsupported telemetry stream {clean_stream!r}; expected 'cache' or 'emotion'"
+    if clean_stream not in ("cache", "emotion", "associative", "utilization"):
+        err = (
+            f"unsupported telemetry stream {clean_stream!r}; "
+            "expected 'cache', 'emotion', 'associative', or 'utilization'"
+        )
         _audit_log(
             tool="read_telemetry_summary",
             status="refused",
@@ -944,34 +967,364 @@ def read_telemetry_summary(
             "recent_returned": len(recent),
         }
 
-    # stream == "emotion"
-    summary = summarize_emotion_telemetry(stats_dir=stats_dir)
-    gate = evaluate_format_reminder_gate(stats_dir=stats_dir)
-    all_events = load_emotion_telemetry_events(stats_dir=stats_dir)
-    recent = [
-        {
-            "timestamp_utc": str(ev.get("timestamp_utc") or ""),
-            "chip_id": str(ev.get("chip_id") or ""),
-            "model": str(ev.get("model") or ""),
-            "turn_mode": str(ev.get("turn_mode") or ""),
-            "tool_rounds": int(ev.get("tool_rounds") or 0),
-            "completion_tokens": int(ev.get("completion_tokens") or 0),
-            "outcome": str(ev.get("outcome") or ""),
-            "settled_emotion": str(ev.get("settled_emotion") or ""),
-            "emotion_source": str(ev.get("emotion_source") or ""),
-            "start_emotion": str(ev.get("start_emotion") or ""),
-            "end_emotion": str(ev.get("end_emotion") or ""),
-            "start_error": str(ev.get("start_error") or ""),
-            "end_error": str(ev.get("end_error") or ""),
-            "revised": bool(ev.get("revised", False)),
-        }
-        for ev in all_events[-limit:]
-    ]
+    if clean_stream == "emotion":
+        summary = summarize_emotion_telemetry(stats_dir=stats_dir)
+        gate = evaluate_format_reminder_gate(stats_dir=stats_dir)
+        all_events = load_emotion_telemetry_events(stats_dir=stats_dir)
+        recent = [
+            {
+                "timestamp_utc": str(ev.get("timestamp_utc") or ""),
+                "chip_id": str(ev.get("chip_id") or ""),
+                "model": str(ev.get("model") or ""),
+                "turn_mode": str(ev.get("turn_mode") or ""),
+                "tool_rounds": int(ev.get("tool_rounds") or 0),
+                "completion_tokens": int(ev.get("completion_tokens") or 0),
+                "outcome": str(ev.get("outcome") or ""),
+                "settled_emotion": str(ev.get("settled_emotion") or ""),
+                "emotion_source": str(ev.get("emotion_source") or ""),
+                "start_emotion": str(ev.get("start_emotion") or ""),
+                "end_emotion": str(ev.get("end_emotion") or ""),
+                "start_error": str(ev.get("start_error") or ""),
+                "end_error": str(ev.get("end_error") or ""),
+                "revised": bool(ev.get("revised", False)),
+            }
+            for ev in all_events[-limit:]
+        ]
 
+        _audit_log(
+            tool="read_telemetry_summary",
+            status="ok",
+            detail={"stream": "emotion", "total_turns": summary["total_turns"], "recent_returned": len(recent)},
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=now_utc,
+        )
+        return {
+            "ok": True,
+            "evidence": "MEASURED",
+            "stream": "emotion",
+            "summary": summary,
+            "format_reminder_gate": gate,
+            "recent": recent,
+            "recent_returned": len(recent),
+        }
+
+    if clean_stream == "associative":
+        import statistics
+
+        from companion.logging_store import resolve_logs_dir
+        from companion.memory.associative import SHADOW_LOG_FILENAME
+
+        shadow_path = resolve_logs_dir(logs_dir) / SHADOW_LOG_FILENAME
+        all_events = _load_jsonl_records(shadow_path)
+        total_turns = len(all_events)
+
+        by_mode: dict[str, int] = {}
+        gate_tier_dist: dict[str, int] = {}
+        latencies: list[float] = []
+        error_count = 0
+        adaptive_turns = 0
+        gated_stm_tot = 0
+        gated_ltm_tot = 0
+        gated_mis_tot = 0
+        stm_clipped_tot = 0
+        ltm_clipped_tot = 0
+        mis_clipped_tot = 0
+        flat_turns = 0
+        flat_stm_sel_tot = 0
+        flat_ltm_sel_tot = 0
+        flat_stm_cand_tot = 0
+        flat_ltm_cand_tot = 0
+        suppressed_tot = 0
+        trimmed_tot = 0
+        dropped_tot = 0
+        turns_with_trim = 0
+        turns_with_drop = 0
+
+        for ev in all_events:
+            mode = str(ev.get("mode") or "unknown")
+            by_mode[mode] = by_mode.get(mode, 0) + 1
+            if ev.get("error"):
+                error_count += 1
+            lat = ev.get("query_latency_ms")
+            if isinstance(lat, (int, float)):
+                latencies.append(float(lat))
+            gs = ev.get("gating_summary") if isinstance(ev.get("gating_summary"), dict) else {}
+            if gs.get("adaptive_enabled"):
+                adaptive_turns += 1
+
+            stm_list = ev.get("stm_recalled") if isinstance(ev.get("stm_recalled"), list) else []
+            ltm_list = ev.get("ltm_recalled") if isinstance(ev.get("ltm_recalled"), list) else []
+            mis_list = ev.get("mistakes_recalled") if isinstance(ev.get("mistakes_recalled"), list) else []
+            gated_stm_tot += len(stm_list)
+            gated_ltm_tot += len(ltm_list)
+            gated_mis_tot += len(mis_list)
+            for item in stm_list + ltm_list + mis_list:
+                if isinstance(item, dict):
+                    gt = str(item.get("gate_tier") or "flat")
+                    gate_tier_dist[gt] = gate_tier_dist.get(gt, 0) + 1
+
+            cs = ev.get("clip_stats") if isinstance(ev.get("clip_stats"), dict) else {}
+            stm_clipped_tot += int(cs.get("stm_clipped") or 0)
+            ltm_clipped_tot += int(cs.get("ltm_clipped") or 0)
+            mis_clipped_tot += int(cs.get("mistake_clipped") or 0)
+
+            fac = ev.get("flat_arm_comparison") if isinstance(ev.get("flat_arm_comparison"), dict) else {}
+            if fac:
+                flat_turns += 1
+                flat_stm_cand_tot += int(fac.get("flat_stm_candidates") or 0)
+                flat_ltm_cand_tot += int(fac.get("flat_ltm_candidates") or 0)
+                flat_stm_sel_tot += len(fac.get("flat_stm_ids") or [])
+                flat_ltm_sel_tot += len(fac.get("flat_ltm_ids") or [])
+                suppressed_tot += int(fac.get("suppressed_count") or 0)
+
+            tr_n = int(ev.get("token_trimmed_count") or 0)
+            dr_n = int(ev.get("dropped_count") or 0)
+            trimmed_tot += tr_n
+            dropped_tot += dr_n
+            if tr_n > 0:
+                turns_with_trim += 1
+            if dr_n > 0:
+                turns_with_drop += 1
+
+        def _compact_recent_assoc(ev: dict[str, Any]) -> dict[str, Any]:
+            stm_list = ev.get("stm_recalled") if isinstance(ev.get("stm_recalled"), list) else []
+            ltm_list = ev.get("ltm_recalled") if isinstance(ev.get("ltm_recalled"), list) else []
+            mis_list = ev.get("mistakes_recalled") if isinstance(ev.get("mistakes_recalled"), list) else []
+            tiers: dict[str, int] = {}
+            for item in stm_list + ltm_list + mis_list:
+                if isinstance(item, dict):
+                    gt = str(item.get("gate_tier") or "flat")
+                    tiers[gt] = tiers.get(gt, 0) + 1
+            cs = ev.get("clip_stats") if isinstance(ev.get("clip_stats"), dict) else {}
+            gs = ev.get("gating_summary") if isinstance(ev.get("gating_summary"), dict) else {}
+            fac = ev.get("flat_arm_comparison") if isinstance(ev.get("flat_arm_comparison"), dict) else {}
+            suppressed_meta = [
+                {
+                    "id": str(s.get("id") or ""),
+                    "kind": str(s.get("kind") or ""),
+                    "block_id": str(s.get("block_id") or ""),
+                    "turn_id": str(s.get("turn_id") or ""),
+                    "cosine": s.get("cosine"),
+                    "gate_tier": str(s.get("gate_tier") or ""),
+                    "required_cosine": s.get("required_cosine"),
+                }
+                for s in (fac.get("suppressed_by_gate") or [])
+                if isinstance(s, dict)
+            ]
+            return {
+                "timestamp_utc": str(ev.get("timestamp_utc") or ""),
+                "turn_id": str(ev.get("turn_id") or ""),
+                "session_id": str(ev.get("session_id") or ""),
+                "mode": str(ev.get("mode") or ""),
+                "query_latency_ms": ev.get("query_latency_ms"),
+                "adaptive_enabled": bool(gs.get("adaptive_enabled", False)),
+                "gated_counts": {
+                    "stm": len(stm_list),
+                    "ltm": len(ltm_list),
+                    "mistakes": len(mis_list),
+                },
+                "flat_arm_counts": (
+                    {
+                        "stm_candidates": int(fac.get("flat_stm_candidates") or 0),
+                        "ltm_candidates": int(fac.get("flat_ltm_candidates") or 0),
+                        "stm_selected": len(fac.get("flat_stm_ids") or []),
+                        "ltm_selected": len(fac.get("flat_ltm_ids") or []),
+                        "suppressed_count": int(fac.get("suppressed_count") or 0),
+                    }
+                    if fac
+                    else None
+                ),
+                "stm_clipped": int(cs.get("stm_clipped") or 0),
+                "ltm_clipped": int(cs.get("ltm_clipped") or 0),
+                "mistake_clipped": int(cs.get("mistake_clipped") or 0),
+                "gate_tiers": tiers,
+                "warm_blocks": gs.get("warm_blocks") if isinstance(gs.get("warm_blocks"), dict) else {},
+                "distress_boost_active": bool(gs.get("distress_boost_active", False)),
+                "class_tokens": ev.get("class_tokens") if isinstance(ev.get("class_tokens"), dict) else {},
+                "token_trimmed_count": int(ev.get("token_trimmed_count") or 0),
+                "dropped_count": int(ev.get("dropped_count") or 0),
+                "suppressed_by_gate": suppressed_meta,
+                "error": str(ev.get("error") or ""),
+            }
+
+        summary = {
+            "total_turns": total_turns,
+            "by_mode": by_mode,
+            "error_count": error_count,
+            "adaptive_gating_turns": adaptive_turns,
+            "avg_query_latency_ms": round(sum(latencies) / len(latencies), 2) if latencies else None,
+            "median_query_latency_ms": round(statistics.median(latencies), 2) if latencies else None,
+            "gated_selected": {
+                "stm_total": gated_stm_tot,
+                "ltm_total": gated_ltm_tot,
+                "mistakes_total": gated_mis_tot,
+                "stm_avg": round(gated_stm_tot / total_turns, 3) if total_turns else 0.0,
+                "ltm_avg": round(gated_ltm_tot / total_turns, 3) if total_turns else 0.0,
+                "mistakes_avg": round(gated_mis_tot / total_turns, 3) if total_turns else 0.0,
+            },
+            "flat_arm_selected": {
+                "measured_turns": flat_turns,
+                "stm_total": flat_stm_sel_tot,
+                "ltm_total": flat_ltm_sel_tot,
+                "flat_stm_candidates_avg": round(flat_stm_cand_tot / flat_turns, 2) if flat_turns else None,
+                "flat_ltm_candidates_avg": round(flat_ltm_cand_tot / flat_turns, 2) if flat_turns else None,
+                "suppressed_total": suppressed_tot,
+                "suppressed_avg": round(suppressed_tot / flat_turns, 3) if flat_turns else None,
+            },
+            "clipped": {
+                "stm_clipped_total": stm_clipped_tot,
+                "stm_clipped_avg": round(stm_clipped_tot / total_turns, 2) if total_turns else 0.0,
+                "ltm_clipped_total": ltm_clipped_tot,
+                "ltm_clipped_avg": round(ltm_clipped_tot / total_turns, 2) if total_turns else 0.0,
+                "mistake_clipped_total": mis_clipped_tot,
+            },
+            "gate_tier_distribution": gate_tier_dist,
+            "budget_counters": {
+                "token_trimmed_total": trimmed_tot,
+                "dropped_total": dropped_tot,
+                "turns_with_trim": turns_with_trim,
+                "turns_with_drop": turns_with_drop,
+            },
+        }
+        recent = [_compact_recent_assoc(ev) for ev in all_events[-limit:]]
+        _audit_log(
+            tool="read_telemetry_summary",
+            status="ok",
+            detail={"stream": "associative", "total_turns": total_turns, "recent_returned": len(recent)},
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=now_utc,
+        )
+        return {
+            "ok": True,
+            "evidence": "MEASURED",
+            "stream": "associative",
+            "summary": summary,
+            "recent": recent,
+            "recent_returned": len(recent),
+        }
+
+    # stream == "utilization"
+    from companion.memory.associative import WORKSPACE_UTILIZATION_FILENAME
+    from companion.memory.stats import resolve_stats_dir
+
+    util_path = resolve_stats_dir(stats_dir) / WORKSPACE_UTILIZATION_FILENAME
+    all_events = _load_jsonl_records(util_path)
+    total_turns = len(all_events)
+
+    by_recall_mode: dict[str, int] = {}
+    stm_sh_tot = 0
+    ltm_sh_tot = 0
+    mis_sh_tot = 0
+    stm_ac_tot = 0
+    ltm_ac_tot = 0
+    mis_ac_tot = 0
+    stm_cl_tot = 0
+    ltm_cl_tot = 0
+    mis_cl_tot = 0
+    trimmed_tot = 0
+    dropped_tot = 0
+    expanded_tot = 0
+    turns_with_exp = 0
+    expanded_by_tool: dict[str, int] = {}
+
+    for ev in all_events:
+        rm = str(ev.get("recall_mode") or "unknown")
+        by_recall_mode[rm] = by_recall_mode.get(rm, 0) + 1
+        ch = ev.get("channels") if isinstance(ev.get("channels"), dict) else {}
+        ch_stm = ch.get("associative_stm") if isinstance(ch.get("associative_stm"), dict) else {}
+        ch_ltm = ch.get("associative_ltm") if isinstance(ch.get("associative_ltm"), dict) else {}
+        ch_mis = ch.get("mistake_watch") if isinstance(ch.get("mistake_watch"), dict) else {}
+
+        stm_sh_tot += int(ch_stm.get("shadow_est_tokens") or 0)
+        ltm_sh_tot += int(ch_ltm.get("shadow_est_tokens") or 0)
+        mis_sh_tot += int(ch_mis.get("shadow_est_tokens") or 0)
+        stm_ac_tot += int(ch_stm.get("est_tokens") or 0)
+        ltm_ac_tot += int(ch_ltm.get("est_tokens") or 0)
+        mis_ac_tot += int(ch_mis.get("est_tokens") or 0)
+        stm_cl_tot += int(ch_stm.get("clipped") or 0)
+        ltm_cl_tot += int(ch_ltm.get("clipped") or 0)
+        mis_cl_tot += int(ch_mis.get("clipped") or 0)
+
+        trimmed_tot += int(ev.get("token_trimmed_count") or 0)
+        dropped_tot += int(ev.get("dropped_count") or 0)
+        exp_items = ev.get("expanded_items") if isinstance(ev.get("expanded_items"), list) else []
+        exp_cnt = int(ev.get("expanded_count") or len(exp_items))
+        expanded_tot += exp_cnt
+        if exp_cnt > 0:
+            turns_with_exp += 1
+        for ei in exp_items:
+            if isinstance(ei, dict):
+                tn = str(ei.get("tool") or "unknown")
+                expanded_by_tool[tn] = expanded_by_tool.get(tn, 0) + 1
+
+    def _compact_recent_util(ev: dict[str, Any]) -> dict[str, Any]:
+        ch = ev.get("channels") if isinstance(ev.get("channels"), dict) else {}
+        ch_stm = ch.get("associative_stm") if isinstance(ch.get("associative_stm"), dict) else {}
+        ch_ltm = ch.get("associative_ltm") if isinstance(ch.get("associative_ltm"), dict) else {}
+        ch_mis = ch.get("mistake_watch") if isinstance(ch.get("mistake_watch"), dict) else {}
+        exp_items = ev.get("expanded_items") if isinstance(ev.get("expanded_items"), list) else []
+        return {
+            "timestamp_utc": str(ev.get("timestamp_utc") or ""),
+            "turn_id": str(ev.get("turn_id") or ""),
+            "session_id": str(ev.get("session_id") or ""),
+            "recall_mode": str(ev.get("recall_mode") or ""),
+            "speaker_trust_tier": str(ev.get("speaker_trust_tier") or ""),
+            "stm_count": int(ch_stm.get("count") or 0),
+            "ltm_count": int(ch_ltm.get("count") or 0),
+            "mistake_count": int(ch_mis.get("count") or 0),
+            "stm_shadow_est_tokens": int(ch_stm.get("shadow_est_tokens") or 0),
+            "ltm_shadow_est_tokens": int(ch_ltm.get("shadow_est_tokens") or 0),
+            "mistake_shadow_est_tokens": int(ch_mis.get("shadow_est_tokens") or 0),
+            "stm_est_tokens": int(ch_stm.get("est_tokens") or 0),
+            "ltm_est_tokens": int(ch_ltm.get("est_tokens") or 0),
+            "mistake_est_tokens": int(ch_mis.get("est_tokens") or 0),
+            "stm_clipped": int(ch_stm.get("clipped") or 0),
+            "ltm_clipped": int(ch_ltm.get("clipped") or 0),
+            "mistake_clipped": int(ch_mis.get("clipped") or 0),
+            "token_trimmed_count": int(ev.get("token_trimmed_count") or 0),
+            "dropped_count": int(ev.get("dropped_count") or 0),
+            "expanded_count": int(ev.get("expanded_count") or len(exp_items)),
+            "expanded_items": exp_items,
+        }
+
+    summary = {
+        "total_turns": total_turns,
+        "by_recall_mode": by_recall_mode,
+        "avg_shadow_est_tokens": {
+            "stm": round(stm_sh_tot / total_turns, 2) if total_turns else 0.0,
+            "ltm": round(ltm_sh_tot / total_turns, 2) if total_turns else 0.0,
+            "mistakes": round(mis_sh_tot / total_turns, 2) if total_turns else 0.0,
+            "total_associative": round((stm_sh_tot + ltm_sh_tot + mis_sh_tot) / total_turns, 2)
+            if total_turns
+            else 0.0,
+        },
+        "avg_active_est_tokens": {
+            "stm": round(stm_ac_tot / total_turns, 2) if total_turns else 0.0,
+            "ltm": round(ltm_ac_tot / total_turns, 2) if total_turns else 0.0,
+            "mistakes": round(mis_ac_tot / total_turns, 2) if total_turns else 0.0,
+            "total_associative": round((stm_ac_tot + ltm_ac_tot + mis_ac_tot) / total_turns, 2)
+            if total_turns
+            else 0.0,
+        },
+        "avg_clipped": {
+            "stm": round(stm_cl_tot / total_turns, 2) if total_turns else 0.0,
+            "ltm": round(ltm_cl_tot / total_turns, 2) if total_turns else 0.0,
+            "mistakes": round(mis_cl_tot / total_turns, 2) if total_turns else 0.0,
+        },
+        "token_trimmed_total": trimmed_tot,
+        "dropped_total": dropped_tot,
+        "expanded_total": expanded_tot,
+        "turns_with_expansion": turns_with_exp,
+        "expanded_rate": round(turns_with_exp / total_turns, 4) if total_turns else 0.0,
+        "expanded_by_tool": expanded_by_tool,
+    }
+    recent = [_compact_recent_util(ev) for ev in all_events[-limit:]]
     _audit_log(
         tool="read_telemetry_summary",
         status="ok",
-        detail={"stream": "emotion", "total_turns": summary["total_turns"], "recent_returned": len(recent)},
+        detail={"stream": "utilization", "total_turns": total_turns, "recent_returned": len(recent)},
         logs_dir=logs_dir,
         turn_id=turn_id,
         now_utc=now_utc,
@@ -979,9 +1332,8 @@ def read_telemetry_summary(
     return {
         "ok": True,
         "evidence": "MEASURED",
-        "stream": "emotion",
+        "stream": "utilization",
         "summary": summary,
-        "format_reminder_gate": gate,
         "recent": recent,
         "recent_returned": len(recent),
     }
@@ -1217,16 +1569,20 @@ SCAFFOLD_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "read_telemetry_summary",
         "description": (
             "Read-only primary-only tool: read measured aggregate statistics and recent numeric/label "
-            "entries from `cache_telemetry.jsonl` (`stream='cache'`) or `emotion_telemetry.jsonl` "
-            "(`stream='emotion'`). Never exposes raw prompt or reply prose."
+            "entries from `cache_telemetry.jsonl` (`stream='cache'`), `emotion_telemetry.jsonl` "
+            "(`stream='emotion'`), `associative_shadow.jsonl` (`stream='associative'`), or "
+            "`workspace_utilization.jsonl` (`stream='utilization'`). Never exposes raw prompt, reply, "
+            "or recalled memory prose."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "stream": {
                     "type": "string",
-                    "enum": ["cache", "emotion"],
-                    "description": "Telemetry stream to summarize ('cache' or 'emotion').",
+                    "enum": ["cache", "emotion", "associative", "utilization"],
+                    "description": (
+                        "Telemetry stream to summarize ('cache', 'emotion', 'associative', or 'utilization')."
+                    ),
                 },
                 "recent_limit": {
                     "type": "integer",
