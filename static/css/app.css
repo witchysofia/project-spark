@@ -15,7 +15,12 @@
   --text-muted: #9e95a8;
   --text-faint: #6f667a;
   --ok-green: #4d8a64;
+  --ok-text: #b4e6c6;
   --warn-amber: #c28838;
+  --danger-text: #f0b8c2;
+  --danger-border: #c85a6a;
+  --card-title-color: #e0c9d0;
+  --companion-note-color: #d8c8f0;
   --font-serif: Georgia, "Palatino Linotype", "Book Antiqua", serif;
   --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -278,6 +283,12 @@ body {
   width: 100%;
   text-align: left;
   position: relative;
+}
+
+.drawer-tab-btn.is-active {
+  border-color: var(--crimson);
+  background: var(--bg-elevated);
+  font-weight: 600;
 }
 
 .drawer-tab-label {
@@ -1007,6 +1018,10 @@ body {
 }
 
 /* --- Right Inspector Drawer --- */
+.drawer-backdrop {
+  display: none;
+}
+
 .drawer-panel {
   width: 0;
   overflow: hidden;
@@ -1061,7 +1076,18 @@ body {
 .card-title {
   font-family: var(--font-mono);
   font-size: 0.8rem;
-  color: #e0c9d0;
+  color: var(--card-title-color, #e0c9d0);
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-dim);
+  color: var(--text-muted);
+  font-size: 0.72rem;
 }
 
 .card-actions {
@@ -1073,8 +1099,8 @@ body {
 .pre-block {
   margin: 0;
   padding: 8px;
-  background: #0d0b12;
-  border: 1px solid #241f32;
+  background: var(--bg-void);
+  border: 1px solid var(--border-dim);
   border-radius: 4px;
   font-family: var(--font-mono);
   font-size: 0.76rem;
@@ -1382,6 +1408,17 @@ body {
     bottom: 0;
     z-index: 45;
     width: min(92vw, 390px);
+    box-shadow: -8px 0 32px rgba(0, 0, 0, 0.55);
+  }
+  .drawer-backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    z-index: 42;
+    background: rgba(6, 4, 10, 0.6);
+  }
+  .app-shell.is-drawer-open .drawer-backdrop {
+    display: block;
   }
   .drawer-inner {
     width: 100%;
@@ -1735,6 +1772,14 @@ body {
 }
 
 /* --- Adaptive Light / Pastel Room Theme Overrides --- */
+body.is-light-theme {
+  --card-title-color: var(--text-main);
+  --companion-note-color: #4f3570;
+  --ok-text: #1f5439;
+  --danger-text: #732331;
+  --danger-border: #c95d6d;
+}
+
 body.is-light-theme .msg-author {
   color: var(--text-main);
 }
@@ -1753,7 +1798,7 @@ body.is-light-theme .portrait-frame,
 body.is-light-theme .msg-mini-portrait-frame,
 body.is-light-theme .composer-input,
 body.is-light-theme .shadow-details,
-body.is-light-theme .diff-view,
+body.is-light-theme .diff-block,
 body.is-light-theme pre {
   background: var(--bg-surface);
   color: var(--text-main);
@@ -1845,6 +1890,11 @@ body.is-light-theme .modal-backdrop {
   background: rgba(34, 26, 46, 0.45);
 }
 
+body.is-light-theme .drawer-tab-btn.is-active {
+  background: var(--bg-elevated);
+  border-color: var(--crimson);
+}
+
 body.is-light-theme .drawer-tab-btn.is-attention {
   background: #f5ebd8;
   border-color: var(--warn-amber);
@@ -1868,6 +1918,24 @@ body.is-light-theme .drawer-tab-btn.is-attention-blue {
 /* =====================================================================
    Room Config Drawer & Live Chat Message Portrait Crop Editor
    ===================================================================== */
+
+.portrait-crop-mock-msg .msg-header-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.portrait-crop-mock-msg .msg-header-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.portrait-crop-mock-msg .msg-role {
+  font-weight: 600;
+  font-size: 0.88rem;
+  color: var(--text-main);
+}
 
 .portrait-crop-studio {
   display: grid;
@@ -1987,7 +2055,25 @@ body.is-light-theme .drawer-tab-btn.is-attention-blue {
 }
 
 @media (max-width: 640px) {
-  .portrait-crop-studio {
+  .portrait-crop-mock-msg .msg-header-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.portrait-crop-mock-msg .msg-header-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.portrait-crop-mock-msg .msg-role {
+  font-weight: 600;
+  font-size: 0.88rem;
+  color: var(--text-main);
+}
+
+.portrait-crop-studio {
     grid-template-columns: 1fr;
   }
   .config-grid {

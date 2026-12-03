@@ -226,7 +226,17 @@
     var DEFAULT_X = {{ default_crop.x }};
     var DEFAULT_Y = {{ default_crop.y }};
     var DEFAULT_ZOOM = {{ default_crop.zoom }};
+    var SAVED_X = Number(xInput.value) || DEFAULT_X;
+    var SAVED_Y = Number(yInput.value) || DEFAULT_Y;
+    var SAVED_ZOOM = Number(zInput.value) || DEFAULT_ZOOM;
     var VF_SIZE = 160;
+
+    window._revertUnsavedCropPreview = function () {
+      var rootStyle = document.documentElement.style;
+      rootStyle.setProperty("--msg-portrait-x", SAVED_X + "px");
+      rootStyle.setProperty("--msg-portrait-y", SAVED_Y + "px");
+      rootStyle.setProperty("--msg-portrait-zoom", String(SAVED_ZOOM));
+    };
 
     function clamp(v, lo, hi) {
       return Math.max(lo, Math.min(hi, v));
@@ -304,7 +314,7 @@
         }
         function onUp(uEv) {
           miniFrame.style.cursor = "grab";
-          miniFrame.releasePointerCapture(uEv.pointerId);
+          try { miniFrame.releasePointerCapture(uEv.pointerId); } catch (_e) {}
           miniFrame.removeEventListener("pointermove", onMove);
           miniFrame.removeEventListener("pointerup", onUp);
           miniFrame.removeEventListener("pointercancel", onUp);
@@ -334,7 +344,7 @@
           applyCrop(origX - dx, origY - dy, cz);
         }
         function onUp(uEv) {
-          vf.releasePointerCapture(uEv.pointerId);
+          try { vf.releasePointerCapture(uEv.pointerId); } catch (_e) {}
           vf.removeEventListener("pointermove", onMove);
           vf.removeEventListener("pointerup", onUp);
           vf.removeEventListener("pointercancel", onUp);

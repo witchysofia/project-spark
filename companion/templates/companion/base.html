@@ -526,6 +526,12 @@
               closeMobileSidebar();
             });
           }
+          var drawerBackdrop = document.getElementById("drawer-backdrop");
+          if (drawerBackdrop) {
+            drawerBackdrop.addEventListener("click", function () {
+              if (window.closeCompanionDrawer) window.closeCompanionDrawer();
+            });
+          }
           window.addEventListener("resize", syncSidebarAria);
         }
 
@@ -934,6 +940,7 @@
           }
           var panel = document.getElementById("drawer-panel");
           if (panel) panel.classList.add("is-open");
+          if (appShell) appShell.classList.add("is-drawer-open");
           if (isMobileViewport()) {
             closeMobileSidebar();
           }
@@ -981,6 +988,7 @@
         drawerClosedGen = drawerOpenGen;
         var panel = document.getElementById("drawer-panel");
         if (panel) panel.classList.remove("is-open");
+        if (appShell) appShell.classList.remove("is-drawer-open");
         activeDrawerTab = null;
         var btns = document.querySelectorAll("#drawer-tabs [data-menu-tab]");
         for (var i = 0; i < btns.length; i++) {

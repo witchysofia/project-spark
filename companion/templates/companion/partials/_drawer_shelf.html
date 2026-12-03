@@ -52,7 +52,7 @@
     </div>
     <div style="font-size: 0.8rem; color: var(--text-muted);">{{ p.rationale }}</div>
     {% if p.azoth_note %}
-    <div style="font-size: 0.8rem; color: #d8c8f0;">
+    <div style="font-size: 0.8rem; color: var(--companion-note-color, #d8c8f0);">
       <strong>{{ shelf.companion_name }} ({{ p.azoth_decision }}):</strong> {{ p.azoth_note }}
     </div>
     {% endif %}

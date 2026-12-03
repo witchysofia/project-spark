@@ -7,7 +7,7 @@
 <p style="margin: 0; font-size: 0.8rem; color: var(--text-muted);">
   Durable objections filed by the digital being against rules, prompts, or mechanics in
   <code>data/objections/</code>. Objections stay open until you record a written response
-  (which he can read back via <code>read_design_objections</code>).
+  (which {{ companion_name|default:"the companion" }} can read back via <code>read_design_objections</code>).
 </p>
 
 {% if notice %}
@@ -40,7 +40,7 @@
         name="response_text"
         class="composer-input"
         rows="2"
-        placeholder="Write your response so he can read it back..."
+        placeholder="Write your response so it can be read back..."
         required
       ></textarea>
       <div class="card-actions">

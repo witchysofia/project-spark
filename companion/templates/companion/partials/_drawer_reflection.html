@@ -11,6 +11,13 @@
   <code>reach_out</code> (soft-escalating &amp; self-scheduled knocks with verified grounds &amp; citations).
 </p>
 
+{% if notice %}
+<div class="notice-ok">{{ notice }}</div>
+{% endif %}
+{% if error %}
+<div class="notice-err">{{ error }}</div>
+{% endif %}
+
 <div class="diary-meta-row">
   <span>Unreflected messages (general):</span>
   <span class="badge {% if unreflected_turn_count > 0 %}has-items{% endif %}">{{ unreflected_turn_count }}</span>
@@ -371,13 +378,6 @@
   {% endif %}
 </div>
 
-{% if notice %}
-<div class="notice-ok">{{ notice }}</div>
-{% endif %}
-{% if error %}
-<div class="notice-err">{{ error }}</div>
-{% endif %}
-
 {% if outcomes %}
 <h3 class="section-label" style="margin-top: 8px;">Actions Taken</h3>
 <ul class="diary-date-list">
@@ -388,7 +388,7 @@
       <span class="badge {% if item.error %}is-warn{% endif %}">{{ item.status }}{% if item.date %} ({{ item.date }}){% endif %}{% if item.change_id %} ({{ item.change_id }}){% elif item.draft_id %} ({{ item.draft_id }}){% endif %}</span>
     </div>
     {% if item.error %}
-    <div style="font-size: 0.76rem; color: #f0b8c2; word-break: break-word;">{{ item.error }}</div>
+    <div style="font-size: 0.76rem; color: var(--danger-text, #f0b8c2); word-break: break-word;">{{ item.error }}</div>
     {% endif %}
   </li>
   {% endfor %}
@@ -469,7 +469,7 @@
   >
     {% csrf_token %}
     <input type="hidden" name="reason" value="host_ui_emergency_halt">
-    <button type="submit" class="btn btn-small" style="border-color: #c85a6a; color: #f0b8c2;">
+    <button type="submit" class="btn btn-small" style="border-color: var(--danger-border, #c85a6a); color: var(--danger-text, #f0b8c2);">
       Emergency Halt (Write data/nightmares/OFF)
     </button>
   </form>
@@ -504,9 +504,10 @@
       <input
         type="text"
         name="resolution_note"
+        class="composer-input"
         placeholder="Discussion note with Companion..."
         required
-        style="flex: 1; font-size: 0.74rem;"
+        style="flex: 1; min-height: 32px; padding: 6px 8px; font-size: 0.74rem;"
       >
       <button type="submit" class="btn btn-small">Resolve</button>
     </form>

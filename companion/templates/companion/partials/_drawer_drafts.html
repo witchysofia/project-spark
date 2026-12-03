@@ -31,7 +31,7 @@
       {{ c.rationale }}
     </div>
     {% if c.azoth_response %}
-    <div style="font-size: 0.78rem; color: #d8c8f0;">
+    <div style="font-size: 0.78rem; color: var(--companion-note-color, #d8c8f0);">
       <strong>{{ companion_name|default:"Companion" }} ({{ c.azoth_decision }}):</strong> {{ c.azoth_response }}
     </div>
     {% endif %}
@@ -113,7 +113,7 @@
         {{ d.rationale }}
       </div>
       {% if d.companion_response %}
-      <div style="font-size: 0.8rem; color: #d8c8f0;">
+      <div style="font-size: 0.8rem; color: var(--companion-note-color, #d8c8f0);">
         <strong>{{ companion_name|default:"Companion" }}'s response:</strong> {{ d.companion_response }}
       </div>
       {% endif %}
