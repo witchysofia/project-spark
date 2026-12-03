@@ -3647,6 +3647,20 @@ def run_turn(
             },
         )
     finally:
+        try:
+            cur_row = get_turn(turns_con, turn_id)
+            if cur_row is not None and cur_row.get("status") == "pending":
+                complete_turn(
+                    turns_con,
+                    turn_id,
+                    status="error",
+                    content="[Turn aborted before completion]",
+                    shadow_note="Turn exited while pending.",
+                    emotion="neutral",
+                    finished_at=time.time(),
+                )
+        except Exception:
+            pass
         if lock_acquired:
             finish(locks_con, lock_key)
         locks_con.close()

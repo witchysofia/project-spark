@@ -16,13 +16,17 @@ Security & Privacy Boundaries:
 
 from __future__ import annotations
 
+import contextvars
 import datetime as dt
 import html
 import json
+import queue
 import re
+import threading
 import time
 from collections.abc import Iterator
 from typing import Any
+from urllib.parse import quote as url_quote
 from zoneinfo import ZoneInfo
 
 from django.contrib.auth import get_user_model, login as django_login
@@ -570,6 +574,27 @@ def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
     return payload
 
 
+_MENU_STATUS_CACHE_LOCK = threading.Lock()
+_MENU_STATUS_CACHE: dict[tuple[str, str, bool], tuple[float, dict[str, Any]]] = {}
+_MENU_STATUS_CACHE_TTL_S = 2.5
+
+
+def _build_menu_status_payload_cached(speaker: SpeakerIdentity) -> dict[str, Any]:
+    """Share `_build_menu_status_payload` across concurrent SSE tabs within a 2.5s window."""
+    ent = get_active_entity()
+    ent_slug = ent.slug if ent is not None else "__default__"
+    cache_key = (ent_slug, speaker.username, speaker.is_primary)
+    now_mono = time.monotonic()
+    with _MENU_STATUS_CACHE_LOCK:
+        cached = _MENU_STATUS_CACHE.get(cache_key)
+        if cached is not None and (now_mono - cached[0]) < _MENU_STATUS_CACHE_TTL_S:
+            return dict(cached[1])
+    fresh = _build_menu_status_payload(speaker)
+    with _MENU_STATUS_CACHE_LOCK:
+        _MENU_STATUS_CACHE[cache_key] = (time.monotonic(), fresh)
+    return fresh
+
+
 @login_required
 @require_GET
 def menu_status_view(request: HttpRequest) -> HttpResponse:
@@ -596,22 +621,29 @@ def menu_status_stream_view(request: HttpRequest) -> StreamingHttpResponse:
             last_key = ""
             idle_ticks = 0
             try:
-                initial = _build_menu_status_payload(speaker)
+                initial = _build_menu_status_payload_cached(speaker)
                 last_key = _menu_status_change_key(initial)
                 yield f"event: menu_status\ndata: {json.dumps(initial, ensure_ascii=False)}\n\n"
                 if once:
                     return
                 while True:
                     time.sleep(3.0)
-                    current = _build_menu_status_payload(speaker)
-                    cur_key = _menu_status_change_key(current)
+                    try:
+                        current = _build_menu_status_payload_cached(speaker)
+                        cur_key = _menu_status_change_key(current)
+                    except Exception:
+                        idle_ticks += 1
+                        if idle_ticks >= 4:
+                            idle_ticks = 0
+                            yield ": keepalive\n\n"
+                        continue
                     if cur_key != last_key:
                         last_key = cur_key
                         idle_ticks = 0
                         yield f"event: menu_status\ndata: {json.dumps(current, ensure_ascii=False)}\n\n"
                     else:
                         idle_ticks += 1
-                        if idle_ticks >= 8:
+                        if idle_ticks >= 4:
                             idle_ticks = 0
                             yield ": keepalive\n\n"
             except GeneratorExit:
@@ -1152,11 +1184,17 @@ def session_turns_after_view(request: HttpRequest, session_id: str) -> HttpRespo
 
     completed_turns = [t for t in all_turns if t.get("status") in ("done", "error")]
     if after_turn_id:
-        idx = next(
-            (i for i, t in enumerate(completed_turns) if str(t.get("turn_id") or "") == after_turn_id),
+        # Resolve cursor against all_turns so an orphaned `pending` turn never stalls live append.
+        raw_idx = next(
+            (i for i, t in enumerate(all_turns) if str(t.get("turn_id") or "") == after_turn_id),
             None,
         )
-        new_turns = completed_turns[idx + 1 :] if idx is not None else []
+        if raw_idx is not None:
+            new_turns = [
+                t for t in all_turns[raw_idx + 1 :] if t.get("status") in ("done", "error")
+            ]
+        else:
+            new_turns = []
     else:
         new_turns = completed_turns
 
@@ -1228,7 +1266,7 @@ def sessions_list_partial_view(request: HttpRequest) -> HttpResponse:
     resp = HttpResponse(html_body, content_type="text/html; charset=utf-8")
     resp["Cache-Control"] = "no-cache"
     if active_title:
-        resp["X-Active-Session-Title"] = active_title
+        resp["X-Active-Session-Title-Url"] = url_quote(active_title, safe="")
     return resp
 
 
@@ -1280,6 +1318,17 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
     con = open_turns_db()
     try:
         sess = _require_owned_session(con, session_id, speaker)
+        from companion.guards.db import has_active_lock_prefix, open_locks_db
+
+        locks_con = open_locks_db()
+        try:
+            if has_active_lock_prefix(locks_con, f"session:{session_id}"):
+                return HttpResponse(
+                    "Session is currently generating a reply. Please wait a moment.",
+                    status=409,
+                )
+        finally:
+            locks_con.close()
 
         if uploaded_files:
             try:
@@ -1416,7 +1465,10 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
         # Idempotent replay if the turn is already completed or errored on disk.
         if turn_row["status"] == "error":
             if turn_row["content"]:
-                yield format_sse_event("token", _format_token_chunk_html(turn_row["content"]))
+                yield format_sse_event(
+                    "token",
+                    f'<span data-replay="1">{_format_token_chunk_html(turn_row["content"])}</span>',
+                )
             portrait_html = _render_portrait_partial(
                 "neutral",
                 companion_name=companion_cfg.effective_name,
@@ -1436,7 +1488,10 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
             )
             yield format_sse_event("shadow", shadow_html)
             if turn_row["content"]:
-                yield format_sse_event("token", _format_token_chunk_html(turn_row["content"]))
+                yield format_sse_event(
+                    "token",
+                    f'<span data-replay="1">{_format_token_chunk_html(turn_row["content"])}</span>',
+                )
             portrait_html = _render_portrait_partial(
                 settled,
                 companion_name=companion_cfg.effective_name,
@@ -1491,20 +1546,43 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                 started_at_utc=str(turn_row.get("created_at_utc") or ""),
                 is_summary=(tier_cfg.provider == "gemini"),
             )
+        event_q: queue.Queue[tuple[str, Any]] = queue.Queue()
+
+        def _turn_worker() -> None:
+            try:
+                for ev in run_turn(
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    tier_id=tier_id,
+                    turn_mode=selected_mode,
+                    speaker=speaker,
+                    client=client,
+                    models_cfg=models_cfg,
+                    extra_tool_schemas=extra_schemas,
+                    extra_tool_handlers=extra_handlers,
+                    include_thoughts=speaker.is_primary,
+                    native_thinking_debug=debug_flag_enabled,
+                ):
+                    event_q.put(("ev", ev))
+                event_q.put(("end", None))
+            except BaseException as exc:
+                event_q.put(("err", exc))
+
+        worker_ctx = contextvars.copy_context()
+        threading.Thread(target=worker_ctx.run, args=(_turn_worker,), daemon=True).start()
+
         try:
-            for ev in run_turn(
-                session_id=session_id,
-                turn_id=turn_id,
-                tier_id=tier_id,
-                turn_mode=selected_mode,
-                speaker=speaker,
-                client=client,
-                models_cfg=models_cfg,
-                extra_tool_schemas=extra_schemas,
-                extra_tool_handlers=extra_handlers,
-                include_thoughts=speaker.is_primary,
-                native_thinking_debug=debug_flag_enabled,
-            ):
+            while True:
+                try:
+                    kind, payload = event_q.get(timeout=15.0)
+                except queue.Empty:
+                    yield ": keepalive\n\n"
+                    continue
+                if kind == "end":
+                    break
+                if kind == "err":
+                    raise payload
+                ev = payload
                 if ev.event == "portrait":
                     state = ev.data["state"]
                     if state == "thinking":
@@ -1584,7 +1662,7 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                     portrait_scale=companion_cfg.portrait_scale,
                 ),
             )
-            yield format_sse_event("done", html.escape("session locked"))
+            yield format_sse_event("done", html.escape("system error | session locked"))
         except Exception as exc:
             err_msg = f"[Turn failed: {exc}]"
             log_companion_event(
