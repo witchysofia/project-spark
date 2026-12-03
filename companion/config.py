@@ -158,6 +158,8 @@ class CompanionSettings:
     associative_dim_turns: int = 20
     shadow_claim_anchor_trial: bool = False
     guest_readable_human_profile: bool = False
+    typewriter_enabled: bool = True
+    mobile_sticky_portrait: bool = False
     slug: str = ""
     theme: dict[str, str] = field(default_factory=dict)
     message_portrait_crop: dict[str, int | float] = field(
@@ -405,6 +407,14 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     if not isinstance(guest_readable_human, bool):
         raise ConfigError("companion.json 'guest_readable_human_profile' must be a boolean")
 
+    typewriter_enabled = raw.get("typewriter_enabled", True)
+    if not isinstance(typewriter_enabled, bool):
+        raise ConfigError("companion.json 'typewriter_enabled' must be a boolean")
+
+    mobile_sticky_portrait = raw.get("mobile_sticky_portrait", False)
+    if not isinstance(mobile_sticky_portrait, bool):
+        raise ConfigError("companion.json 'mobile_sticky_portrait' must be a boolean")
+
     from companion.entities import validate_theme_dict
 
     try:
@@ -464,6 +474,8 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         associative_dim_turns=assoc_dim_turns,
         shadow_claim_anchor_trial=shadow_claim_anchor_trial,
         guest_readable_human_profile=guest_readable_human,
+        typewriter_enabled=typewriter_enabled,
+        mobile_sticky_portrait=mobile_sticky_portrait,
         slug=slug,
         theme=theme,
         message_portrait_crop=message_portrait_crop,

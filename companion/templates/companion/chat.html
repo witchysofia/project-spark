@@ -60,52 +60,7 @@
     </section>
 
     <section class="sidebar-section">
-      <label class="section-label" for="tier-select">Model (Per-Turn)</label>
-      <select id="tier-select" class="tier-select" name="tier_picker">
-        {% for group in tier_groups %}
-        <optgroup label="{{ group.label }}">
-          {% for opt in group.models %}
-          <option
-            value="{{ opt.value }}"
-            data-supports-vision="{% if opt.supports_vision %}true{% else %}false{% endif %}"
-            data-max-tokens="{{ opt.max_tokens }}"
-            {% if opt.value == selected_tier %}selected{% endif %}
-          >
-            {{ opt.model }}
-          </option>
-          {% endfor %}
-        </optgroup>
-        {% endfor %}
-      </select>
-      <div id="tier-vision-hint" class="tier-vision-hint" aria-live="polite"></div>
-
-      <label class="section-label mode-label" for="mode-toggle">Turn Mode</label>
-      <div
-        id="mode-toggle"
-        class="mode-toggle"
-        role="group"
-        aria-label="Turn mode"
-        data-chat-tool-rounds="{{ chat_tool_rounds|default:4 }}"
-        data-deep-tool-rounds="{{ deep_tool_rounds|default:8 }}"
-      >
-        <button
-          type="button"
-          class="mode-btn{% if selected_mode != 'deep' %} is-active{% endif %}"
-          data-mode="chat"
-          aria-pressed="{% if selected_mode != 'deep' %}true{% else %}false{% endif %}"
-        >Chat</button>
-        <button
-          type="button"
-          class="mode-btn{% if selected_mode == 'deep' %} is-active{% endif %}"
-          data-mode="deep"
-          aria-pressed="{% if selected_mode == 'deep' %}true{% else %}false{% endif %}"
-        >Deep (2&times;)</button>
-      </div>
-      <div id="mode-hint" class="mode-hint" aria-live="polite"></div>
-    </section>
-
-    <section class="sidebar-section">
-      <h2 class="section-label">{% if is_primary_user %}Inspectors{% else %}Your Card{% endif %}</h2>
+      <h2 class="section-label">{% if is_primary_user %}Workspace{% else %}Your Card{% endif %}</h2>
       <div
         class="drawer-tabs"
         id="drawer-tabs"
@@ -115,6 +70,71 @@
         {% if pulse_info and pulse_info.next_run_ts %}data-pulse-next-ts="{{ pulse_info.next_run_ts }}"{% endif %}
         {% if pulse_info and pulse_info.enabled %}data-pulse-enabled="true"{% else %}data-pulse-enabled="false"{% endif %}
       >
+        {% if is_primary_user %}
+        <button
+          type="button"
+          class="btn drawer-tab-btn"
+          data-menu-tab="review"
+          hx-get="{% room_url 'drawer_hub' 'review' %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+        >
+          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>Review</span>
+          <span class="badge {% if pending_draft_count > 0 or unreviewed_change_count > 0 or open_objection_count > 0 or open_suggestion_count > 0 %}has-items{% endif %}" data-menu-badge="review">
+            {{ pending_draft_count|add:unreviewed_change_count|add:open_objection_count|add:open_suggestion_count }}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          class="btn drawer-tab-btn"
+          data-menu-tab="mind"
+          hx-get="{% room_url 'drawer_hub' 'mind' %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+        >
+          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>Mind &amp; Pulses</span>
+          <span class="badge" id="pulse-countdown-badge" data-menu-badge="reflection">pulse</span>
+        </button>
+
+        <button
+          type="button"
+          class="btn drawer-tab-btn"
+          data-menu-tab="shelf"
+          hx-get="{% room_url 'drawer_hub' 'shelf' %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+        >
+          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>Shelf &amp; Diary</span>
+          <span class="badge {% if shelf_over_cap %}is-warn{% endif %}" data-menu-badge="shelf">
+            ~{{ shelf_token_estimate }}/{{ shelf_token_cap }}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          class="btn drawer-tab-btn"
+          data-menu-tab="mailbox"
+          hx-get="{% room_url 'drawer_hub' 'mailbox' %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+        >
+          <span class="drawer-tab-label">Mailbox</span>
+          <span class="badge">letters</span>
+        </button>
+
+        <button
+          type="button"
+          class="btn drawer-tab-btn"
+          data-menu-tab="room"
+          hx-get="{% room_url 'drawer_hub' 'room' %}"
+          hx-target="#drawer-content"
+          hx-swap="innerHTML"
+        >
+          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>Room Settings</span>
+          <span class="badge" data-menu-badge="config">config</span>
+        </button>
+        {% else %}
         <button
           type="button"
           class="btn drawer-tab-btn"
@@ -126,127 +146,6 @@
           <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>My Notes Card</span>
           <span class="badge" data-menu-badge="my_card">audit</span>
         </button>
-
-        {% if is_primary_user %}
-        <button
-          type="button"
-          class="btn drawer-tab-btn"
-          data-menu-tab="drafts"
-          hx-get="{% room_url 'drawer_drafts' %}"
-          hx-target="#drawer-content"
-          hx-swap="innerHTML"
-        >
-          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>Pending Drafts</span>
-          <span class="badge {% if pending_draft_count > 0 or unreviewed_change_count > 0 %}has-items{% endif %}" data-menu-badge="drafts">
-            {{ pending_draft_count|add:unreviewed_change_count }}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          class="btn drawer-tab-btn"
-          data-menu-tab="objections"
-          hx-get="{% room_url 'drawer_objections' %}"
-          hx-target="#drawer-content"
-          hx-swap="innerHTML"
-        >
-          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>Design Objections</span>
-          <span class="badge {% if open_objection_count > 0 %}has-items{% endif %}" data-menu-badge="objections">
-            {{ open_objection_count }}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          class="btn drawer-tab-btn"
-          data-menu-tab="suggestions"
-          hx-get="{% room_url 'drawer_suggestions' %}"
-          hx-target="#drawer-content"
-          hx-swap="innerHTML"
-        >
-          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>Suggestions</span>
-          <span class="badge {% if open_suggestion_count > 0 %}has-items{% endif %}" data-menu-badge="suggestions">
-            {{ open_suggestion_count }}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          class="btn drawer-tab-btn"
-          data-menu-tab="reflection"
-          hx-get="{% room_url 'drawer_reflection' %}"
-          hx-target="#drawer-content"
-          hx-swap="innerHTML"
-        >
-          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>Self-Reflection</span>
-          <span class="badge" id="pulse-countdown-badge" data-menu-badge="reflection">pulse</span>
-        </button>
-
-        <button
-          type="button"
-          class="btn drawer-tab-btn"
-          data-menu-tab="diary"
-          hx-get="{% room_url 'drawer_diary' %}"
-          hx-target="#drawer-content"
-          hx-swap="innerHTML"
-        >
-          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>Private Diary</span>
-          <span class="badge" data-menu-badge="diary">private</span>
-        </button>
-
-        <button
-          type="button"
-          class="btn drawer-tab-btn"
-          data-menu-tab="mailbox"
-          hx-get="{% room_url 'drawer_mailbox' %}"
-          hx-target="#drawer-content"
-          hx-swap="innerHTML"
-        >
-          <span class="drawer-tab-label">Peer Mailbox</span>
-          <span class="badge">letters</span>
-        </button>
-
-        <button
-          type="button"
-          class="btn drawer-tab-btn"
-          data-menu-tab="shelf"
-          hx-get="{% room_url 'drawer_shelf' %}"
-          hx-target="#drawer-content"
-          hx-swap="innerHTML"
-        >
-          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>Shelf Inspector</span>
-          <span class="badge {% if shelf_over_cap %}is-warn{% endif %}" data-menu-badge="shelf">
-            ~{{ shelf_token_estimate }}/{{ shelf_token_cap }}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          class="btn drawer-tab-btn"
-          data-menu-tab="config"
-          hx-get="{% room_url 'drawer_config' %}"
-          hx-target="#drawer-content"
-          hx-swap="innerHTML"
-        >
-          <span class="drawer-tab-label">Room Config</span>
-          <span class="badge" data-menu-badge="config">portrait</span>
-        </button>
-
-        {% if native_thinking_debug %}
-        <button
-          type="button"
-          class="btn drawer-tab-btn"
-          data-menu-tab="thinking"
-          hx-get="{% room_url 'drawer_thinking' %}"
-          hx-target="#drawer-content"
-          hx-swap="innerHTML"
-        >
-          <span class="drawer-tab-label"><span class="attention-dot" aria-hidden="true"></span>Model Thinking</span>
-          <span class="badge {% if thinking_streaming or thinking_count > 0 %}has-items{% endif %}" data-menu-badge="thinking">
-            {% if thinking_streaming %}live{% else %}{{ thinking_count|default:0 }}{% endif %}
-          </span>
-        </button>
-        {% endif %}
         {% endif %}
       </div>
     </section>
@@ -281,6 +180,16 @@
           title="Toggle sidebar"
         ><span class="sidebar-toggle-icon" aria-hidden="true">&#9776;</span><span class="sidebar-toggle-label">Sidebar</span></button>
         <div class="chat-topbar-title" title="{{ active_session.title }}">{{ active_session.title }}</div>
+        {% if is_multi_entity and is_primary_user and house_entities|length > 1 %}
+        <nav class="topbar-room-switcher" aria-label="Switch room">
+          {% for ent in house_entities %}
+          <a
+            href="{% url 'companion:room:index' ent.slug %}"
+            class="btn btn-small topbar-room-link{% if entity_ctx and entity_ctx.slug == ent.slug %} is-active{% endif %}"
+          >{{ ent.display_name }}</a>
+          {% endfor %}
+        </nav>
+        {% endif %}
         <div class="chat-topbar-companion">{{ companion_name }}</div>
       </header>
       <div
@@ -317,6 +226,52 @@
         <input type="hidden" id="composer-mode" name="mode" value="{{ selected_mode|default:'chat' }}">
         <div id="composer-attachments" class="composer-attachments" hidden></div>
         <div id="composer-attachment-error" class="composer-attachment-error" role="alert" hidden></div>
+        <div class="composer-toolbar">
+          <div class="composer-toolbar-controls">
+            <select id="tier-select" class="tier-select composer-tier-select" name="tier_picker" aria-label="Model">
+              {% for group in tier_groups %}
+              <optgroup label="{{ group.label }}">
+                {% for opt in group.models %}
+                <option
+                  value="{{ opt.value }}"
+                  data-supports-vision="{% if opt.supports_vision %}true{% else %}false{% endif %}"
+                  data-max-tokens="{{ opt.max_tokens }}"
+                  {% if opt.value == selected_tier %}selected{% endif %}
+                >
+                  {{ opt.model }}
+                </option>
+                {% endfor %}
+              </optgroup>
+              {% endfor %}
+            </select>
+            <div
+              id="mode-toggle"
+              class="mode-toggle composer-mode-toggle"
+              role="group"
+              aria-label="Turn mode"
+              data-chat-tool-rounds="{{ chat_tool_rounds|default:4 }}"
+              data-deep-tool-rounds="{{ deep_tool_rounds|default:8 }}"
+            >
+              <button
+                type="button"
+                class="mode-btn{% if selected_mode != 'deep' %} is-active{% endif %}"
+                data-mode="chat"
+                aria-pressed="{% if selected_mode != 'deep' %}true{% else %}false{% endif %}"
+              >Chat</button>
+              <button
+                type="button"
+                class="mode-btn{% if selected_mode == 'deep' %} is-active{% endif %}"
+                data-mode="deep"
+                aria-pressed="{% if selected_mode == 'deep' %}true{% else %}false{% endif %}"
+              >Deep (2&times;)</button>
+            </div>
+          </div>
+          <div class="composer-toolbar-meta">
+            <span id="tier-vision-hint" class="tier-vision-hint composer-hint" aria-live="polite"></span>
+            <span id="mode-hint" class="mode-hint composer-hint" aria-live="polite"></span>
+            <button type="button" id="typewriter-skip-btn" class="btn btn-small" hidden>Skip</button>
+          </div>
+        </div>
         <div class="composer-row">
           <input
             type="file"
