@@ -183,6 +183,8 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "associative_dim_turns": raw.get("associative_dim_turns", 20),
             "shadow_claim_anchor_trial": bool(raw.get("shadow_claim_anchor_trial", False)),
             "guest_readable_human_profile": bool(raw.get("guest_readable_human_profile", False)),
+            "typewriter_enabled": bool(raw.get("typewriter_enabled", True)),
+            "mobile_sticky_portrait": bool(raw.get("mobile_sticky_portrait", False)),
         }
     if filename == "outbound.json":
         return {"enabled": bool(raw.get("enabled", False))}

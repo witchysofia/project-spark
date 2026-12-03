@@ -198,6 +198,14 @@
         <input type="checkbox" name="guest_readable_human_profile" {% if companion_cfg.guest_readable_human_profile %}checked{% endif %}>
         <span>Guest-Readable Human Profile</span>
       </label>
+      <label class="config-check">
+        <input type="checkbox" name="typewriter_enabled" {% if companion_cfg.typewriter_enabled %}checked{% endif %}>
+        <span>Typewriter Streaming Effect (uncheck for instant display)</span>
+      </label>
+      <label class="config-check">
+        <input type="checkbox" name="mobile_sticky_portrait" {% if companion_cfg.mobile_sticky_portrait %}checked{% endif %}>
+        <span>Sticky Chat Avatar on Mobile (keeps portrait visible while scrolling long replies)</span>
+      </label>
     </div>
 
     <div style="margin-top: 10px; display: flex; justify-content: flex-end;">

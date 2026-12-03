@@ -18,6 +18,7 @@
 <div class="notice-err">{{ error }}</div>
 {% endif %}
 
+{% if reflection_section == "all" or not reflection_section or reflection_section == "pulses" %}
 <div class="diary-meta-row">
   <span>Unreflected messages (general):</span>
   <span class="badge {% if unreflected_turn_count > 0 %}has-items{% endif %}">{{ unreflected_turn_count }}</span>
@@ -74,7 +75,9 @@
   {% endfor %}
 </div>
 {% endif %}
+{% endif %}
 
+{% if reflection_section == "all" or not reflection_section or reflection_section == "pulses" or reflection_section == "security" %}
 {% if security_config %}
 <div class="card" style="margin-top: 2px;">
   <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px;">
@@ -103,7 +106,9 @@
   </div>
 </div>
 {% endif %}
+{% endif %}
 
+{% if reflection_section == "all" or not reflection_section or reflection_section == "memory" %}
 {% if active_threads %}
 <div class="card" style="margin-top: 2px;">
   <div class="section-label">Active Open Threads ({{ active_threads|length }}/15)</div>
@@ -127,7 +132,9 @@
   {% endfor %}
 </div>
 {% endif %}
+{% endif %}
 
+{% if reflection_section == "all" or not reflection_section or reflection_section == "pulses" %}
 <div class="card" style="margin-top: 4px;">
   <div class="section-label">Presence Override (Current State Only &middot; No History)</div>
   <div style="font-size: 0.72rem; color: var(--text-faint); margin-bottom: 4px;">
@@ -247,7 +254,9 @@
     <button type="submit" class="btn btn-small">Permanence Cycle (5C)</button>
   </form>
 </div>
+{% endif %}
 
+{% if reflection_section == "all" or not reflection_section or reflection_section == "memory" %}
 <div class="card" id="dream-candidates-card" style="margin-top: 8px;">
   <div class="section-label">Dream Candidates (Read-Only &mdash; Waking Companion Endorses)</div>
   <p style="margin: 2px 0 6px 0; font-size: 0.72rem; color: var(--text-faint);">
@@ -377,7 +386,9 @@
   <div style="font-size: 0.74rem; color: var(--text-muted); margin-top: 4px;">No reading ledger entries yet.</div>
   {% endif %}
 </div>
+{% endif %}
 
+{% if reflection_section == "all" or not reflection_section or reflection_section == "pulses" %}
 {% if outcomes %}
 <h3 class="section-label" style="margin-top: 8px;">Actions Taken</h3>
 <ul class="diary-date-list">
@@ -394,7 +405,9 @@
   {% endfor %}
 </ul>
 {% endif %}
+{% endif %}
 
+{% if reflection_section == "all" or not reflection_section or reflection_section == "audit" %}
 {% if reachout_audit %}
 <h3 class="section-label" style="margin-top: 10px;">Reach-Out Audit Log</h3>
 <ul class="diary-date-list">
@@ -437,7 +450,9 @@
   {% endfor %}
 </ul>
 {% endif %}
+{% endif %}
 
+{% if reflection_section == "all" or not reflection_section or reflection_section == "audit" or reflection_section == "security" %}
 {% if nightmares_status %}
 <h3 class="section-label" style="margin-top: 10px;">Nightmares Safety &amp; Waking Reviews</h3>
 <div class="card" style="gap: 4px;">
@@ -516,7 +531,9 @@
 </ul>
 {% endif %}
 {% endif %}
+{% endif %}
 
+{% if reflection_section == "all" or not reflection_section or reflection_section == "audit" %}
 <h3 class="section-label" style="margin-top: 10px;">Decision Stats (Intent Audit)</h3>
 {% if decision_stats.total_opportunities > 0 %}
 <div class="card">
@@ -619,4 +636,5 @@
 <p style="color: var(--text-muted); font-size: 0.82rem;">
   No decision opportunities logged yet. Stats will populate automatically from manual, self-tool, and pulse checks.
 </p>
+{% endif %}
 {% endif %}

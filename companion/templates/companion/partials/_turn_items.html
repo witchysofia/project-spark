@@ -28,7 +28,7 @@
       {% endfor %}
     </div>
     {% endif %}
-    {% if turn.content %}<div class="msg-body">{{ turn.content|linebreaksbr }}</div>{% endif %}
+    {% if turn.content %}<div class="msg-body">{{ turn.content|render_safe_markdown }}</div>{% endif %}
   </article>
   {% elif turn.role == "assistant" and turn.status == "error" %}
   <article class="msg msg-error" id="turn-{{ turn.turn_id }}" role="alert">
@@ -66,7 +66,6 @@
         </span>
       </div>
     </header>
-    {% include "companion/partials/_shadow_details.html" with shadow_note=turn.shadow_note chip_id=turn.chip_id model=turn.model endpoint=turn.endpoint %}
     {% if turn.initiative and turn.initiative.citations %}
     <details class="shadow-details citations-details">
       <summary>Cited Sources ({{ turn.initiative.grounds_type }} &middot; {{ turn.initiative.citations|length }})</summary>
@@ -92,19 +91,23 @@
         <strong>External Source:</strong>
         <a href="{{ turn.initiative.external_source_url }}" target="_blank" rel="noopener noreferrer">{{ turn.initiative.external_domain|default:turn.initiative.external_source_url }}</a>
         {% if turn.initiative.external_source_title %} &mdash; {{ turn.initiative.external_source_title }}{% endif %}
-        {% if not turn.initiative.external_human_reviewed %}
-          {% if turn.initiative.external_origin == "permanence_unattended" or turn.initiative.external_origin == "unattended_permanence" %}
-          <span class="badge is-warn">found unattended &middot; unreviewed</span>
-          {% endif %}
-        {% endif %}
       </div>
       {% if turn.initiative.external_source_excerpt %}
       <div class="external-source-quote-excerpt">{{ turn.initiative.external_source_excerpt }}</div>
       {% endif %}
     </blockquote>
     {% endif %}
-    <div class="msg-body">{{ turn.content|linebreaksbr }}</div>
-    {% include "companion/partials/_emotion_details.html" with emotion=turn.emotion emotion_display=turn.emotion_display emotion_reasoning=turn.emotion_reasoning emotion_source=turn.emotion_source %}
+    <div class="msg-body">{{ turn.content|render_safe_markdown }}</div>
+    {% if turn.shadow_note or turn.emotion_reasoning or turn.emotion_source == "fallback" %}
+    <div class="msg-footer-meta">
+      {% if turn.shadow_note %}
+      {% include "companion/partials/_shadow_details.html" with shadow_note=turn.shadow_note chip_id=turn.chip_id model=turn.model endpoint=turn.endpoint %}
+      {% endif %}
+      {% if turn.emotion_reasoning or turn.emotion_source == "fallback" %}
+      {% include "companion/partials/_emotion_details.html" with emotion=turn.emotion emotion_display=turn.emotion_display emotion_reasoning=turn.emotion_reasoning emotion_source=turn.emotion_source %}
+      {% endif %}
+    </div>
+    {% endif %}
   </article>
   {% endif %}
 {% endfor %}
