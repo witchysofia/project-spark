@@ -345,7 +345,8 @@ class TestChatUiPolishAndLocalTime:
         assert "align-items: flex-start;" in css
         assert "text-align: right;" in css
         assert "object-fit: none;" in css
-        assert "top: -56px;" in css
+        assert "top: var(--msg-portrait-y, -56px);" in css
+        assert "left: var(--msg-portrait-x, -98px);" in css
         assert ".msg-mini-portrait-frame.is-placeholder" in css
         assert ".app-shell.is-sidebar-collapsed" in css
         assert "@media (max-width: 860px)" in css

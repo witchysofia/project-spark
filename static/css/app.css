@@ -647,10 +647,12 @@ body {
   position: absolute;
   top: var(--msg-portrait-y, -56px);
   left: var(--msg-portrait-x, -98px);
-  width: calc(256px * var(--msg-portrait-zoom, 1));
-  height: calc(256px * var(--msg-portrait-zoom, 1));
+  width: 256px;
+  height: 256px;
   max-width: none;
-  object-fit: fill;
+  object-fit: none;
+  transform: scale(var(--msg-portrait-zoom, 1));
+  transform-origin: 0 0;
   image-rendering: -moz-crisp-edges;
   image-rendering: crisp-edges;
   image-rendering: pixelated;
