@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 from django.contrib.auth import get_user_model, login as django_login
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.views import LoginView, LogoutView
+from django.urls import reverse
 from django.http import (
     FileResponse,
     Http404,
@@ -256,17 +257,26 @@ def _theme_context(companion_cfg: Any | None = None) -> dict[str, Any]:
     css_vars["--msg-portrait-zoom"] = f"{float(crop.get('zoom', DEFAULT_MESSAGE_PORTRAIT_CROP['zoom'])):g}"
     multi = is_multi_entity_mode()
     house_name = ""
+    house_entities: list[dict[str, str]] = []
     if multi:
         try:
-            house_name = load_entity_registry().house_name
+            reg = load_entity_registry()
+            house_name = reg.house_name
+            house_entities = [
+                {"slug": ent.slug, "display_name": ent.display_name}
+                for ent in reg.entities
+            ]
         except Exception:
             house_name = "Companion House"
     return {
         "entity_ctx": ctx,
         "is_multi_entity": multi,
         "house_name": house_name,
+        "house_entities": house_entities,
         "entity_theme_css_vars": css_vars,
         "is_light_theme": is_light_theme(theme_dict),
+        "typewriter_enabled": bool(getattr(companion_cfg, "typewriter_enabled", True)),
+        "mobile_sticky_portrait": bool(getattr(companion_cfg, "mobile_sticky_portrait", False)),
     }
 
 
@@ -2112,6 +2122,8 @@ def save_companion_config_view(request: HttpRequest) -> HttpResponse:
             "guest_readable_human_profile": (
                 request.POST.get("guest_readable_human_profile") == "on"
             ),
+            "typewriter_enabled": request.POST.get("typewriter_enabled") == "on",
+            "mobile_sticky_portrait": request.POST.get("mobile_sticky_portrait") == "on",
         }
         saved = save_companion_config_updates(updates)
         notice = (
@@ -2551,10 +2563,202 @@ def _reflection_drawer_context(
 @require_primary_user
 @require_GET
 def drawer_reflection_view(request: HttpRequest) -> HttpResponse:
+    section = (request.GET.get("section") or "all").strip().lower()
+    if section not in {"all", "pulses", "memory", "audit", "security"}:
+        section = "all"
+    ctx = _reflection_drawer_context()
+    ctx["reflection_section"] = section
     return render(
         request,
         "companion/partials/_drawer_reflection.html",
-        _reflection_drawer_context(),
+        ctx,
+    )
+
+
+@login_required
+@require_primary_user
+@require_GET
+def drawer_hub_view(request: HttpRequest, hub_slug: str) -> HttpResponse:
+    slug = str(hub_slug or "").strip().lower()
+    requested_sub = (request.GET.get("sub") or "").strip().lower()
+    cfg = load_companion_config()
+    ent = get_active_entity()
+    kw = {"entity_slug": ent.slug} if ent else {}
+    prefix = "companion:room:" if ent else "companion:"
+    refl_base = reverse(f"{prefix}drawer_reflection", kwargs=kw)
+
+    def _render_refl_section(sec: str) -> str:
+        ctx = _reflection_drawer_context()
+        ctx["reflection_section"] = sec
+        return render_to_string(
+            "companion/partials/_drawer_reflection.html", ctx, request=request
+        )
+
+    if slug == "review":
+        draft_count = len(list_drafts(status="pending")) + len(
+            list_autonomous_changes(review_status="unreviewed")
+        )
+        sug_count = len(list_suggestions(status="open"))
+        obj_count = len(list_design_objections(status="open"))
+        sub_tabs = [
+            {
+                "id": "drafts",
+                "label": "Drafts & Changes",
+                "url": reverse(f"{prefix}drawer_drafts", kwargs=kw),
+                "badge": str(draft_count),
+                "attention": draft_count > 0,
+                "render": lambda: drawer_drafts_view(request).content.decode("utf-8"),
+            },
+            {
+                "id": "suggestions",
+                "label": "Suggestions",
+                "url": reverse(f"{prefix}drawer_suggestions", kwargs=kw),
+                "badge": str(sug_count),
+                "attention": sug_count > 0,
+                "render": lambda: drawer_suggestions_view(request).content.decode("utf-8"),
+            },
+            {
+                "id": "objections",
+                "label": "Objections",
+                "url": reverse(f"{prefix}drawer_objections", kwargs=kw),
+                "badge": str(obj_count),
+                "attention": obj_count > 0,
+                "render": lambda: drawer_objections_view(request).content.decode("utf-8"),
+            },
+        ]
+        title = "Review"
+    elif slug == "mind":
+        sub_tabs = [
+            {
+                "id": "pulses",
+                "label": "Status & Pulses",
+                "url": f"{refl_base}?section=pulses",
+                "badge": "",
+                "attention": False,
+                "render": lambda: _render_refl_section("pulses"),
+            },
+            {
+                "id": "memory",
+                "label": "Memory & Threads",
+                "url": f"{refl_base}?section=memory",
+                "badge": "",
+                "attention": False,
+                "render": lambda: _render_refl_section("memory"),
+            },
+            {
+                "id": "audit",
+                "label": "Audit & Stats",
+                "url": f"{refl_base}?section=audit",
+                "badge": "",
+                "attention": False,
+                "render": lambda: _render_refl_section("audit"),
+            },
+        ]
+        title = "Mind & Pulses"
+    elif slug == "shelf":
+        sub_tabs = [
+            {
+                "id": "shelf",
+                "label": "Shelf",
+                "url": reverse(f"{prefix}drawer_shelf", kwargs=kw),
+                "badge": "",
+                "attention": False,
+                "render": lambda: drawer_shelf_view(request).content.decode("utf-8"),
+            },
+            {
+                "id": "diary",
+                "label": "Private Diary",
+                "url": reverse(f"{prefix}drawer_diary", kwargs=kw),
+                "badge": "",
+                "attention": False,
+                "render": lambda: drawer_diary_view(request).content.decode("utf-8"),
+            },
+            {
+                "id": "my_card",
+                "label": "My Card",
+                "url": reverse(f"{prefix}drawer_my_card", kwargs=kw),
+                "badge": "",
+                "attention": False,
+                "render": lambda: drawer_my_card_view(request).content.decode("utf-8"),
+            },
+        ]
+        title = "Shelf & Diary"
+    elif slug == "mailbox":
+        sub_tabs = [
+            {
+                "id": "mailbox",
+                "label": "Peer Mailbox",
+                "url": reverse(f"{prefix}drawer_mailbox", kwargs=kw),
+                "badge": "",
+                "attention": False,
+                "render": lambda: drawer_mailbox_view(request).content.decode("utf-8"),
+            },
+        ]
+        title = "Mailbox"
+    elif slug == "room":
+        sub_tabs = [
+            {
+                "id": "config",
+                "label": "Portrait & Config",
+                "url": reverse(f"{prefix}drawer_config", kwargs=kw),
+                "badge": "",
+                "attention": False,
+                "render": lambda: drawer_config_view(request).content.decode("utf-8"),
+            },
+            {
+                "id": "guests",
+                "label": "Guest Access",
+                "url": reverse(f"{prefix}drawer_guests", kwargs=kw),
+                "badge": "",
+                "attention": False,
+                "render": lambda: drawer_guests_view(request).content.decode("utf-8"),
+            },
+            {
+                "id": "security",
+                "label": "Security & Alerts",
+                "url": f"{refl_base}?section=security",
+                "badge": "",
+                "attention": False,
+                "render": lambda: _render_refl_section("security"),
+            },
+        ]
+        if is_native_thinking_debug_enabled():
+            sub_tabs.append(
+                {
+                    "id": "thinking",
+                    "label": "Model Thinking",
+                    "url": reverse(f"{prefix}drawer_thinking", kwargs=kw),
+                    "badge": "",
+                    "attention": False,
+                    "render": lambda: drawer_thinking_view(request).content.decode("utf-8"),
+                }
+            )
+        title = f"Room Settings · {cfg.effective_name}"
+    else:
+        raise Http404(f"Unknown drawer hub: {slug}")
+
+    active_sub = sub_tabs[0]
+    for st in sub_tabs:
+        if st["id"] == requested_sub:
+            active_sub = st
+            break
+
+    initial_body_html = active_sub["render"]()
+    safe_tabs = [
+        {k: v for k, v in st.items() if k != "render"} for st in sub_tabs
+    ]
+    active_sub_safe = {k: v for k, v in active_sub.items() if k != "render"}
+
+    return render(
+        request,
+        "companion/partials/_drawer_hub.html",
+        {
+            "hub_slug": slug,
+            "hub_title": title,
+            "sub_tabs": safe_tabs,
+            "active_sub": active_sub_safe,
+            "initial_body_html": initial_body_html,
+        },
     )
 
 

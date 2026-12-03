@@ -370,3 +370,132 @@ class TestChatUiPolishAndLocalTime:
         # Do not reference block-scoped appShell from top-level drawer open/close handlers.
         assert 'if (appShell) appShell.classList.add("is-drawer-open")' not in html_src
         assert 'if (appShell) appShell.classList.remove("is-drawer-open")' not in html_src
+        # Hub forms inside #hub-tab-body must be retargeted so submits keep hub tabs intact.
+        assert "function retargetHubForms(" in html_src
+
+
+class TestUiRefinementV2:
+    def test_render_safe_markdown_escapes_xss_and_formats_markdown(self) -> None:
+        from companion.templatetags.companion_tags import render_safe_markdown
+
+        raw = (
+            "Hello **world** and *italics* with `inline_code`.\n"
+            "- first item\n"
+            "- second item\n"
+            "```python\n"
+            "print('<script>alert(1)</script>')\n"
+            "```\n"
+            "<img src=x onerror=alert(1)>"
+        )
+        rendered = render_safe_markdown(raw)
+        assert "<strong>world</strong>" in rendered
+        assert "<em>italics</em>" in rendered
+        assert '<code class="md-inline-code">inline_code</code>' in rendered
+        assert '<ul class="md-list">' in rendered
+        assert "<li>first item</li>" in rendered
+        assert '<pre class="md-code-block"><code>' in rendered
+        assert "<script>" not in rendered
+        assert "<img " not in rendered
+        assert "&lt;script&gt;" in rendered
+        assert "&lt;img src=x onerror=alert(1)&gt;" in rendered
+
+    def test_server_rendered_hubs_and_reflection_sections(
+        self, isolated_ui_env: dict[str, Any]
+    ) -> None:
+        client = Client()
+        assert client.login(username="sofia", password="sofia-test-password") is True
+
+        # Each hub renders its initial sub-tab inline server-side (no "Loading..." placeholder)
+        for hub_slug, expected_tab, expected_inline_content in (
+            ("review", 'data-hub-subtab="drafts"', "Recent Autonomous Changes"),
+            ("mind", 'data-hub-subtab="pulses"', "Unreflected messages"),
+            ("shelf", 'data-hub-subtab="shelf"', "Send Proposal to Companion"),
+            ("mailbox", "Mailbox", "Inbound Ledger"),
+            ("room", 'data-hub-subtab="guests"', "Chat Message Portrait Alignment"),
+        ):
+            resp = client.get(f"/drawers/hub/{hub_slug}/")
+            assert resp.status_code == 200
+            html_body = resp.content.decode("utf-8")
+            assert expected_tab in html_body
+            assert expected_inline_content in html_body
+            assert "Loading&hellip;" not in html_body
+
+        for section in ("pulses", "memory", "audit", "security"):
+            resp = client.get(f"/drawers/reflection/?section={section}")
+            assert resp.status_code == 200
+
+    def test_typewriter_and_mobile_sticky_portrait_config_persistence(
+        self, isolated_ui_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        cfg_dir = isolated_ui_env["data_dir"].parent / "config"
+        shutil.copytree(Path(settings.COMPANION_CONFIG_DIR), cfg_dir)
+        monkeypatch.setattr(companion_views, "is_multi_entity_mode", lambda: False)
+        with override_settings(COMPANION_CONFIG_DIR=cfg_dir):
+            client = Client()
+            assert client.login(username="sofia", password="sofia-test-password") is True
+
+            resp = client.post(
+                "/config/companion/save/",
+                {
+                    "crop_x": "-98",
+                    "crop_y": "-56",
+                    "crop_zoom": "1.0",
+                    "portrait_scale": "1",
+                    "timezone": "UTC",
+                    "shelf_token_cap": "5000",
+                    "max_cue_autoload": "2",
+                    "associative_recall_mode": "shadow",
+                    "associative_min_cosine": "0.62",
+                    "associative_cold_min_cosine": "0.78",
+                    "associative_max_stm": "2",
+                    "associative_max_ltm": "3",
+                    "associative_max_tokens": "500",
+                    "associative_warm_turns": "6",
+                    "associative_dim_turns": "20",
+                    "mobile_sticky_portrait": "on",
+                    # omit typewriter_enabled -> False
+                },
+            )
+            assert resp.status_code == 200
+            page_resp = client.get("/", follow=True)
+            assert page_resp.status_code == 200
+            page_html = page_resp.content.decode("utf-8")
+            assert 'data-typewriter-enabled="0"' in page_html
+            assert "is-sticky-mobile-portrait" in page_html
+            # Portrait stays in sidebar; composer toolbar holds model picker & turn mode
+            sidebar_html = page_html.split('<aside class="sidebar">', 1)[1].split("</aside>", 1)[0]
+            assert 'id="portrait-stage"' in sidebar_html
+            composer_html = page_html.split('<form', 1)[1]
+            assert 'class="composer-toolbar"' in composer_html
+            assert 'id="tier-select"' in composer_html
+            assert 'id="mode-toggle"' in composer_html
+
+    def test_turn_keeps_shadow_on_top_and_emotion_on_bottom(
+        self, isolated_ui_env: dict[str, Any]
+    ) -> None:
+        con = open_turns_db()
+        try:
+            sess = create_session(con, title="Order Check", owner_username="sofia")
+            create_turn(
+                con,
+                session_id=sess["session_id"],
+                role="assistant",
+                speaker="Companion",
+                content="Hello **world**",
+                shadow_note="Internal shadow check",
+                emotion="curious",
+                emotion_reasoning="Noticed a pattern",
+                status="done",
+            )
+        finally:
+            con.close()
+
+        client = Client()
+        assert client.login(username="sofia", password="sofia-test-password") is True
+        resp = client.get(f"/sessions/{sess['session_id']}/")
+        assert resp.status_code == 200
+        html_body = resp.content.decode("utf-8")
+        shadow_idx = html_body.index("Internal shadow check")
+        body_idx = html_body.index("<strong>world</strong>")
+        emotion_idx = html_body.index("Noticed a pattern")
+        assert shadow_idx < body_idx < emotion_idx
