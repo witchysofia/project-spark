@@ -982,3 +982,124 @@ def test_turn_loop_inhouse_letter_does_not_taint_live_writes(tmp_path: Path) -> 
     assert card_path.is_file()
     card_data = json.loads(card_path.read_text(encoding="utf-8"))
     assert any(c.get("id") == "inhouse-card-1" for c in card_data.get("claims", []))
+
+
+def test_hidden_external_bare_count_noop_dedupe_readonly_mode_and_opened_by_me(tmp_path: Path) -> None:
+    """Regression for sug_c00ae4d7b406 + sug_7ba69efd4a9f + Azoth's bare-count/dedupe/read-only synthesis."""
+    env = _setup_isolated_env(tmp_path)
+    t0 = dt.datetime(2026, 12, 2, 16, 0, 0, tzinfo=dt.timezone.utc)
+    out_cfg = tmp_path / "outbound.json"
+    out_cfg.write_text(json.dumps({"enabled": False}), encoding="utf-8")
+
+    ext_subj = "SECRET_HAND_CARRIED_SUBJECT_404"
+    ext_body = "Hand-carried external letter body."
+    ext1 = receive_inbound_letter(
+        sender="collette",
+        subject=ext_subj,
+        body=ext_body,
+        delivery_mode="host_carried",
+        mailbox_dir=env["mailbox_dir"],
+        now_utc=t0,
+    )
+
+    # 1. Unified counts: inbox_unopened is 0 (in-house), external_unopened_hidden is 1 (bare count only)
+    counts = build_mailbox_wake_counts(mailbox_dir=env["mailbox_dir"], inhouse_only=True)
+    assert counts["inbox_unopened"] == 0
+    assert counts["external_unopened_hidden"] == 1
+
+    cycle_kwargs = dict(
+        turns_db_path=env["turns_db"],
+        locks_db_path=env["locks_db"],
+        shelf_dir=env["shelf_dir"],
+        library_dir=env["library_dir"],
+        mailbox_dir=env["mailbox_dir"],
+        stats_dir=env["stats_dir"],
+        logs_dir=env["logs_dir"],
+        switches_dir=env["switches_dir"],
+        companion_cfg_path=env["comp_cfg"],
+        outbound_cfg_path=out_cfg,
+    )
+
+    # 2. First reply wake runs on bare count (ZERO sender/subject leak, NO taint -> load_block allowed),
+    #    then resident chooses no_op -> deduplicated so the next cycle skips with 0 LLM calls!
+    client_noop = StrictScriptedLLMClient(
+        [],
+        [
+            _complete_res("", tool_calls=(ToolCall("m1", "load_block", {"block_id": "positions"}),)),
+            _complete_res('{"decision": "no_op"}'),
+        ],
+    )
+    r1 = run_mailbox_cycle(
+        trigger="pulse",
+        skip_when_no_unopened=True,
+        client=client_noop,
+        now_fn=lambda: t0,
+        **cycle_kwargs,
+    )
+    assert r1.ran is True
+    wake_user_msg = client_noop.complete_calls[0]["messages"][0]["content"]
+    assert "external_unopened_hidden: 1" in wake_user_msg
+    assert ext_subj not in wake_user_msg
+    assert "collette" not in wake_user_msg.lower()
+    # No taint on bare count: load_block succeeded!
+    m1_res = json.loads(client_noop.complete_calls[1]["messages"][-1]["content"])
+    assert m1_res.get("status") != "refused"
+
+    # Second pulse cycle with the exact same hidden letter -> skipped_empty (deduplicated, 0 LLM calls!)
+    client_skip = StrictScriptedLLMClient([], [])
+    r2 = run_mailbox_cycle(
+        trigger="pulse",
+        skip_when_no_unopened=True,
+        client=client_skip,
+        now_fn=lambda: t0 + dt.timedelta(minutes=5),
+        **cycle_kwargs,
+    )
+    assert r2.ran is False
+    assert r2.reason == "skipped_empty"
+    assert r2.llm_calls == 0
+
+    # 3. Opting into read-only external mode when outbound.enabled=False unlocks external mailbox_list
+    #    (with opened_by_me: false -> true) and open, disables memory tools, and refuses external send!
+    client_ro = StrictScriptedLLMClient(
+        [],
+        [
+            _complete_res(
+                "",
+                tool_calls=(
+                    ToolCall("ro0", "mailbox_enable_outbound_mode", {}),
+                    ToolCall("ro1", "mailbox_list", {}),
+                    ToolCall("ro2", "mailbox_open_letter", {"letter_id": ext1["letter_id"]}),
+                    ToolCall("ro3", "load_block", {"block_id": "positions"}),
+                    ToolCall(
+                        "ro4",
+                        "mailbox_queue_letter",
+                        {"recipient": "collette", "subject": "Reply", "body": "Blocked outbound"},
+                    ),
+                ),
+            ),
+            _complete_res('{"decision": "done"}'),
+        ],
+    )
+    r3 = run_mailbox_cycle(
+        trigger="manual",
+        skip_when_no_unopened=False,
+        client=client_ro,
+        now_fn=lambda: t0 + dt.timedelta(minutes=10),
+        **cycle_kwargs,
+    )
+    assert r3.ran is True
+    ro_results = {
+        m["tool_call_id"]: json.loads(m["content"])
+        for m in client_ro.complete_calls[1]["messages"]
+        if m.get("role") == "tool"
+    }
+    assert ro_results["ro0"]["mode"] == "external_readonly"
+    assert ro_results["ro1"]["inbound"][0]["opened_by_me"] is False
+    assert ro_results["ro2"]["ok"] is True
+    assert ro_results["ro3"]["status"] == "refused"
+    assert ro_results["ro4"]["status"] == "refused"
+    assert "read-only" in ro_results["ro4"]["error"].lower()
+
+    # After opening, list_mailbox_summary reports opened_by_me: True (sug_7ba69efd4a9f)!
+    post_summary = list_mailbox_summary(mailbox_dir=env["mailbox_dir"], inhouse_only=False)
+    assert post_summary["inbound"][0]["opened_by_me"] is True
