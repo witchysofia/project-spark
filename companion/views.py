@@ -32,6 +32,7 @@ from zoneinfo import ZoneInfo
 from django.contrib.auth import get_user_model, login as django_login
 from django.contrib.auth.decorators import login_required
 from django.contrib.auth.views import LoginView, LogoutView
+from django.urls import reverse
 from django.http import (
     FileResponse,
     Http404,
