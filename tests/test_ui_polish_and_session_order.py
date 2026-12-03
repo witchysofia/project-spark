@@ -351,3 +351,145 @@ class TestChatUiPolishAndLocalTime:
         assert ".app-shell.is-sidebar-collapsed" in css
         assert "@media (max-width: 860px)" in css
         assert "height: 100dvh;" in css
+
+
+class TestUiUxOverhaulPhases1To3:
+    def test_render_safe_markdown_escapes_xss_and_formats_markdown(self) -> None:
+        from companion.templatetags.companion_tags import render_safe_markdown
+
+        raw = (
+            "Hello **world** and *italics* with `inline_code`.\n"
+            "- first item\n"
+            "- second item\n"
+            "```python\n"
+            "print('<script>alert(1)</script>')\n"
+            "```\n"
+            "<img src=x onerror=alert(1)>"
+        )
+        rendered = render_safe_markdown(raw)
+        assert "<strong>world</strong>" in rendered
+        assert "<em>italics</em>" in rendered
+        assert '<code class="md-inline-code">inline_code</code>' in rendered
+        assert '<ul class="md-list">' in rendered
+        assert "<li>first item</li>" in rendered
+        assert '<pre class="md-code-block"><code>' in rendered
+        assert "<script>" not in rendered
+        assert "<img " not in rendered
+        assert "&lt;script&gt;" in rendered
+        assert "&lt;img src=x onerror=alert(1)&gt;" in rendered
+
+    def test_drawer_hubs_and_reflection_section_filters(
+        self, isolated_ui_env: dict[str, Any]
+    ) -> None:
+        client = Client()
+        assert client.login(username="sofia", password="sofia-test-password") is True
+
+        for hub_slug, expected_marker in (
+            ("review", 'data-hub-subtab="drafts"'),
+            ("mind", 'data-hub-subtab="pulses"'),
+            ("shelf", 'data-hub-subtab="shelf"'),
+            ("mailbox", "/drawers/mailbox/"),
+            ("room", 'data-hub-subtab="guests"'),
+        ):
+            resp = client.get(f"/drawers/hub/{hub_slug}/")
+            assert resp.status_code == 200
+            html_body = resp.content.decode("utf-8")
+            assert expected_marker in html_body
+
+        for section in ("pulses", "memory", "audit", "security"):
+            resp = client.get(f"/drawers/reflection/?section={section}")
+            assert resp.status_code == 200
+
+    def test_typewriter_and_mobile_sticky_portrait_config_persistence(
+        self, isolated_ui_env: dict[str, Any]
+    ) -> None:
+        client = Client()
+        assert client.login(username="sofia", password="sofia-test-password") is True
+
+        resp = client.post(
+            "/config/companion/save/",
+            {
+                "crop_x": "-98",
+                "crop_y": "-56",
+                "crop_zoom": "1.0",
+                "portrait_scale": "1",
+                "timezone": "UTC",
+                "shelf_token_cap": "5000",
+                "max_cue_autoload": "2",
+                "associative_recall_mode": "shadow",
+                "associative_min_cosine": "0.62",
+                "associative_cold_min_cosine": "0.78",
+                "associative_max_stm": "2",
+                "associative_max_ltm": "3",
+                "associative_max_tokens": "500",
+                "associative_warm_turns": "6",
+                "associative_dim_turns": "20",
+                "mobile_sticky_portrait": "on",
+                # omit typewriter_enabled -> False
+            },
+        )
+        assert resp.status_code == 200
+        page_resp = client.get("/", follow=True)
+        assert page_resp.status_code == 200
+        page_html = page_resp.content.decode("utf-8")
+        assert 'data-typewriter-enabled="0"' in page_html
+        assert "is-sticky-mobile-portrait" in page_html
+
+    def test_session_turns_after_skips_orphaned_pending_and_unicode_header(
+        self, isolated_ui_env: dict[str, Any]
+    ) -> None:
+        con = open_turns_db()
+        try:
+            sess = create_session(con, title="Café Nocturne — 🌙", owner_username="sofia")
+            u_turn = create_turn(
+                con,
+                session_id=sess["session_id"],
+                role="user",
+                speaker="Sofia",
+                content="Hello",
+                status="done",
+            )
+            p_turn = create_turn(
+                con,
+                session_id=sess["session_id"],
+                role="assistant",
+                speaker="Companion",
+                content="",
+                status="pending",
+            )
+            f_turn = create_turn(
+                con,
+                session_id=sess["session_id"],
+                role="assistant",
+                speaker="Companion",
+                content="Reach-out arrived",
+                status="done",
+            )
+        finally:
+            con.close()
+
+        client = Client()
+        assert client.login(username="sofia", password="sofia-test-password") is True
+
+        # Passing the orphaned pending turn_id must still resolve and return the newer final turn
+        after_resp = client.get(
+            f"/sessions/{sess['session_id']}/turns/after/?after_turn_id={p_turn['turn_id']}"
+        )
+        assert after_resp.status_code == 200
+        assert "Reach-out arrived" in after_resp.content.decode("utf-8")
+        assert u_turn["turn_id"] not in after_resp.content.decode("utf-8")
+
+        # Unicode active session title uses ASCII-safe URL encoding in header
+        sess_resp = client.get(f"/partials/sessions/?active_session_id={sess['session_id']}")
+        assert sess_resp.status_code == 200
+        encoded_hdr = sess_resp.headers.get("X-Active-Session-Title-Url", "")
+        assert encoded_hdr
+        assert "Caf%C3%A9" in encoded_hdr
+
+    def test_light_theme_css_parity_and_mobile_sticky_portrait_rule(self) -> None:
+        css_path = Path(settings.COMPANION_STATIC_DIR) / "css" / "app.css"
+        css = css_path.read_text(encoding="utf-8")
+        assert "body.is-light-theme .diff-block" in css
+        assert "--card-title-color" in css
+        assert "body.is-sticky-mobile-portrait .msg-assistant .msg-header-with-portrait" in css
+

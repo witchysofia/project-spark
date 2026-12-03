@@ -523,7 +523,8 @@ def test_live_reachout_turns_after_sessions_partial_and_hidden_pill_css(tmp_path
             # partials/sessions renders updated rows with hidden pill now that reach-out is read
             plist = client.get(f"/partials/sessions/?active_session_id={sid}")
             assert plist.status_code == 200
-            assert plist["X-Active-Session-Title"] == "Evening Chat"
+            from urllib.parse import unquote
+            assert unquote(plist["X-Active-Session-Title-Url"]) == "Evening Chat"
             phtml = plist.content.decode("utf-8")
             assert "Evening Chat" in phtml
             assert 'class="session-unread-pill" hidden' in phtml

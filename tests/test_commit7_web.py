@@ -198,9 +198,10 @@ class TestPortraitsAndStaticAssets:
             assert f'<optgroup label="{tier_label}">' in html_body
         # Local favicon declared so browsers do not 404 on /favicon.ico.
         assert 'rel="icon" type="image/png" href="/static/portraits/neutral.png"' in html_body
-        # Portrait stage lives inside the left <aside class="sidebar"> rather than above #chat-stream.
-        sidebar_html = html_body.split('<aside class="sidebar">', 1)[1].split("</aside>", 1)[0]
-        assert 'id="portrait-stage"' in sidebar_html
+        # Portrait stage lives inside the toggleable <aside id="portrait-dock"> rather than above #chat-stream.
+        dock_html = html_body.split('<aside id="portrait-dock"', 1)[1].split("</aside>", 1)[0]
+        assert 'id="portrait-stage"' in dock_html
+        assert 'id="portrait-dock-toggle"' in html_body
 
 
 class TestTwoStepPostAndSseFlow:
