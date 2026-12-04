@@ -275,7 +275,7 @@ class TestTryoutsReverseShelfProposalAndVisibility:
             suggestions_dir=tmp_path / "data" / "suggestions",
             stats_dir=tmp_path / "data" / "stats",
         )
-        assert "opt_in_capabilities: format_shelf=off, tryouts_draft=off, read_no_reply=off" in inv_off
+        assert "opt_in_capabilities: format_shelf=off, tryouts_draft=off, read_no_reply=off, typing_indicator=off" in inv_off
 
         inv_on = _build_runtime_inventory(
             now_utc=now,
@@ -291,7 +291,7 @@ class TestTryoutsReverseShelfProposalAndVisibility:
             suggestions_dir=tmp_path / "data" / "suggestions",
             stats_dir=tmp_path / "data" / "stats",
         )
-        assert "opt_in_capabilities: format_shelf=off, tryouts_draft=on, read_no_reply=on" in inv_on
+        assert "opt_in_capabilities: format_shelf=off, tryouts_draft=on, read_no_reply=on, typing_indicator=off" in inv_on
         assert "read_no_reply_recent: 0 (7d)" in inv_on
 
     def test_room_config_ui_enforces_tryouts_file_presence(self, tmp_path: Path) -> None:

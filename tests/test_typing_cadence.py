@@ -1,0 +1,389 @@
+"""Tests for typing-cadence buffering, dispatch delay, and reassessment failsafe (`sug_268d3d954c48`).
+
+Verifies:
+- `POST /sessions/<sid>/typing/` accepts strictly integer `char_count` + boolean `enabled`,
+  rejects any draft text payload with `400`, and returns `403` for guests.
+- Client toggle Off produces `composer_typing: disabled_by_user` in `<turn_context>`
+  (distinct from `0` chars).
+- Measured `typing_char_count` and `typing_checked_at_utc` persist on the turn record
+  in `turns.sqlite` and appear in `read_session_turns`.
+- Dispatch-delay superseding cancels an unstarted pending turn when a second message arrives
+  mid-delay (`0` LLM calls on superseded turn).
+- Reassessment failsafe (`schedule_buffering_reassessment`):
+  - Waits with 0 LLM calls while character count keeps increasing.
+  - Cancels immediately with 0 LLM calls when a new message arrives.
+  - Wakes on stall or clearing to 0 with measured delta and non-demanding guidance.
+  - Wakes at `max_checks` while still typing with `wake_reason="max_checks_reached"` so the
+    companion can freely decide whether to answer or hold passively.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import threading
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from django.contrib.auth import get_user_model
+from django.test import Client, override_settings
+
+from companion.auth import TRUST_PRIMARY, SpeakerIdentity
+from companion.config import load_models_config
+from companion.engine.turn_loop import run_turn
+from companion.engine.typing_state import (
+    cancel_buffering_reassessment,
+    clear_all_typing_state,
+    read_typing_snapshot,
+    register_dispatch_waiter,
+    schedule_buffering_reassessment,
+    supersede_dispatch_waiters,
+    update_typing_signal,
+)
+from companion.guards.db import (
+    cancel_pending_turn,
+    create_session,
+    create_turn,
+    get_turn,
+    open_turns_db,
+)
+from companion.llm.client import LLMClient, StreamChunk, ToolCall
+from companion.memory.library import materialize_starter_library
+from companion.memory.router import read_session_turns_for_tool
+from companion.memory.shelf import materialize_starter_shelf
+
+
+@pytest.fixture(autouse=True)
+def _clean_typing_state() -> Iterator[None]:
+    clear_all_typing_state()
+    yield
+    clear_all_typing_state()
+
+
+class _ScriptedTypingLLM(LLMClient):
+    def __init__(self, stream_rounds: list[list[StreamChunk]]) -> None:
+        super().__init__()
+        self._stream_rounds = list(stream_rounds)
+        self.stream_calls: list[dict[str, Any]] = []
+
+    def stream_chat(
+        self,
+        tier: Any,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        **_extra: Any,
+    ) -> Iterator[StreamChunk]:
+        self.stream_calls.append(
+            {
+                "system_prompt": system_prompt,
+                "messages": list(messages),
+                "tool_names": [str(t.get("name") or "") for t in (tools or [])],
+            }
+        )
+        for ch in self._stream_rounds.pop(0):
+            yield ch
+
+
+def _setup_room(tmp_path: Path, **cfg_overrides: Any) -> dict[str, Path]:
+    data_dir = tmp_path / "data"
+    cfg_dir = tmp_path / "config"
+    shelf_dir = materialize_starter_shelf(data_dir / "shelf")
+    lib_dir = materialize_starter_library(data_dir / "library")
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "name": "Morgana",
+        "primary_username": "sofia",
+        "primary_display_name": "Sofia",
+        "timezone": "UTC",
+        "portrait_scale": 1,
+        "read_no_reply_enabled": True,
+        "typing_indicator_enabled": True,
+        "typing_dispatch_delay_seconds": 2.5,
+        "typing_reassess_delay_seconds": 8.0,
+        "typing_reassess_max_checks": 6,
+    }
+    cfg.update(cfg_overrides)
+    (cfg_dir / "companion.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    repo_models = Path(__file__).resolve().parent.parent / "config" / "models.json"
+    (cfg_dir / "models.json").write_text(repo_models.read_text(encoding="utf-8"), encoding="utf-8")
+    return {
+        "cfg_dir": cfg_dir,
+        "data_dir": data_dir,
+        "shelf_dir": shelf_dir,
+        "library_dir": lib_dir,
+        "turns_db": data_dir / "db" / "turns.sqlite",
+        "locks_db": data_dir / "db" / "locks.sqlite",
+    }
+
+
+class TestTypingSignalEndpointAndPrivacy:
+    def test_primary_count_only_and_rejects_draft_text_and_guests(self, tmp_path: Path) -> None:
+        ws = _setup_room(tmp_path)
+        con = open_turns_db(ws["turns_db"])
+        try:
+            sid = create_session(con, owner_username="sofia", title="Typing")["session_id"]
+        finally:
+            con.close()
+
+        User = get_user_model()
+        sofia, _ = User.objects.get_or_create(username="sofia")
+        sofia.set_password("pw")
+        sofia.save()
+        guest, _ = User.objects.get_or_create(username="guest_visitor")
+        guest.set_password("pw")
+        guest.save()
+
+        p_client = Client()
+        p_client.force_login(sofia)
+        g_client = Client()
+        g_client.force_login(guest)
+
+        with override_settings(
+            BASE_DIR=tmp_path,
+            COMPANION_CONFIG_DIR=ws["cfg_dir"],
+            COMPANION_DATA_DIR=ws["data_dir"],
+        ):
+            # Guests are strictly forbidden (primary-only feature)
+            r_guest = g_client.post(
+                f"/sessions/{sid}/typing/",
+                data=json.dumps({"char_count": 12, "enabled": True}),
+                content_type="application/json",
+            )
+            assert r_guest.status_code == 403
+
+            # Rejects any draft prose field
+            r_text = p_client.post(
+                f"/sessions/{sid}/typing/",
+                data=json.dumps({"char_count": 12, "enabled": True, "text": "secret draft"}),
+                content_type="application/json",
+            )
+            assert r_text.status_code == 400
+
+            # Accepts integer char_count only
+            r_ok = p_client.post(
+                f"/sessions/{sid}/typing/",
+                data=json.dumps({"char_count": 47, "enabled": True}),
+                content_type="application/json",
+            )
+            assert r_ok.status_code == 204
+            snap = read_typing_snapshot("default", sid, "sofia")
+            assert snap.enabled is True
+            assert snap.char_count == 47
+            assert "47 chars in send box" in snap.to_prompt_line()
+
+            # Client toggle Off reports disabled_by_user (distinct from 0)
+            r_off = p_client.post(
+                f"/sessions/{sid}/typing/",
+                data=json.dumps({"char_count": 0, "enabled": False}),
+                content_type="application/json",
+            )
+            assert r_off.status_code == 204
+            snap_off = read_typing_snapshot("default", sid, "sofia")
+            assert snap_off.enabled is False
+            assert snap_off.char_count is None
+            assert "disabled_by_user" in snap_off.to_prompt_line()
+
+
+class TestTurnContextMetadataAndSuperseding:
+    def test_typing_metadata_injected_into_turn_context_and_persisted(self, tmp_path: Path) -> None:
+        ws = _setup_room(tmp_path)
+        con = open_turns_db(ws["turns_db"])
+        try:
+            sid = create_session(con, owner_username="sofia", title="Cadence")["session_id"]
+            create_turn(con, session_id=sid, role="user", content="First part...", status="done", speaker="Sofia")
+            asst = create_turn(con, session_id=sid, role="assistant", content="", status="pending", chip_id="cheap", speaker="Morgana")
+            tid = asst["turn_id"]
+        finally:
+            con.close()
+
+        t0 = dt.datetime(2026, 12, 4, 23, 5, 0, tzinfo=dt.timezone.utc)
+        update_typing_signal("default", sid, "sofia", char_count=52, enabled=True, now_epoch=t0.timestamp())
+        snap = read_typing_snapshot("default", sid, "sofia", now_utc=t0)
+
+        llm = _ScriptedTypingLLM(
+            [
+                [
+                    StreamChunk(kind="text", text="<shadow>Sofia is actively typing a second message (52 chars).</shadow>"),
+                    StreamChunk(
+                        kind="done",
+                        tool_calls=(
+                            ToolCall(
+                                id="tc_buf",
+                                name="mark_read_no_reply",
+                                arguments={"silence_kind": "buffering", "reason": "Waiting on 52 chars in progress"},
+                            ),
+                        ),
+                        prompt_tokens=80,
+                        completion_tokens=15,
+                        model="deepseek-flash",
+                        endpoint="https://api.deepseek.com",
+                    ),
+                ]
+            ]
+        )
+        events = list(
+            run_turn(
+                session_id=sid,
+                turn_id=tid,
+                tier_id="cheap",
+                client=llm,
+                models_cfg=load_models_config(ws["cfg_dir"] / "models.json"),
+                turns_db_path=ws["turns_db"],
+                locks_db_path=ws["locks_db"],
+                shelf_dir=ws["shelf_dir"],
+                library_dir=ws["library_dir"],
+                stats_dir=ws["data_dir"] / "stats",
+                logs_dir=ws["data_dir"] / "logs",
+                companion_cfg_path=ws["cfg_dir"] / "companion.json",
+                speaker=SpeakerIdentity(
+                    username="sofia", display_name="Sofia", is_primary=True, trust_tier=TRUST_PRIMARY
+                ),
+                typing_snapshot=snap,
+                now_fn=lambda: t0,
+            )
+        )
+        assert [e for e in events if e.event == "done"][0].data["silence_kind"] == "buffering"
+
+        # Block 3 <turn_context> saw exact measured char count and opt_in_capabilities
+        b3 = str(llm.stream_calls[0]["messages"][-1]["content"])
+        assert "composer_typing: 52 chars in send box (checked 2026-12-04T23:05:00Z)" in b3
+        assert "typing_indicator=on" in b3
+
+        # Persisted on turn record & surfaced in read_session_turns
+        con = open_turns_db(ws["turns_db"])
+        try:
+            row = get_turn(con, tid)
+            assert row is not None
+            assert row["typing_char_count"] == 52
+            assert row["typing_checked_at_utc"] == "2026-12-04T23:05:00Z"
+        finally:
+            con.close()
+
+        rb = read_session_turns_for_tool(sid, turns_db_path=ws["turns_db"], now_utc=t0)
+        silent_item = [t for t in rb["turns"] if t["turn_id"] == tid][0]
+        assert silent_item["typing_char_count"] == 52
+        assert silent_item["typing_checked_at_utc"] == "2026-12-04T23:05:00Z"
+
+    def test_dispatch_waiter_superseding_and_pending_turn_cancellation(self, tmp_path: Path) -> None:
+        ws = _setup_room(tmp_path)
+        con = open_turns_db(ws["turns_db"])
+        try:
+            sid = create_session(con, owner_username="sofia", title="Burst")["session_id"]
+            a1 = create_turn(con, session_id=sid, role="assistant", content="", status="pending", speaker="Morgana")
+            ev = register_dispatch_waiter("default", sid, a1["turn_id"])
+            assert not ev.is_set()
+            superseded = supersede_dispatch_waiters("default", sid, except_turn_id="newer_turn")
+            assert a1["turn_id"] in superseded
+            assert ev.is_set()
+            assert cancel_pending_turn(con, a1["turn_id"]) is True
+            assert get_turn(con, a1["turn_id"]) is None
+        finally:
+            con.close()
+
+    def test_incoming_burst_cadence_line_reports_count_span_and_gaps(self) -> None:
+        from companion.engine.turn_loop import _build_incoming_burst_line
+
+        base = dt.datetime(2026, 12, 4, 23, 14, 2, tzinfo=dt.timezone.utc).timestamp()
+        # Single user message -> empty (no clutter)
+        assert _build_incoming_burst_line(
+            [{"role": "user", "status": "done", "started_at": base, "created_at_utc": "2026-12-04T23:14:02Z"}]
+        ) == ""
+
+        # 4 messages spanning a buffering hold -> all 4 counted with exact span & gaps
+        turns = [
+            {"role": "assistant", "status": "done", "started_at": base - 100},
+            {"role": "user", "status": "done", "started_at": base, "created_at_utc": "2026-12-04T23:14:02Z"},
+            {"role": "assistant", "status": "read_no_reply", "silence_kind": "buffering", "started_at": base + 3},
+            {"role": "user", "status": "done", "started_at": base + 18, "created_at_utc": "2026-12-04T23:14:20Z"},
+            {"role": "user", "status": "done", "started_at": base + 80, "created_at_utc": "2026-12-04T23:15:22Z"},
+            {"role": "user", "status": "done", "started_at": base + 158, "created_at_utc": "2026-12-04T23:16:40Z"},
+        ]
+        line = _build_incoming_burst_line(turns)
+        assert line == (
+            "incoming_burst: 4 user messages "
+            "(2026-12-04T23:14:02Z to 2026-12-04T23:16:40Z; gaps: +18s, +62s, +78s)"
+        )
+
+
+class TestReassessmentFailsafe:
+    def test_waits_while_increasing_then_wakes_at_max_checks_with_full_context(self) -> None:
+        sid = "sess_max"
+        update_typing_signal("morgana", sid, "sofia", char_count=20, enabled=True)
+        resolved: list[tuple[Any, dict[str, Any]]] = []
+        done_ev = threading.Event()
+
+        def _resolve(snap: Any, meta: dict[str, Any]) -> None:
+            resolved.append((snap, meta))
+            done_ev.set()
+
+        # Keep increasing count across 3 checks
+        def _typer() -> None:
+            for cnt in (45, 90, 140):
+                time.sleep(0.05)
+                update_typing_signal("morgana", sid, "sofia", char_count=cnt, enabled=True)
+
+        threading.Thread(target=_typer, daemon=True).start()
+        schedule_buffering_reassessment(
+            entity_slug="morgana",
+            session_id=sid,
+            username="sofia",
+            initial_char_count=20,
+            initial_checked_at_utc="2026-12-04T23:05:00Z",
+            reassess_delay_seconds=0.07,
+            max_checks=2,
+            resolve_fn=_resolve,
+        )
+        assert done_ev.wait(timeout=2.0)
+        assert len(resolved) == 1
+        snap, meta = resolved[0]
+        assert meta["wake_reason"] == "max_checks_reached"
+        assert meta["checks_done"] == 2
+        assert meta["max_checks"] == 2
+        prompt_line = snap.to_prompt_line(reassessment=meta)
+        assert "max_checks_reached" in prompt_line
+        assert "still_typing" in prompt_line
+
+    def test_wakes_immediately_on_stall_or_zero_and_cancels_on_new_message(self) -> None:
+        sid = "sess_stall"
+        update_typing_signal("morgana", sid, "sofia", char_count=30, enabled=True)
+        resolved: list[tuple[Any, dict[str, Any]]] = []
+        done_ev = threading.Event()
+
+        schedule_buffering_reassessment(
+            entity_slug="morgana",
+            session_id=sid,
+            username="sofia",
+            initial_char_count=30,
+            initial_checked_at_utc="2026-12-04T23:05:00Z",
+            reassess_delay_seconds=0.06,
+            max_checks=6,
+            resolve_fn=lambda snap, meta: (resolved.append((snap, meta)), done_ev.set()),
+        )
+        assert done_ev.wait(timeout=2.0)
+        assert len(resolved) == 1
+        snap, meta = resolved[0]
+        assert meta["wake_reason"] == "stalled"
+        assert meta["checks_done"] == 1
+        assert "without asking 'you there?'" in snap.to_prompt_line(reassessment=meta)
+
+        # Cancellation before timer fires -> 0 resolve calls
+        sid_cancel = "sess_cancel"
+        called: list[bool] = []
+        t = schedule_buffering_reassessment(
+            entity_slug="morgana",
+            session_id=sid_cancel,
+            username="sofia",
+            initial_char_count=15,
+            initial_checked_at_utc="2026-12-04T23:05:00Z",
+            reassess_delay_seconds=0.5,
+            max_checks=6,
+            resolve_fn=lambda _s, _m: called.append(True),
+        )
+        assert cancel_buffering_reassessment("morgana", sid_cancel) is True
+        t.join(timeout=1.0)
+        assert called == []

@@ -292,17 +292,19 @@ class TestMarkReadNoReplyEngine:
         )
         assert [e for e in ev2 if e.event == "done"][0].data["status"] == "read_no_reply"
 
-        # History in turn 2 must render turn 1 strictly as third-person state (no untagged drift)
+        # History in turn 2 must render turn 1 strictly as third-person state (with its shadow, no untagged drift)
         t2_messages = llm2.stream_calls[0]["messages"]
         assert any(
-            m["role"] == "assistant" and m["content"] == READ_NO_REPLY_HISTORY_MARKER
+            m["role"] == "assistant"
+            and m["content"].startswith(READ_NO_REPLY_HISTORY_MARKER)
+            and "<shadow>Not engaging with that right now.</shadow>" in m["content"]
             for m in t2_messages
         )
         assert not _has_untagged_assistant_messages(t2_messages)
         # Runtime inventory (inside dynamic Block 3 <turn_context>) reflects exact count (1 prior silent turn before turn 2)
         last_user_content = str(t2_messages[-1]["content"])
         assert "read_no_reply_recent: 1 (7d)" in last_user_content
-        assert "opt_in_capabilities: format_shelf=off, tryouts_draft=off, read_no_reply=on" in last_user_content
+        assert "opt_in_capabilities: format_shelf=off, tryouts_draft=off, read_no_reply=on, typing_indicator=off" in last_user_content
 
         # Decision log recorded both with empty reason
         dlog_path = resolve_decision_log_path(ws["stats_dir"])
@@ -321,7 +323,11 @@ class TestMarkReadNoReplyEngine:
             from companion.guards.db import list_session_turns
 
             hist, _ = _recent_messages_from_turns(list_session_turns(con, sid), exclude_turn_id="")
-            assert hist.count({"role": "assistant", "content": READ_NO_REPLY_HISTORY_MARKER}) == 2
+            silent_hist = [
+                m for m in hist
+                if m["role"] == "assistant" and str(m["content"]).startswith(READ_NO_REPLY_HISTORY_MARKER)
+            ]
+            assert len(silent_hist) == 2
         finally:
             con.close()
 
@@ -472,10 +478,11 @@ class TestMarkReadNoReplyEngine:
             resp = client.get(f"/sessions/{sid}/")
             assert resp.status_code == 200
             html_body = resp.content.decode("utf-8")
-            assert "Read &mdash; no reply" in html_body
             assert "✓✓ Read · no reply" in html_body
             assert "PRIVATE INTERNAL THOUGHT" not in html_body
-            assert "msg-silent-receipt" in html_body
+            # Minimal UI: zero companion-side card rendered for read_no_reply
+            assert "msg-silent-receipt" not in html_body
+            assert "Read &mdash; no reply" not in html_body
 
 
 class TestReadIndicatorsAndUI:
@@ -569,12 +576,196 @@ class TestReadIndicatorsAndUI:
             html_body = resp.content.decode("utf-8")
             assert "✓✓ Read" in html_body
             assert "✓✓ Read · no reply" in html_body
-            assert "Read &mdash; no reply" in html_body
-            assert "Primary sees shadow" in html_body
+            # Minimal UI: zero companion-side card or shadow rendered in chat transcript for silence
+            assert "msg-silent-receipt" not in html_body
+            assert "Primary sees shadow" not in html_body
 
             # Completed silent turn replays cleanly on SSE endpoint with data-turn-status="read_no_reply"
             sse_resp = client.get(f"/turns/{silent_tid}/stream/")
             assert sse_resp.status_code == 200
             sse_body = b"".join(sse_resp.streaming_content).decode("utf-8")
             assert 'data-turn-status="read_no_reply"' in sse_body
-            assert ("Read &mdash; no reply" in sse_body or "Read — no reply" in sse_body)
+
+    def test_silence_reasoning_persists_and_surfaces_across_all_readback_paths(
+        self, tmp_path: Path
+    ) -> None:
+        from companion.guards.db import list_unrecorded_turns, list_unreflected_turns
+        from companion.memory.diary import _format_compressed_older_digest, _format_unrecorded_transcript
+        from companion.memory.router import read_session_turns_for_tool, search_archive
+
+        ws = _setup_workspace(tmp_path, read_no_reply_enabled=True)
+        con = open_turns_db(ws["turns_db"])
+        try:
+            sid = create_session(con, owner_username="sofia", title="Silence Trail")["session_id"]
+        finally:
+            con.close()
+
+        t0 = dt.datetime(2026, 12, 4, 22, 40, tzinfo=dt.timezone.utc)
+        llm1 = _ScriptedSilentLLM(
+            stream_rounds=[
+                [
+                    StreamChunk(
+                        kind="text",
+                        text="<shadow>Holding off so I don't reply defensively.</shadow>",
+                    ),
+                    StreamChunk(
+                        kind="done",
+                        tool_calls=(
+                            ToolCall(
+                                id="tc_r1",
+                                name="mark_read_no_reply",
+                                arguments={
+                                    "silence_kind": "declining",
+                                    "reason": "Need a beat before answering this question",
+                                },
+                            ),
+                        ),
+                        prompt_tokens=90,
+                        completion_tokens=12,
+                        model="deepseek-flash",
+                        endpoint="https://api.deepseek.com",
+                    ),
+                ]
+            ]
+        )
+        tid1, ev1 = _run_one_turn(
+            ws,
+            session_id=sid,
+            user_text="Why did you pause?",
+            llm=llm1,
+            speaker=_primary_speaker(),
+            now_utc=t0,
+        )
+        done1 = [e for e in ev1 if e.event == "done"][0]
+        assert done1.data["status"] == "read_no_reply"
+        assert done1.data["silence_kind"] == "declining"
+        assert done1.data["silence_reason"] == "Need a beat before answering this question"
+
+        # Add a second user message + normal reply so silent turn sits right between two user turns
+        llm2 = _ScriptedSilentLLM(
+            stream_rounds=[
+                [
+                    StreamChunk(
+                        kind="text",
+                        text="<shadow>Ready now.</shadow>\nopened: neutral\nHere is my answer.\n<emotion>neutral | calm</emotion>",
+                    ),
+                    StreamChunk(
+                        kind="done",
+                        prompt_tokens=110,
+                        completion_tokens=18,
+                        model="deepseek-flash",
+                        endpoint="https://api.deepseek.com",
+                    ),
+                ]
+            ]
+        )
+        _run_one_turn(
+            ws,
+            session_id=sid,
+            user_text="Take your time.",
+            llm=llm2,
+            speaker=_primary_speaker(),
+            now_utc=t0 + dt.timedelta(minutes=2),
+        )
+
+        # 1. Block 2 active history included the silence kind, reason, and shadow without drift
+        t2_msgs = llm2.stream_calls[0]["messages"]
+        assert any(
+            m["role"] == "assistant"
+            and "kind=declining" in m["content"]
+            and "Need a beat before answering this question" in m["content"]
+            and "<shadow>Holding off so I don't reply defensively.</shadow>" in m["content"]
+            for m in t2_msgs
+        )
+        assert not _has_untagged_assistant_messages(t2_msgs)
+
+        # 2. read_session_turns shows the silent turn in exact position between the two user turns
+        readback = read_session_turns_for_tool(
+            sid,
+            limit=20,
+            turns_db_path=ws["turns_db"],
+            now_utc=t0 + dt.timedelta(minutes=5),
+        )
+        assert readback["found"] is True
+        turns = readback["turns"]
+        assert len(turns) == 4  # u1, silent a1, u2, done a2
+        silent_row = turns[1]
+        assert silent_row["turn_id"] == tid1
+        assert silent_row["status"] == "read_no_reply"
+        assert silent_row["silence_kind"] == "declining"
+        assert silent_row["silence_reason"] == "Need a beat before answering this question"
+        assert silent_row["shadow_note"] == "Holding off so I don't reply defensively."
+        assert "chose not to speak" in silent_row["content"]
+
+        # 3. search_archive finds the silent turn by its recorded reason
+        sr = search_archive(
+            "beat before answering",
+            turns_db_path=ws["turns_db"],
+            archive_dir=ws["archive_dir"],
+        )
+        assert any(
+            m.get("turn_id") == tid1 and m.get("status") == "read_no_reply"
+            for m in sr["matches"]
+        )
+
+        # 4. self_reflection & diary queries and transcript formatters include silent turns
+        con = open_turns_db(ws["turns_db"])
+        try:
+            unref = list_unreflected_turns(con)
+            unrec = list_unrecorded_turns(con)
+            assert any(r["turn_id"] == tid1 for r in unref)
+            assert any(r["turn_id"] == tid1 for r in unrec)
+            transcript = _format_unrecorded_transcript(
+                unrec,
+                companion_name="Morgana",
+                primary_username="sofia",
+                primary_display_name="Sofia",
+            )
+            assert "chose not to speak" in transcript
+            assert "kind=declining" in transcript
+            assert "Need a beat before answering this question" in transcript
+            assert "Holding off so I don't reply defensively." in transcript
+            digest = _format_compressed_older_digest(
+                unrec,
+                companion_name="Morgana",
+                primary_username="sofia",
+                primary_display_name="Sofia",
+            )
+            assert "chose not to speak" in digest
+        finally:
+            con.close()
+
+    def test_buffering_silence_resolved_by_later_reply_upgrades_user_receipt(self) -> None:
+        turns = [
+            {"turn_id": "u1", "role": "user", "status": "done", "content": "Wait...", "created_at_utc": "2026-12-04T10:00:00Z"},
+            {
+                "turn_id": "a1",
+                "role": "assistant",
+                "status": "read_no_reply",
+                "silence_kind": "buffering",
+                "content": "",
+                "created_at_utc": "2026-12-04T10:00:03Z",
+            },
+            {
+                "turn_id": "a2",
+                "role": "assistant",
+                "status": "done",
+                "content": "Resolved reply.",
+                "created_at_utc": "2026-12-04T10:00:12Z",
+            },
+            {"turn_id": "u2", "role": "user", "status": "done", "content": "Declined msg", "created_at_utc": "2026-12-04T10:01:00Z"},
+            {
+                "turn_id": "a3",
+                "role": "assistant",
+                "status": "read_no_reply",
+                "silence_kind": "declining",
+                "content": "",
+                "created_at_utc": "2026-12-04T10:01:03Z",
+            },
+        ]
+        enriched = _enrich_turns_for_template(turns)
+        by_id = {t["turn_id"]: t for t in enriched}
+        assert by_id["u1"]["read_receipt"]["state"] == "read"
+        assert by_id["u1"]["read_receipt"]["label"] == "✓✓ Read"
+        assert by_id["u2"]["read_receipt"]["state"] == "read_no_reply"
+        assert by_id["u2"]["read_receipt"]["label"] == "✓✓ Read · no reply"
