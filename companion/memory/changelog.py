@@ -96,6 +96,23 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
         raise
 
 
+def _normalize_timestamp_utc(raw: str) -> str:
+    """Normalize any ISO 8601 timestamp (including local offsets like `-03:00`) to UTC `...Z`."""
+    cleaned = str(raw or "").strip()
+    if not cleaned:
+        return ""
+    iso = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
+    try:
+        parsed = dt.datetime.fromisoformat(iso)
+    except ValueError:
+        return cleaned
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    else:
+        parsed = parsed.astimezone(dt.timezone.utc)
+    return parsed.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _empty_store() -> dict[str, Any]:
     return {
         "last_synced_sha": "",
@@ -188,6 +205,10 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "format_shelf_enabled": bool(raw.get("format_shelf_enabled", False)),
             "tryouts_draft_enabled": bool(raw.get("tryouts_draft_enabled", False)),
             "read_no_reply_enabled": bool(raw.get("read_no_reply_enabled", False)),
+            "typing_indicator_enabled": bool(raw.get("typing_indicator_enabled", False)),
+            "typing_dispatch_delay_seconds": float(raw.get("typing_dispatch_delay_seconds", 2.5)),
+            "typing_reassess_delay_seconds": float(raw.get("typing_reassess_delay_seconds", 8.0)),
+            "typing_reassess_max_checks": int(raw.get("typing_reassess_max_checks", 6)),
         }
     if filename == "outbound.json":
         return {"enabled": bool(raw.get("enabled", False))}
@@ -543,7 +564,7 @@ def _collect_git_events(
         events.append(
             ChangelogEvent(
                 id=event_id,
-                timestamp_utc=iso_ts,
+                timestamp_utc=_normalize_timestamp_utc(iso_ts),
                 source="git_commit",
                 title=subject,
                 details=details,
@@ -570,6 +591,16 @@ def sync_changelog(
     existing_ids = {str(ev.get("id")) for ev in store["events"] if isinstance(ev, dict)}
     changed = False
     added_events: list[ChangelogEvent] = []
+
+    # 0. Idempotently normalize any pre-existing offset-aware timestamps to true UTC `Z`.
+    for item in store["events"]:
+        if not isinstance(item, dict):
+            continue
+        raw_ts = str(item.get("timestamp_utc") or "")
+        norm_ts = _normalize_timestamp_utc(raw_ts)
+        if norm_ts and norm_ts != raw_ts:
+            item["timestamp_utc"] = norm_ts
+            changed = True
 
     now_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
     now_iso = now_dt.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -695,7 +726,7 @@ def load_changelog_events(
         out.append(
             ChangelogEvent(
                 id=str(item["id"]),
-                timestamp_utc=str(item.get("timestamp_utc") or ""),
+                timestamp_utc=_normalize_timestamp_utc(str(item.get("timestamp_utc") or "")),
                 source=str(item.get("source") or "unknown"),
                 title=str(item.get("title") or ""),
                 details=tuple(str(d) for d in (item.get("details") or [])),
@@ -752,7 +783,7 @@ def render_unseen_changelog_block(
             f"({omitted} earlier unseen events omitted here; call `read_changelog` to inspect full history.)"
         )
     for ev in shown:
-        ts_short = ev.timestamp_utc[:19] if ev.timestamp_utc else ""
+        ts_short = _normalize_timestamp_utc(ev.timestamp_utc) if ev.timestamp_utc else ""
         header = f"- [{ev.source} | {ev.id} | {ts_short}] {ev.title}"
         if ev.details:
             detail_preview = ", ".join(ev.details[:6])
