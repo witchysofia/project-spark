@@ -425,7 +425,11 @@ class TestUsageDashboardViewsAndAuth:
         guest_client = Client()
         guest_client.force_login(guest)
 
-        with override_settings(COMPANION_CONFIG_DIR=cfg_dir, COMPANION_DATA_DIR=data_dir):
+        with override_settings(
+            BASE_DIR=tmp_path,
+            COMPANION_CONFIG_DIR=cfg_dir,
+            COMPANION_DATA_DIR=data_dir,
+        ):
             # Guests get 403 on all usage GET and POST routes
             assert guest_client.get("/house/usage/").status_code == 403
             assert guest_client.get("/usage/").status_code == 403
@@ -485,3 +489,119 @@ class TestUsageDashboardViewsAndAuth:
             assert r_bad.status_code == 200
             assert "note is required" in r_bad.content.decode("utf-8")
             assert len(load_model_rates(cfg_dir / "model_rates.json")) == 1
+
+    def test_multi_entity_house_usage_routes_and_changelog_broadcast(self, tmp_path: Path) -> None:
+        cfg_dir = tmp_path / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        repo_models = Path(__file__).resolve().parent.parent / "config" / "models.json"
+        models_text = repo_models.read_text(encoding="utf-8")
+
+        entities_dir = tmp_path / "entities"
+        entities_dir.mkdir(parents=True, exist_ok=True)
+        for slug, name in (("azoth", "Azoth"), ("second", "Second")):
+            ent_root = entities_dir / slug
+            materialize_starter_shelf(ent_root / "data" / "shelf")
+            (ent_root / "config").mkdir(parents=True, exist_ok=True)
+            (ent_root / "config" / "models.json").write_text(models_text, encoding="utf-8")
+            (ent_root / "config" / "companion.json").write_text(
+                json.dumps(
+                    {
+                        "name": name,
+                        "primary_username": "sofia",
+                        "primary_display_name": "Sofia",
+                        "timezone": "UTC",
+                        "portrait_scale": 1,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            record_cache_telemetry_event(
+                turn_id=f"t_{slug}",
+                session_id=f"s_{slug}",
+                session_turn_index=0,
+                round_index=0,
+                chip_id="cheap",
+                model="deepseek-flash",
+                provider="openai_compatible",
+                endpoint="https://api.deepseek.com",
+                prompt_tokens=100_000,
+                completion_tokens=10_000,
+                cache_read_tokens=50_000,
+                uncached_input_tokens=50_000,
+                cache_reporting_status="reported_hit",
+                operation="chat",
+                stats_dir=ent_root / "data" / "stats",
+                now_utc=dt.datetime.now(dt.timezone.utc),
+            )
+
+        (entities_dir / "registry.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "house_name": "Test House",
+                    "entities": [
+                        {"entity_id": "ent_azoth", "slug": "azoth", "display_name": "Azoth", "enabled": True},
+                        {"entity_id": "ent_second", "slug": "second", "display_name": "Second", "enabled": True},
+                    ],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        User = get_user_model()
+        sofia, _ = User.objects.get_or_create(username="sofia")
+        sofia.set_password("pw")
+        sofia.save()
+        guest, _ = User.objects.get_or_create(username="guest_visitor")
+        guest.set_password("pw")
+        guest.save()
+
+        primary_client = Client()
+        primary_client.force_login(sofia)
+        guest_client = Client()
+        guest_client.force_login(guest)
+
+        with override_settings(
+            BASE_DIR=tmp_path,
+            COMPANION_CONFIG_DIR=cfg_dir,
+            COMPANION_DATA_DIR=tmp_path / "data",
+        ):
+            assert guest_client.get("/house/usage/").status_code == 403
+            assert guest_client.get("/e/azoth/usage/").status_code == 403
+
+            r_house = primary_client.get("/house/usage/")
+            assert r_house.status_code == 200
+            house_html = r_house.content.decode("utf-8")
+            assert "Test House" in house_html
+            assert "Azoth" in house_html
+            assert "Second" in house_html
+
+            r_room = primary_client.get("/e/azoth/usage/")
+            assert r_room.status_code == 200
+            assert "Azoth" in r_room.content.decode("utf-8")
+
+            r_add = primary_client.post(
+                "/house/usage/rates/add/",
+                {
+                    "provider": "openai_compatible",
+                    "model": "deepseek-flash",
+                    "effective_from": "2026-01-01T00:00:00Z",
+                    "currency": "USD",
+                    "input_uncached_per_mtok": "0.28",
+                    "input_cached_per_mtok": "0.028",
+                    "output_per_mtok": "0.42",
+                    "note": "House multi-entity verified rate",
+                },
+                HTTP_HX_REQUEST="true",
+            )
+            assert r_add.status_code == 200
+            assert "Appended rate" in r_add.content.decode("utf-8")
+
+            # Both enabled residents received the rate_table_update changelog event
+            for slug in ("azoth", "second"):
+                cl_evs = load_changelog_events(
+                    changelog_path=entities_dir / slug / "data" / "changelog.json"
+                )
+                assert any(e.source == "rate_table_update" for e in cl_evs)

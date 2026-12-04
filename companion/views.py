@@ -3617,7 +3617,7 @@ def _usage_dashboard_sources(
     if scope == "house" and is_multi_entity_mode():
         reg = load_entity_registry()
         sources: list[dict[str, Any]] = []
-        for ent in list_entities(include_disabled=False):
+        for ent in list_entities(enabled_only=True):
             sources.append(
                 {
                     "slug": ent.slug,

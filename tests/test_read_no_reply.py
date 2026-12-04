@@ -465,6 +465,7 @@ class TestMarkReadNoReplyEngine:
         client = Client()
         client.force_login(guest_user)
         with override_settings(
+            BASE_DIR=tmp_path,
             COMPANION_CONFIG_DIR=ws["cfg_path"].parent,
             COMPANION_DATA_DIR=ws["turns_db"].parent.parent,
         ):
@@ -559,6 +560,7 @@ class TestReadIndicatorsAndUI:
         client = Client()
         client.force_login(sofia)
         with override_settings(
+            BASE_DIR=tmp_path,
             COMPANION_CONFIG_DIR=ws["cfg_path"].parent,
             COMPANION_DATA_DIR=ws["turns_db"].parent.parent,
         ):

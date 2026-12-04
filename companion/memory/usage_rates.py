@@ -193,7 +193,7 @@ def _resolve_target_changelog_paths(
         if is_multi_entity_mode():
             return [
                 ent.data_dir / "changelog.json"
-                for ent in list_entities(include_disabled=False)
+                for ent in list_entities(enabled_only=True)
             ]
     except Exception:
         pass

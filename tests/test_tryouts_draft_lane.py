@@ -311,7 +311,11 @@ class TestTryoutsReverseShelfProposalAndVisibility:
         client = Client()
         client.force_login(user)
 
-        with override_settings(COMPANION_CONFIG_DIR=cfg_dir, COMPANION_DATA_DIR=data_dir):
+        with override_settings(
+            BASE_DIR=tmp_path,
+            COMPANION_CONFIG_DIR=cfg_dir,
+            COMPANION_DATA_DIR=data_dir,
+        ):
             # Missing tryouts.md -> fail-closed error, flag stays False
             resp_fail = client.post(
                 "/config/companion/save/",
