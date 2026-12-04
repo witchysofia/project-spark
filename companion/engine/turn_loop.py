@@ -120,7 +120,7 @@ from companion.memory.associative import (
     post_turn_associative_update,
     recall_associative_memories,
 )
-from companion.memory.stats import record_decision_event
+from companion.memory.stats import load_decision_events, record_decision_event
 from companion.memory.cache_telemetry import (
     build_prompt_segments,
     record_cache_telemetry_event,
@@ -327,6 +327,56 @@ _stream_chat_supports_kwarg = _callable_supports_kwarg
 def _stream_chat_supports_tool_choice(stream_chat_fn: Callable[..., Any]) -> bool:
     """Return True if `stream_chat_fn` accepts a `tool_choice` keyword argument."""
     return _callable_supports_kwarg(stream_chat_fn, "tool_choice")
+
+
+READ_NO_REPLY_HISTORY_MARKER = "(system state: incoming message was read; no reply was sent)"
+
+MARK_READ_NO_REPLY_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "mark_read_no_reply",
+    "description": (
+        "Mark the incoming message as read and end this turn with deliberate silence "
+        "(no visible reply, no reason required). Call with NO visible prose; an optional "
+        "private <shadow> note is allowed but never required."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {},
+    },
+}
+
+
+def _count_recent_read_no_reply(
+    *,
+    stats_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+    window_days: int = 7,
+) -> int:
+    ref = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ref.tzinfo is None:
+        ref = ref.replace(tzinfo=dt.timezone.utc)
+    else:
+        ref = ref.astimezone(dt.timezone.utc)
+    cutoff = ref - dt.timedelta(days=max(1, int(window_days)))
+    cnt = 0
+    for ev in load_decision_events(stats_dir=stats_dir):
+        if str(ev.get("kind") or "") != "read_no_reply":
+            continue
+        raw_ts = str(ev.get("timestamp_utc") or "").strip()
+        if not raw_ts:
+            cnt += 1
+            continue
+        try:
+            iso = raw_ts[:-1] + "+00:00" if raw_ts.endswith("Z") else raw_ts
+            ev_dt = dt.datetime.fromisoformat(iso)
+            if ev_dt.tzinfo is None:
+                ev_dt = ev_dt.replace(tzinfo=dt.timezone.utc)
+            else:
+                ev_dt = ev_dt.astimezone(dt.timezone.utc)
+            if ev_dt >= cutoff:
+                cnt += 1
+        except ValueError:
+            cnt += 1
+    return cnt
 
 
 def _fence_raw_format_fallback(raw_output: str, failed_assertions: list[str]) -> str:
@@ -914,6 +964,7 @@ def _build_runtime_inventory(
     attention_clip_line: str = "",
     include_tool_help: bool = True,
     native_thinking_debug: bool = False,
+    companion_cfg: Any | None = None,
 ) -> str:
     """Build a `[RUNTIME INVENTORY]` snapshot (measured once at turn start in Block 3)."""
     utc_dt = (
@@ -1081,6 +1132,24 @@ def _build_runtime_inventory(
                 lines.append(str(fmt_summary["inventory_line"]))
             except Exception:
                 pass
+            fmt_on = bool(
+                getattr(companion_cfg, "format_shelf_enabled", shelf.format_shelf_active)
+                if companion_cfg is not None
+                else shelf.format_shelf_active
+            )
+            try_on = bool(getattr(companion_cfg, "tryouts_draft_enabled", False))
+            rnr_on = bool(getattr(companion_cfg, "read_no_reply_enabled", False))
+            lines.append(
+                f"opt_in_capabilities: format_shelf={'on' if fmt_on else 'off'}, "
+                f"tryouts_draft={'on' if try_on else 'off'}, "
+                f"read_no_reply={'on' if rnr_on else 'off'}"
+            )
+            if rnr_on:
+                try:
+                    rnr_cnt = _count_recent_read_no_reply(stats_dir=stats_dir, now_utc=utc_dt)
+                    lines.append(f"read_no_reply_recent: {rnr_cnt} (7d)")
+                except Exception:
+                    pass
         if turns_con is not None:
             try:
                 recent_s = list_sessions_with_counts(
@@ -1168,6 +1237,8 @@ _SYNTHETIC_SHADOW_ERRORS: frozenset[str] = frozenset(
 
 def _format_assistant_history_content(row: dict[str, Any]) -> str:
     """Rehydrate stored `<shadow>`, `opened: <slug>`, and inline `<emotion>` tags so chat history demonstrates the format."""
+    if str(row.get("status") or "") == "read_no_reply":
+        return READ_NO_REPLY_HISTORY_MARKER
     visible = _sanitize_leaked_tool_markup((row.get("content") or "").strip())
     parts: list[str] = []
     shadow = (row.get("shadow_note") or "").strip()
@@ -1197,6 +1268,8 @@ def _has_untagged_assistant_messages(messages: list[dict[str, Any]]) -> bool:
         if msg.get("role") != "assistant":
             continue
         text = str(msg.get("content") or "")
+        if text.strip() == READ_NO_REPLY_HISTORY_MARKER:
+            continue
         if "<shadow>" not in text or "<emotion>" not in text:
             return True
     return False
@@ -1214,7 +1287,7 @@ def _recent_messages_from_turns(
     for row in turns:
         if row["turn_id"] == exclude_turn_id:
             continue
-        if row["status"] != "done":
+        if row["status"] not in ("done", "read_no_reply"):
             continue
         if row["role"] not in ("user", "assistant"):
             continue
@@ -2351,7 +2424,7 @@ def run_turn(
             r
             for r in all_session_turns
             if r["turn_id"] != turn_id
-            and r["status"] == "done"
+            and r["status"] in ("done", "read_no_reply")
             and r["role"] in ("user", "assistant")
         ]
         incoming_user_row: dict[str, Any] | None = None
@@ -2379,7 +2452,9 @@ def run_turn(
         # the companion has ever spoken with this account before.
         exclude_for_prior: list[str] = [turn_id]
         completed_assistant_before = [
-            r for r in all_session_turns if r["role"] == "assistant" and r["status"] == "done"
+            r
+            for r in all_session_turns
+            if r["role"] == "assistant" and r["status"] in ("done", "read_no_reply")
         ]
         if not completed_assistant_before:
             user_done = [
@@ -2622,6 +2697,26 @@ def run_turn(
 
         parser = ShadowStreamParser()
         talking_emitted = False
+        read_no_reply_state: dict[str, bool] = {"triggered": False, "talking_emitted": False}
+        if companion_cfg.read_no_reply_enabled:
+            def _handle_mark_read_no_reply(_args: dict[str, Any]) -> dict[str, Any]:
+                if read_no_reply_state["talking_emitted"]:
+                    return {
+                        "ok": False,
+                        "status": "refused",
+                        "error_kind": "semantic_refusal",
+                        "error": (
+                            "cannot mark_read_no_reply after streaming visible reply prose "
+                            "in the same turn"
+                        ),
+                    }
+                read_no_reply_state["triggered"] = True
+                return {"ok": True, "status": "read_no_reply"}
+
+            if all(str(t.get("name")) != "mark_read_no_reply" for t in tool_schemas):
+                tool_schemas.append(MARK_READ_NO_REPLY_TOOL_SCHEMA)
+            handlers["mark_read_no_reply"] = _handle_mark_read_no_reply
+
         tool_rounds_executed = 0
         round_shadow_notes: list[str] = []
         native_thoughts: list[str] = []
@@ -2671,6 +2766,7 @@ def run_turn(
             attention_clip_line=attention_clip_line,
             include_tool_help=False,
             native_thinking_debug=effective_thinking_debug,
+            companion_cfg=companion_cfg,
         )
 
         # Log native_thinking_debug state initialization / transitions with turn_id (`sug_8de7196616dd`).
@@ -3013,6 +3109,7 @@ def run_turn(
                                 if not talking_emitted:
                                     yield TurnEvent("portrait", {"state": "talking"})
                                     talking_emitted = True
+                                    read_no_reply_state["talking_emitted"] = True
                                 tok_ev: dict[str, Any] = {"text": parsed.text}
                                 if needs_stream_replay:
                                     tok_ev["replay"] = True
@@ -3119,6 +3216,7 @@ def run_turn(
                     cache_reporting_status=round_cache_reporting_status,
                     prompt_segments=round_segments,
                     layout_version=PROMPT_LAYOUT_VERSION,
+                    operation="chat",
                     stats_dir=effective_stats_dir,
                     now_utc=round_now_utc,
                 )
@@ -3282,6 +3380,10 @@ def run_turn(
                                 ),
                             }
                         )
+                    if read_no_reply_state["triggered"]:
+                        break
+                if read_no_reply_state["triggered"]:
+                    break
                 if (
                     active_speaker.is_primary
                     and block_filter("mistakes")
@@ -3404,6 +3506,79 @@ def run_turn(
                 )
             format_retry_active = False
             break
+
+        if read_no_reply_state["triggered"]:
+            explicit_shadow = "\n\n".join(s for s in round_shadow_notes if s).strip()
+            try:
+                record_decision_event(
+                    kind="read_no_reply",
+                    trigger="chat",
+                    chip_id=tier.chip_id,
+                    model=actual_model,
+                    offered_actions=["reply", "read_no_reply"],
+                    chosen_actions=["read_no_reply"],
+                    reason="",
+                    skip_reason="",
+                    llm_calls=round_index + 1,
+                    turns_considered=1,
+                    stats_dir=effective_stats_dir,
+                    now_utc=clock_fn(),
+                    extra={
+                        "turn_id": turn_id,
+                        "session_id": session_id,
+                        "speaker_is_primary": active_speaker.is_primary,
+                    },
+                )
+            except Exception:
+                pass
+            if unseen_changelog_ids:
+                mark_changelog_events_seen(turns_con, unseen_changelog_ids)
+            completed_silent = complete_turn(
+                turns_con,
+                turn_id,
+                status="read_no_reply",
+                content="",
+                shadow_note=explicit_shadow,
+                emotion="neutral",
+                emotion_reasoning="Deliberate silence (read, no reply).",
+                emotion_source="silent",
+                opened_emotion="",
+                chip_id=tier.chip_id,
+                model=actual_model,
+                endpoint=actual_endpoint,
+                prompt_tokens=total_prompt_tokens,
+                completion_tokens=total_completion_tokens,
+                finished_at=time.time(),
+            )
+            yield TurnEvent("portrait", {"state": "neutral"})
+            yield TurnEvent(
+                "done",
+                {
+                    "turn_id": completed_silent["turn_id"],
+                    "session_id": session_id,
+                    "status": "read_no_reply",
+                    "created_at_utc": completed_silent.get("created_at_utc", ""),
+                    "emotion": "neutral",
+                    "emotion_display": "",
+                    "emotion_reasoning": "",
+                    "emotion_source": "silent",
+                    "opened_emotion": "",
+                    "emotion_outcome": "silent",
+                    "emotion_revised": False,
+                    "chip_id": completed_silent["chip_id"],
+                    "model": completed_silent["model"],
+                    "endpoint": completed_silent["endpoint"],
+                    "prompt_tokens": completed_silent["prompt_tokens"],
+                    "completion_tokens": completed_silent["completion_tokens"],
+                    "shadow_note": explicit_shadow,
+                    "content": "",
+                    "tool_rounds": tool_rounds_executed,
+                    "turn_mode": effective_mode,
+                    "max_tokens": effective_max_tokens,
+                    "native_thinking_debug": debug_state_str,
+                },
+            )
+            return
 
         visible_reply = parser.visible_text
         raw_final_output = "".join(final_round_raw_parts)
@@ -3757,6 +3932,10 @@ def run_turn(
                 companion_name=shelf.companion_name,
                 speaker_display_name=active_speaker.display_name,
                 emotion_descriptions=allowed_emotions,
+                stats_dir=effective_stats_dir,
+                session_id=session_id,
+                turn_id=turn_id,
+                now_utc=clock_fn(),
             )
             settled_emotion = classification.emotion
             settled_emotion_reason = f"Fallback classifier used ({inline_err or 'missing_emotion_tag'})."
@@ -4000,6 +4179,7 @@ def run_turn(
         yield TurnEvent(
             "done",
             {
+                "status": completed["status"],
                 "turn_id": completed["turn_id"],
                 "session_id": session_id,
                 "created_at_utc": completed.get("created_at_utc", ""),

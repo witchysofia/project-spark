@@ -489,7 +489,7 @@ def list_sessions(
         rows = con.execute(
             "SELECT s.session_id, s.title, s.owner_username, s.created_at, s.updated_at "
             "FROM sessions s "
-            "LEFT JOIN turns t ON s.session_id = t.session_id AND t.status = 'done' "
+            "LEFT JOIN turns t ON s.session_id = t.session_id AND t.status IN ('done', 'read_no_reply') "
             "WHERE s.owner_username = ? "
             "GROUP BY s.session_id "
             "ORDER BY COALESCE(MAX(COALESCE(t.finished_at, t.started_at)), s.created_at) DESC, "
@@ -500,7 +500,7 @@ def list_sessions(
         rows = con.execute(
             "SELECT s.session_id, s.title, s.owner_username, s.created_at, s.updated_at "
             "FROM sessions s "
-            "LEFT JOIN turns t ON s.session_id = t.session_id AND t.status = 'done' "
+            "LEFT JOIN turns t ON s.session_id = t.session_id AND t.status IN ('done', 'read_no_reply') "
             "GROUP BY s.session_id "
             "ORDER BY COALESCE(MAX(COALESCE(t.finished_at, t.started_at)), s.created_at) DESC, "
             "         s.created_at DESC"
