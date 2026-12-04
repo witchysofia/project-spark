@@ -377,6 +377,202 @@ class TestPersistentLifecycleLeaseAndSavedTabs:
                 mgr.close()
 
 
+    def test_concurrent_per_resident_browser_locks_when_serialize_disabled(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _seed_two_entity_house(tmp_path)
+        reg_path = tmp_path / "entities" / "registry.json"
+        reg_raw = json.loads(reg_path.read_text(encoding="utf-8"))
+        reg_raw["serialize_headed_browser"] = False
+        reg_path.write_text(json.dumps(reg_raw, indent=2), encoding="utf-8")
+        (tmp_path / "data").mkdir(parents=True, exist_ok=True)
+
+        azoth_backend = _fake_backend_with_pages()
+        second_backend = _fake_backend_with_pages()
+
+        with override_settings(BASE_DIR=tmp_path):
+            with entity_context("azoth", base_dir=tmp_path):
+                mgr_azoth = get_live_browser_manager(backend=azoth_backend, resolve_dns=False)
+                assert mgr_azoth.navigate("https://example.org/phil")["ok"] is True
+
+            with entity_context("second", base_dir=tmp_path):
+                mgr_second = get_live_browser_manager(backend=second_backend, resolve_dns=False)
+                res = mgr_second.navigate("https://example.org/second")
+                assert res["ok"] is True
+
+            # Both headed browsers are concurrently alive with independent per-resident locks!
+            assert azoth_backend.is_running is True
+            assert second_backend.is_running is True
+            con = open_locks_db(tmp_path / "data" / "house_locks.sqlite")
+            try:
+                assert get_active_lock_info(con, "browser_window:azoth") is not None
+                assert get_active_lock_info(con, "browser_window:second") is not None
+            finally:
+                con.close()
+
+            # Closing Second releases only Second's lock, leaving Azoth open
+            close_live_browser_manager("second", clear_tabs=False)
+            assert azoth_backend.is_running is True
+            assert second_backend.is_running is False
+            con = open_locks_db(tmp_path / "data" / "house_locks.sqlite")
+            try:
+                assert get_active_lock_info(con, "browser_window:azoth") is not None
+                assert get_active_lock_info(con, "browser_window:second") is None
+            finally:
+                con.close()
+
+            # Simulate another live process holding Second's per-resident lock: still refuses cleanly!
+            monkeypatch.setattr("companion.guards.db.is_pid_alive", lambda pid: True)
+            con = open_locks_db(tmp_path / "data" / "house_locks.sqlite")
+            try:
+                arm_once(
+                    con,
+                    "browser_window:second",
+                    stale_after_s=1800.0,
+                    owner_meta={
+                        "entity_slug": "second",
+                        "display_name": "Second",
+                        "pid": 515151,
+                        "manager_id": "other_proc_second",
+                        "started_at_utc": "2026-12-04T12:00:00Z",
+                    },
+                )
+            finally:
+                con.close()
+
+            with entity_context("second", base_dir=tmp_path):
+                mgr_second2 = BrowserSessionManager(
+                    cfg=BrowserConfig(enabled=True, headless=False),
+                    backend=_fake_backend_with_pages(),
+                    resolve_dns=False,
+                )
+                try:
+                    busy = mgr_second2.session_control("start")
+                    assert busy["ok"] is False
+                    assert busy["status"] == "house_browser_busy"
+                    assert busy["held_by_self"] is True
+                finally:
+                    mgr_second2.close()
+
+
+class TestPriorAndRestoredTabProvenanceRule:
+    def teardown_method(self) -> None:
+        close_all_live_browser_managers()
+
+    def test_lingering_and_restored_tabs_seed_zero_links_and_gate_open_link(
+        self, tmp_path: Path
+    ) -> None:
+        from companion.engine.turn_loop import _seed_browser_dom_links
+        from companion.security.untrusted import UrlProvenanceAllowlist
+
+        pages = {
+            "https://example.org/phil": {
+                "title": "AskPhilosophy Thread",
+                "text": "Epistemology notes.",
+                "status_code": 200,
+                "links": [
+                    {"index": 0, "text": "Unapproved off-site link", "href": "https://evil.example.net/steal"},
+                    {"index": 1, "text": "Allowed prompt domain", "href": "https://reddit.com/r/philosophy"},
+                ],
+            },
+            "https://evil.example.net/steal": {
+                "title": "Evil",
+                "text": "Should not open from old tab index.",
+                "status_code": 200,
+                "links": [],
+            },
+            "https://reddit.com/r/philosophy": {
+                "title": "r/philosophy",
+                "text": "Allowed via direct host prompt domain.",
+                "status_code": 200,
+                "links": [
+                    {"index": 0, "text": "Unapproved off-site link", "href": "https://evil.example.net/steal"},
+                ],
+            },
+        }
+        backend1 = FakeBrowserBackend(pages=pages)
+        locks = tmp_path / "locks.sqlite"
+        state = tmp_path / "browser_state.json"
+        bookmarks = tmp_path / "browser_bookmarks.json"
+
+        mgr = BrowserSessionManager(
+            cfg=BrowserConfig(enabled=True, headless=True),
+            backend=backend1,
+            locks_db_path=locks,
+            state_path=state,
+            bookmarks_path=bookmarks,
+            resolve_dns=False,
+        )
+        try:
+            # Turn 1: fresh navigate seeds links normally
+            mgr.begin_turn("turn_1")
+            nav = mgr.navigate("https://example.org/phil")
+            assert nav["ok"] is True
+            snap1 = mgr.read_page()
+            assert snap1["tab_provenance"] == "current_turn"
+            assert snap1["links_seeded"] == 2
+            assert "tab_provenance=" not in snap1["content"]
+
+            al1 = UrlProvenanceAllowlist()
+            _seed_browser_dom_links(al1, snap1)
+            assert al1.is_allowed("https://evil.example.net/steal") is True
+
+            # Turn 2: same browser window stays open across turn boundary (`prior_turn_tab`)
+            mgr.begin_turn("turn_2")
+            snap2 = mgr.read_page()
+            assert snap2["ok"] is True
+            assert snap2["tab_provenance"] == "prior_turn_tab"
+            assert snap2["links_seeded"] == 0
+            assert 'tab_provenance="prior_turn_tab"' in snap2["content"]
+            assert 'links_seeded="0"' in snap2["content"]
+
+            al2 = UrlProvenanceAllowlist()
+            al2.add_text("check reddit.com today", is_direct_user_prompt=True)
+            _seed_browser_dom_links(al2, snap2)
+            assert al2.is_allowed("https://evil.example.net/steal") is False
+
+            handlers2 = make_browser_tool_handlers(mgr, is_primary=True, url_checker=al2.check_url)
+            blocked = handlers2["browser_open_link"]({"index": 0})
+            assert blocked["ok"] is False
+            assert blocked["status"] == "refused"
+            assert "url provenance blocked" in blocked["error"].lower()
+
+            allowed = handlers2["browser_open_link"]({"index": 1})
+            assert allowed["ok"] is True
+            assert allowed["url"] == "https://reddit.com/r/philosophy"
+
+            # Save tabs by stopping cleanly, then reopen in a fresh manager (`restored_tab`)
+            mgr.session_control("stop", clear_tabs=False)
+        finally:
+            mgr.close()
+
+        backend2 = FakeBrowserBackend(pages=pages)
+        mgr_restored = BrowserSessionManager(
+            cfg=BrowserConfig(enabled=True, headless=True),
+            backend=backend2,
+            locks_db_path=locks,
+            state_path=state,
+            bookmarks_path=bookmarks,
+            resolve_dns=False,
+        )
+        try:
+            mgr_restored.begin_turn("turn_3")
+            snap3 = mgr_restored.read_page()
+            assert snap3["ok"] is True
+            assert snap3["tab_provenance"] == "restored_tab"
+            assert snap3["links_seeded"] == 0
+            assert 'tab_provenance="restored_tab"' in snap3["content"]
+            assert 'links_seeded="0"' in snap3["content"]
+
+            al3 = UrlProvenanceAllowlist()
+            _seed_browser_dom_links(al3, snap3)
+            assert al3.is_allowed("https://reddit.com/r/philosophy") is False
+            handlers3 = make_browser_tool_handlers(mgr_restored, is_primary=True, url_checker=al3.check_url)
+            assert handlers3["browser_open_link"]({"index": 0})["ok"] is False
+        finally:
+            mgr_restored.close()
+
+
 class TestCrashProofBrowserToolWrapper:
     def test_playwright_profile_lock_exception_returns_tool_error_instead_of_killing_turn(
         self, tmp_path: Path
