@@ -56,7 +56,13 @@ from companion.memory.library import (
     resolve_library_dir,
 )
 from companion.memory.router import parse_cue_index_text
-from companion.memory.shelf import PROTECTED_SHELF_FILES, resolve_shelf_dir
+from companion.memory.shelf import (
+    FORMAT_SHELF_FILENAME,
+    MAX_FORMAT_SHELF_TOKENS,
+    PROTECTED_SHELF_FILES,
+    estimate_tokens,
+    resolve_shelf_dir,
+)
 
 _DRAFT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
@@ -96,7 +102,9 @@ def get_block_active_cap(block_id: str) -> int:
 SOFIA_GATED_LIBRARY_BLOCKS: frozenset[str] = frozenset(
     {"human", "project", "origin", "cosmology"}
 )
-TIER2A_DRAFT_TARGETS: frozenset[str] = SOFIA_GATED_LIBRARY_BLOCKS | frozenset({"cue_index"})
+TIER2A_DRAFT_TARGETS: frozenset[str] = SOFIA_GATED_LIBRARY_BLOCKS | frozenset(
+    {"cue_index", "format"}
+)
 
 # Automated drafts are hard-refused on all three identity/posture shelf files.
 NON_DRAFTABLE_SHELF_FILES: frozenset[str] = PROTECTED_SHELF_FILES | frozenset({"stance.md"})
@@ -315,6 +323,14 @@ def validate_draft_target(
     ):
         return "cue_index", "cue_index", "data/shelf/cue_index.md"
 
+    if lower_cleaned in (
+        "format.md",
+        "shelf/format.md",
+        "data/shelf/format.md",
+        "shelf:format",
+    ):
+        return "format_shelf", "format", "data/shelf/format.md"
+
     block_id: str | None = None
     if lower_cleaned.startswith("data/library/") and lower_cleaned.endswith(".json"):
         block_id = lower_cleaned[len("data/library/") : -len(".json")]
@@ -488,6 +504,21 @@ def _validate_payload(
             description = payload.get("description")
             if description is not None and not isinstance(description, str):
                 raise ValueError("cue_index 'description' must be a string when provided")
+        return
+
+    if target_kind == "format_shelf":
+        if operation != "replace_file":
+            raise ValueError(
+                f"unsupported format.md operation {operation!r}; expected 'replace_file'"
+            )
+        content = payload.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("format.md replace_file requires a non-empty string 'content'")
+        tok_est = estimate_tokens(content.strip())
+        if tok_est > MAX_FORMAT_SHELF_TOKENS:
+            raise ValueError(
+                f"format.md content exceeds token discipline ({tok_est} > {MAX_FORMAT_SHELF_TOKENS} tokens)"
+            )
         return
 
     if target_kind != "library":
@@ -800,6 +831,31 @@ def _simulate_cue_index_mutation(
     return before_md, after_md
 
 
+def _simulate_format_shelf_mutation(
+    *,
+    operation: str,
+    payload: dict[str, Any],
+    shelf_dir: Path,
+) -> tuple[str, str]:
+    """Compute `(before_md, after_md)` for a draft targeting `data/shelf/format.md`."""
+    if operation != "replace_file":
+        raise ValueError(
+            f"unsupported format.md operation {operation!r}; expected 'replace_file'"
+        )
+    content = payload.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("format.md replace_file requires a non-empty string 'content'")
+    after_md = content.rstrip() + "\n"
+    tok_est = estimate_tokens(after_md)
+    if tok_est > MAX_FORMAT_SHELF_TOKENS:
+        raise ValueError(
+            f"format.md content exceeds token discipline ({tok_est} > {MAX_FORMAT_SHELF_TOKENS} tokens)"
+        )
+    fmt_path = shelf_dir / FORMAT_SHELF_FILENAME
+    before_md = fmt_path.read_text(encoding="utf-8") if fmt_path.is_file() else ""
+    return before_md, after_md
+
+
 def _validate_and_prepare_draft(
     *,
     target: str,
@@ -846,6 +902,18 @@ def _validate_and_prepare_draft(
         # summary, or remove_cues on an unknown entry) fail immediately at draft time
         # instead of breaking Sofia's Inspect & Decide modal later.
         _simulate_cue_index_mutation(
+            operation=operation,
+            payload=payload,
+            shelf_dir=resolve_shelf_dir(shelf_dir),
+        )
+    elif target_kind == "format_shelf":
+        from companion.config import load_companion_config
+
+        if not load_companion_config().format_shelf_enabled:
+            raise PermissionError(
+                "data/shelf/format.md is opt-in and currently disabled (format_shelf_enabled=false)"
+            )
+        _simulate_format_shelf_mutation(
             operation=operation,
             payload=payload,
             shelf_dir=resolve_shelf_dir(shelf_dir),
@@ -1088,6 +1156,12 @@ def preview_draft_diff(
             payload=payload,
             shelf_dir=resolve_shelf_dir(shelf_dir),
         )
+    elif target_kind == "format_shelf":
+        before_json, after_json = _simulate_format_shelf_mutation(
+            operation=operation,
+            payload=payload,
+            shelf_dir=resolve_shelf_dir(shelf_dir),
+        )
     else:
         lib_dir = resolve_library_dir(library_dir)
         before_json, after_json, _, _ = _simulate_library_mutation(
@@ -1308,6 +1382,24 @@ def promote_draft(
                     )
                     archived_to = arch_path.name
                 _atomic_write_text(target_file, after_md)
+            elif target_kind == "format_shelf":
+                s_dir = resolve_shelf_dir(shelf_dir)
+                s_dir.mkdir(parents=True, exist_ok=True)
+                before_md, after_md = _simulate_format_shelf_mutation(
+                    operation=operation,
+                    payload=payload,
+                    shelf_dir=s_dir,
+                )
+                target_file = s_dir / FORMAT_SHELF_FILENAME
+                if target_file.is_file() and before_md:
+                    backup_path = _write_out_of_band_backup(
+                        block_id="format",
+                        draft_id=draft_id,
+                        original_content=target_file.read_text(encoding="utf-8"),
+                        backups_dir=backups_dir,
+                        ext="md",
+                    )
+                _atomic_write_text(target_file, after_md)
             else:
                 lib_dir = resolve_library_dir(library_dir)
                 lib_dir.mkdir(parents=True, exist_ok=True)
@@ -1523,8 +1615,9 @@ PROPOSE_MEMORY_UPDATE_TOOL_SCHEMA: dict[str, Any] = {
         "`data/library/beliefs.json`, use upsert_claim/add_reaffirmation/archive_claim with "
         "`chosen_on`, `commits_to`, `abandonment_condition` and NO `evidence` field) OR "
         "`data/shelf/cue_index.md` (using upsert_cue_entry/remove_cues to add or point cues "
-        "at blocks including `people/<slug>`). Never modifies live files directly and cannot "
-        "target charter.md, voice_anchors.md, or stance.md."
+        "at blocks including `people/<slug>`), OR `data/shelf/format.md` (using `replace_file` "
+        "with `{content: '...'}` when `format_shelf_enabled` is active). Never modifies live "
+        "files directly and cannot target charter.md, voice_anchors.md, or stance.md."
     ),
     "parameters": {
         "type": "object",
@@ -1534,7 +1627,7 @@ PROPOSE_MEMORY_UPDATE_TOOL_SCHEMA: dict[str, Any] = {
                 "description": (
                     "Target library path such as 'data/library/positions.json', "
                     "'data/library/beliefs.json', a new block like 'data/library/music.json', "
-                    "or 'data/shelf/cue_index.md'."
+                    "'data/shelf/cue_index.md', or 'data/shelf/format.md' (when opted in)."
                 ),
             },
             "operation": {
@@ -1546,6 +1639,7 @@ PROPOSE_MEMORY_UPDATE_TOOL_SCHEMA: dict[str, Any] = {
                     "archive_claim",
                     "upsert_cue_entry",
                     "remove_cues",
+                    "replace_file",
                 ],
             },
             "payload": {

@@ -115,13 +115,16 @@ def normalize_autonomous_block_id(target: str) -> str:
 
     if (
         basename in NON_DRAFTABLE_SHELF_FILES
+        or basename == "format.md"
         or "cue_index" in lower_cleaned
+        or "format.md" in lower_cleaned
+        or lower_cleaned == "shelf:format"
         or "shelf/" in lower_cleaned
         or any(protected in lower_cleaned for protected in NON_DRAFTABLE_SHELF_FILES)
     ):
         raise PermissionError(
             f"autonomous writes cannot target Tier 1 shelf file {target!r}; "
-            "use Pending Drafts (for cue_index.md) or Reverse Shelf Proposals"
+            "use Pending Drafts (for cue_index.md / format.md) or Reverse Shelf Proposals"
         )
     if ".." in cleaned.split("/"):
         raise PermissionError(f"path traversal refused in target: {target!r}")

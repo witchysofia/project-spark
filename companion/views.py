@@ -2011,11 +2011,14 @@ def write_diary_view(request: HttpRequest) -> HttpResponse:
 def _shelf_drawer_context(*, notice: str = "", error: str = "") -> dict[str, Any]:
     shelf = load_shelf()
     cfg = load_companion_config()
+    proposable = sorted(
+        f for f in PROPOSABLE_SHELF_FILES if f != "format.md" or cfg.format_shelf_enabled
+    )
     return {
         "shelf": shelf,
         "primary_display_name": cfg.primary_display_name,
         "shelf_proposals": list_shelf_proposals()[:15],
-        "proposable_files": sorted(PROPOSABLE_SHELF_FILES),
+        "proposable_files": proposable,
         "notice": notice,
         "error": error,
     }

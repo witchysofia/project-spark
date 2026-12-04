@@ -31,7 +31,7 @@ from companion.memory.promotion import resolve_backups_dir
 from companion.memory.shelf import resolve_shelf_dir
 
 PROPOSABLE_SHELF_FILES: frozenset[str] = frozenset(
-    {"charter.md", "stance.md", "voice_anchors.md"}
+    {"charter.md", "stance.md", "voice_anchors.md", "format.md"}
 )
 _PROPOSAL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _VALID_AZOTH_DECISIONS: frozenset[str] = frozenset(
