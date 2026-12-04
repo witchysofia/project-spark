@@ -1,0 +1,339 @@
+"""In-memory typing-cadence store, dispatch-delay superseder, and reassessment failsafe (`sug_268d3d954c48`).
+
+Privacy & Boundary Guarantees:
+- Strictly accepts ONLY integer `char_count` (clamped `0..100_000`) and boolean `enabled`.
+  Draft prose is NEVER accepted, stored, logged, or sent to any LLM.
+- Keyed in-memory by `(entity_slug, session_id, username)` under a thread lock so rapid
+  debounced UI pings never touch SQLite locks or disk I/O.
+- Only the measured read-time snapshot (`char_count` + `checked_at_utc`) is persisted on
+  the turn record in `turns.sqlite`.
+- Reassessment checks run in pure Python (0 LLM calls) while the user's count continues to
+  increase, and cancel immediately when a new message is submitted.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+MAX_TYPING_CHAR_COUNT = 100_000
+DEFAULT_TYPING_STALE_SECONDS = 60.0
+
+
+@dataclass(frozen=True)
+class TypingSnapshot:
+    enabled: bool
+    char_count: int | None
+    updated_at: float
+    checked_at_utc: str
+    stale: bool = False
+
+    def to_prompt_line(
+        self,
+        *,
+        reassessment: dict[str, Any] | None = None,
+    ) -> str:
+        """Render a concise, factual Block 3 `<turn_context>` line (zero draft prose)."""
+        if not self.enabled:
+            base = f"composer_typing: disabled_by_user (checked {self.checked_at_utc})"
+        elif self.stale or self.char_count is None:
+            base = f"composer_typing: 0 chars in send box (checked {self.checked_at_utc}, no recent typing ping)"
+        else:
+            base = (
+                f"composer_typing: {self.char_count} chars in send box "
+                f"(checked {self.checked_at_utc})"
+            )
+
+        if not reassessment:
+            return base
+
+        reason = str(reassessment.get("wake_reason") or "stalled").strip()
+        prev_cnt = reassessment.get("prev_char_count")
+        prev_ts = str(reassessment.get("prev_checked_at_utc") or "").strip()
+        checks_done = int(reassessment.get("checks_done") or 0)
+        max_checks = int(reassessment.get("max_checks") or 0)
+
+        curr_num = self.char_count if (self.enabled and not self.stale and self.char_count is not None) else 0
+        delta_part = ""
+        if prev_cnt is not None:
+            delta = curr_num - int(prev_cnt)
+            sign = "+" if delta > 0 else ""
+            delta_part = f"; prev_buffering_count={int(prev_cnt)} at {prev_ts} -> delta={sign}{delta}"
+
+        if reason == "max_checks_reached" and curr_num > 0 and prev_cnt is not None and curr_num > int(prev_cnt):
+            guidance = (
+                "still_typing at max reassessment ceiling — you may either answer what was "
+                "received or call mark_read_no_reply(silence_kind='buffering') to rest passively until send"
+            )
+        else:
+            guidance = (
+                "resolve now by answering what was received naturally without asking 'you there?', "
+                "or call mark_read_no_reply if you deliberately choose silence"
+            )
+
+        return (
+            f"{base} [reassessment wake={reason}, checks={checks_done}/{max_checks}"
+            f"{delta_part}; {guidance}]"
+        )
+
+
+def _norm_key(entity_slug: str, session_id: str, username: str) -> tuple[str, str, str]:
+    return (
+        str(entity_slug or "default").strip().lower() or "default",
+        str(session_id or "").strip(),
+        str(username or "").strip().lower(),
+    )
+
+
+def _sess_key(entity_slug: str, session_id: str) -> tuple[str, str]:
+    return (
+        str(entity_slug or "default").strip().lower() or "default",
+        str(session_id or "").strip(),
+    )
+
+
+def _format_utc(now_utc: dt.datetime | None = None) -> str:
+    ts = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=dt.timezone.utc)
+    else:
+        ts = ts.astimezone(dt.timezone.utc)
+    return ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+_LOCK = threading.Lock()
+_TYPING_SIGNALS: dict[tuple[str, str, str], dict[str, Any]] = {}
+_DISPATCH_WAITERS: dict[tuple[str, str], dict[str, threading.Event]] = {}
+_REASSESS_EVENTS: dict[tuple[str, str], threading.Event] = {}
+
+
+def update_typing_signal(
+    entity_slug: str,
+    session_id: str,
+    username: str,
+    *,
+    char_count: int,
+    enabled: bool = True,
+    now_epoch: float | None = None,
+) -> TypingSnapshot:
+    """Record live composer character count (integer only; zero text)."""
+    clean_enabled = bool(enabled)
+    raw_cnt = max(0, min(MAX_TYPING_CHAR_COUNT, int(char_count or 0)))
+    effective_cnt: int | None = raw_cnt if clean_enabled else None
+    ts_epoch = float(now_epoch) if now_epoch is not None else time.time()
+    ts_iso = _format_utc(dt.datetime.fromtimestamp(ts_epoch, tz=dt.timezone.utc))
+
+    key = _norm_key(entity_slug, session_id, username)
+    with _LOCK:
+        _TYPING_SIGNALS[key] = {
+            "enabled": clean_enabled,
+            "char_count": effective_cnt,
+            "updated_at": ts_epoch,
+            "updated_at_utc": ts_iso,
+        }
+    return TypingSnapshot(
+        enabled=clean_enabled,
+        char_count=effective_cnt,
+        updated_at=ts_epoch,
+        checked_at_utc=ts_iso,
+        stale=False,
+    )
+
+
+def read_typing_snapshot(
+    entity_slug: str,
+    session_id: str,
+    username: str,
+    *,
+    stale_after_seconds: float = DEFAULT_TYPING_STALE_SECONDS,
+    now_utc: dt.datetime | None = None,
+) -> TypingSnapshot:
+    """Read the latest live typing snapshot for `(entity_slug, session_id, username)`."""
+    now_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=dt.timezone.utc)
+    else:
+        now_dt = now_dt.astimezone(dt.timezone.utc)
+    now_epoch = now_dt.timestamp()
+    checked_iso = _format_utc(now_dt)
+
+    key = _norm_key(entity_slug, session_id, username)
+    with _LOCK:
+        rec = dict(_TYPING_SIGNALS[key]) if key in _TYPING_SIGNALS else None
+
+    if rec is None:
+        return TypingSnapshot(
+            enabled=True,
+            char_count=0,
+            updated_at=0.0,
+            checked_at_utc=checked_iso,
+            stale=True,
+        )
+
+    if not rec["enabled"]:
+        return TypingSnapshot(
+            enabled=False,
+            char_count=None,
+            updated_at=float(rec["updated_at"]),
+            checked_at_utc=checked_iso,
+            stale=False,
+        )
+
+    age_s = max(0.0, now_epoch - float(rec["updated_at"]))
+    is_stale = age_s > float(stale_after_seconds)
+    return TypingSnapshot(
+        enabled=True,
+        char_count=0 if is_stale else int(rec["char_count"] or 0),
+        updated_at=float(rec["updated_at"]),
+        checked_at_utc=checked_iso,
+        stale=is_stale,
+    )
+
+
+def register_dispatch_waiter(entity_slug: str, session_id: str, turn_id: str) -> threading.Event:
+    """Register an unstarted pending turn entering its dispatch delay; returns a cancel Event."""
+    skey = _sess_key(entity_slug, session_id)
+    ev = threading.Event()
+    with _LOCK:
+        _DISPATCH_WAITERS.setdefault(skey, {})[str(turn_id)] = ev
+    return ev
+
+
+def unregister_dispatch_waiter(entity_slug: str, session_id: str, turn_id: str) -> None:
+    skey = _sess_key(entity_slug, session_id)
+    with _LOCK:
+        bucket = _DISPATCH_WAITERS.get(skey)
+        if bucket is not None:
+            bucket.pop(str(turn_id), None)
+            if not bucket:
+                _DISPATCH_WAITERS.pop(skey, None)
+
+
+def supersede_dispatch_waiters(
+    entity_slug: str,
+    session_id: str,
+    *,
+    except_turn_id: str = "",
+) -> list[str]:
+    """Cancel any earlier unstarted pending turns still in dispatch delay for this session."""
+    skey = _sess_key(entity_slug, session_id)
+    superseded: list[str] = []
+    with _LOCK:
+        bucket = _DISPATCH_WAITERS.get(skey)
+        if bucket:
+            for tid, ev in list(bucket.items()):
+                if except_turn_id and tid == except_turn_id:
+                    continue
+                ev.set()
+                superseded.append(tid)
+    return superseded
+
+
+def cancel_buffering_reassessment(entity_slug: str, session_id: str) -> bool:
+    """Cancel any active buffering reassessment watcher for `(entity_slug, session_id)`."""
+    skey = _sess_key(entity_slug, session_id)
+    with _LOCK:
+        ev = _REASSESS_EVENTS.pop(skey, None)
+    if ev is not None:
+        ev.set()
+        return True
+    return False
+
+
+def schedule_buffering_reassessment(
+    *,
+    entity_slug: str,
+    session_id: str,
+    username: str,
+    initial_char_count: int,
+    initial_checked_at_utc: str,
+    reassess_delay_seconds: float,
+    max_checks: int,
+    resolve_fn: Callable[[TypingSnapshot, dict[str, Any]], None],
+    stale_after_seconds: float = DEFAULT_TYPING_STALE_SECONDS,
+) -> threading.Thread:
+    """Spawn a cancellable background watcher that re-checks live char count (0 LLM calls while typing).
+
+    Cancels immediately if `cancel_buffering_reassessment` is called (e.g. when a new user
+    message arrives). Once typing stalls, clears to 0, is disabled by user, or hits `max_checks`,
+    invokes `resolve_fn(final_snapshot, reassessment_meta)` once.
+    """
+    skey = _sess_key(entity_slug, session_id)
+    cancel_ev = threading.Event()
+    with _LOCK:
+        old = _REASSESS_EVENTS.get(skey)
+        if old is not None:
+            old.set()
+        _REASSESS_EVENTS[skey] = cancel_ev
+
+    delay_s = max(0.05, float(reassess_delay_seconds))
+    cap_checks = max(1, int(max_checks))
+
+    def _worker() -> None:
+        prev_count = max(0, int(initial_char_count or 0))
+        prev_ts = str(initial_checked_at_utc or _format_utc())
+        checks_done = 0
+        try:
+            while checks_done < cap_checks:
+                if cancel_ev.wait(timeout=delay_s):
+                    return
+                checks_done += 1
+                snap = read_typing_snapshot(
+                    entity_slug,
+                    session_id,
+                    username,
+                    stale_after_seconds=stale_after_seconds,
+                )
+                if not snap.enabled:
+                    wake_reason = "disabled_by_user"
+                elif snap.stale or (snap.char_count or 0) <= 0:
+                    wake_reason = "cleared_to_zero"
+                elif (snap.char_count or 0) > prev_count:
+                    if checks_done < cap_checks:
+                        prev_count = int(snap.char_count or 0)
+                        prev_ts = snap.checked_at_utc
+                        continue
+                    wake_reason = "max_checks_reached"
+                else:
+                    wake_reason = "stalled"
+
+                if cancel_ev.is_set():
+                    return
+                meta = {
+                    "wake_reason": wake_reason,
+                    "checks_done": checks_done,
+                    "max_checks": cap_checks,
+                    "prev_char_count": prev_count,
+                    "prev_checked_at_utc": prev_ts,
+                }
+                resolve_fn(snap, meta)
+                return
+        finally:
+            with _LOCK:
+                if _REASSESS_EVENTS.get(skey) is cancel_ev:
+                    _REASSESS_EVENTS.pop(skey, None)
+
+    t = threading.Thread(
+        target=_worker,
+        name=f"typing-reassess-{entity_slug}-{session_id[:8]}",
+        daemon=True,
+    )
+    t.start()
+    return t
+
+
+def clear_all_typing_state() -> None:
+    """Test helper: cancel all active timers and clear in-memory state."""
+    with _LOCK:
+        for ev in _REASSESS_EVENTS.values():
+            ev.set()
+        _REASSESS_EVENTS.clear()
+        for bucket in _DISPATCH_WAITERS.values():
+            for ev in bucket.values():
+                ev.set()
+        _DISPATCH_WAITERS.clear()
+        _TYPING_SIGNALS.clear()

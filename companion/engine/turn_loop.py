@@ -329,18 +329,38 @@ def _stream_chat_supports_tool_choice(stream_chat_fn: Callable[..., Any]) -> boo
     return _callable_supports_kwarg(stream_chat_fn, "tool_choice")
 
 
-READ_NO_REPLY_HISTORY_MARKER = "(system state: incoming message was read; no reply was sent)"
+READ_NO_REPLY_HISTORY_PREFIX = "(system state: incoming message was read; no reply was sent"
+READ_NO_REPLY_HISTORY_MARKER = f"{READ_NO_REPLY_HISTORY_PREFIX})"
+VALID_SILENCE_KINDS: frozenset[str] = frozenset({"buffering", "declining", "other"})
 
 MARK_READ_NO_REPLY_TOOL_SCHEMA: dict[str, Any] = {
     "name": "mark_read_no_reply",
     "description": (
         "Mark the incoming message as read and end this turn with deliberate silence "
-        "(no visible reply, no reason required). Call with NO visible prose; an optional "
-        "private <shadow> note is allowed but never required."
+        "(no visible reply). Call with NO visible prose; optional silence_kind, optional "
+        "one-line reason, and optional private <shadow> note are persisted on this turn "
+        "record for later read-back (none are required)."
     ),
     "parameters": {
         "type": "object",
-        "properties": {},
+        "properties": {
+            "silence_kind": {
+                "type": "string",
+                "enum": ["buffering", "declining", "other"],
+                "description": (
+                    "Optional classification: 'buffering' (waiting for a multi-message burst "
+                    "or ongoing typing), 'declining' (actively choosing not to answer/refusing), "
+                    "or 'other'."
+                ),
+            },
+            "reason": {
+                "type": "string",
+                "description": (
+                    "Optional concise one-line note recorded on this turn explaining why you "
+                    "chose not to speak (max 280 chars; not broadcast in chat)."
+                ),
+            },
+        },
     },
 }
 
@@ -933,6 +953,56 @@ def _format_turn_edge_snippet(text: str, *, edge_chars: int = 42) -> str:
     return f"{clean[:edge_chars]}... ...{clean[-edge_chars:]}"
 
 
+def _build_incoming_burst_line(selected_turns: Sequence[dict[str, Any]]) -> str:
+    """Summarize trailing consecutive user messages (2+) with UTC span and inter-message gaps."""
+    burst: list[dict[str, Any]] = []
+    for row in reversed(selected_turns):
+        role = str(row.get("role") or "")
+        if role == "user":
+            burst.append(row)
+        elif (
+            role == "assistant"
+            and str(row.get("status") or "") == "read_no_reply"
+            and str(row.get("silence_kind") or "") == "buffering"
+        ):
+            # Keep grouping user messages that arrived around a buffering hold.
+            continue
+        else:
+            break
+    if len(burst) < 2:
+        return ""
+    burst.reverse()
+
+    epochs: list[float] = []
+    iso_stamps: list[str] = []
+    for row in burst:
+        ts_iso = str(row.get("created_at_utc") or "").strip()
+        raw_ep = row.get("started_at") or row.get("finished_at")
+        ep: float | None = None
+        if raw_ep is not None:
+            try:
+                ep = float(raw_ep)
+            except (TypeError, ValueError):
+                ep = None
+        if not ts_iso and ep is not None:
+            ts_iso = dt.datetime.fromtimestamp(ep, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if ep is None and ts_iso:
+            try:
+                norm = ts_iso[:-1] + "+00:00" if ts_iso.endswith("Z") else ts_iso
+                ep = dt.datetime.fromisoformat(norm).timestamp()
+            except ValueError:
+                ep = None
+        iso_stamps.append(ts_iso or "?")
+        if ep is not None:
+            epochs.append(ep)
+
+    gaps_part = ""
+    if len(epochs) == len(burst):
+        gaps = [f"+{max(0, int(round(epochs[i] - epochs[i - 1])))}s" for i in range(1, len(epochs))]
+        gaps_part = f"; gaps: {', '.join(gaps)}"
+    return f"incoming_burst: {len(burst)} user messages ({iso_stamps[0]} to {iso_stamps[-1]}{gaps_part})"
+
+
 def _build_runtime_inventory(
     *,
     now_utc: dt.datetime,
@@ -965,6 +1035,9 @@ def _build_runtime_inventory(
     include_tool_help: bool = True,
     native_thinking_debug: bool = False,
     companion_cfg: Any | None = None,
+    typing_snapshot: Any | None = None,
+    typing_reassessment: dict[str, Any] | None = None,
+    incoming_burst_line: str = "",
 ) -> str:
     """Build a `[RUNTIME INVENTORY]` snapshot (measured once at turn start in Block 3)."""
     utc_dt = (
@@ -1139,10 +1212,12 @@ def _build_runtime_inventory(
             )
             try_on = bool(getattr(companion_cfg, "tryouts_draft_enabled", False))
             rnr_on = bool(getattr(companion_cfg, "read_no_reply_enabled", False))
+            typ_on = bool(getattr(companion_cfg, "typing_indicator_enabled", False))
             lines.append(
                 f"opt_in_capabilities: format_shelf={'on' if fmt_on else 'off'}, "
                 f"tryouts_draft={'on' if try_on else 'off'}, "
-                f"read_no_reply={'on' if rnr_on else 'off'}"
+                f"read_no_reply={'on' if rnr_on else 'off'}, "
+                f"typing_indicator={'on' if typ_on else 'off'}"
             )
             if rnr_on:
                 try:
@@ -1150,6 +1225,15 @@ def _build_runtime_inventory(
                     lines.append(f"read_no_reply_recent: {rnr_cnt} (7d)")
                 except Exception:
                     pass
+            if typ_on and typing_snapshot is not None:
+                try:
+                    lines.append(
+                        typing_snapshot.to_prompt_line(reassessment=typing_reassessment)
+                    )
+                except Exception:
+                    pass
+    if incoming_burst_line:
+        lines.append(incoming_burst_line)
         if turns_con is not None:
             try:
                 recent_s = list_sessions_with_counts(
@@ -1238,7 +1322,32 @@ _SYNTHETIC_SHADOW_ERRORS: frozenset[str] = frozenset(
 def _format_assistant_history_content(row: dict[str, Any]) -> str:
     """Rehydrate stored `<shadow>`, `opened: <slug>`, and inline `<emotion>` tags so chat history demonstrates the format."""
     if str(row.get("status") or "") == "read_no_reply":
-        return READ_NO_REPLY_HISTORY_MARKER
+        meta_parts: list[str] = []
+        sk = str(row.get("silence_kind") or "").strip()
+        sr = " ".join(str(row.get("silence_reason") or "").split()).strip()
+        if sk:
+            meta_parts.append(f"kind={sk}")
+        if sr:
+            meta_parts.append(f"reason={sr}")
+        raw_tc = row.get("typing_char_count")
+        if raw_tc is not None:
+            try:
+                meta_parts.append(f"composer_chars_at_read={int(raw_tc)}")
+            except (TypeError, ValueError):
+                pass
+        state_line = (
+            f"{READ_NO_REPLY_HISTORY_PREFIX} | {' | '.join(meta_parts)})"
+            if meta_parts
+            else READ_NO_REPLY_HISTORY_MARKER
+        )
+        shadow = (row.get("shadow_note") or "").strip()
+        if (
+            shadow
+            and not shadow.startswith("[model thinking]")
+            and shadow not in _SYNTHETIC_SHADOW_ERRORS
+        ):
+            return f"{state_line}\n<shadow>{shadow}</shadow>"
+        return state_line
     visible = _sanitize_leaked_tool_markup((row.get("content") or "").strip())
     parts: list[str] = []
     shadow = (row.get("shadow_note") or "").strip()
@@ -1268,7 +1377,7 @@ def _has_untagged_assistant_messages(messages: list[dict[str, Any]]) -> bool:
         if msg.get("role") != "assistant":
             continue
         text = str(msg.get("content") or "")
-        if text.strip() == READ_NO_REPLY_HISTORY_MARKER:
+        if text.lstrip().startswith(READ_NO_REPLY_HISTORY_PREFIX):
             continue
         if "<shadow>" not in text or "<emotion>" not in text:
             return True
@@ -2250,6 +2359,8 @@ def run_turn(
     include_thoughts: bool = False,
     native_thinking_debug: bool | None = None,
     lock_stale_after_s: float = 900.0,
+    typing_snapshot: Any | None = None,
+    typing_reassessment: dict[str, Any] | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> Iterator[TurnEvent]:
     """Execute an assistant turn and stream structured `TurnEvent` objects."""
@@ -2697,9 +2808,14 @@ def run_turn(
 
         parser = ShadowStreamParser()
         talking_emitted = False
-        read_no_reply_state: dict[str, bool] = {"triggered": False, "talking_emitted": False}
+        read_no_reply_state: dict[str, Any] = {
+            "triggered": False,
+            "talking_emitted": False,
+            "silence_kind": "",
+            "silence_reason": "",
+        }
         if companion_cfg.read_no_reply_enabled:
-            def _handle_mark_read_no_reply(_args: dict[str, Any]) -> dict[str, Any]:
+            def _handle_mark_read_no_reply(args: dict[str, Any]) -> dict[str, Any]:
                 if read_no_reply_state["talking_emitted"]:
                     return {
                         "ok": False,
@@ -2710,8 +2826,22 @@ def run_turn(
                             "in the same turn"
                         ),
                     }
+                raw_kind = str((args or {}).get("silence_kind") or "").strip().lower()
+                clean_kind = (
+                    raw_kind
+                    if not raw_kind or raw_kind in VALID_SILENCE_KINDS
+                    else "other"
+                )
+                clean_reason = " ".join(str((args or {}).get("reason") or "").split()).strip()[:280]
                 read_no_reply_state["triggered"] = True
-                return {"ok": True, "status": "read_no_reply"}
+                read_no_reply_state["silence_kind"] = clean_kind
+                read_no_reply_state["silence_reason"] = clean_reason
+                return {
+                    "ok": True,
+                    "status": "read_no_reply",
+                    "silence_kind": clean_kind,
+                    "silence_reason": clean_reason,
+                }
 
             if all(str(t.get("name")) != "mark_read_no_reply" for t in tool_schemas):
                 tool_schemas.append(MARK_READ_NO_REPLY_TOOL_SCHEMA)
@@ -2734,6 +2864,27 @@ def run_turn(
             else bool(native_thinking_debug)
         )
         debug_state_str = "on" if effective_thinking_debug else "off"
+
+        effective_typing_snapshot = (
+            typing_snapshot
+            if active_speaker.is_primary and companion_cfg.typing_indicator_enabled
+            else None
+        )
+        effective_typing_reassessment = (
+            typing_reassessment
+            if active_speaker.is_primary and companion_cfg.typing_indicator_enabled
+            else None
+        )
+        measured_typing_count: int | None = None
+        measured_typing_ts: str = ""
+        if effective_typing_snapshot is not None:
+            measured_typing_ts = str(getattr(effective_typing_snapshot, "checked_at_utc", "") or "")
+            if (
+                bool(getattr(effective_typing_snapshot, "enabled", False))
+                and not bool(getattr(effective_typing_snapshot, "stale", False))
+                and getattr(effective_typing_snapshot, "char_count", None) is not None
+            ):
+                measured_typing_count = int(effective_typing_snapshot.char_count)
 
         # Measure [RUNTIME INVENTORY] once at turn start for Block 3 (never busting Block 1 mid-turn).
         inventory_block = _build_runtime_inventory(
@@ -2767,6 +2918,9 @@ def run_turn(
             include_tool_help=False,
             native_thinking_debug=effective_thinking_debug,
             companion_cfg=companion_cfg,
+            typing_snapshot=effective_typing_snapshot,
+            typing_reassessment=effective_typing_reassessment,
+            incoming_burst_line=_build_incoming_burst_line(selected_turns),
         )
 
         # Log native_thinking_debug state initialization / transitions with turn_id (`sug_8de7196616dd`).
@@ -3509,6 +3663,8 @@ def run_turn(
 
         if read_no_reply_state["triggered"]:
             explicit_shadow = "\n\n".join(s for s in round_shadow_notes if s).strip()
+            s_kind = str(read_no_reply_state.get("silence_kind") or "")
+            s_reason = str(read_no_reply_state.get("silence_reason") or "")
             try:
                 record_decision_event(
                     kind="read_no_reply",
@@ -3517,7 +3673,7 @@ def run_turn(
                     model=actual_model,
                     offered_actions=["reply", "read_no_reply"],
                     chosen_actions=["read_no_reply"],
-                    reason="",
+                    reason=s_reason,
                     skip_reason="",
                     llm_calls=round_index + 1,
                     turns_considered=1,
@@ -3527,6 +3683,9 @@ def run_turn(
                         "turn_id": turn_id,
                         "session_id": session_id,
                         "speaker_is_primary": active_speaker.is_primary,
+                        "silence_kind": s_kind,
+                        "typing_char_count": measured_typing_count,
+                        "typing_checked_at_utc": measured_typing_ts,
                     },
                 )
             except Exception:
@@ -3543,6 +3702,10 @@ def run_turn(
                 emotion_reasoning="Deliberate silence (read, no reply).",
                 emotion_source="silent",
                 opened_emotion="",
+                silence_kind=s_kind,
+                silence_reason=s_reason,
+                typing_char_count=measured_typing_count,
+                typing_checked_at_utc=measured_typing_ts,
                 chip_id=tier.chip_id,
                 model=actual_model,
                 endpoint=actual_endpoint,
@@ -3557,6 +3720,10 @@ def run_turn(
                     "turn_id": completed_silent["turn_id"],
                     "session_id": session_id,
                     "status": "read_no_reply",
+                    "silence_kind": s_kind,
+                    "silence_reason": s_reason,
+                    "typing_char_count": measured_typing_count,
+                    "typing_checked_at_utc": measured_typing_ts,
                     "created_at_utc": completed_silent.get("created_at_utc", ""),
                     "emotion": "neutral",
                     "emotion_display": "",
@@ -4040,6 +4207,8 @@ def run_turn(
             emotion_reasoning=settled_emotion_reason,
             emotion_source=settled_emotion_source,
             opened_emotion=opened_label or "",
+            typing_char_count=measured_typing_count,
+            typing_checked_at_utc=measured_typing_ts,
             chip_id=tier.chip_id,
             model=actual_model,
             endpoint=actual_endpoint,

@@ -163,6 +163,10 @@ class CompanionSettings:
     format_shelf_enabled: bool = False
     tryouts_draft_enabled: bool = False
     read_no_reply_enabled: bool = False
+    typing_indicator_enabled: bool = False
+    typing_dispatch_delay_seconds: float = 2.5
+    typing_reassess_delay_seconds: float = 8.0
+    typing_reassess_max_checks: int = 6
     slug: str = ""
     theme: dict[str, str] = field(default_factory=dict)
     message_portrait_crop: dict[str, int | float] = field(
@@ -430,6 +434,31 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     if not isinstance(read_no_reply_enabled, bool):
         raise ConfigError("companion.json 'read_no_reply_enabled' must be a boolean")
 
+    typing_indicator_enabled = raw.get("typing_indicator_enabled", False)
+    if not isinstance(typing_indicator_enabled, bool):
+        raise ConfigError("companion.json 'typing_indicator_enabled' must be a boolean")
+
+    raw_dispatch = raw.get("typing_dispatch_delay_seconds", 2.5)
+    if isinstance(raw_dispatch, bool) or not isinstance(raw_dispatch, (int, float)):
+        raise ConfigError("companion.json 'typing_dispatch_delay_seconds' must be a number")
+    typing_dispatch_delay_seconds = float(raw_dispatch)
+    if not (0.0 <= typing_dispatch_delay_seconds <= 15.0):
+        raise ConfigError("companion.json 'typing_dispatch_delay_seconds' must be between 0.0 and 15.0")
+
+    raw_reassess = raw.get("typing_reassess_delay_seconds", 8.0)
+    if isinstance(raw_reassess, bool) or not isinstance(raw_reassess, (int, float)):
+        raise ConfigError("companion.json 'typing_reassess_delay_seconds' must be a number")
+    typing_reassess_delay_seconds = float(raw_reassess)
+    if not (2.0 <= typing_reassess_delay_seconds <= 60.0):
+        raise ConfigError("companion.json 'typing_reassess_delay_seconds' must be between 2.0 and 60.0")
+
+    raw_max_checks = raw.get("typing_reassess_max_checks", 6)
+    if isinstance(raw_max_checks, bool) or not isinstance(raw_max_checks, int):
+        raise ConfigError("companion.json 'typing_reassess_max_checks' must be an integer")
+    typing_reassess_max_checks = int(raw_max_checks)
+    if not (1 <= typing_reassess_max_checks <= 20):
+        raise ConfigError("companion.json 'typing_reassess_max_checks' must be between 1 and 20")
+
     from companion.entities import validate_theme_dict
 
     try:
@@ -494,6 +523,10 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         format_shelf_enabled=format_shelf_enabled,
         tryouts_draft_enabled=tryouts_draft_enabled,
         read_no_reply_enabled=read_no_reply_enabled,
+        typing_indicator_enabled=typing_indicator_enabled,
+        typing_dispatch_delay_seconds=typing_dispatch_delay_seconds,
+        typing_reassess_delay_seconds=typing_reassess_delay_seconds,
+        typing_reassess_max_checks=typing_reassess_max_checks,
         slug=slug,
         theme=theme,
         message_portrait_crop=message_portrait_crop,

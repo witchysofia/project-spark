@@ -27,5 +27,9 @@
   "mobile_sticky_portrait": false,
   "format_shelf_enabled": false,
   "tryouts_draft_enabled": false,
-  "read_no_reply_enabled": false
+  "read_no_reply_enabled": false,
+  "typing_indicator_enabled": false,
+  "typing_dispatch_delay_seconds": 2.5,
+  "typing_reassess_delay_seconds": 8.0,
+  "typing_reassess_max_checks": 6
 }
