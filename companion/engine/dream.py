@@ -662,6 +662,15 @@ def _run_nrem_consolidation(
                 messages=[{"role": "user", "content": user_msg}],
                 tools=None,
             )
+            from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+            record_completion_cache_telemetry(
+                res,
+                operation="dream_nrem",
+                tier=tier,
+                stats_dir=stats_dir,
+                now_utc=now_utc,
+            )
             llm_calls += 1
             clusters_evaluated += 1
             total_pt += res.prompt_tokens
@@ -1113,6 +1122,15 @@ def _run_rem_synthesis(
         system_prompt=sys_prompt,
         messages=[{"role": "user", "content": user_msg}],
         tools=None,
+    )
+    from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+    record_completion_cache_telemetry(
+        res,
+        operation="dream_rem",
+        tier=tier,
+        stats_dir=stats_dir,
+        now_utc=end_utc,
     )
     record_workload_usage(
         "dream_rem",

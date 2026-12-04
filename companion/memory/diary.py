@@ -1086,6 +1086,8 @@ def _complete_diary_with_readonly_tools(
     tool_schemas: list[dict[str, Any]],
     tool_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]],
     max_tool_rounds: int = MAX_DIARY_TOOL_ROUNDS,
+    stats_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
 ) -> CompletionResult:
     working_messages = list(messages)
     seen_tools: dict[tuple[str, str], bool] = {}
@@ -1109,6 +1111,16 @@ def _complete_diary_with_readonly_tools(
             system_prompt=round_sys_prompt,
             messages=working_messages,
             tools=tool_schemas if allow_tools else None,
+        )
+        from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+        record_completion_cache_telemetry(
+            res,
+            operation="diary",
+            tier=tier,
+            round_index=round_idx,
+            stats_dir=stats_dir,
+            now_utc=now_utc,
         )
         total_pt += res.prompt_tokens
         total_ct += res.completion_tokens
@@ -1551,6 +1563,8 @@ def consider_diary_entry(
             messages=messages,
             tool_schemas=ro_schemas,
             tool_handlers=ro_handlers,
+            stats_dir=effective_stats_dir,
+            now_utc=now_utc,
         )
         record_workload_usage(
             "diary",

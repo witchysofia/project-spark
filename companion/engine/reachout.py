@@ -679,6 +679,7 @@ def _run_reachout_completion(
     diary_dir: str | Path | None,
     primary_username: str,
     now_fn: Callable[[], dt.datetime] | None = None,
+    stats_dir: str | Path | None = None,
 ) -> tuple[CompletionResult, int]:
     schemas: list[dict[str, Any]] = [
         READ_DIARY_TOOL_SCHEMA,
@@ -753,6 +754,16 @@ def _run_reachout_completion(
             system_prompt=system_prompt,
             messages=messages,
             tools=schemas if allow_tools else None,
+        )
+        from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+        record_completion_cache_telemetry(
+            res,
+            operation="reach_out",
+            tier=tier,
+            round_index=round_idx,
+            stats_dir=stats_dir,
+            now_utc=now_fn() if now_fn is not None else None,
         )
         llm_calls += 1
         total_pt += res.prompt_tokens
@@ -1785,6 +1796,7 @@ def run_reachout_knock(
             diary_dir=effective_diary_dir,
             primary_username=primary_user,
             now_fn=clock_fn,
+            stats_dir=effective_stats_dir,
         )
         record_workload_usage(
             "reach_out",

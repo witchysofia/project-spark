@@ -609,6 +609,16 @@ def run_permanence_cycle(
                 messages=messages,
                 tools=schemas if allow_tools else None,
             )
+            from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+            record_completion_cache_telemetry(
+                res,
+                operation="permanence",
+                tier=tier,
+                round_index=round_idx,
+                stats_dir=effective_stats,
+                now_utc=clock_fn(),
+            )
             llm_calls += 1
             total_pt += res.prompt_tokens
             total_ct += res.completion_tokens

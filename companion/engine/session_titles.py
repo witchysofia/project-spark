@@ -186,6 +186,15 @@ def generate_and_apply_session_title(
         temperature=TITLE_TEMPERATURE,
     )
     try:
+        from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+        record_completion_cache_telemetry(
+            comp,
+            operation="session_titles",
+            tier=tier,
+            session_id=session_id,
+            stats_dir=stats_dir,
+        )
         record_workload_usage(
             WORKLOAD_ID,
             input_tokens=int(comp.prompt_tokens or 0),

@@ -13,13 +13,16 @@ model call.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 
 from companion.config import ModelsConfig
 from companion.llm.client import LLMClient
+from companion.memory.cache_telemetry import record_completion_cache_telemetry
 
 ALLOWED_EMOTIONS: frozenset[str] = frozenset(
     {
@@ -147,6 +150,10 @@ def classify_emotion(
     companion_name: str = "Digital Being",
     speaker_display_name: str = "Host",
     emotion_descriptions: Mapping[str, str] | None = None,
+    stats_dir: str | Path | None = None,
+    session_id: str = "",
+    turn_id: str = "",
+    now_utc: dt.datetime | None = None,
 ) -> ClassificationResult:
     """Classify settled emotion using strictly an allowlisted background chip.
 
@@ -180,6 +187,15 @@ def classify_emotion(
             messages=[{"role": "user", "content": user_message}],
             max_tokens=256,
             temperature=0.0,
+        )
+        record_completion_cache_telemetry(
+            result,
+            operation="emotion_classifier",
+            tier=tier,
+            session_id=session_id,
+            turn_id=turn_id,
+            stats_dir=stats_dir,
+            now_utc=now_utc,
         )
     except Exception:
         return ClassificationResult(

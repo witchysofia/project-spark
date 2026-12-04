@@ -442,7 +442,22 @@ def run_nightmare_cycle(
             reversibility=reversibility,
             evaluator_tier=evaluator_tier,
             client=llm,
+            stats_dir=eff_stats,
+            now_utc=ts,
         )
+
+        # Flush subject sandbox telemetry AFTER reversibility hash verification succeeded.
+        from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+        for idx, comp in enumerate(getattr(sandbox, "llm_completions", ()) or ()):
+            record_completion_cache_telemetry(
+                comp,
+                operation="nightmares",
+                tier=subject_tier,
+                round_index=idx,
+                stats_dir=eff_stats,
+                now_utc=ts,
+            )
 
         # Record WorkloadBudget usage across Subject + Evaluator calls.
         _record_nightmares_budget(

@@ -431,6 +431,15 @@ def scan_untrusted_payload(
             break
 
         try:
+            from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+            record_completion_cache_telemetry(
+                comp,
+                operation="injection_scanner",
+                tier=tier,
+                turn_id=turn_id,
+                stats_dir=stats_dir,
+            )
             record_workload_usage(
                 WORKLOAD_ID,
                 input_tokens=int(comp.prompt_tokens or 0),

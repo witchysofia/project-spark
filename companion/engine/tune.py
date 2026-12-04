@@ -600,6 +600,7 @@ def _run_tune_completion(
     archive_dir: str | Path | None,
     diary_dir: str | Path | None,
     now_fn: Callable[[], dt.datetime] | None = None,
+    stats_dir: str | Path | None = None,
 ) -> tuple[CompletionResult, int]:
     schemas: list[dict[str, Any]] = [
         READ_DIARY_TOOL_SCHEMA,
@@ -665,6 +666,16 @@ def _run_tune_completion(
             system_prompt=round_sys_prompt,
             messages=messages,
             tools=schemas if allow_tools else None,
+        )
+        from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+        record_completion_cache_telemetry(
+            res,
+            operation="tune",
+            tier=tier,
+            round_index=round_idx,
+            stats_dir=stats_dir,
+            now_utc=now_fn() if now_fn is not None else None,
         )
         llm_calls += 1
         total_pt += res.prompt_tokens
@@ -997,6 +1008,7 @@ def run_tune(
             archive_dir=effective_archive_dir,
             diary_dir=effective_diary_dir,
             now_fn=clock_fn,
+            stats_dir=effective_stats_dir,
         )
         record_workload_usage(
             "tune",
@@ -1058,6 +1070,15 @@ def run_tune(
                                     ),
                                 },
                             ],
+                        )
+                        from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+                        record_completion_cache_telemetry(
+                            retry_res,
+                            operation="tune",
+                            tier=tier,
+                            stats_dir=effective_stats_dir,
+                            now_utc=now_utc,
                         )
                         llm_calls += 1
                         record_workload_usage(
@@ -1558,6 +1579,15 @@ def run_tune(
                                 {"role": "assistant", "content": res.content or ""},
                                 {"role": "user", "content": retry_prompt},
                             ],
+                        )
+                        from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+                        record_completion_cache_telemetry(
+                            retry_res,
+                            operation="tune",
+                            tier=tier,
+                            stats_dir=effective_stats_dir,
+                            now_utc=now_utc,
                         )
                         llm_calls += 1
                         record_workload_usage(

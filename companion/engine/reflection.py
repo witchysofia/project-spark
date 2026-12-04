@@ -520,6 +520,12 @@ _CURRENT_REFLECTION_TRIGGER: contextvars.ContextVar[str] = contextvars.ContextVa
     "_CURRENT_REFLECTION_TRIGGER",
     default="self_tool",
 )
+_CURRENT_REFLECTION_STATS_DIR: contextvars.ContextVar[str | Path | None] = (
+    contextvars.ContextVar("_CURRENT_REFLECTION_STATS_DIR", default=None)
+)
+_CURRENT_REFLECTION_NOW_UTC: contextvars.ContextVar[dt.datetime | None] = (
+    contextvars.ContextVar("_CURRENT_REFLECTION_NOW_UTC", default=None)
+)
 
 
 def _extract_reflection_text_fields(action_name: str, obj: dict[str, Any]) -> dict[str, str]:
@@ -579,6 +585,16 @@ def _complete_with_readonly_tools(
             system_prompt=round_sys_prompt,
             messages=working_messages,
             tools=tool_schemas if allow_tools else None,
+        )
+        from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+        record_completion_cache_telemetry(
+            res,
+            operation="self_reflection",
+            tier=tier,
+            round_index=round_idx,
+            stats_dir=_CURRENT_REFLECTION_STATS_DIR.get(),
+            now_utc=_CURRENT_REFLECTION_NOW_UTC.get(),
         )
         total_pt += res.prompt_tokens
         total_ct += res.completion_tokens
@@ -711,6 +727,15 @@ def _complete_json_action(
                     "content": "Return ONLY a single valid JSON object matching the requested schema.",
                 },
             ],
+        )
+        from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+        record_completion_cache_telemetry(
+            repair_res,
+            operation="self_reflection",
+            tier=tier,
+            stats_dir=_CURRENT_REFLECTION_STATS_DIR.get(),
+            now_utc=_CURRENT_REFLECTION_NOW_UTC.get(),
         )
         pt += repair_res.prompt_tokens
         ct += repair_res.completion_tokens
@@ -903,6 +928,15 @@ def _complete_and_apply_json_action(
                             ),
                         },
                     ],
+                )
+                from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+                record_completion_cache_telemetry(
+                    retry_res,
+                    operation="self_reflection",
+                    tier=tier,
+                    stats_dir=_CURRENT_REFLECTION_STATS_DIR.get(),
+                    now_utc=now_utc if now_utc is not None else _CURRENT_REFLECTION_NOW_UTC.get(),
                 )
                 pt += retry_res.prompt_tokens
                 ct += retry_res.completion_tokens
@@ -3085,6 +3119,8 @@ def run_self_reflection(
     lock_acquired = False
     turns_con = open_turns_db(turns_db_path)
     trigger_token = _CURRENT_REFLECTION_TRIGGER.set(trigger)
+    stats_token = _CURRENT_REFLECTION_STATS_DIR.set(stats_dir)
+    now_token = _CURRENT_REFLECTION_NOW_UTC.set(now_utc)
     try:
         if trigger == "pulse" and (
             has_active_lock_prefix(locks_con, "session:", now=now_epoch)
@@ -3170,6 +3206,7 @@ def run_self_reflection(
             if stats_dir is not None
             else (base_data_dir / "stats" if base_data_dir is not None else None)
         )
+        _CURRENT_REFLECTION_STATS_DIR.set(effective_stats_dir)
         effective_logs_dir: str | Path | None = (
             Path(logs_dir)
             if logs_dir is not None
@@ -3497,6 +3534,15 @@ def run_self_reflection(
                     ),
                     messages=retry_msgs,
                     tools=None,
+                )
+                from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+                record_completion_cache_telemetry(
+                    retry_res,
+                    operation="self_reflection",
+                    tier=tier,
+                    stats_dir=effective_stats_dir,
+                    now_utc=now_utc,
                 )
                 triage_retried = True
                 triage_llm_calls += 1
@@ -4203,6 +4249,8 @@ def run_self_reflection(
         )
     finally:
         _CURRENT_REFLECTION_TRIGGER.reset(trigger_token)
+        _CURRENT_REFLECTION_STATS_DIR.reset(stats_token)
+        _CURRENT_REFLECTION_NOW_UTC.reset(now_token)
         if lock_acquired:
             finish(locks_con, REFLECTION_LOCK_KEY)
         locks_con.close()

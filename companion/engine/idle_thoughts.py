@@ -449,6 +449,7 @@ def _run_idle_completion(
     web_search_http_client: Any = None,
     security_cfg: SecurityConfig | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
+    stats_dir: str | Path | None = None,
 ) -> tuple[CompletionResult, int]:
     """Execute `idle_thoughts` completion with strict LIVE-H1 inward/outward tool isolation."""
     sec_cfg = security_cfg if security_cfg is not None else load_security_config()
@@ -534,6 +535,16 @@ def _run_idle_completion(
             system_prompt=system_prompt,
             messages=messages,
             tools=schemas if allow_tools else None,
+        )
+        from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+        record_completion_cache_telemetry(
+            res,
+            operation="idle_thoughts",
+            tier=tier,
+            round_index=round_idx,
+            stats_dir=stats_dir,
+            now_utc=now_fn() if now_fn is not None else None,
         )
         llm_calls += 1
         total_pt += res.prompt_tokens
@@ -947,6 +958,7 @@ def run_idle_thoughts(
             web_search_http_client=web_search_http_client,
             security_cfg=security_cfg,
             now_fn=clock_fn,
+            stats_dir=effective_stats_dir,
         )
         record_workload_usage(
             "idle_thoughts",
@@ -1570,6 +1582,15 @@ def run_idle_thoughts(
                                 {"role": "assistant", "content": current_content},
                                 {"role": "user", "content": retry_user_prompt},
                             ],
+                        )
+                        from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+                        record_completion_cache_telemetry(
+                            retry_res,
+                            operation="idle_thoughts",
+                            tier=tier,
+                            stats_dir=effective_stats_dir,
+                            now_utc=now_utc,
                         )
                         record_workload_usage(
                             "idle_thoughts",

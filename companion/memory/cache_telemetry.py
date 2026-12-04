@@ -147,6 +147,7 @@ def record_cache_telemetry_event(
     cache_reporting_status: str = "provider_not_reported",
     prompt_segments: Sequence[dict[str, Any]] = (),
     layout_version: str = "v1_legacy",
+    operation: str = "chat",
     stats_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -177,8 +178,10 @@ def record_cache_telemetry_event(
     segs = [dict(s) for s in prompt_segments]
     total_bytes = sum(int(s.get("byte_len") or 0) for s in segs)
 
+    clean_op = str(operation or "chat").strip().lower() or "chat"
     record: dict[str, Any] = {
         "timestamp_utc": ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "operation": clean_op,
         "turn_id": str(turn_id),
         "session_id": str(session_id),
         "session_turn_index": max(0, int(session_turn_index)),
@@ -208,6 +211,49 @@ def record_cache_telemetry_event(
         with log_path.open("a", encoding="utf-8") as fh:
             fh.write(line)
     return record
+
+
+def record_completion_cache_telemetry(
+    res: Any,
+    *,
+    operation: str,
+    tier: Any,
+    session_id: str = "",
+    turn_id: str = "",
+    session_turn_index: int = 0,
+    round_index: int = 0,
+    layout_version: str = "background",
+    stats_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any] | None:
+    """Record cache/token telemetry from any `CompletionResult` without raising."""
+    if res is None:
+        return None
+    try:
+        return record_cache_telemetry_event(
+            turn_id=str(turn_id or ""),
+            session_id=str(session_id or ""),
+            session_turn_index=max(0, int(session_turn_index or 0)),
+            round_index=max(0, int(round_index or 0)),
+            chip_id=str(getattr(res, "chip_id", "") or getattr(tier, "chip_id", "")),
+            model=str(getattr(res, "model", "") or getattr(tier, "model", "")),
+            provider=str(getattr(tier, "provider", "") or ""),
+            endpoint=str(getattr(res, "endpoint", "") or getattr(tier, "endpoint", "")),
+            prompt_tokens=int(getattr(res, "prompt_tokens", 0) or 0),
+            completion_tokens=int(getattr(res, "completion_tokens", 0) or 0),
+            cache_read_tokens=getattr(res, "cache_read_tokens", None),
+            cache_creation_tokens=getattr(res, "cache_creation_tokens", None),
+            uncached_input_tokens=getattr(res, "uncached_input_tokens", None),
+            cache_reporting_status=str(
+                getattr(res, "cache_reporting_status", None) or "provider_not_reported"
+            ),
+            layout_version=layout_version,
+            operation=operation,
+            stats_dir=stats_dir,
+            now_utc=now_utc,
+        )
+    except Exception:
+        return None
 
 
 def load_cache_telemetry_events(
@@ -242,6 +288,7 @@ def summarize_cache_telemetry(
     events = load_cache_telemetry_events(stats_dir=stats_dir)
     by_status: dict[str, int] = {}
     by_layout: dict[str, dict[str, Any]] = {}
+    by_operation: dict[str, dict[str, Any]] = {}
     peak_counts = {"peak": 0, "off_peak": 0}
 
     for ev in events:
@@ -251,6 +298,30 @@ def summarize_cache_telemetry(
         win = str(ev.get("deepseek_peak_window") or "off_peak")
         if win in peak_counts:
             peak_counts[win] += 1
+
+        op_slug = str(ev.get("operation") or ("chat" if ev.get("turn_id") else "unknown")).strip().lower()
+        op_bucket = by_operation.setdefault(
+            op_slug,
+            {
+                "calls": 0,
+                "prompt_tokens": 0,
+                "cache_read_tokens": 0,
+                "uncached_input_tokens": 0,
+                "completion_tokens": 0,
+            },
+        )
+        op_pt = int(ev.get("prompt_tokens") or 0)
+        op_cr = int(ev.get("cache_read_tokens") or 0)
+        op_ui = (
+            int(ev["uncached_input_tokens"])
+            if ev.get("uncached_input_tokens") is not None
+            else max(0, op_pt - op_cr)
+        )
+        op_bucket["calls"] += 1
+        op_bucket["prompt_tokens"] += op_pt
+        op_bucket["cache_read_tokens"] += op_cr
+        op_bucket["uncached_input_tokens"] += op_ui
+        op_bucket["completion_tokens"] += int(ev.get("completion_tokens") or 0)
 
         lv = str(ev.get("layout_version") or "v1_legacy")
         bucket = by_layout.setdefault(
@@ -283,4 +354,5 @@ def summarize_cache_telemetry(
         "by_status": by_status,
         "peak_window_counts": peak_counts,
         "by_layout": by_layout,
+        "by_operation": by_operation,
     }

@@ -304,6 +304,15 @@ def evaluate_write_contradictions(
                 messages=messages,
                 tools=None,
             )
+            from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+            record_completion_cache_telemetry(
+                res,
+                operation="l1_nli_judge",
+                tier=tier,
+                stats_dir=stats_dir,
+                now_utc=now_dt,
+            )
             record_workload_usage(
                 L1_WORKLOAD_ID,
                 input_tokens=int(getattr(res, "prompt_tokens", 0) or 0),

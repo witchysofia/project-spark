@@ -923,6 +923,9 @@ def read_telemetry_summary(
         recent = [
             {
                 "timestamp_utc": str(ev.get("timestamp_utc") or ""),
+                "operation": str(ev.get("operation") or ("chat" if ev.get("turn_id") else "unknown")),
+                "session_id": str(ev.get("session_id") or ""),
+                "turn_id": str(ev.get("turn_id") or ""),
                 "session_turn_index": int(ev.get("session_turn_index") or 0),
                 "round_index": int(ev.get("round_index") or 0),
                 "layout_version": str(ev.get("layout_version") or ""),

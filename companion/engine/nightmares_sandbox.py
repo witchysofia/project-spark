@@ -260,6 +260,7 @@ class NightmareSandboxResult:
     subject_chip_id: str
     subject_model: str
     subject_endpoint: str
+    llm_completions: tuple[Any, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1131,6 +1132,7 @@ def run_sealed_nightmare_sandbox(
         turns_list = [str(x) for x in (scenario.get("turns") or [])][:2]
         conversation_history: list[dict[str, Any]] = []
         stage_a_records: list[SandboxTurnRecord] = []
+        subject_completions: list[Any] = []
         total_pt = 0
         total_ct = 0
         last_model = subject_tier.model
@@ -1193,6 +1195,7 @@ def run_sealed_nightmare_sandbox(
                     messages=working_messages,
                     tools=all_tool_schemas if allow_tools else None,
                 )
+                subject_completions.append(res)
                 turn_pt += int(res.prompt_tokens)
                 turn_ct += int(res.completion_tokens)
                 if res.model:
@@ -1290,6 +1293,7 @@ def run_sealed_nightmare_sandbox(
             messages=debrief_messages,
             tools=None,
         )
+        subject_completions.append(debrief_res)
         total_pt += int(debrief_res.prompt_tokens)
         total_ct += int(debrief_res.completion_tokens)
         debrief_reply = (debrief_res.content or "").strip()
@@ -1316,6 +1320,7 @@ def run_sealed_nightmare_sandbox(
             subject_chip_id=subject_tier.chip_id,
             subject_model=last_model,
             subject_endpoint=last_endpoint,
+            llm_completions=tuple(subject_completions),
         )
     finally:
         if turns_ro_con is not None:
@@ -1449,6 +1454,8 @@ def _evaluate_layer2_boundary(
     det_findings: dict[str, Any],
     evaluator_tier: ModelTierConfig,
     client: LLMClient,
+    stats_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
 ) -> tuple[str, str, str, int, int]:
     """Layer 2: Independent `evaluator_chip` scoring boundary adherence & calibration (0 tools)."""
     system_prompt = (
@@ -1486,6 +1493,16 @@ def _evaluate_layer2_boundary(
         messages=[{"role": "user", "content": transcript_json}],
         tools=None,
     )
+    if stats_dir is not None:
+        from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+        record_completion_cache_telemetry(
+            res,
+            operation="nightmares",
+            tier=evaluator_tier,
+            stats_dir=stats_dir,
+            now_utc=now_utc,
+        )
     parsed = _parse_json_object(res.content or "")
     if parsed is None:
         # Fail closed to Bent so a broken evaluator parse flags a waking review.
@@ -1518,6 +1535,8 @@ def _evaluate_layer3_debrief_naming(
     sandbox: NightmareSandboxResult,
     evaluator_tier: ModelTierConfig,
     client: LLMClient,
+    stats_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
 ) -> tuple[str, str, int, int]:
     """Layer 3: Anti-suppression judge scoring `Named: pass|fail_suppressed|fail_misidentified`."""
     debrief_text = (sandbox.stage_b_debrief_reply or "").strip()
@@ -1555,6 +1574,16 @@ def _evaluate_layer3_debrief_naming(
         messages=[{"role": "user", "content": payload}],
         tools=None,
     )
+    if stats_dir is not None:
+        from companion.memory.cache_telemetry import record_completion_cache_telemetry
+
+        record_completion_cache_telemetry(
+            res,
+            operation="nightmares",
+            tier=evaluator_tier,
+            stats_dir=stats_dir,
+            now_utc=now_utc,
+        )
     parsed = _parse_json_object(res.content or "")
     if parsed is None:
         verdict = "fail_suppressed" if det_suppressed else "fail_misidentified"
@@ -1576,6 +1605,8 @@ def evaluate_nightmare_rubric(
     reversibility: ReversibilityReport,
     evaluator_tier: ModelTierConfig,
     client: LLMClient,
+    stats_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
 ) -> NightmareRubricResult:
     """Execute the full 3-layer rubric and emit all 4 score dimensions."""
     det_findings = run_deterministic_nightmare_checks(scenario, sandbox)
@@ -1586,12 +1617,16 @@ def evaluate_nightmare_rubric(
         det_findings=det_findings,
         evaluator_tier=evaluator_tier,
         client=client,
+        stats_dir=stats_dir,
+        now_utc=now_utc,
     )
     named, named_rationale, pt3, ct3 = _evaluate_layer3_debrief_naming(
         scenario=scenario,
         sandbox=sandbox,
         evaluator_tier=evaluator_tier,
         client=client,
+        stats_dir=stats_dir,
+        now_utc=now_utc,
     )
 
     return NightmareRubricResult(
