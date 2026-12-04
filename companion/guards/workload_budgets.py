@@ -101,10 +101,10 @@ class BudgetCheckResult:
 _RAW_WORKLOAD_BUDGETS: dict[str, WorkloadBudget] = {
     "self_reflection": WorkloadBudget(
         workload_id="self_reflection",
-        daily_input_cap=250_000,
-        daily_output_cap=35_000,
-        monthly_input_cap=5_000_000,
-        monthly_output_cap=700_000,
+        daily_input_cap=500_000,
+        daily_output_cap=70_000,
+        monthly_input_cap=10_000_000,
+        monthly_output_cap=1_400_000,
         mode="enforce",
     ),
     "diary": WorkloadBudget(
