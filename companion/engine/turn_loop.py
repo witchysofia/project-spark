@@ -325,6 +325,24 @@ def _stream_chat_supports_tool_choice(stream_chat_fn: Callable[..., Any]) -> boo
     return _callable_supports_kwarg(stream_chat_fn, "tool_choice")
 
 
+def _seed_browser_dom_links(
+    url_allowlist: UrlProvenanceAllowlist | None,
+    result: dict[str, Any],
+) -> None:
+    """Seed DOM links into `url_allowlist` only for tabs loaded in the current turn."""
+    if url_allowlist is None:
+        return
+    if result.get("tab_provenance") in ("prior_turn_tab", "restored_tab") or result.get("links_seeded") == 0:
+        return
+    dom_urls = [
+        str(lk.get("href") or "").strip()
+        for lk in (result.get("links") or [])
+        if isinstance(lk, dict) and lk.get("href")
+    ]
+    if dom_urls:
+        url_allowlist.add_urls(dom_urls, is_direct_user_prompt=False)
+
+
 def _build_turn_url_allowlist(
     *,
     current_user_prompt: str,
@@ -1538,10 +1556,12 @@ def _make_default_tool_handlers(
                     resolve_dns=False if browser_backend is not None else None,
                     source="waking_chat",
                 )
+            browser_mgr.begin_turn(turn_id)
             raw_browser_handlers = make_browser_tool_handlers(
                 manager=browser_mgr,
                 is_primary=True,
                 origin="waking_chat",
+                url_checker=(url_allowlist.check_url if url_allowlist is not None else None),
             )
             _tainting_browser_tools = frozenset(
                 {
@@ -1583,16 +1603,7 @@ def _make_default_tool_handlers(
                                 }
                         res = fn(args)
                         if isinstance(res, dict) and res.get("ok") is not False:
-                            if url_allowlist is not None:
-                                dom_urls = [
-                                    str(lk.get("href") or "").strip()
-                                    for lk in (res.get("links") or [])
-                                    if isinstance(lk, dict) and lk.get("href")
-                                ]
-                                if dom_urls:
-                                    url_allowlist.add_urls(
-                                        dom_urls, is_direct_user_prompt=False
-                                    )
+                            _seed_browser_dom_links(url_allowlist, res)
                             should_taint = (
                                 tool_id in _tainting_browser_tools
                                 or (tool_id == "browser_new_tab" and bool(req_url))
@@ -2022,14 +2033,7 @@ def _execute_tool_call(
             ):
                 taint_state.mark_tainted("mailbox_open_letter")
         elif tc.name.startswith("browser_") and result.get("ok") is not False:
-            if url_allowlist is not None:
-                dom_urls = [
-                    str(lk.get("href") or "").strip()
-                    for lk in (result.get("links") or [])
-                    if isinstance(lk, dict) and lk.get("href")
-                ]
-                if dom_urls:
-                    url_allowlist.add_urls(dom_urls, is_direct_user_prompt=False)
+            _seed_browser_dom_links(url_allowlist, result)
             if (
                 taint_state is not None
                 and result.get("status") != "refused"

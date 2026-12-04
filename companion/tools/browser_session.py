@@ -835,25 +835,46 @@ def _is_path_inside_base(path: Path) -> bool:
         return False
 
 
+def _resolve_browser_lock_key(self_entity_slug: str) -> tuple[bool, str]:
+    """Return `(should_lock, lock_key)` for headed browser serialization/concurrency."""
+    from companion.entities import is_multi_entity_mode, load_entity_registry
+
+    if not is_multi_entity_mode():
+        return False, "house:browser_window"
+    try:
+        serialize = bool(load_entity_registry().serialize_headed_browser)
+    except Exception:
+        serialize = True
+    if serialize:
+        return True, "house:browser_window"
+    clean_slug = (self_entity_slug or "default").strip() or "default"
+    return True, f"browser_window:{clean_slug}"
+
+
 def _inspect_house_browser_lock(
     *,
     self_entity_slug: str,
     lock_path: Path | None = None,
+    lock_key: str | None = None,
 ) -> dict[str, Any]:
-    """Read `house:browser_window` lock owner metadata and liveness without modifying state."""
+    """Read active headed-browser lock owner metadata and liveness without modifying state."""
+    if lock_key is not None:
+        eff_key = lock_key
+    else:
+        _should_lock, eff_key = _resolve_browser_lock_key(self_entity_slug)
     lpath = lock_path if lock_path is not None else (get_base_dir() / "data" / "house_locks.sqlite")
     if not lpath.is_file():
-        return {"held": False}
+        return {"held": False, "lock_key": eff_key}
     try:
         con = open_locks_db(lpath)
         try:
-            info = get_active_lock_info(con, "house:browser_window")
+            info = get_active_lock_info(con, eff_key)
         finally:
             con.close()
     except Exception:
-        return {"held": False}
+        return {"held": False, "lock_key": eff_key}
     if info is None:
-        return {"held": False}
+        return {"held": False, "lock_key": eff_key}
     meta = info.get("owner_meta") or {}
     held_by = str(meta.get("entity_slug") or "").strip()
     held_by_name = str(meta.get("display_name") or held_by or "unknown").strip()
@@ -861,6 +882,7 @@ def _inspect_house_browser_lock(
     pid_alive = info.get("pid_alive")
     return {
         "held": True,
+        "lock_key": eff_key,
         "held_by": held_by or "unknown",
         "held_by_name": held_by_name,
         "held_by_self": bool(held_by and held_by == self_entity_slug),
@@ -952,22 +974,43 @@ class BrowserSessionManager:
         self._manager_id = f"bmgr_{uuid.uuid4().hex[:12]}"
         self._last_activity_monotonic = time.monotonic()
         self._holds_house_browser_lock = False
+        self._active_lock_key: str | None = None
         self._house_locks_db_path: Path | None = None
+        self._active_turn_id = "standalone"
+        self._current_turn_loaded_tabs: set[str] = set()
+        self._restored_tab_urls: dict[str, str] = {}
 
     def _touch(self) -> None:
         self._last_activity_monotonic = time.monotonic()
 
-    def _should_serialize_house_browser(self) -> bool:
-        if self.cfg.headless:
-            return False
-        from companion.entities import is_multi_entity_mode, load_entity_registry
+    def begin_turn(self, turn_id: str) -> None:
+        """Start a fresh turn scope so pre-existing open tabs no longer seed links."""
+        clean = str(turn_id or "").strip() or "standalone"
+        if clean != self._active_turn_id:
+            self._active_turn_id = clean
+            self._current_turn_loaded_tabs.clear()
 
-        if not is_multi_entity_mode():
-            return False
-        try:
-            return bool(load_entity_registry().serialize_headed_browser)
-        except Exception:
-            return False
+    def _record_current_turn_tab(self, tab_id: str) -> None:
+        clean_id = str(tab_id or "").strip()
+        if clean_id:
+            self._current_turn_loaded_tabs.add(clean_id)
+            self._restored_tab_urls.pop(clean_id, None)
+
+    def _classify_tab_provenance(self, tab_id: str, url: str) -> str:
+        clean_id = str(tab_id or "").strip()
+        clean_url = str(url or "").strip()
+        if not clean_url or clean_url == "about:blank":
+            return "current_turn"
+        if clean_id and clean_id in self._current_turn_loaded_tabs:
+            return "current_turn"
+        if clean_id and clean_id in self._restored_tab_urls:
+            return "restored_tab"
+        return "prior_turn_tab"
+
+    def _should_acquire_browser_lock(self) -> tuple[bool, str]:
+        if self.cfg.headless:
+            return False, ""
+        return _resolve_browser_lock_key(self._entity_slug)
 
     def _build_busy_payload(self, lock_info: dict[str, Any]) -> dict[str, Any]:
         held_by = str(lock_info.get("held_by") or "unknown")
@@ -1012,9 +1055,10 @@ class BrowserSessionManager:
         return get_base_dir() / "data" / "house_locks.sqlite"
 
     def _acquire_house_browser_lock(self) -> tuple[bool, dict[str, Any] | None]:
-        if self._holds_house_browser_lock:
+        should_lock, lock_key = self._should_acquire_browser_lock()
+        if self._holds_house_browser_lock and self._active_lock_key == lock_key:
             return True, None
-        if not self._should_serialize_house_browser():
+        if not should_lock:
             return True, None
         _sweep_idle_live_managers(exclude_slug=self._entity_slug)
         lock_path = self._resolve_house_locks_db_path()
@@ -1030,7 +1074,7 @@ class BrowserSessionManager:
         try:
             acquired = arm_once(
                 con,
-                "house:browser_window",
+                lock_key,
                 stale_after_s=1800.0,
                 owner_meta=owner_meta,
                 reclaim_if_dead_pid=True,
@@ -1039,11 +1083,13 @@ class BrowserSessionManager:
             con.close()
         if acquired:
             self._holds_house_browser_lock = True
+            self._active_lock_key = lock_key
             self._house_locks_db_path = lock_path
             return True, None
         lock_info = _inspect_house_browser_lock(
             self_entity_slug=self._entity_slug,
             lock_path=lock_path,
+            lock_key=lock_key,
         )
         return False, self._build_busy_payload(lock_info)
 
@@ -1051,16 +1097,18 @@ class BrowserSessionManager:
         if not self._holds_house_browser_lock:
             return
         lock_path = self._house_locks_db_path or self._resolve_house_locks_db_path()
+        lock_key = self._active_lock_key or "house:browser_window"
         try:
             con = open_locks_db(lock_path)
             try:
-                finish(con, "house:browser_window", expected_manager_id=self._manager_id)
+                finish(con, lock_key, expected_manager_id=self._manager_id)
             finally:
                 con.close()
         except Exception:
             pass
         finally:
             self._holds_house_browser_lock = False
+            self._active_lock_key = None
 
     def is_live_running(self) -> bool:
         """Check whether this manager's worker & browser backend are actually alive."""
@@ -1102,20 +1150,25 @@ class BrowserSessionManager:
                 if lease is not None:
                     continue
                 if idx == 0 and current_tabs:
-                    self._worker.submit(lambda b, u=clean_url: b.navigate(u))
+                    r = self._worker.submit(lambda b, u=clean_url: b.navigate(u))
                 else:
-                    self._worker.submit(lambda b, u=clean_url: b.new_tab(u))
+                    r = self._worker.submit(lambda b, u=clean_url: b.new_tab(u))
+                if isinstance(r, dict) and r.get("tab_id"):
+                    tid = str(r["tab_id"]).strip()
+                    self._restored_tab_urls[tid] = str(r.get("url") or clean_url)
+                    self._current_turn_loaded_tabs.discard(tid)
                 restored += 1
             except Exception:
                 continue
         return restored
 
     def _ensure_started_with_lease(self, *, restore_tabs: bool = True) -> dict[str, Any] | None:
-        """Acquire house lease and start backend before ANY auto-starting browser tool."""
+        """Acquire browser lease and start backend before ANY auto-starting browser tool."""
         self._require_enabled()
         self._touch()
+        should_lock, lock_key = self._should_acquire_browser_lock()
         if self.is_live_running():
-            if not self._holds_house_browser_lock and self._should_serialize_house_browser():
+            if should_lock and (not self._holds_house_browser_lock or self._active_lock_key != lock_key):
                 acquired, busy = self._acquire_house_browser_lock()
                 if not acquired:
                     return busy
@@ -1146,6 +1199,8 @@ class BrowserSessionManager:
                     pass
             self._worker.close()
         finally:
+            self._current_turn_loaded_tabs.clear()
+            self._restored_tab_urls.clear()
             self._release_house_browser_lock()
 
     def _require_enabled(self) -> None:
@@ -1207,8 +1262,16 @@ class BrowserSessionManager:
         lease = self._check_domain_suppression(host)
         return clean_url, host, lease
 
-    def _fence_page_snapshot(self, snap: dict[str, Any]) -> dict[str, Any]:
+    def _fence_page_snapshot(
+        self,
+        snap: dict[str, Any],
+        *,
+        tab_provenance: str | None = None,
+    ) -> dict[str, Any]:
+        tab_id = str(snap.get("tab_id") or "")
         url = str(snap.get("url") or "")
+        prov = tab_provenance or self._classify_tab_provenance(tab_id, url)
+        is_prior_or_restored = prov in ("prior_turn_tab", "restored_tab")
         host = (urlparse(url).hostname or "").strip().lower()
         status_code = int(snap.get("status_code", 200))
         title = str(snap.get("title") or "")
@@ -1250,25 +1313,35 @@ class BrowserSessionManager:
         excerpt = merged_report.text[: self.cfg.max_page_chars] + (
             "\n...[truncated]" if truncated else ""
         )
+        links = list(snap.get("links") or [])[:40]
+        links_seeded = 0 if is_prior_or_restored else len(links)
+        extra_attrs = (
+            {"tab_provenance": prov, "links_seeded": "0"}
+            if is_prior_or_restored
+            else None
+        )
         fenced = fence_external_data(
             excerpt,
             source="browser",
             url=url,
             provenance="READ",
             report=merged_report,
+            extra_attrs=extra_attrs,
         )
         return {
             "ok": True,
-            "tab_id": snap.get("tab_id", ""),
+            "tab_id": tab_id,
             "url": url,
             "title": title,
             "status_code": status_code,
             "evidence": "READ",
+            "tab_provenance": prov,
+            "links_seeded": links_seeded,
             "truncated": truncated,
             "hidden_stripped_nodes": merged_report.hidden_stripped_nodes,
             "hidden_stripped_chars": merged_report.hidden_stripped_chars,
             "content": fenced,
-            "links": list(snap.get("links") or [])[:40],
+            "links": links,
         }
 
     # --- 14 Compact Browser Operations ---
@@ -1329,6 +1402,8 @@ class BrowserSessionManager:
                     saved_tabs=[] if clear_tabs else saved_before,
                 )
             finally:
+                self._current_turn_loaded_tabs.clear()
+                self._restored_tab_urls.clear()
                 self._release_house_browser_lock()
             return {
                 "ok": True,
@@ -1379,6 +1454,8 @@ class BrowserSessionManager:
         if busy is not None:
             return busy
         res = self._worker.submit(lambda b: b.new_tab(clean_url))
+        if clean_url and isinstance(res, dict) and res.get("tab_id"):
+            self._record_current_turn_tab(str(res["tab_id"]))
         tabs = self._worker.submit(lambda b: b.list_tabs())
         self._persist_state(tabs, session_open=True)
         return {"ok": True, **res}
@@ -1399,6 +1476,8 @@ class BrowserSessionManager:
         if not self.is_live_running():
             return {"ok": False, "error": "browser session is not currently running"}
         res = self._worker.submit(lambda b: b.close_tab(tab_id))
+        self._current_turn_loaded_tabs.discard(str(tab_id or "").strip())
+        self._restored_tab_urls.pop(str(tab_id or "").strip(), None)
         tabs = self._worker.submit(lambda b: b.list_tabs())
         self._persist_state(
             tabs,
@@ -1433,9 +1512,12 @@ class BrowserSessionManager:
         else:
             nav = self._worker.submit(lambda b: b.navigate(clean_url))
         snap = self._worker.submit(lambda b: b.read_page())
+        nav_tab_id = str((nav.get("tab_id") if isinstance(nav, dict) else "") or snap.get("tab_id") or "")
+        if nav_tab_id:
+            self._record_current_turn_tab(nav_tab_id)
         tabs = self._worker.submit(lambda b: b.list_tabs())
         self._persist_state(tabs, session_open=True)
-        fenced_check = self._fence_page_snapshot(snap)
+        fenced_check = self._fence_page_snapshot(snap, tab_provenance="current_turn")
         if not fenced_check.get("ok"):
             return fenced_check
         return {"ok": True, **nav}
@@ -1451,7 +1533,13 @@ class BrowserSessionManager:
             return nav
         return self.read_page()
 
-    def open_link(self, *, index: int | None = None, url: str = "") -> dict[str, Any]:
+    def open_link(
+        self,
+        *,
+        index: int | None = None,
+        url: str = "",
+        url_checker: Callable[[str], tuple[bool, str]] | None = None,
+    ) -> dict[str, Any]:
         self._require_enabled()
         target_url = (url or "").strip()
         if not target_url and index is not None:
@@ -1465,6 +1553,20 @@ class BrowserSessionManager:
             if match is None:
                 return {"ok": False, "error": f"link index {idx} not found on current page"}
             target_url = str(match.get("href") or "")
+            prov = self._classify_tab_provenance(
+                str(snap.get("tab_id") or ""), str(snap.get("url") or "")
+            )
+            if prov != "current_turn" and url_checker is not None and target_url:
+                ok_url, url_reason = url_checker(target_url)
+                if not ok_url:
+                    return {
+                        "ok": False,
+                        "status": "refused",
+                        "error_kind": "semantic_refusal",
+                        "tab_provenance": prov,
+                        "url": target_url,
+                        "error": f"url provenance blocked: {url_reason}",
+                    }
         if not target_url:
             return {"ok": False, "error": "open_link requires either a valid link index or url"}
         return self.navigate(target_url)
@@ -1665,21 +1767,24 @@ def close_live_browser_manager(
             )
         result["saved_tab_count"] = len(saved)
 
-    # Release `house:browser_window` if still held by this entity (dead PID or same PID).
+    # Release browser window lock if still held by this entity (dead PID or same PID).
     lock_path = get_base_dir() / "data" / "house_locks.sqlite"
     if lock_path.is_file():
-        info = _inspect_house_browser_lock(self_entity_slug=key, lock_path=lock_path)
-        if info.get("held") and info.get("held_by_self") and (
-            info.get("holder_pid") == os.getpid() or info.get("holder_pid_alive") is False
+        for info in (
+            _inspect_house_browser_lock(self_entity_slug=key, lock_path=lock_path),
+            _inspect_house_browser_lock(self_entity_slug=key, lock_path=lock_path, lock_key="house:browser_window"),
         ):
-            try:
-                con = open_locks_db(lock_path)
+            if info.get("held") and info.get("held_by_self") and (
+                info.get("holder_pid") == os.getpid() or info.get("holder_pid_alive") is False
+            ):
                 try:
-                    finish(con, "house:browser_window")
-                finally:
-                    con.close()
-            except Exception:
-                pass
+                    con = open_locks_db(lock_path)
+                    try:
+                        finish(con, str(info.get("lock_key") or "house:browser_window"))
+                    finally:
+                        con.close()
+                except Exception:
+                    pass
     return result
 
 
@@ -1831,6 +1936,7 @@ def make_browser_tool_handlers(
     *,
     is_primary: bool = True,
     origin: str = "waking_chat",
+    url_checker: Callable[[str], tuple[bool, str]] | None = None,
 ) -> dict[str, Callable[[dict[str, Any]], dict[str, Any]]]:
     """Bind all 14 compact browser tool handlers (hard-refusing non-primary guest sessions)."""
     if not is_primary:
@@ -1890,6 +1996,7 @@ def make_browser_tool_handlers(
             lambda a: manager.open_link(
                 index=int(a["index"]) if a.get("index") is not None else None,
                 url=str(a.get("url") or ""),
+                url_checker=url_checker,
             )
         ),
         "browser_history": _safe(lambda a: manager.history(limit=int(a.get("limit", 20)))),

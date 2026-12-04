@@ -5,7 +5,7 @@
     "max_inhouse_letters_per_day": 4,
     "host_expose_opened_status": false
   },
-  "serialize_headed_browser": true,
+  "serialize_headed_browser": false,
   "entities": [
     {
       "entity_id": "ent_first",

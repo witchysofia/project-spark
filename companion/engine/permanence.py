@@ -499,6 +499,7 @@ def run_permanence_cycle(
                     resolve_dns=False if browser_backend is not None else None,
                     source="permanence",
                 )
+            browser_mgr.begin_turn(f"permanence:{now_epoch}")
             b_handlers = make_browser_tool_handlers(
                 manager=browser_mgr,
                 origin="permanence_unattended",
