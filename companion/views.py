@@ -149,7 +149,11 @@ from companion.memory.emotion_telemetry import format_emotion_display
 from companion.memory.library import load_library_block
 from companion.memory.reading_log import list_share_worthy_readings, mark_reading_human_reviewed
 from companion.memory.vector_store import open_vectors_db
-from companion.tools.browser_session import BrowserSessionManager, read_browser_status_summary
+from companion.tools.browser_session import (
+    BrowserSessionManager,
+    close_live_browser_manager,
+    read_browser_status_summary,
+)
 from companion.memory.attachments import (
     AttachmentValidationError,
     MAX_ATTACHMENTS_PER_TURN,
@@ -3410,12 +3414,14 @@ def close_browser_session_view(request: HttpRequest) -> HttpResponse:
     notice = ""
     error = ""
     try:
-        mgr = BrowserSessionManager()
-        try:
-            mgr.session_control(action="stop")
-        finally:
-            mgr.close()
-        notice = "Closed active headed browser session and released browser:session lock."
+        res = close_live_browser_manager()
+        saved_n = int(res.get("saved_tab_count") or 0)
+        saved_note = (
+            f" ({saved_n} open tab(s) saved to restore next time)"
+            if saved_n > 0
+            else ""
+        )
+        notice = f"Closed active headed browser session and released house browser lock{saved_note}."
     except Exception as exc:
         error = str(exc)
 

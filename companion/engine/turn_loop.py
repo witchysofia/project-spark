@@ -253,6 +253,7 @@ from companion.security.untrusted import (
 from companion.tools.browser_session import (
     BROWSER_TOOL_SCHEMAS,
     BrowserSessionManager,
+    get_live_browser_manager,
     load_browser_config,
     make_browser_tool_handlers,
     read_browser_status_summary,
@@ -928,6 +929,7 @@ def _build_runtime_inventory(
                 state_path=eff_b_state_path,
                 bookmarks_path=eff_b_bookmarks_path,
             )
+            b_lock = b_summary.get("house_lock") or {}
             if b_summary.get("session_open") or b_summary.get("is_open"):
                 tab_n = int(b_summary.get("tab_count") or 0)
                 active_title = str(b_summary.get("active_title") or "").strip()[:80]
@@ -937,8 +939,21 @@ def _build_runtime_inventory(
                     )
                 else:
                     lines.append(f"browser_status: open ({tab_n} tab(s))")
+            elif b_lock.get("held") and not b_lock.get("held_by_self"):
+                holder = str(b_lock.get("held_by_name") or b_lock.get("held_by") or "another resident")
+                since = str(b_lock.get("held_since_utc") or "")
+                since_str = f" since {since}" if since else ""
+                lines.append(f"browser_status: busy (held by {holder}{since_str})")
+            elif b_lock.get("held") and b_lock.get("held_by_self") and b_lock.get("holder_pid_alive"):
+                lines.append(
+                    f"browser_status: held_by_self_other_process (pid={b_lock.get('holder_pid')})"
+                )
             else:
-                lines.append("browser_status: closed")
+                saved_n = int(b_summary.get("saved_tab_count") or 0)
+                if saved_n > 0:
+                    lines.append(f"browser_status: closed ({saved_n} saved tab(s))")
+                else:
+                    lines.append("browser_status: closed")
         except Exception:
             lines.append("browser_status: closed")
         try:
@@ -1505,14 +1520,24 @@ def _make_default_tool_handlers(
                     else None
                 )
             )
-            browser_mgr = BrowserSessionManager(
-                cfg=browser_cfg,
-                backend=browser_backend,
-                locks_db_path=locks_db_path,
-                state_path=eff_b_state_path,
-                bookmarks_path=eff_b_bookmarks_path,
-                resolve_dns=False if browser_backend is not None else None,
-            )
+            if browser_backend is None and browser_state_dir is None and browser_state_path is None:
+                browser_mgr = get_live_browser_manager(
+                    cfg=browser_cfg,
+                    locks_db_path=locks_db_path,
+                    state_path=eff_b_state_path,
+                    bookmarks_path=eff_b_bookmarks_path,
+                    source="waking_chat",
+                )
+            else:
+                browser_mgr = BrowserSessionManager(
+                    cfg=browser_cfg,
+                    backend=browser_backend,
+                    locks_db_path=locks_db_path,
+                    state_path=eff_b_state_path,
+                    bookmarks_path=eff_b_bookmarks_path,
+                    resolve_dns=False if browser_backend is not None else None,
+                    source="waking_chat",
+                )
             raw_browser_handlers = make_browser_tool_handlers(
                 manager=browser_mgr,
                 is_primary=True,

@@ -63,8 +63,11 @@ from companion.security.untrusted import UrlProvenanceAllowlist
 from companion.tools.browser_session import (
     BROWSER_TOOL_SCHEMAS,
     BrowserSessionManager,
+    close_live_browser_manager,
+    get_live_browser_manager,
     load_browser_config,
     make_browser_tool_handlers,
+    peek_live_browser_manager,
 )
 from companion.tools.outward_activities import (
     OUTWARD_ACTIVITY_REGISTRY,
@@ -467,18 +470,35 @@ def run_permanence_cycle(
             b_cfg = load_browser_config(browser_cfg_path)
         except Exception:
             b_cfg = None
+        browser_uses_live_registry = False
+        browser_was_already_running = False
         if b_cfg is not None and b_cfg.enabled and arm_once(
             locks_con, BROWSER_SESSION_LOCK_KEY, now=now_epoch, stale_after_s=900.0
         ):
             browser_locked = True
-            browser_mgr = BrowserSessionManager(
-                cfg=b_cfg,
-                backend=browser_backend,
-                locks_db_path=locks_db_path,
-                state_path=effective_browser_state,
-                bookmarks_path=effective_browser_bookmarks,
-                resolve_dns=False if browser_backend is not None else None,
-            )
+            if browser_backend is None and browser_state_path is None:
+                existing_live = peek_live_browser_manager()
+                browser_was_already_running = bool(
+                    existing_live is not None and existing_live.is_live_running()
+                )
+                browser_mgr = get_live_browser_manager(
+                    cfg=b_cfg,
+                    locks_db_path=locks_db_path,
+                    state_path=effective_browser_state,
+                    bookmarks_path=effective_browser_bookmarks,
+                    source="permanence",
+                )
+                browser_uses_live_registry = True
+            else:
+                browser_mgr = BrowserSessionManager(
+                    cfg=b_cfg,
+                    backend=browser_backend,
+                    locks_db_path=locks_db_path,
+                    state_path=effective_browser_state,
+                    bookmarks_path=effective_browser_bookmarks,
+                    resolve_dns=False if browser_backend is not None else None,
+                    source="permanence",
+                )
             b_handlers = make_browser_tool_handlers(
                 manager=browser_mgr,
                 origin="permanence_unattended",
@@ -718,14 +738,21 @@ def run_permanence_cycle(
         )
     finally:
         if browser_mgr is not None:
-            try:
-                browser_mgr.session_control("stop")
-            except Exception:
-                pass
-            try:
-                browser_mgr.close()
-            except Exception:
-                pass
+            if browser_uses_live_registry:
+                if not browser_was_already_running:
+                    try:
+                        close_live_browser_manager()
+                    except Exception:
+                        pass
+            else:
+                try:
+                    browser_mgr.session_control("stop")
+                except Exception:
+                    pass
+                try:
+                    browser_mgr.close()
+                except Exception:
+                    pass
         if browser_locked:
             finish(locks_con, BROWSER_SESSION_LOCK_KEY)
         if perm_locked:

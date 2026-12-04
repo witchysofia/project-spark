@@ -333,11 +333,19 @@
   <div class="section-label">Outward Inquiry &amp; Browser (5C)</div>
   <div class="diary-meta-row">
     <span>Browser session:</span>
-    <span class="badge {% if browser_status and browser_status.is_open %}has-items{% endif %}">
-      {% if browser_status and browser_status.is_open %}open ({{ browser_status.tab_count|default:0 }} tab(s)){% else %}closed{% endif %}
+    <span class="badge {% if browser_status and browser_status.is_open %}has-items{% elif browser_status and browser_status.house_lock and browser_status.house_lock.held %}is-warn{% endif %}">
+      {% if browser_status and browser_status.is_open %}
+        open ({{ browser_status.tab_count|default:0 }} tab(s))
+      {% elif browser_status and browser_status.house_lock and browser_status.house_lock.held and not browser_status.house_lock.held_by_self %}
+        busy (held by {{ browser_status.house_lock.held_by_name }})
+      {% elif browser_status and browser_status.saved_tab_count %}
+        closed ({{ browser_status.saved_tab_count }} saved tab(s))
+      {% else %}
+        closed
+      {% endif %}
     </span>
   </div>
-  {% if browser_status and browser_status.is_open %}
+  {% if browser_status and browser_status.is_open or browser_status and browser_status.house_lock and browser_status.house_lock.held_by_self %}
   <form
     method="post"
     action="{% room_url 'close_browser_session' %}"
