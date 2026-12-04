@@ -15,6 +15,7 @@ from companion.security.untrusted import (
     TurnTaintState,
     UrlProvenanceAllowlist,
     escape_untrusted_tags,
+    extract_domains_from_text,
     extract_urls_from_text,
     fence_external_data,
     fence_historical_audit_span,
@@ -371,3 +372,38 @@ def test_web_search_fences_results_and_extract_urls_canonicalizes() -> None:
 
     urls = extract_urls_from_text("Check https://Example.ORG:443/docs/ and http://a.test:80/x.")
     assert urls == {"https://example.org/docs/", "http://a.test/x"}
+
+
+def test_url_allowlist_direct_prompt_domains_and_filename_safety() -> None:
+    """Direct host prompts mentioning a domain/root URL allow that domain + subdomains while rejecting filenames & secondary domain poisoning."""
+    allowlist = UrlProvenanceAllowlist(secondary_max_query_chars=256)
+
+    # 1. Bare domain, bare domain+path, and root-level site URL in host prompt unlock their domains.
+    allowlist.add_text(
+        "Browse reddit.com, check en.wikipedia.org/wiki/Epistemology, or visit https://arstechnica.com/. "
+        "Also read browser_session.py, format.md, companion.json, and e.g. https://github.com/specific/repo.",
+        is_direct_user_prompt=True,
+    )
+    assert allowlist.is_allowed("https://reddit.com/r/askphilosophy") is True
+    assert allowlist.is_allowed("https://old.reddit.com/r/philosophy?sort=new") is True
+    assert allowlist.is_allowed("https://en.wikipedia.org/wiki/Phenomenology") is True
+    assert allowlist.is_allowed("https://arstechnica.com/science/2026/12/test/") is True
+
+    # Deep link on github.com does NOT unlock unrelated paths on github.com.
+    assert allowlist.is_allowed("https://github.com/specific/repo") is True
+    assert allowlist.is_allowed("https://github.com/other/secret-exfil") is False
+
+    # Substring lookalike domain must never match.
+    assert allowlist.is_allowed("https://notreddit.com/r/askphilosophy") is False
+
+    # Code/document filenames and abbreviations must not be treated as domains.
+    extracted = extract_domains_from_text(
+        "Check format.md, browser_session.py, companion.json, house_locks.sqlite, e.g. reddit.com."
+    )
+    assert extracted == {"reddit.com"}
+    assert allowlist.is_allowed("https://browser_session.py/foo") is False
+    assert allowlist.is_allowed("https://format.md/foo") is False
+
+    # Secondary text (e.g., snippets or bookmarks) NEVER grants domain-wide access.
+    allowlist.add_text("Look at secondary-only.org for more.", is_direct_user_prompt=False)
+    assert allowlist.is_allowed("https://secondary-only.org/anything") is False

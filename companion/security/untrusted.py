@@ -94,6 +94,24 @@ _FORGED_HEADER_RE = re.compile(
 
 # Conservative http(s) URL extractor for prompt/text provenance harvesting.
 _URL_EXTRACT_RE = re.compile(r"https?://[^\s<>\"'\]\)]+", re.IGNORECASE)
+_DOMAIN_EXTRACT_RE = re.compile(
+    r"(?<![A-Za-z0-9_.@/-])"
+    r"([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
+    r"\.[A-Za-z]{2,24})"
+    r"(?=$|[\s.,;:!?)\]\}()'\"/])"
+)
+_NON_DOMAIN_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "bat", "c", "cfg", "conf", "cpp", "css", "csv", "db", "dll", "exe",
+        "gif", "go", "gz", "h", "htm", "html", "ico", "ini", "internal",
+        "java", "jpeg", "jpg", "js", "json", "jsonl", "jsx", "local",
+        "localhost", "lock", "log", "md", "pdf", "php", "png", "ps1", "py",
+        "pyc", "pyw", "rb", "rs", "sh", "sqlite", "sqlite3", "svg", "tar",
+        "toml", "ts", "tsv", "tsx", "txt", "webp", "xml", "yaml", "yml",
+        "zip",
+    }
+)
 _TRAILING_PUNCT = ".,;:!?)]}'\""
 
 
@@ -596,6 +614,58 @@ def extract_urls_from_text(text: str) -> set[str]:
     return found
 
 
+def _normalize_prompt_domain(raw_domain: str) -> str | None:
+    cleaned = (raw_domain or "").strip().lower().strip(".")
+    if not cleaned or ":" in cleaned:
+        return None
+    if cleaned.startswith("www.") and cleaned.count(".") >= 2:
+        cleaned = cleaned[4:]
+    labels = cleaned.split(".")
+    if len(labels) < 2:
+        return None
+    tld = labels[-1]
+    if not tld.isalpha() or len(tld) < 2 or tld in _NON_DOMAIN_SUFFIXES:
+        return None
+    if any(not lbl for lbl in labels):
+        return None
+    return cleaned
+
+
+def extract_domains_from_text(text: str) -> set[str]:
+    """Extract site/domain mentions from direct host prompt text.
+
+    Matches bare domain tokens (e.g. `reddit.com`, `en.wikipedia.org`,
+    `reddit.com/r/askphilosophy`) and root-level `http(s)://` site URLs
+    (e.g. `https://reddit.com` or `https://www.reddit.com/`), while skipping
+    deep URLs with specific paths/queries and common source-code/document filenames.
+    """
+    if not text:
+        return set()
+    raw = str(text)
+    found: set[str] = set()
+
+    # 1. Root-only http(s) URLs in prompt (no deep path/query) grant their site domain.
+    for match in _URL_EXTRACT_RE.finditer(raw):
+        token = match.group(0).rstrip(_TRAILING_PUNCT)
+        parts = _canonicalize_url_parts(token)
+        if parts is None:
+            continue
+        _scheme, host, _port, path, query, _canonical = parts
+        if path in ("", "/") and not query:
+            dom = _normalize_prompt_domain(host)
+            if dom is not None:
+                found.add(dom)
+
+    # 2. Bare domain mentions (outside explicit scheme://... URLs).
+    without_schemed = _URL_EXTRACT_RE.sub(" ", raw)
+    for match in _DOMAIN_EXTRACT_RE.finditer(without_schemed):
+        dom = _normalize_prompt_domain(match.group(1))
+        if dom is not None:
+            found.add(dom)
+
+    return found
+
+
 class UrlProvenanceAllowlist:
     """Always-on per-turn / per-run URL provenance allowlist.
 
@@ -617,7 +687,20 @@ class UrlProvenanceAllowlist:
     ) -> None:
         self.secondary_max_query_chars = max(0, int(secondary_max_query_chars))
         self._direct_urls: set[str] = set()
+        self._direct_domains: set[str] = set()
         self._secondary_urls: set[str] = set()
+
+    def add_domains(self, domains: Iterable[str]) -> int:
+        """Allow any http(s) URL on the given registered domains (plus subdomains)."""
+        added = 0
+        for raw in domains:
+            dom = _normalize_prompt_domain(str(raw or ""))
+            if dom is None:
+                continue
+            if dom not in self._direct_domains:
+                self._direct_domains.add(dom)
+                added += 1
+        return added
 
     def add_urls(
         self,
@@ -643,10 +726,13 @@ class UrlProvenanceAllowlist:
         *,
         is_direct_user_prompt: bool = False,
     ) -> int:
-        return self.add_urls(
+        added = self.add_urls(
             extract_urls_from_text(text),
             is_direct_user_prompt=is_direct_user_prompt,
         )
+        if is_direct_user_prompt:
+            added += self.add_domains(extract_domains_from_text(text))
+        return added
 
     def add_reviewed_entries(self, entries: Iterable[Mapping[str, Any]]) -> int:
         """Seed ONLY entries explicitly carrying `human_reviewed is True`."""
@@ -665,10 +751,14 @@ class UrlProvenanceAllowlist:
         parts = _canonicalize_url_parts(url)
         if parts is None:
             return False, f"url {url!r} is not a valid http:// or https:// URL"
-        _scheme, _host, _port, _path, query, canonical = parts
+        _scheme, host, _port, _path, query, canonical = parts
 
         if canonical in self._direct_urls:
             return True, "allowed_direct_prompt"
+
+        for dom in self._direct_domains:
+            if host == dom or host.endswith(f".{dom}"):
+                return True, f"allowed_direct_domain:{dom}"
 
         if canonical in self._secondary_urls:
             if len(query) > self.secondary_max_query_chars:
@@ -682,7 +772,7 @@ class UrlProvenanceAllowlist:
         return (
             False,
             f"url {canonical!r} is not in this turn's provenance allowlist "
-            "(only current-prompt URLs, this run's search/RSS/DOM hrefs, or "
+            "(only current-prompt URLs or domains, this run's search/RSS/DOM hrefs, or "
             "human_reviewed=true bookmarks/reading_log entries may be fetched)",
         )
 
