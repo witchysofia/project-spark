@@ -1,0 +1,30 @@
+{% extends "companion/base.html" %}
+
+{% block content %}
+<div class="house-shell usage-shell">
+  <header class="house-header">
+    <div>
+      <h1 class="house-title">{{ page_title }}</h1>
+      <p class="house-subtitle">
+        Measured token usage from <code>cache_telemetry.jsonl</code> priced dynamically at read time
+        from append-only house rate history (<code>config/model_rates.json</code>).
+        Unpriced calls stay explicitly flagged rather than silently reading <code>$0.00</code>.
+      </p>
+    </div>
+    <nav class="house-header-actions" aria-label="Usage navigation">
+      <a href="{{ back_url }}" class="btn btn-small">{{ back_label }}</a>
+      {% if is_multi_entity and usage_scope == "room" %}
+      <a href="{% url 'companion:house_usage' %}" class="btn btn-small">House-Wide Usage</a>
+      {% endif %}
+      <form method="post" action="{% url 'companion:logout' %}" style="margin: 0;">
+        {% csrf_token %}
+        <button type="submit" class="btn btn-small">Sign Out ({{ speaker_display_name }})</button>
+      </form>
+    </nav>
+  </header>
+
+  <div id="usage-dashboard-body">
+    {% include "companion/partials/_usage_dashboard_body.html" %}
+  </div>
+</div>
+{% endblock %}

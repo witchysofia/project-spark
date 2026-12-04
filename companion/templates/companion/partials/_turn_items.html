@@ -4,9 +4,16 @@
   <article class="msg msg-user" id="turn-{{ turn.turn_id }}">
     <header class="msg-header">
       <span class="msg-author">{{ turn.speaker|default:speaker_display_name }}</span>
-      {% if turn.created_at_utc %}
-      <span class="msg-meta"><time class="local-time" datetime="{{ turn.created_at_utc }}" title="{{ turn.created_at_utc }}">{{ turn.created_at_utc }}</time></span>
-      {% endif %}
+      <span class="msg-meta">
+        {% if turn.created_at_utc %}<time class="local-time" datetime="{{ turn.created_at_utc }}" title="{{ turn.created_at_utc }}">{{ turn.created_at_utc }}</time>{% endif %}
+        {% if turn.read_receipt %}
+        <span
+          class="msg-read-receipt is-{{ turn.read_receipt.state }}"
+          data-read-state="{{ turn.read_receipt.state }}"
+          {% if turn.read_receipt.read_at_utc %}title="Read at {{ turn.read_receipt.read_at_utc }}"{% endif %}
+        >{{ turn.read_receipt.label }}</span>
+        {% endif %}
+      </span>
     </header>
     {% if turn.attachments %}
     <div class="msg-attachments">
@@ -39,6 +46,18 @@
       </span>
     </header>
     <div class="msg-body">{{ turn.content|linebreaksbr }}</div>
+  </article>
+  {% elif turn.role == "assistant" and turn.status == "read_no_reply" %}
+  <article class="msg msg-silent-receipt" id="turn-{{ turn.turn_id }}" data-turn-status="read_no_reply">
+    <header class="msg-header">
+      <span class="msg-author">{{ turn.speaker|default:companion_name }}</span>
+      <span class="msg-meta">
+        {% if turn.created_at_utc %}<time class="local-time" datetime="{{ turn.created_at_utc }}" title="{{ turn.created_at_utc }}">{{ turn.created_at_utc }}</time> &middot; {% endif %}Read &mdash; no reply
+      </span>
+    </header>
+    {% if is_primary_user and turn.shadow_note %}
+    {% include "companion/partials/_shadow_details.html" with shadow_note=turn.shadow_note chip_id=turn.chip_id model=turn.model endpoint=turn.endpoint %}
+    {% endif %}
   </article>
   {% elif turn.role == "assistant" %}
   <article class="msg msg-assistant {% if turn.initiative %}msg-initiative{% endif %}" id="turn-{{ turn.turn_id }}">

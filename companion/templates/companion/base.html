@@ -242,6 +242,50 @@
         return ctrl;
       }
 
+      function applyDoneStateToTurn(ctrl, doneMetaHtml) {
+        var htmlStr = String(doneMetaHtml || "");
+        if (ctrl.metaEl) {
+          ctrl.metaEl.innerHTML = htmlStr;
+          formatLocalTimestamps(ctrl.metaEl);
+        }
+        var turnId = ctrl.article ? (ctrl.article.getAttribute("data-turn-id") || "") : "";
+        if (!turnId && ctrl.article && ctrl.article.id && ctrl.article.id.indexOf("turn-") === 0) {
+          turnId = ctrl.article.id.slice(5);
+        }
+        var receiptEl = turnId
+          ? document.querySelector('[data-read-receipt-for="' + turnId + '"]')
+          : null;
+
+        var isSilent = htmlStr.indexOf('data-turn-status="read_no_reply"') !== -1;
+        var isErr = htmlStr.indexOf("system error") === 0 || htmlStr.indexOf('data-turn-status="error"') !== -1;
+        if (isSilent) {
+          ctrl.article.classList.remove("msg-assistant");
+          ctrl.article.classList.add("msg-silent-receipt");
+          ctrl.article.setAttribute("data-turn-status", "read_no_reply");
+          if (receiptEl) {
+            receiptEl.className = "msg-read-receipt is-read_no_reply";
+            receiptEl.setAttribute("data-read-state", "read_no_reply");
+            receiptEl.textContent = "\u2713\u2713 Read \u00b7 no reply";
+          }
+        } else if (isErr) {
+          ctrl.article.classList.remove("msg-assistant");
+          ctrl.article.classList.add("msg-error");
+          var authorEl = ctrl.article.querySelector(".msg-author");
+          if (authorEl) {
+            authorEl.textContent = "System Error";
+          }
+          if (receiptEl) {
+            receiptEl.className = "msg-read-receipt is-error";
+            receiptEl.setAttribute("data-read-state", "error");
+            receiptEl.textContent = "Not delivered (error)";
+          }
+        } else if (receiptEl) {
+          receiptEl.className = "msg-read-receipt is-read";
+          receiptEl.setAttribute("data-read-state", "read");
+          receiptEl.textContent = "\u2713\u2713 Read";
+        }
+      }
+
       function finalizeTurnIfComplete(ctrl) {
         if (!ctrl.article || !ctrl.article.isConnected) {
           if (ctrl.timerId !== null) {
@@ -266,16 +310,7 @@
           ctrl.pendingEmotionHtml = null;
         }
         if (ctrl.pendingDoneMetaHtml && ctrl.metaEl) {
-          ctrl.metaEl.innerHTML = ctrl.pendingDoneMetaHtml;
-          formatLocalTimestamps(ctrl.metaEl);
-          if (ctrl.pendingDoneMetaHtml.indexOf("system error") === 0) {
-            ctrl.article.classList.remove("msg-assistant");
-            ctrl.article.classList.add("msg-error");
-            var authorEl = ctrl.article.querySelector(".msg-author");
-            if (authorEl) {
-              authorEl.textContent = "System Error";
-            }
-          }
+          applyDoneStateToTurn(ctrl, ctrl.pendingDoneMetaHtml);
           ctrl.pendingDoneMetaHtml = null;
         }
         if (ctrl.sseClosed) {
@@ -405,7 +440,7 @@
         if (!elt || !sseEvent) {
           return;
         }
-        var turnArticle = elt.closest(".msg-assistant, .msg-error");
+        var turnArticle = elt.closest(".msg-assistant, .msg-error, .msg-silent-receipt");
         if (!turnArticle) {
           return;
         }
@@ -483,18 +518,7 @@
           } else {
             // Apply synchronously before `sse-close="done"` runs finalizeTurnIfComplete().
             ev.preventDefault();
-            if (ctrl.metaEl) {
-              ctrl.metaEl.innerHTML = doneMeta;
-              formatLocalTimestamps(ctrl.metaEl);
-            }
-            if (doneMeta.indexOf("system error") === 0) {
-              ctrl.article.classList.remove("msg-assistant");
-              ctrl.article.classList.add("msg-error");
-              var errAuthorEl = ctrl.article.querySelector(".msg-author");
-              if (errAuthorEl) {
-                errAuthorEl.textContent = "System Error";
-              }
-            }
+            applyDoneStateToTurn(ctrl, doneMeta);
           }
           return;
         }
@@ -502,7 +526,7 @@
 
       document.body.addEventListener("htmx:sseError", function (ev) {
         var elt = ev.target;
-        var turnArticle = elt && elt.closest ? elt.closest(".msg-assistant, .msg-error") : null;
+        var turnArticle = elt && elt.closest ? elt.closest(".msg-assistant, .msg-error, .msg-silent-receipt") : null;
         if (!turnArticle) return;
         var ctrl = getTurnController(turnArticle);
         if (window.htmx && elt._htmx_internal_data) {
@@ -1073,7 +1097,7 @@
       });
 
       document.body.addEventListener("htmx:sseClose", function (ev) {
-        var turnArticle = ev.target && ev.target.closest ? ev.target.closest(".msg-assistant, .msg-error") : null;
+        var turnArticle = ev.target && ev.target.closest ? ev.target.closest(".msg-assistant, .msg-error, .msg-silent-receipt") : null;
         if (turnArticle && turnControllers.has(turnArticle)) {
           var ctrl = turnControllers.get(turnArticle);
           ctrl.sseClosed = true;

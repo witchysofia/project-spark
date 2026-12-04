@@ -1,0 +1,532 @@
+{% if rate_notice %}
+<div class="notice-ok" style="margin-bottom: 14px;">{{ rate_notice }}</div>
+{% endif %}
+{% if rate_error %}
+<div class="notice-err" style="margin-bottom: 14px;">{{ rate_error }}</div>
+{% endif %}
+
+<section class="card usage-filter-card" aria-label="Usage filters">
+  <form
+    method="get"
+    action="{{ usage_url }}"
+    hx-get="{{ usage_url }}"
+    hx-target="#usage-dashboard-body"
+    hx-swap="innerHTML"
+    class="usage-filter-bar"
+  >
+    <label class="usage-field">
+      <span>Window</span>
+      <select name="window" onchange="this.form.requestSubmit()">
+        <option value="24h" {% if report.filters.window == "24h" %}selected{% endif %}>Last 24h</option>
+        <option value="7d" {% if report.filters.window == "7d" %}selected{% endif %}>Last 7d</option>
+        <option value="30d" {% if report.filters.window == "30d" %}selected{% endif %}>Last 30d</option>
+        <option value="all" {% if report.filters.window == "all" %}selected{% endif %}>All time</option>
+        <option value="custom" {% if report.filters.window == "custom" %}selected{% endif %}>Custom UTC</option>
+      </select>
+    </label>
+
+    {% if report.filters.window == "custom" %}
+    <label class="usage-field">
+      <span>From (UTC)</span>
+      <input type="date" name="start_date" value="{{ report.filters.start_date }}">
+    </label>
+    <label class="usage-field">
+      <span>To (UTC)</span>
+      <input type="date" name="end_date" value="{{ report.filters.end_date }}">
+    </label>
+    {% endif %}
+
+    {% if report.filter_options.entities|length > 1 %}
+    <label class="usage-field">
+      <span>Resident</span>
+      <select name="entity" onchange="this.form.requestSubmit()">
+        <option value="">All residents</option>
+        {% for ent in report.filter_options.entities %}
+        <option value="{{ ent.slug }}" {% if report.filters.entity == ent.slug %}selected{% endif %}>
+          {{ ent.display_name }}
+        </option>
+        {% endfor %}
+      </select>
+    </label>
+    {% endif %}
+
+    <label class="usage-field">
+      <span>Operation</span>
+      <select name="operation" onchange="this.form.requestSubmit()">
+        <option value="">All operations</option>
+        {% for op in report.filter_options.operations %}
+        <option value="{{ op }}" {% if report.filters.operation == op %}selected{% endif %}>{{ op }}</option>
+        {% endfor %}
+      </select>
+    </label>
+
+    <label class="usage-field">
+      <span>Chip</span>
+      <select name="chip" onchange="this.form.requestSubmit()">
+        <option value="">All chips</option>
+        {% for chip in report.filter_options.chips %}
+        <option value="{{ chip }}" {% if report.filters.chip == chip %}selected{% endif %}>{{ chip }}</option>
+        {% endfor %}
+      </select>
+    </label>
+
+    <label class="usage-field">
+      <span>Model</span>
+      <select name="model" onchange="this.form.requestSubmit()">
+        <option value="">All models</option>
+        {% for mod in report.filter_options.models %}
+        <option value="{{ mod }}" {% if report.filters.model == mod %}selected{% endif %}>{{ mod }}</option>
+        {% endfor %}
+      </select>
+    </label>
+
+    <label class="usage-field">
+      <span>Peak Window</span>
+      <select name="peak_window" onchange="this.form.requestSubmit()">
+        <option value="">All</option>
+        <option value="peak" {% if report.filters.peak_window == "peak" %}selected{% endif %}>Peak (UTC)</option>
+        <option value="off_peak" {% if report.filters.peak_window == "off_peak" %}selected{% endif %}>Off-peak</option>
+      </select>
+    </label>
+
+    <button type="submit" class="btn btn-primary btn-small" style="align-self: flex-end;">Apply</button>
+  </form>
+</section>
+
+<section class="usage-kpi-grid" aria-label="Usage summary">
+  <article class="card usage-kpi-card">
+    <div class="usage-kpi-label">Computed Spend</div>
+    <div class="usage-kpi-value">{{ report.totals.spend_display }}</div>
+    <div class="usage-kpi-sub">
+      {{ report.totals.priced_calls }} priced
+      {% if report.totals.unpriced_calls > 0 %}
+      &middot; <strong style="color: var(--warn-amber);">{{ report.totals.unpriced_calls }} unpriced</strong>
+      {% endif %}
+    </div>
+  </article>
+
+  <article class="card usage-kpi-card">
+    <div class="usage-kpi-label">LLM Calls</div>
+    <div class="usage-kpi-value">{{ report.totals.calls }}</div>
+    <div class="usage-kpi-sub">
+      Window: <code>{{ report.filters.window }}</code>
+    </div>
+  </article>
+
+  <article class="card usage-kpi-card">
+    <div class="usage-kpi-label">Total Tokens</div>
+    <div class="usage-kpi-value">{{ report.totals.total_tokens }}</div>
+    <div class="usage-kpi-sub">
+      uncached {{ report.totals.uncached_input_tokens }} &middot; cached {{ report.totals.cache_read_tokens }} &middot; out {{ report.totals.completion_tokens }}
+    </div>
+  </article>
+
+  <article class="card usage-kpi-card">
+    <div class="usage-kpi-label">Reported Cache Hit</div>
+    <div class="usage-kpi-value">
+      {% if report.totals.cache_hit_pct is not None %}{{ report.totals.cache_hit_pct }}%{% else %}&mdash;{% endif %}
+    </div>
+    <div class="usage-kpi-sub">
+      across {{ report.totals.reported_cache_prompt_tokens }} reported input tokens
+    </div>
+  </article>
+</section>
+
+{% if report.totals.unpriced_calls > 0 %}
+<div class="notice-warn" style="margin-bottom: 16px;">
+  <strong>{{ report.totals.unpriced_calls }} call{{ report.totals.unpriced_calls|pluralize }}</strong> in this window had no matching dated rate entry in <code>config/model_rates.json</code> at their call timestamp.
+  Append a dated rate entry below to price calls at or after its <code>effective_from</code> timestamp.
+</div>
+{% endif %}
+
+{% if report.by_entity|length > 1 %}
+<section class="card usage-section" aria-label="By resident">
+  <h2 class="usage-section-title">By Resident</h2>
+  <div class="usage-table-wrap">
+    <table class="usage-table">
+      <thead>
+        <tr>
+          <th>Resident</th>
+          <th>Calls</th>
+          <th>Uncached In</th>
+          <th>Cached In</th>
+          <th>Output</th>
+          <th>Cache Hit</th>
+          <th>Spend</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in report.by_entity %}
+        <tr>
+          <td><strong>{{ row.entity_name }}</strong> <code>({{ row.entity_slug }})</code></td>
+          <td>{{ row.calls }}{% if row.unpriced_calls %} <span class="usage-unpriced-tag">({{ row.unpriced_calls }} unpriced)</span>{% endif %}</td>
+          <td>{{ row.uncached_input_tokens }}</td>
+          <td>{{ row.cache_read_tokens }}</td>
+          <td>{{ row.completion_tokens }}</td>
+          <td>{% if row.cache_hit_pct is not None %}{{ row.cache_hit_pct }}%{% else %}&mdash;{% endif %}</td>
+          <td><strong>{{ row.spend_display }}</strong></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+<section class="card usage-section" aria-label="By operation">
+  <h2 class="usage-section-title">By Operation</h2>
+  {% if report.by_operation %}
+  <div class="usage-table-wrap">
+    <table class="usage-table">
+      <thead>
+        <tr>
+          <th>Operation</th>
+          <th>Calls</th>
+          <th>Uncached In</th>
+          <th>Cached In</th>
+          <th>Output</th>
+          <th>Cache Hit</th>
+          <th>Spend</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in report.by_operation %}
+        <tr>
+          <td><code>{{ row.operation }}</code></td>
+          <td>{{ row.calls }}{% if row.unpriced_calls %} <span class="usage-unpriced-tag">({{ row.unpriced_calls }} unpriced)</span>{% endif %}</td>
+          <td>{{ row.uncached_input_tokens }}</td>
+          <td>{{ row.cache_read_tokens }}</td>
+          <td>{{ row.completion_tokens }}</td>
+          <td>{% if row.cache_hit_pct is not None %}{{ row.cache_hit_pct }}%{% else %}&mdash;{% endif %}</td>
+          <td><strong>{{ row.spend_display }}</strong></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="usage-empty">No telemetry events match the selected filters.</p>
+  {% endif %}
+</section>
+
+<section class="card usage-section" aria-label="By provider and model">
+  <h2 class="usage-section-title">By Provider &amp; Model (with Active Rate in Force)</h2>
+  {% if report.by_model %}
+  <div class="usage-table-wrap">
+    <table class="usage-table">
+      <thead>
+        <tr>
+          <th>Provider / Model</th>
+          <th>Calls</th>
+          <th>Uncached In</th>
+          <th>Cached In</th>
+          <th>Output</th>
+          <th>Spend</th>
+          <th>Active Rate in Force</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in report.by_model %}
+        <tr>
+          <td><code>{{ row.provider }}</code> / <strong>{{ row.model }}</strong></td>
+          <td>{{ row.calls }}{% if row.unpriced_calls %} <span class="usage-unpriced-tag">({{ row.unpriced_calls }} unpriced)</span>{% endif %}</td>
+          <td>{{ row.uncached_input_tokens }}</td>
+          <td>{{ row.cache_read_tokens }}</td>
+          <td>{{ row.completion_tokens }}</td>
+          <td><strong>{{ row.spend_display }}</strong></td>
+          <td class="usage-rate-cell">
+            {% if row.active_rate %}
+              <code>{{ row.active_rate.currency }}</code>
+              in={{ row.active_rate.input_uncached_per_mtok }}/M,
+              hit={{ row.active_rate.input_cached_per_mtok }}/M,
+              out={{ row.active_rate.output_per_mtok }}/M
+              (peak &times;{{ row.active_rate.peak_multiplier }}, off &times;{{ row.active_rate.off_peak_multiplier }})
+              <div class="usage-rate-meta">
+                since <code>{{ row.active_rate.effective_from }}</code> &middot; {{ row.active_rate.rate_id }} &middot; by {{ row.active_rate.recorded_by|default:"host" }}
+              </div>
+            {% else %}
+              <span class="usage-unpriced-tag">No rate configured</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="usage-empty">No model usage recorded in this window.</p>
+  {% endif %}
+</section>
+
+<div class="usage-two-col">
+  <section class="card usage-section" aria-label="By chip">
+    <h2 class="usage-section-title">By Chip (Display Grouping)</h2>
+    {% if report.by_chip %}
+    <div class="usage-table-wrap">
+      <table class="usage-table">
+        <thead>
+          <tr>
+            <th>Chip</th>
+            <th>Calls</th>
+            <th>Total Tokens</th>
+            <th>Spend</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in report.by_chip %}
+          <tr>
+            <td><code>{{ row.chip_id }}</code></td>
+            <td>{{ row.calls }}</td>
+            <td>{{ row.total_tokens }}</td>
+            <td><strong>{{ row.spend_display }}</strong></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="usage-empty">No chip usage in this window.</p>
+    {% endif %}
+  </section>
+
+  <section class="card usage-section" aria-label="By stored peak window">
+    <h2 class="usage-section-title">Stored Peak vs Off-Peak Window</h2>
+    <div class="usage-table-wrap">
+      <table class="usage-table">
+        <thead>
+          <tr>
+            <th>Stored Window</th>
+            <th>Calls</th>
+            <th>Total Tokens</th>
+            <th>Spend</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in report.by_peak_window %}
+          <tr>
+            <td><code>{{ row.peak_window }}</code></td>
+            <td>{{ row.calls }}</td>
+            <td>{{ row.total_tokens }}</td>
+            <td><strong>{{ row.spend_display }}</strong></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+{% if report.top_sessions %}
+<section class="card usage-section" aria-label="Top sessions">
+  <h2 class="usage-section-title">Top Sessions (by Spend / Tokens)</h2>
+  <div class="usage-table-wrap">
+    <table class="usage-table">
+      <thead>
+        <tr>
+          <th>Resident</th>
+          <th>Session</th>
+          <th>Calls</th>
+          <th>Uncached In</th>
+          <th>Cached In</th>
+          <th>Output</th>
+          <th>Spend</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for row in report.top_sessions %}
+        <tr>
+          <td>{{ row.entity_name }}</td>
+          <td>
+            <strong>{{ row.session_title|default:"(untitled)" }}</strong>
+            <code style="font-size: 0.72rem; color: var(--text-muted);">{{ row.session_id }}</code>
+          </td>
+          <td>{{ row.calls }}</td>
+          <td>{{ row.uncached_input_tokens }}</td>
+          <td>{{ row.cache_read_tokens }}</td>
+          <td>{{ row.completion_tokens }}</td>
+          <td><strong>{{ row.spend_display }}</strong></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+<section class="card usage-section" aria-label="Read-only workload token ceilings">
+  <h2 class="usage-section-title">Background Workload Token Ceilings (Read-Only)</h2>
+  <p class="usage-hint">
+    Immutable daily (24h UTC) and monthly ceilings from <code>WORKLOAD_BUDGETS</code> plus filesystem <code>.OFF</code> kill-switch states.
+  </p>
+  {% for ent in report.ceilings_by_entity %}
+  <h3 class="usage-sub-heading">{{ ent.entity_name }} <code>({{ ent.entity_slug }})</code></h3>
+  <div class="usage-table-wrap" style="margin-bottom: 14px;">
+    <table class="usage-table">
+      <thead>
+        <tr>
+          <th>Workload</th>
+          <th>Status</th>
+          <th>Daily Input</th>
+          <th>Daily Output</th>
+          <th>Monthly Input</th>
+          <th>Monthly Output</th>
+          <th>Retries Today</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for wl in ent.workloads %}
+        <tr>
+          <td><code>{{ wl.workload_id }}</code></td>
+          <td>
+            {% if wl.switched_off %}
+              <span class="badge is-warn">.OFF switch</span>
+            {% elif not wl.allowed %}
+              <span class="badge is-warn">soft-halted</span>
+            {% else %}
+              <span class="badge" style="color: var(--ok-green);">active ({{ wl.mode }})</span>
+            {% endif %}
+          </td>
+          <td>{{ wl.daily_input_used }} / {{ wl.daily_input_cap }} <span class="usage-pct">({{ wl.daily_input_pct }}%)</span></td>
+          <td>{{ wl.daily_output_used }} / {{ wl.daily_output_cap }} <span class="usage-pct">({{ wl.daily_output_pct }}%)</span></td>
+          <td>{{ wl.monthly_input_used }} / {{ wl.monthly_input_cap }} <span class="usage-pct">({{ wl.monthly_input_pct }}%)</span></td>
+          <td>{{ wl.monthly_output_used }} / {{ wl.monthly_output_cap }} <span class="usage-pct">({{ wl.monthly_output_pct }}%)</span></td>
+          <td>{{ wl.retry_calls_today }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endfor %}
+</section>
+
+<section class="card usage-section" aria-label="Append-only dated rate history">
+  <h2 class="usage-section-title">Append Dated Rate Entry (House-Wide, Append-Only)</h2>
+  <p class="usage-hint">
+    Rates apply to calls with <code>timestamp_utc &gt;= effective_from</code> matching <code>(provider, model)</code>.
+    Existing entries are never edited or deleted, so earlier historical spend stays fixed.
+    Every entry requires a <strong>note</strong> and logs a <code>rate_table_update</code> audit record to <code>data/changelog.json</code>.
+  </p>
+
+  {% if report.filter_options.known_model_pairs %}
+  <div class="usage-quick-pairs">
+    <span style="font-size: 0.76rem; color: var(--text-muted);">Observed / configured pairs:</span>
+    {% for pair in report.filter_options.known_model_pairs %}
+    <button
+      type="button"
+      class="btn btn-small"
+      onclick="document.getElementById('rate-provider').value='{{ pair.provider|escapejs }}'; document.getElementById('rate-model').value='{{ pair.model|escapejs }}';"
+    >{{ pair.provider }} / {{ pair.model }}</button>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  <form
+    method="post"
+    action="{{ add_rate_url }}"
+    hx-post="{{ add_rate_url }}"
+    hx-target="#usage-dashboard-body"
+    hx-swap="innerHTML"
+    class="usage-rate-form"
+  >
+    {% csrf_token %}
+    <input type="hidden" name="window" value="{{ report.filters.window }}">
+    <input type="hidden" name="start_date" value="{{ report.filters.start_date }}">
+    <input type="hidden" name="end_date" value="{{ report.filters.end_date }}">
+    <input type="hidden" name="entity" value="{{ report.filters.entity }}">
+    <input type="hidden" name="operation" value="{{ report.filters.operation }}">
+    <input type="hidden" name="chip" value="{{ report.filters.chip }}">
+    <input type="hidden" name="model" value="{{ report.filters.model }}">
+    <input type="hidden" name="peak_window" value="{{ report.filters.peak_window }}">
+
+    <div class="usage-form-grid">
+      <label class="usage-field">
+        <span>Provider *</span>
+        <input id="rate-provider" type="text" name="provider" required placeholder="e.g. openai_compatible">
+      </label>
+      <label class="usage-field">
+        <span>Model *</span>
+        <input id="rate-model" type="text" name="model" required placeholder="e.g. deepseek-flash">
+      </label>
+      <label class="usage-field">
+        <span>Effective From (UTC ISO) *</span>
+        <input type="text" name="effective_from" required value="{{ default_effective_from }}" placeholder="2026-12-01T00:00:00Z">
+      </label>
+      <label class="usage-field">
+        <span>Currency *</span>
+        <input type="text" name="currency" required value="USD" maxlength="8">
+      </label>
+      <label class="usage-field">
+        <span>Uncached Input / 1M *</span>
+        <input type="number" step="any" min="0" name="input_uncached_per_mtok" required placeholder="0.28">
+      </label>
+      <label class="usage-field">
+        <span>Cached Read / 1M *</span>
+        <input type="number" step="any" min="0" name="input_cached_per_mtok" required placeholder="0.028">
+      </label>
+      <label class="usage-field">
+        <span>Output / 1M *</span>
+        <input type="number" step="any" min="0" name="output_per_mtok" required placeholder="0.42">
+      </label>
+      <label class="usage-field">
+        <span>Cache Write / 1M (optional)</span>
+        <input type="number" step="any" min="0" name="input_cache_write_per_mtok" placeholder="blank = uncached rate">
+      </label>
+      <label class="usage-field">
+        <span>Peak Multiplier *</span>
+        <input type="number" step="any" min="0.0001" name="peak_multiplier" required value="1.0">
+      </label>
+      <label class="usage-field">
+        <span>Off-Peak Multiplier *</span>
+        <input type="number" step="any" min="0.0001" name="off_peak_multiplier" required value="1.0">
+      </label>
+      <label class="usage-field usage-field-wide">
+        <span>Note / Source Citation (required) *</span>
+        <input type="text" name="note" required placeholder="e.g. Verified against provider pricing page 2026-12-04">
+      </label>
+    </div>
+
+    <div style="margin-top: 10px;">
+      <button type="submit" class="btn btn-primary btn-small">Append Dated Rate Entry</button>
+    </div>
+  </form>
+
+  <h3 class="usage-sub-heading" style="margin-top: 18px;">Recorded Rate History (Newest First)</h3>
+  {% if report.rate_history %}
+  <div class="usage-table-wrap">
+    <table class="usage-table">
+      <thead>
+        <tr>
+          <th>Effective From</th>
+          <th>Provider / Model</th>
+          <th>Rates (/1M tokens)</th>
+          <th>Multipliers</th>
+          <th>Recorded By &amp; Note</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for entry in report.rate_history %}
+        <tr>
+          <td><code>{{ entry.effective_from }}</code><div class="usage-rate-meta">{{ entry.rate_id }}</div></td>
+          <td><code>{{ entry.provider }}</code> / <strong>{{ entry.model }}</strong></td>
+          <td>
+            <code>{{ entry.currency }}</code>
+            in={{ entry.input_uncached_per_mtok }},
+            hit={{ entry.input_cached_per_mtok }},
+            out={{ entry.output_per_mtok }}
+            {% if entry.input_cache_write_per_mtok is not None %}, write={{ entry.input_cache_write_per_mtok }}{% endif %}
+          </td>
+          <td>peak &times;{{ entry.peak_multiplier }} / off &times;{{ entry.off_peak_multiplier }}</td>
+          <td>
+            <strong>{{ entry.recorded_by|default:"—" }}</strong>
+            <span class="usage-rate-meta">({{ entry.recorded_at_utc }})</span>
+            <div>{{ entry.note }}</div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="usage-empty">No rate entries recorded yet in <code>config/model_rates.json</code>.</p>
+  {% endif %}
+</section>

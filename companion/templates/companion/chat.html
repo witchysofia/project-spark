@@ -20,6 +20,11 @@
       <div class="house-nav-row">
         <a href="{% url 'companion:index' %}" class="btn btn-small house-nav-link">&larr; House Map</a>
         <a href="{% url 'companion:house_correspondence' %}" class="btn btn-small house-nav-link">Correspondence</a>
+        <a href="{% room_url 'usage_dashboard' %}" class="btn btn-small house-nav-link">Usage</a>
+      </div>
+      {% elif is_primary_user %}
+      <div class="house-nav-row">
+        <a href="{% room_url 'usage_dashboard' %}" class="btn btn-small house-nav-link">Usage &amp; Spend</a>
       </div>
       {% endif %}
       {% if outbound_is_enabled %}

@@ -17,6 +17,7 @@
         <span class="badge is-warn" style="margin-left: 4px;">debug alert</span>
         {% endif %}
       </a>
+      <a href="{% url 'companion:house_usage' %}" class="btn btn-small">Usage &amp; Spend</a>
       <a href="/admin/" class="btn btn-small" target="_blank" rel="noopener">Admin</a>
       <form method="post" action="{% url 'companion:logout' %}" style="margin: 0;">
         {% csrf_token %}

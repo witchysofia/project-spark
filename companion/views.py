@@ -61,6 +61,7 @@ from companion.entities import (
     get_entity_display_name,
     is_light_theme,
     is_multi_entity_mode,
+    list_entities,
     load_entity_registry,
     theme_to_css_vars,
 )
@@ -81,6 +82,7 @@ from companion.guest_access import (
     verify_guest_passcode,
 )
 from companion.config import (
+    get_data_dir,
     get_static_dir,
     load_companion_config,
     load_models_config,
@@ -220,6 +222,10 @@ from companion.memory.scheduled_knocks import (
     MAX_PENDING_SCHEDULED_KNOCKS,
     cancel_scheduled_knock,
     load_scheduled_knocks,
+)
+from companion.memory.usage_rates import (
+    append_model_rate_entry,
+    build_usage_dashboard_report,
 )
 from companion.security.untrusted import load_security_config, set_injection_scanner_enabled
 
@@ -1111,7 +1117,7 @@ def turn_attachment_view(
 
 
 def _enrich_turns_for_template(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    for t in turns:
+    for idx, t in enumerate(turns):
         raw_init = str(t.get("initiative_meta") or "").strip()
         if raw_init:
             try:
@@ -1131,6 +1137,37 @@ def _enrich_turns_for_template(turns: list[dict[str, Any]]) -> list[dict[str, An
             if t.get("emotion")
             else ""
         )
+        if t.get("role") == "user":
+            # Pair user message with the next assistant turn (handling multi-message bursts).
+            next_asst: dict[str, Any] | None = None
+            for later in turns[idx + 1 :]:
+                if later.get("role") == "assistant":
+                    next_asst = later
+                    break
+            if next_asst is None or next_asst.get("status") == "pending":
+                t["read_receipt"] = {
+                    "state": "sent",
+                    "label": "Sent",
+                    "read_at_utc": "",
+                }
+            elif next_asst.get("status") == "read_no_reply":
+                t["read_receipt"] = {
+                    "state": "read_no_reply",
+                    "label": "✓✓ Read · no reply",
+                    "read_at_utc": str(next_asst.get("created_at_utc") or ""),
+                }
+            elif next_asst.get("status") == "error":
+                t["read_receipt"] = {
+                    "state": "error",
+                    "label": "Not delivered (error)",
+                    "read_at_utc": "",
+                }
+            else:
+                t["read_receipt"] = {
+                    "state": "read",
+                    "label": "✓✓ Read",
+                    "read_at_utc": str(next_asst.get("created_at_utc") or ""),
+                }
     return turns
 
 
@@ -1196,7 +1233,7 @@ def session_turns_after_view(request: HttpRequest, session_id: str) -> HttpRespo
     finally:
         con.close()
 
-    completed_turns = [t for t in all_turns if t.get("status") in ("done", "error")]
+    completed_turns = [t for t in all_turns if t.get("status") in ("done", "error", "read_no_reply")]
     if after_turn_id:
         # Resolve cursor against all_turns so an orphaned `pending` turn never stalls live append.
         raw_idx = next(
@@ -1205,7 +1242,7 @@ def session_turns_after_view(request: HttpRequest, session_id: str) -> HttpRespo
         )
         if raw_idx is not None:
             new_turns = [
-                t for t in all_turns[raw_idx + 1 :] if t.get("status") in ("done", "error")
+                t for t in all_turns[raw_idx + 1 :] if t.get("status") in ("done", "error", "read_no_reply")
             ]
         else:
             new_turns = []
@@ -1236,6 +1273,7 @@ def session_turns_after_view(request: HttpRequest, session_id: str) -> HttpRespo
             "active_session": active,
             "companion_name": companion_cfg.effective_name,
             "speaker_display_name": speaker.display_name,
+            "is_primary_user": speaker.is_primary,
             "portrait_scale": companion_cfg.portrait_scale,
             "live_portrait_html": live_portrait_html,
         },
@@ -1432,6 +1470,7 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
         {
             "companion_name": companion_cfg.effective_name,
             "speaker_display_name": speaker.display_name,
+            "is_primary_user": speaker.is_primary,
             "portrait_scale": companion_cfg.portrait_scale,
             "portrait_state": "thinking",
             "user_turn": user_turn,
@@ -1490,6 +1529,33 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
             )
             yield format_sse_event("portrait", portrait_html)
             yield format_sse_event("done", html.escape("system error | excluded from history & diary"))
+            return
+
+        if turn_row["status"] == "read_no_reply":
+            if speaker.is_primary and turn_row.get("shadow_note"):
+                shadow_html = _render_shadow_partial(
+                    shadow_note=turn_row["shadow_note"] or "",
+                    chip_id=turn_row["chip_id"] or "",
+                    model=turn_row["model"] or "",
+                    endpoint=turn_row["endpoint"] or "",
+                )
+                yield format_sse_event("shadow", shadow_html)
+            portrait_html = _render_portrait_partial(
+                "neutral",
+                companion_name=companion_cfg.effective_name,
+                portrait_scale=companion_cfg.portrait_scale,
+            )
+            yield format_sse_event("portrait", portrait_html)
+            ts_str = str(turn_row.get("created_at_utc") or "")
+            ts_html = (
+                f'<time class="local-time" datetime="{html.escape(ts_str)}" title="{html.escape(ts_str)}">{html.escape(ts_str)}</time> &middot; '
+                if ts_str
+                else ""
+            )
+            yield format_sse_event(
+                "done",
+                f'<span data-turn-status="read_no_reply">{ts_html}Read &mdash; no reply</span>',
+            )
             return
 
         if turn_row["status"] == "done":
@@ -1644,6 +1710,18 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                         chunk_html = f'<span data-replay="1">{chunk_html}</span>'
                     yield format_sse_event("token", chunk_html)
                 elif ev.event == "done":
+                    if ev.data.get("status") == "read_no_reply":
+                        ts_str = str(ev.data.get("created_at_utc") or "")
+                        ts_html = (
+                            f'<time class="local-time" datetime="{html.escape(ts_str)}" title="{html.escape(ts_str)}">{html.escape(ts_str)}</time> &middot; '
+                            if ts_str
+                            else ""
+                        )
+                        yield format_sse_event(
+                            "done",
+                            f'<span data-turn-status="read_no_reply">{ts_html}Read &mdash; no reply</span>',
+                        )
+                        continue
                     if ev.data.get("status") == "error":
                         yield format_sse_event(
                             "done",
@@ -2025,7 +2103,10 @@ def _shelf_drawer_context(*, notice: str = "", error: str = "") -> dict[str, Any
     shelf = load_shelf()
     cfg = load_companion_config()
     proposable = sorted(
-        f for f in PROPOSABLE_SHELF_FILES if f != "format.md" or cfg.format_shelf_enabled
+        f
+        for f in PROPOSABLE_SHELF_FILES
+        if (f != "format.md" or cfg.format_shelf_enabled)
+        and (f != "tryouts.md" or cfg.tryouts_draft_enabled)
     )
     return {
         "shelf": shelf,
@@ -2141,6 +2222,8 @@ def save_companion_config_view(request: HttpRequest) -> HttpResponse:
             "typewriter_enabled": request.POST.get("typewriter_enabled") == "on",
             "mobile_sticky_portrait": request.POST.get("mobile_sticky_portrait") == "on",
             "format_shelf_enabled": request.POST.get("format_shelf_enabled") == "on",
+            "tryouts_draft_enabled": request.POST.get("tryouts_draft_enabled") == "on",
+            "read_no_reply_enabled": request.POST.get("read_no_reply_enabled") == "on",
         }
         if updates["format_shelf_enabled"]:
             from companion.memory.shelf import FORMAT_SHELF_FILENAME, resolve_shelf_dir
@@ -2150,6 +2233,15 @@ def save_companion_config_view(request: HttpRequest) -> HttpResponse:
                 raise ConfigError(
                     f"Cannot enable format_shelf_enabled: required live shelf file missing ({fmt_path}). "
                     "Create data/shelf/format.md first."
+                )
+        if updates["tryouts_draft_enabled"]:
+            from companion.memory.shelf import TRYOUTS_SHELF_FILENAME, resolve_shelf_dir
+
+            tryouts_path = resolve_shelf_dir() / TRYOUTS_SHELF_FILENAME
+            if not tryouts_path.is_file():
+                raise ConfigError(
+                    f"Cannot enable tryouts_draft_enabled: required live shelf file missing ({tryouts_path}). "
+                    "Create data/shelf/tryouts.md first."
                 )
         saved = save_companion_config_updates(updates)
         notice = (
@@ -3508,3 +3600,229 @@ def resolve_nightmare_review_view(request: HttpRequest, review_id: str) -> HttpR
         "companion/partials/_drawer_reflection.html",
         _reflection_drawer_context(notice=notice, error=error),
     )
+
+
+def _room_url_reverse(view_name: str, **kwargs: Any) -> str:
+    ctx = get_active_entity()
+    if ctx is not None:
+        return reverse(f"companion:room:{view_name}", kwargs={"entity_slug": ctx.slug, **kwargs})
+    return reverse(f"companion:{view_name}", kwargs=kwargs)
+
+
+def _usage_dashboard_sources(
+    scope: str,
+) -> tuple[list[dict[str, Any]], str, list[dict[str, str]], Any | None]:
+    """Collect telemetry sources, page title, configured (provider, model) pairs, and optional theme cfg."""
+    configured_pairs: set[tuple[str, str]] = set()
+    if scope == "house" and is_multi_entity_mode():
+        reg = load_entity_registry()
+        sources: list[dict[str, Any]] = []
+        for ent in list_entities(include_disabled=False):
+            sources.append(
+                {
+                    "slug": ent.slug,
+                    "display_name": get_entity_display_name(ent),
+                    "stats_dir": ent.data_dir / "stats",
+                    "switches_dir": ent.data_dir / "switches",
+                    "turns_db_path": ent.data_dir / "db" / "turns.sqlite",
+                }
+            )
+            try:
+                mcfg = load_models_config(ent.config_dir / "models.json")
+                for tier in mcfg.tiers.values():
+                    if tier.provider and tier.model:
+                        configured_pairs.add((tier.provider, tier.model))
+            except Exception:
+                pass
+        return (
+            sources,
+            f"{reg.house_name} — Usage & Spend",
+            [{"provider": p, "model": m} for p, m in sorted(configured_pairs)],
+            None,
+        )
+
+    ent = get_active_entity()
+    if ent is not None:
+        comp_cfg = load_companion_config()
+        try:
+            mcfg = load_models_config()
+            for tier in mcfg.tiers.values():
+                if tier.provider and tier.model:
+                    configured_pairs.add((tier.provider, tier.model))
+        except Exception:
+            pass
+        return (
+            [
+                {
+                    "slug": ent.slug,
+                    "display_name": get_entity_display_name(ent),
+                    "stats_dir": ent.data_dir / "stats",
+                    "switches_dir": ent.data_dir / "switches",
+                    "turns_db_path": ent.data_dir / "db" / "turns.sqlite",
+                }
+            ],
+            f"{get_entity_display_name(ent)} — Usage & Spend",
+            [{"provider": p, "model": m} for p, m in sorted(configured_pairs)],
+            comp_cfg,
+        )
+
+    comp_cfg = load_companion_config()
+    data_dir = get_data_dir()
+    try:
+        mcfg = load_models_config()
+        for tier in mcfg.tiers.values():
+            if tier.provider and tier.model:
+                configured_pairs.add((tier.provider, tier.model))
+    except Exception:
+        pass
+    return (
+        [
+            {
+                "slug": "default",
+                "display_name": comp_cfg.name,
+                "stats_dir": data_dir / "stats",
+                "switches_dir": data_dir / "switches",
+                "turns_db_path": data_dir / "db" / "turns.sqlite",
+            }
+        ],
+        f"{comp_cfg.name} — Usage & Spend",
+        [{"provider": p, "model": m} for p, m in sorted(configured_pairs)],
+        comp_cfg,
+    )
+
+
+def _build_usage_view_context(
+    request: HttpRequest,
+    *,
+    scope: str,
+    rate_notice: str = "",
+    rate_error: str = "",
+) -> dict[str, Any]:
+    speaker = resolve_speaker_from_user(request.user)
+    params = request.GET if request.method == "GET" else request.POST
+    sources, page_title, configured_pairs, theme_cfg = _usage_dashboard_sources(scope)
+    report = build_usage_dashboard_report(
+        sources=sources,
+        window=params.get("window") or "7d",
+        start_date=params.get("start_date") or "",
+        end_date=params.get("end_date") or "",
+        entity_filter=params.get("entity") or "",
+        operation_filter=params.get("operation") or "",
+        chip_filter=params.get("chip") or "",
+        model_filter=params.get("model") or "",
+        peak_window_filter=params.get("peak_window") or "",
+    )
+    merged_pairs = {
+        (item["provider"], item["model"])
+        for item in report["filter_options"].get("known_model_pairs", [])
+    } | {(item["provider"], item["model"]) for item in configured_pairs}
+    report["filter_options"]["known_model_pairs"] = [
+        {"provider": p, "model": m} for p, m in sorted(merged_pairs)
+    ]
+
+    multi = is_multi_entity_mode()
+    if scope == "house":
+        usage_url = reverse("companion:house_usage")
+        add_rate_url = reverse("companion:house_usage_add_rate")
+        back_url = reverse("companion:index")
+        back_label = "← House Map" if multi else "← Back to Chat"
+    else:
+        usage_url = _room_url_reverse("usage_dashboard")
+        add_rate_url = _room_url_reverse("usage_add_rate")
+        back_url = _room_url_reverse("index")
+        back_label = "← Back to Room" if multi else "← Back to Chat"
+
+    ctx: dict[str, Any] = {
+        "companion_name": page_title,
+        "page_title": page_title,
+        "usage_scope": scope,
+        "speaker": speaker,
+        "speaker_display_name": speaker.display_name,
+        "is_primary_user": True,
+        "usage_url": usage_url,
+        "add_rate_url": add_rate_url,
+        "back_url": back_url,
+        "back_label": back_label,
+        "report": report,
+        "rate_notice": rate_notice,
+        "rate_error": rate_error,
+        "default_effective_from": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT00:00:00Z"),
+        **_theme_context(theme_cfg),
+    }
+    return ctx
+
+
+def _handle_usage_dashboard_get(request: HttpRequest, *, scope: str) -> HttpResponse:
+    ctx = _build_usage_view_context(request, scope=scope)
+    if request.headers.get("HX-Request") == "true":
+        return render(request, "companion/partials/_usage_dashboard_body.html", ctx)
+    return render(request, "companion/usage_dashboard.html", ctx)
+
+
+def _handle_usage_add_rate_post(request: HttpRequest, *, scope: str) -> HttpResponse:
+    speaker = resolve_speaker_from_user(request.user)
+    rate_notice = ""
+    rate_error = ""
+    try:
+        entry = append_model_rate_entry(
+            provider=request.POST.get("provider") or "",
+            model=request.POST.get("model") or "",
+            effective_from=request.POST.get("effective_from") or "",
+            currency=request.POST.get("currency") or "USD",
+            input_uncached_per_mtok=request.POST.get("input_uncached_per_mtok") or "",
+            input_cached_per_mtok=request.POST.get("input_cached_per_mtok") or "",
+            output_per_mtok=request.POST.get("output_per_mtok") or "",
+            input_cache_write_per_mtok=request.POST.get("input_cache_write_per_mtok") or None,
+            peak_multiplier=request.POST.get("peak_multiplier") or "1.0",
+            off_peak_multiplier=request.POST.get("off_peak_multiplier") or "1.0",
+            note=request.POST.get("note") or "",
+            recorded_by=speaker.username,
+        )
+        rate_notice = (
+            f"Appended rate {entry['rate_id']} for {entry['provider']}/{entry['model']} "
+            f"effective {entry['effective_from']} (logged to changelog)."
+        )
+    except ValueError as exc:
+        rate_error = str(exc)
+
+    ctx = _build_usage_view_context(
+        request,
+        scope=scope,
+        rate_notice=rate_notice,
+        rate_error=rate_error,
+    )
+    if request.headers.get("HX-Request") == "true":
+        return render(request, "companion/partials/_usage_dashboard_body.html", ctx)
+    return render(request, "companion/usage_dashboard.html", ctx)
+
+
+@login_required
+@require_primary_user
+@require_GET
+def house_usage_dashboard_view(request: HttpRequest) -> HttpResponse:
+    """Primary-only house-wide usage, spend, dated rate history, and token ceilings view."""
+    return _handle_usage_dashboard_get(request, scope="house")
+
+
+@login_required
+@require_primary_user
+@require_POST
+def house_usage_add_rate_view(request: HttpRequest) -> HttpResponse:
+    """Primary-only append-only rate history submission from `/house/usage/`."""
+    return _handle_usage_add_rate_post(request, scope="house")
+
+
+@login_required
+@require_primary_user
+@require_GET
+def room_usage_dashboard_view(request: HttpRequest) -> HttpResponse:
+    """Primary-only room-scoped usage, spend, dated rate history, and token ceilings view."""
+    return _handle_usage_dashboard_get(request, scope="room")
+
+
+@login_required
+@require_primary_user
+@require_POST
+def room_usage_add_rate_view(request: HttpRequest) -> HttpResponse:
+    """Primary-only append-only rate history submission from `/e/<slug>/usage/` or `/usage/`."""
+    return _handle_usage_add_rate_post(request, scope="room")

@@ -2,9 +2,14 @@
 <article class="msg msg-user" id="turn-{{ user_turn.turn_id }}">
   <header class="msg-header">
     <span class="msg-author">{{ speaker_display_name }}</span>
-    {% if user_turn.created_at_utc %}
-    <span class="msg-meta"><time class="local-time" datetime="{{ user_turn.created_at_utc }}" title="{{ user_turn.created_at_utc }}">{{ user_turn.created_at_utc }}</time></span>
-    {% endif %}
+    <span class="msg-meta">
+      {% if user_turn.created_at_utc %}<time class="local-time" datetime="{{ user_turn.created_at_utc }}" title="{{ user_turn.created_at_utc }}">{{ user_turn.created_at_utc }}</time>{% endif %}
+      <span
+        class="msg-read-receipt is-sent"
+        data-read-state="sent"
+        data-read-receipt-for="{{ assistant_turn.turn_id }}"
+      >Sent</span>
+    </span>
   </header>
   {% if user_turn.attachments %}
   <div class="msg-attachments">
@@ -31,6 +36,7 @@
 <article
   class="msg msg-assistant msg-streaming"
   id="turn-{{ assistant_turn.turn_id }}"
+  data-turn-id="{{ assistant_turn.turn_id }}"
   hx-ext="sse"
   sse-connect="{% room_url 'turn_stream' assistant_turn.turn_id %}{% if output_mode == 'deep' %}?mode=deep{% endif %}"
   sse-close="done"
