@@ -206,6 +206,10 @@
         <input type="checkbox" id="cfg-mobile-sticky-portrait" name="mobile_sticky_portrait" {% if companion_cfg.mobile_sticky_portrait %}checked{% endif %}>
         <span>Sticky Chat Avatar on Mobile (keeps portrait visible while scrolling long replies)</span>
       </label>
+      <label class="config-check">
+        <input type="checkbox" name="format_shelf_enabled" {% if companion_cfg.format_shelf_enabled %}checked{% endif %}>
+        <span>Always-On <code>format.md</code> Shelf File (single source of truth for turn format; requires <code>data/shelf/format.md</code>)</span>
+      </label>
     </div>
 
     <div style="margin-top: 10px; display: flex; justify-content: flex-end;">

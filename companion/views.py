@@ -2124,7 +2124,17 @@ def save_companion_config_view(request: HttpRequest) -> HttpResponse:
             ),
             "typewriter_enabled": request.POST.get("typewriter_enabled") == "on",
             "mobile_sticky_portrait": request.POST.get("mobile_sticky_portrait") == "on",
+            "format_shelf_enabled": request.POST.get("format_shelf_enabled") == "on",
         }
+        if updates["format_shelf_enabled"]:
+            from companion.memory.shelf import FORMAT_SHELF_FILENAME, resolve_shelf_dir
+
+            fmt_path = resolve_shelf_dir() / FORMAT_SHELF_FILENAME
+            if not fmt_path.is_file():
+                raise ConfigError(
+                    f"Cannot enable format_shelf_enabled: required live shelf file missing ({fmt_path}). "
+                    "Create data/shelf/format.md first."
+                )
         saved = save_companion_config_updates(updates)
         notice = (
             f"Saved config/companion.json for {saved.effective_name} "

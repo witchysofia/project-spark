@@ -33,6 +33,15 @@ SHELF_FILENAMES: tuple[str, ...] = (
 
 EMOTIONS_SHELF_FILENAME = "emotions.md"
 MAX_EMOTIONS_SHELF_TOKENS = 600
+FORMAT_SHELF_FILENAME = "format.md"
+MAX_FORMAT_SHELF_TOKENS = 600
+
+
+def active_shelf_filenames(*, include_format: bool = False) -> tuple[str, ...]:
+    """Return Tier 1 shelf filenames for a resident (`format.md` included only when opted in)."""
+    if include_format:
+        return SHELF_FILENAMES + (FORMAT_SHELF_FILENAME,)
+    return SHELF_FILENAMES
 
 DEFAULT_EMOTION_DESCRIPTIONS: dict[str, str] = {
     "neutral": "calm, matter-of-fact, or routine baseline.",
@@ -93,6 +102,7 @@ class ShelfBundle:
     companion_full_name: str = ""
     has_chosen_name: bool = True
     substituted_files: tuple[str, ...] = ()
+    format_shelf_active: bool = False
 
     def get_file(self, filename: str) -> ShelfFile | None:
         for f in self.files:
@@ -139,11 +149,15 @@ def resolve_shelf_file(
     return primary
 
 
-def validate_live_shelf_files(*, shelf_dir: str | Path | None = None) -> list[Path]:
+def validate_live_shelf_files(
+    *,
+    shelf_dir: str | Path | None = None,
+    include_format: bool = False,
+) -> list[Path]:
     """Return missing required live Tier 1 shelf file paths (never falling back to `.example.md`)."""
     base_dir = resolve_shelf_dir(shelf_dir)
     missing: list[Path] = []
-    for filename in SHELF_FILENAMES:
+    for filename in active_shelf_filenames(include_format=include_format):
         primary = base_dir / filename
         if not primary.is_file():
             missing.append(primary)
@@ -162,17 +176,34 @@ def check_all_live_shelves(*, base_dir: str | Path | None = None) -> list[tuple[
     root = Path(base_dir) if base_dir is not None else get_base_dir()
     missing: list[tuple[str, Path]] = []
 
+    def _entity_format_enabled(cfg_path: Path) -> bool:
+        if not cfg_path.is_file():
+            return False
+        try:
+            return bool(load_companion_config(cfg_path).format_shelf_enabled)
+        except Exception:
+            return False
+
     if is_multi_entity_mode(base_dir=root):
         reg = load_entity_registry(base_dir=root)
         for ent in reg.entities:
             if not ent.enabled:
                 continue
-            for mpath in validate_live_shelf_files(shelf_dir=ent.data_dir / "shelf"):
+            inc_fmt = _entity_format_enabled(ent.config_dir / "companion.json")
+            for mpath in validate_live_shelf_files(
+                shelf_dir=ent.data_dir / "shelf",
+                include_format=inc_fmt,
+            ):
                 missing.append((ent.slug, mpath))
         return missing
 
-    if (root / "config" / "companion.json").is_file():
-        for mpath in validate_live_shelf_files(shelf_dir=root / "data" / "shelf"):
+    default_cfg = root / "config" / "companion.json"
+    if default_cfg.is_file():
+        inc_fmt = _entity_format_enabled(default_cfg)
+        for mpath in validate_live_shelf_files(
+            shelf_dir=root / "data" / "shelf",
+            include_format=inc_fmt,
+        ):
             missing.append(("default", mpath))
     return missing
 
@@ -193,12 +224,13 @@ def materialize_starter_shelf(
     dest_dir: str | Path,
     *,
     src_dir: str | Path | None = None,
+    include_format: bool = False,
 ) -> Path:
     """Copy starter shelf files into `dest_dir`, preferring `*.example.md` templates."""
     source_base = resolve_shelf_dir(src_dir)
     target_base = Path(dest_dir)
     target_base.mkdir(parents=True, exist_ok=True)
-    for filename in SHELF_FILENAMES:
+    for filename in active_shelf_filenames(include_format=include_format):
         ex_path = source_base / example_shelf_filename(filename)
         src_path = ex_path if ex_path.is_file() else (source_base / filename)
         if not src_path.is_file():
@@ -223,12 +255,13 @@ def load_shelf(
     """
     cfg = load_companion_config(companion_cfg_path)
     base_dir = resolve_shelf_dir(shelf_dir)
+    include_format = bool(cfg.format_shelf_enabled)
 
     loaded_files: list[ShelfFile] = []
     substituted_files: list[str] = []
     sections: list[str] = []
 
-    for filename in SHELF_FILENAMES:
+    for filename in active_shelf_filenames(include_format=include_format):
         expected_path = base_dir / filename
         file_path = resolve_shelf_file(
             filename,
@@ -280,6 +313,7 @@ def load_shelf(
         over_cap=over_cap,
         warning=warning,
         substituted_files=tuple(substituted_files),
+        format_shelf_active=include_format,
     )
 
 

@@ -160,6 +160,7 @@ class CompanionSettings:
     guest_readable_human_profile: bool = False
     typewriter_enabled: bool = True
     mobile_sticky_portrait: bool = False
+    format_shelf_enabled: bool = False
     slug: str = ""
     theme: dict[str, str] = field(default_factory=dict)
     message_portrait_crop: dict[str, int | float] = field(
@@ -415,6 +416,10 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     if not isinstance(mobile_sticky_portrait, bool):
         raise ConfigError("companion.json 'mobile_sticky_portrait' must be a boolean")
 
+    format_shelf_enabled = raw.get("format_shelf_enabled", False)
+    if not isinstance(format_shelf_enabled, bool):
+        raise ConfigError("companion.json 'format_shelf_enabled' must be a boolean")
+
     from companion.entities import validate_theme_dict
 
     try:
@@ -476,6 +481,7 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         guest_readable_human_profile=guest_readable_human,
         typewriter_enabled=typewriter_enabled,
         mobile_sticky_portrait=mobile_sticky_portrait,
+        format_shelf_enabled=format_shelf_enabled,
         slug=slug,
         theme=theme,
         message_portrait_crop=message_portrait_crop,

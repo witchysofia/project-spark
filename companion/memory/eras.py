@@ -181,9 +181,13 @@ def create_era_snapshot(
         )
 
     # Verify all required live shelf files exist (fail closed; never snapshot .example.md).
+    from companion.memory.shelf import FORMAT_SHELF_FILENAME, active_shelf_filenames
+
+    include_format = bool(cfg.format_shelf_enabled) or (src_shelf / FORMAT_SHELF_FILENAME).is_file()
+    snapshot_shelf_files = active_shelf_filenames(include_format=include_format)
     resolved_files = {
         f: resolve_shelf_file(f, shelf_dir=src_shelf, fallback_to_example=False)
-        for f in SHELF_FILENAMES
+        for f in snapshot_shelf_files
     }
     missing = [f for f, p in resolved_files.items() if not p.is_file()]
     if missing:
@@ -195,7 +199,7 @@ def create_era_snapshot(
 
     file_hashes: dict[str, str] = {}
     total_tokens = 0
-    for fname in SHELF_FILENAMES:
+    for fname in snapshot_shelf_files:
         src = resolved_files[fname]
         dst = shelf_out_dir / fname
         shutil.copy2(src, dst)
@@ -250,7 +254,7 @@ def create_era_snapshot(
         label=label.strip(),
         slug=slug,
         created_at=ts.isoformat(),
-        shelf_files=SHELF_FILENAMES,
+        shelf_files=snapshot_shelf_files,
         turn_sample_count=len(sample_turns),
         manifest_path=manifest_path,
         library_files=tuple(copied_library_files),
