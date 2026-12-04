@@ -1,0 +1,350 @@
+"""Tests for shadow-block parser enforcement, pre-send self-check, re-emit, fenced empty-reply error fallback, and structured format-failure telemetry (`sug_3adfb8c5b2fb`)."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from companion.config import load_models_config
+from companion.engine.raw_model_logs import resolve_raw_model_logs_dir
+from companion.logging_store import read_logs
+from companion.engine.stream_parser import ShadowStreamParser
+from companion.engine.turn_loop import run_turn
+from companion.guards.db import create_session, create_turn, get_turn, open_turns_db
+from companion.llm.client import CompletionResult, LLMClient, StreamChunk
+from companion.memory.format_failures import load_format_failure_events
+from companion.memory.library import materialize_starter_library
+from companion.memory.shelf import materialize_starter_shelf
+
+
+class _ScriptedFormatLLM(LLMClient):
+    def __init__(
+        self,
+        *,
+        stream_rounds: list[list[StreamChunk]],
+        completions: list[CompletionResult] | None = None,
+    ) -> None:
+        super().__init__()
+        self._stream_rounds = list(stream_rounds)
+        self._completions = list(completions or [])
+        self.stream_calls: list[dict[str, Any]] = []
+        self.complete_calls: list[dict[str, Any]] = []
+
+    def stream_chat(
+        self,
+        tier: Any,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+        **_extra: Any,
+    ) -> Iterator[StreamChunk]:
+        self.stream_calls.append(
+            {
+                "chip_id": tier.chip_id,
+                "system_prompt": system_prompt,
+                "messages": list(messages),
+            }
+        )
+        chunks = self._stream_rounds.pop(0)
+        for ch in chunks:
+            yield ch
+
+    def complete(self, tier: Any, **kwargs: Any) -> CompletionResult:
+        self.complete_calls.append(dict(kwargs))
+        return self._completions.pop(0)
+
+
+def _setup_workspace(tmp_path: Path) -> dict[str, Path]:
+    shelf_dir = materialize_starter_shelf(tmp_path / "shelf")
+    lib_dir = materialize_starter_library(tmp_path / "library")
+    return {
+        "shelf_dir": shelf_dir,
+        "library_dir": lib_dir,
+        "turns_db": tmp_path / "db" / "turns.sqlite",
+        "locks_db": tmp_path / "db" / "locks.sqlite",
+        "archive_dir": tmp_path / "archive",
+        "backups_dir": tmp_path / "backups",
+        "changes_dir": tmp_path / "changes",
+        "logs_dir": tmp_path / "logs",
+        "stats_dir": tmp_path / "stats",
+        "drafts_dir": tmp_path / "drafts",
+        "suggestions_dir": tmp_path / "suggestions",
+        "dreams_dir": tmp_path / "dreams",
+    }
+
+
+def _feed_chunks(raw: str, chunk_size: int) -> ShadowStreamParser:
+    parser = ShadowStreamParser()
+    for i in range(0, len(raw), chunk_size):
+        parser.feed(raw[i : i + chunk_size])
+    parser.finish()
+    return parser
+
+
+class TestParserShadowBoundaryEnforcement:
+    @pytest.mark.parametrize("chunk_size", [1, 2, 5, 17, 256])
+    def test_closes_at_opened_line_and_strips_bottom_stray_close_tag(
+        self, chunk_size: int
+    ) -> None:
+        raw = (
+            "<shadow>Checked prior notes cleanly.\n"
+            "opened: neutral\n"
+            "Goodnight Sofia, see you tomorrow.\n"
+            "And literal `</shadow>` in backticks stays intact.\n"
+            "<emotion>happy | calm close</emotion>\n"
+            "</shadow>"
+        )
+        p = _feed_chunks(raw, chunk_size)
+        assert p.shadow_note == "Checked prior notes cleanly."
+        assert p.opened_emotion_raw == "neutral"
+        assert "Goodnight Sofia, see you tomorrow." in p.visible_text
+        assert "literal `</shadow>` in backticks stays intact." in p.visible_text
+        assert not p.visible_text.rstrip().endswith("</shadow>")
+        assert p.shadow_auto_closed_reason == "opened_line"
+        assert p.orphaned_shadow_close_stripped is True
+        lbl, reason, err = p.extract_validated_emotion({"neutral", "happy"})
+        assert (lbl, reason, err) == ("happy", "calm close", "")
+
+    @pytest.mark.parametrize("chunk_size", [1, 3, 19])
+    def test_closes_at_blank_line_before_reply_but_preserves_explicit_blank_then_close(
+        self, chunk_size: int
+    ) -> None:
+        raw_early = (
+            "<shadow>First shadow sentence.\n\n"
+            "Visible reply survived without explicit closing tag.\n"
+            "<emotion>intrigued | clean prose</emotion>"
+        )
+        p1 = _feed_chunks(raw_early, chunk_size)
+        assert p1.shadow_note == "First shadow sentence."
+        assert p1.shadow_auto_closed_reason == "blank_line"
+        assert "Visible reply survived without explicit closing tag." in p1.visible_text
+        lbl, _, _ = p1.extract_validated_emotion({"intrigued", "neutral"})
+        assert lbl == "intrigued"
+
+        raw_normal = "<shadow>Note line.\n\n</shadow>\nopened: neutral\nHello.<emotion>neutral | ok</emotion>"
+        p2 = _feed_chunks(raw_normal, chunk_size)
+        assert p2.shadow_note == "Note line."
+        assert p2.shadow_closed_explicitly is True
+        assert p2.shadow_auto_closed_reason == ""
+        assert p2.visible_text == "Hello."
+
+    def test_fb991a5e_missing_shadow_close_before_opened_rescues_full_reply(self) -> None:
+        raw = (
+            "<shadow>No tools; reasoning from file. No record claim.\n"
+            "opened: neutral\n"
+            "Yes. Otherwise the fallback is the same defect wearing a different shirt."
+        )
+        p = _feed_chunks(raw, 7)
+        assert p.shadow_note == "No tools; reasoning from file. No record claim."
+        assert p.opened_emotion_raw == "neutral"
+        assert p.visible_text == "Yes. Otherwise the fallback is the same defect wearing a different shirt."
+        assert p.shadow_auto_closed_reason == "opened_line"
+
+
+class TestPreSendSelfCheckReemitAndErrorFallback:
+    def test_unclosed_shadow_empty_visible_triggers_reemit_and_surfaces_in_inventory(
+        self, tmp_path: Path
+    ) -> None:
+        ws = _setup_workspace(tmp_path)
+        cfg = load_models_config()
+        con = open_turns_db(ws["turns_db"])
+        try:
+            sess = create_session(con, title="Format Retry Test", owner_username="host")
+            create_turn(con, session_id=sess["session_id"], role="user", content="Say hi cleanly.")
+            pt1 = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+            create_turn(con, session_id=sess["session_id"], role="user", content="And next?")
+            pt2 = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+        finally:
+            con.close()
+
+        bad_draft = "<shadow>I forgot to close this block and never wrote opened or blank line"
+        good_retry = (
+            "<shadow>Fixed placement on retry.</shadow>\n"
+            "opened: happy\n"
+            "Hello cleanly on retry!\n"
+            "<emotion>happy | packaged properly</emotion>"
+        )
+        llm1 = _ScriptedFormatLLM(
+            stream_rounds=[
+                [StreamChunk("text", bad_draft), StreamChunk("done")],
+                [StreamChunk("text", good_retry), StreamChunk("done")],
+            ]
+        )
+        evs1 = list(
+            run_turn(
+                session_id=sess["session_id"],
+                turn_id=pt1["turn_id"],
+                tier_id="cheap",
+                client=llm1,
+                models_cfg=cfg,
+                **{k: v for k, v in ws.items() if k != "turns_db" and k != "locks_db"},
+                turns_db_path=ws["turns_db"],
+                locks_db_path=ws["locks_db"],
+            )
+        )
+        assert len(llm1.stream_calls) == 2
+        retry_notice = llm1.stream_calls[1]["messages"][-1]["content"]
+        assert "missing_shadow_close" in retry_notice
+        assert "empty_visible_reply" in retry_notice
+
+        tok_events = [e.data for e in evs1 if e.event == "token"]
+        assert any(t.get("replay") is True for t in tok_events)
+        done1 = next(e.data for e in evs1 if e.event == "done")
+        assert done1["content"] == "Hello cleanly on retry!"
+        assert done1["shadow_note"] == "Fixed placement on retry."
+        assert done1["emotion"] == "happy"
+
+        # Structured record exists (`reemit_attempted=True`, `reemit_succeeded=True`, `discarded_draft_chars`)
+        recs = load_format_failure_events(stats_dir=ws["stats_dir"])
+        assert len(recs) == 1
+        assert recs[0]["turn_id"] == pt1["turn_id"]
+        assert recs[0]["reemit_attempted"] is True
+        assert recs[0]["reemit_succeeded"] is True
+        assert recs[0]["fallback_used"] is False
+        assert recs[0]["discarded_draft_chars"] == len(bad_draft)
+        assert "missing_shadow_close" in recs[0]["failed_assertions"]
+
+        # Next turn's Runtime Inventory surfaces `format_failures_recent` visibly!
+        llm2 = _ScriptedFormatLLM(
+            stream_rounds=[
+                [
+                    StreamChunk(
+                        "text",
+                        "<shadow>Saw counter.</shadow>\nopened: neutral\nAll clear.\n<emotion>neutral | steady</emotion>",
+                    ),
+                    StreamChunk("done"),
+                ]
+            ]
+        )
+        list(
+            run_turn(
+                session_id=sess["session_id"],
+                turn_id=pt2["turn_id"],
+                tier_id="cheap",
+                client=llm2,
+                models_cfg=cfg,
+                **{k: v for k, v in ws.items() if k != "turns_db" and k != "locks_db"},
+                turns_db_path=ws["turns_db"],
+                locks_db_path=ws["locks_db"],
+            )
+        )
+        inv_msg = llm2.stream_calls[0]["messages"][-1]["content"]
+        assert f"format_failures_recent: 1 (last {pt1['turn_id'][:8]}, missing_shadow_close; fallbacks=0; nonzero=defect)" in inv_msg
+
+    def test_persistent_empty_visible_after_reemit_stores_error_fences_raw_and_logs_structured_fallback(
+        self, tmp_path: Path
+    ) -> None:
+        ws = _setup_workspace(tmp_path)
+        cfg = load_models_config()
+        con = open_turns_db(ws["turns_db"])
+        try:
+            sess = create_session(con, title="Fenced Error Test", owner_username="host")
+            create_turn(con, session_id=sess["session_id"], role="user", content="Speak.")
+            pt1 = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+        finally:
+            con.close()
+
+        bad1 = "<shadow>Still unclosed draft one"
+        bad2 = "<shadow>Still unclosed draft two"
+        llm = _ScriptedFormatLLM(
+            stream_rounds=[
+                [StreamChunk("text", bad1), StreamChunk("done")],
+                [StreamChunk("text", bad2), StreamChunk("done")],
+            ]
+        )
+        evs = list(
+            run_turn(
+                session_id=sess["session_id"],
+                turn_id=pt1["turn_id"],
+                tier_id="cheap",
+                client=llm,
+                models_cfg=cfg,
+                **{k: v for k, v in ws.items() if k != "turns_db" and k != "locks_db"},
+                turns_db_path=ws["turns_db"],
+                locks_db_path=ws["locks_db"],
+            )
+        )
+        done = next(e.data for e in evs if e.event == "done")
+        assert done["status"] == "error"
+        assert done["fallback_used"] is True
+        assert done["reemit_attempted"] is True
+        assert "[Format fallback:" in done["content"]
+        assert bad2 in done["content"]
+
+        # Must NEVER be stored in turns.sqlite as `status='done'` with `content=''`!
+        con = open_turns_db(ws["turns_db"])
+        try:
+            row = get_turn(con, pt1["turn_id"])
+            assert row is not None
+            assert row["status"] == "error"
+            assert "[Format fallback:" in row["content"]
+            assert bad2 in row["content"]
+        finally:
+            con.close()
+
+        # Logged at ERROR level + raw_model_logs + structured `format_failures.jsonl`
+        err_logs = read_logs(source="companion", level="error", category="format", logs_dir=ws["logs_dir"])
+        assert err_logs["companion_count"] >= 1
+        assert (resolve_raw_model_logs_dir(ws["logs_dir"]) / f"{pt1['turn_id']}.json").is_file()
+
+        recs = load_format_failure_events(stats_dir=ws["stats_dir"])
+        assert len(recs) == 1
+        assert recs[0]["turn_id"] == pt1["turn_id"]
+        assert recs[0]["reemit_attempted"] is True
+        assert recs[0]["reemit_succeeded"] is False
+        assert recs[0]["fallback_used"] is True
+        assert recs[0]["discarded_draft_chars"] == len(bad1)
+        assert recs[0]["status_after"] == "error"
+
+    def test_parser_rescued_misplaced_close_still_writes_diagnostic_record(
+        self, tmp_path: Path
+    ) -> None:
+        ws = _setup_workspace(tmp_path)
+        cfg = load_models_config()
+        con = open_turns_db(ws["turns_db"])
+        try:
+            sess = create_session(con, title="Rescue Telemetry", owner_username="host")
+            create_turn(con, session_id=sess["session_id"], role="user", content="Goodnight.")
+            pt1 = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+        finally:
+            con.close()
+
+        misplaced = (
+            "<shadow>Short note.\n"
+            "opened: neutral\n"
+            "Goodnight Sofia.\n"
+            "<emotion>neutral | calm</emotion>\n"
+            "</shadow>"
+        )
+        llm = _ScriptedFormatLLM(stream_rounds=[[StreamChunk("text", misplaced), StreamChunk("done")]])
+        evs = list(
+            run_turn(
+                session_id=sess["session_id"],
+                turn_id=pt1["turn_id"],
+                tier_id="cheap",
+                client=llm,
+                models_cfg=cfg,
+                **{k: v for k, v in ws.items() if k != "turns_db" and k != "locks_db"},
+                turns_db_path=ws["turns_db"],
+                locks_db_path=ws["locks_db"],
+            )
+        )
+        assert len(llm.stream_calls) == 1
+        done = next(e.data for e in evs if e.event == "done")
+        assert done["content"] == "Goodnight Sofia."
+        assert done["emotion"] == "neutral"
+        assert done["emotion_source"] == "inline"
+
+        recs = load_format_failure_events(stats_dir=ws["stats_dir"])
+        assert len(recs) == 1
+        assert recs[0]["rescued_by_parser"] is True
+        assert "shadow_auto_closed:opened_line" in recs[0]["failed_assertions"]
+        assert "misplaced_shadow_close" in recs[0]["failed_assertions"]
