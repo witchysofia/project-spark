@@ -225,6 +225,7 @@ __marimo__/
 # Runtime & instance-specific state (tracked: *.example.*, .gitkeep skeletons)
 config/companion.json
 config/web_search.json
+config/model_rates.json
 data/shelf/*.md
 !data/shelf/*.example.md
 !data/shelf/.gitkeep
