@@ -81,6 +81,10 @@ _TURNS_SCHEMA_STATEMENTS: tuple[str, ...] = (
         attachments_json         TEXT NOT NULL DEFAULT '',
         speaker_username_at_turn TEXT NOT NULL DEFAULT '',
         trust_tier_at_turn       TEXT NOT NULL DEFAULT '',
+        silence_kind             TEXT NOT NULL DEFAULT '',
+        silence_reason           TEXT NOT NULL DEFAULT '',
+        typing_char_count        INTEGER,
+        typing_checked_at_utc    TEXT NOT NULL DEFAULT '',
         FOREIGN KEY (session_id) REFERENCES sessions(session_id)
     )
     """,
@@ -307,6 +311,20 @@ def _migrate_turns_schema(con: sqlite3.Connection) -> None:
         if "trust_tier_at_turn" not in turn_cols:
             con.execute(
                 "ALTER TABLE turns ADD COLUMN trust_tier_at_turn TEXT NOT NULL DEFAULT ''"
+            )
+        if "silence_kind" not in turn_cols:
+            con.execute(
+                "ALTER TABLE turns ADD COLUMN silence_kind TEXT NOT NULL DEFAULT ''"
+            )
+        if "silence_reason" not in turn_cols:
+            con.execute(
+                "ALTER TABLE turns ADD COLUMN silence_reason TEXT NOT NULL DEFAULT ''"
+            )
+        if "typing_char_count" not in turn_cols:
+            con.execute("ALTER TABLE turns ADD COLUMN typing_char_count INTEGER")
+        if "typing_checked_at_utc" not in turn_cols:
+            con.execute(
+                "ALTER TABLE turns ADD COLUMN typing_checked_at_utc TEXT NOT NULL DEFAULT ''"
             )
 
         # Backfill missing speaker & created_at_utc on existing rows cleanly.
@@ -741,6 +759,40 @@ def create_turn(
     return get_turn(con, tid)  # type: ignore[return-value]
 
 
+def format_silence_turn_summary(row: dict[str, Any]) -> str:
+    """Deterministic auditable one-line summary for a `status='read_no_reply'` turn row."""
+    parts = ["chose not to speak"]
+    kind = str(row.get("silence_kind") or "").strip()
+    reason = " ".join(str(row.get("silence_reason") or "").split()).strip()
+    if kind:
+        parts.append(f"kind={kind}")
+    if reason:
+        parts.append(f"reason={reason}")
+    raw_tc = row.get("typing_char_count")
+    if raw_tc is not None:
+        try:
+            parts.append(f"composer_chars_at_read={int(raw_tc)}")
+        except (TypeError, ValueError):
+            pass
+    return "[" + " | ".join(parts) + "]"
+
+
+def cancel_pending_turn(con: sqlite3.Connection, turn_id: str) -> bool:
+    """Delete an unstarted `status='pending'` assistant turn superseded during dispatch delay."""
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        cur = con.execute(
+            "DELETE FROM turns WHERE turn_id = ? AND status = 'pending'",
+            (str(turn_id),),
+        )
+        con.execute("COMMIT")
+        return int(cur.rowcount) > 0
+    except Exception:
+        if con.in_transaction:
+            con.execute("ROLLBACK")
+        raise
+
+
 def complete_turn(
     con: sqlite3.Connection,
     turn_id: str,
@@ -752,6 +804,10 @@ def complete_turn(
     emotion_reasoning: str = "",
     emotion_source: str = "",
     opened_emotion: str = "",
+    silence_kind: str = "",
+    silence_reason: str = "",
+    typing_char_count: int | None = None,
+    typing_checked_at_utc: str = "",
     chip_id: str,
     model: str,
     endpoint: str,
@@ -760,6 +816,7 @@ def complete_turn(
     finished_at: float | None = None,
 ) -> dict[str, Any]:
     finished = time.time() if finished_at is None else float(finished_at)
+    tc_val = None if typing_char_count is None else max(0, int(typing_char_count))
     con.execute("BEGIN IMMEDIATE")
     try:
         row = con.execute(
@@ -771,6 +828,8 @@ def complete_turn(
             "UPDATE turns SET "
             "status = ?, content = ?, shadow_note = ?, emotion = ?, "
             "emotion_reasoning = ?, emotion_source = ?, opened_emotion = ?, "
+            "silence_kind = ?, silence_reason = ?, "
+            "typing_char_count = ?, typing_checked_at_utc = ?, "
             "chip_id = ?, model = ?, endpoint = ?, "
             "prompt_tokens = ?, completion_tokens = ?, finished_at = ? "
             "WHERE turn_id = ?",
@@ -782,6 +841,10 @@ def complete_turn(
                 str(emotion_reasoning or ""),
                 str(emotion_source or ""),
                 str(opened_emotion or ""),
+                str(silence_kind or "").strip(),
+                " ".join(str(silence_reason or "").split()).strip()[:280],
+                tc_val,
+                str(typing_checked_at_utc or "").strip(),
                 chip_id,
                 model,
                 endpoint,
@@ -894,7 +957,7 @@ def count_completed_turns_for_owner(
     owner = owner_username.strip().lower()
     clauses = [
         "s.owner_username = ?",
-        "t.status = 'done'",
+        "t.status IN ('done', 'read_no_reply')",
         "t.role IN ('user', 'assistant')",
     ]
     params: list[Any] = [owner]
@@ -921,7 +984,7 @@ def list_unrecorded_turns(
         "SELECT t.*, s.title AS session_title, s.owner_username AS owner_username "
         "FROM turns t "
         "JOIN sessions s ON t.session_id = s.session_id "
-        "WHERE t.status = 'done' "
+        "WHERE t.status IN ('done', 'read_no_reply') "
         "  AND t.role IN ('user', 'assistant') "
         "  AND t.diary_recorded = 0 "
         "ORDER BY t.started_at ASC, t.rowid ASC"
@@ -937,7 +1000,7 @@ def count_unrecorded_turns(con: sqlite3.Connection) -> int:
     """Count completed user/assistant turns across all sessions awaiting diary consideration."""
     row = con.execute(
         "SELECT COUNT(*) AS cnt FROM turns "
-        "WHERE status = 'done' AND role IN ('user', 'assistant') AND diary_recorded = 0"
+        "WHERE status IN ('done', 'read_no_reply') AND role IN ('user', 'assistant') AND diary_recorded = 0"
     ).fetchone()
     return int(row["cnt"]) if row is not None else 0
 
@@ -971,7 +1034,7 @@ def mark_all_turns_diary_recorded(con: sqlite3.Connection) -> int:
     try:
         cur = con.execute(
             "UPDATE turns SET diary_recorded = 1 "
-            "WHERE status = 'done' AND role IN ('user', 'assistant') AND diary_recorded = 0"
+            "WHERE status IN ('done', 'read_no_reply') AND role IN ('user', 'assistant') AND diary_recorded = 0"
         )
         con.execute("COMMIT")
         return int(cur.rowcount)
@@ -991,7 +1054,7 @@ def list_unreflected_turns(
         "SELECT t.*, s.title AS session_title, s.owner_username AS owner_username "
         "FROM turns t "
         "JOIN sessions s ON t.session_id = s.session_id "
-        "WHERE t.status = 'done' "
+        "WHERE t.status IN ('done', 'read_no_reply') "
         "  AND t.role IN ('user', 'assistant') "
         "  AND t.reflection_reviewed = 0 "
         "ORDER BY t.started_at ASC, t.rowid ASC"
@@ -1007,7 +1070,7 @@ def count_unreflected_turns(con: sqlite3.Connection) -> int:
     """Count completed user/assistant turns awaiting `self_reflection` triage."""
     row = con.execute(
         "SELECT COUNT(*) AS cnt FROM turns "
-        "WHERE status = 'done' AND role IN ('user', 'assistant') AND reflection_reviewed = 0"
+        "WHERE status IN ('done', 'read_no_reply') AND role IN ('user', 'assistant') AND reflection_reviewed = 0"
     ).fetchone()
     return int(row["cnt"]) if row is not None else 0
 
@@ -1041,7 +1104,7 @@ def mark_all_turns_reflection_reviewed(con: sqlite3.Connection) -> int:
     try:
         cur = con.execute(
             "UPDATE turns SET reflection_reviewed = 1 "
-            "WHERE status = 'done' AND role IN ('user', 'assistant') AND reflection_reviewed = 0"
+            "WHERE status IN ('done', 'read_no_reply') AND role IN ('user', 'assistant') AND reflection_reviewed = 0"
         )
         con.execute("COMMIT")
         return int(cur.rowcount)
@@ -1069,13 +1132,13 @@ def list_sessions_with_counts(
         params.append(max(1, int(limit)))
     rows = con.execute(
         "SELECT s.session_id, s.title, s.owner_username, s.created_at, s.updated_at, "
-        "       COUNT(CASE WHEN t.status = 'done' THEN 1 END) AS turn_count, "
-        "       MAX(CASE WHEN t.status = 'done' THEN COALESCE(t.finished_at, t.started_at) END) AS last_turn_at "
+        "       COUNT(CASE WHEN t.status IN ('done', 'read_no_reply') THEN 1 END) AS turn_count, "
+        "       MAX(CASE WHEN t.status IN ('done', 'read_no_reply') THEN COALESCE(t.finished_at, t.started_at) END) AS last_turn_at "
         "FROM sessions s "
         "LEFT JOIN turns t ON s.session_id = t.session_id "
         f"{where}"
         "GROUP BY s.session_id "
-        "ORDER BY COALESCE(MAX(CASE WHEN t.status = 'done' THEN COALESCE(t.finished_at, t.started_at) END), s.created_at) DESC, "
+        "ORDER BY COALESCE(MAX(CASE WHEN t.status IN ('done', 'read_no_reply') THEN COALESCE(t.finished_at, t.started_at) END), s.created_at) DESC, "
         "         s.created_at DESC "
         f"{limit_sql}",
         params,
@@ -1105,14 +1168,14 @@ def get_session_turns_window(
     cap = max(1, min(100, int(limit)))
     if not around_turn_id:
         rows = con.execute(
-            "SELECT * FROM turns WHERE session_id = ? AND status = 'done' "
+            "SELECT * FROM turns WHERE session_id = ? AND status IN ('done', 'read_no_reply') "
             "ORDER BY started_at DESC, rowid DESC LIMIT ?",
             (session_id, cap),
         ).fetchall()
         return [dict(r) for r in reversed(rows)]
 
     all_rows = con.execute(
-        "SELECT * FROM turns WHERE session_id = ? AND status = 'done' "
+        "SELECT * FROM turns WHERE session_id = ? AND status IN ('done', 'read_no_reply') "
         "ORDER BY started_at ASC, rowid ASC",
         (session_id,),
     ).fetchall()
@@ -1140,12 +1203,13 @@ def get_turns_by_ids(
         return []
     placeholders = ",".join("?" for _ in ids)
     rows = con.execute(
-        "SELECT t.turn_id, t.session_id, t.role, t.speaker, t.created_at_utc, t.initiative_meta, "
-        "       t.content, t.started_at, t.finished_at, "
+        "SELECT t.turn_id, t.session_id, t.role, t.status, t.speaker, t.created_at_utc, t.initiative_meta, "
+        "       t.content, t.shadow_note, t.silence_kind, t.silence_reason, "
+        "       t.typing_char_count, t.typing_checked_at_utc, t.started_at, t.finished_at, "
         "       s.title AS session_title, s.owner_username AS owner_username "
         "FROM turns t "
         "JOIN sessions s ON t.session_id = s.session_id "
-        f"WHERE t.turn_id IN ({placeholders}) AND t.status = 'done' "
+        f"WHERE t.turn_id IN ({placeholders}) AND t.status IN ('done', 'read_no_reply') "
         "ORDER BY t.started_at ASC, t.rowid ASC",
         ids,
     ).fetchall()
@@ -1167,7 +1231,7 @@ def list_turns_in_utc_window(
         raise ValueError(f"start_epoch ({lo}) must be <= end_epoch ({hi})")
     cap = max(1, int(limit))
     clauses = [
-        "t.status = 'done'",
+        "t.status IN ('done', 'read_no_reply')",
         "t.role IN ('user', 'assistant')",
         "t.started_at >= ?",
         "t.started_at <= ?",

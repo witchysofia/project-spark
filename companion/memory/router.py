@@ -579,15 +579,17 @@ def search_archive(
                 )
                 sel_speaker = "t.speaker" if has_speaker_col else "'' AS speaker"
                 sel_iso = "t.created_at_utc" if has_iso_col else "'' AS created_at_utc"
+                sel_sk = "t.silence_kind" if "silence_kind" in turn_cols else "'' AS silence_kind"
+                sel_sr = "t.silence_reason" if "silence_reason" in turn_cols else "'' AS silence_reason"
 
                 if owner_username is not None and has_sessions:
                     if "owner_username" in sess_cols:
                         rows = con.execute(
-                            f"SELECT t.turn_id, t.session_id, t.role, {sel_speaker}, {sel_iso}, "
-                            "       t.content, t.shadow_note, t.started_at, s.owner_username "
+                            f"SELECT t.turn_id, t.session_id, t.role, t.status, {sel_speaker}, {sel_iso}, "
+                            f"       t.content, t.shadow_note, {sel_sk}, {sel_sr}, t.started_at, s.owner_username "
                             "FROM turns t "
                             "JOIN sessions s ON t.session_id = s.session_id "
-                            "WHERE s.owner_username = ? AND t.status = 'done' "
+                            "WHERE s.owner_username = ? AND t.status IN ('done', 'read_no_reply') "
                             "ORDER BY t.started_at DESC",
                             (owner_username.strip().lower(),),
                         ).fetchall()
@@ -595,42 +597,69 @@ def search_archive(
                         rows = []
                 elif has_sessions and "owner_username" in sess_cols:
                     rows = con.execute(
-                        f"SELECT t.turn_id, t.session_id, t.role, {sel_speaker}, {sel_iso}, "
-                        "       t.content, t.shadow_note, t.started_at, s.owner_username "
+                        f"SELECT t.turn_id, t.session_id, t.role, t.status, {sel_speaker}, {sel_iso}, "
+                        f"       t.content, t.shadow_note, {sel_sk}, {sel_sr}, t.started_at, s.owner_username "
                         "FROM turns t "
                         "LEFT JOIN sessions s ON t.session_id = s.session_id "
-                        "WHERE t.status = 'done' ORDER BY t.started_at DESC"
+                        "WHERE t.status IN ('done', 'read_no_reply') ORDER BY t.started_at DESC"
                     ).fetchall()
                 else:
                     rows = con.execute(
-                        f"SELECT turn_id, session_id, role, {sel_speaker}, {sel_iso}, "
-                        "       content, shadow_note, started_at, '' AS owner_username "
-                        "FROM turns WHERE status = 'done' ORDER BY started_at DESC"
+                        f"SELECT turn_id, session_id, role, status, {sel_speaker}, {sel_iso}, "
+                        f"       content, shadow_note, {sel_sk}, {sel_sr}, started_at, '' AS owner_username "
+                        "FROM turns WHERE status IN ('done', 'read_no_reply') ORDER BY started_at DESC"
                     ).fetchall()
 
+                from companion.guards.db import format_silence_turn_summary
+
                 for row in rows:
-                    haystack = f"{row['content'] or ''}\n{row['shadow_note'] or ''}"
+                    row_dict = dict(row)
+                    is_silent_row = str(row_dict.get("status") or "") == "read_no_reply"
+                    base_body = (
+                        format_silence_turn_summary(row_dict)
+                        if is_silent_row
+                        else str(row_dict.get("content") or "")
+                    )
+                    haystack = "\n".join(
+                        part
+                        for part in (
+                            base_body,
+                            str(row_dict.get("shadow_note") or ""),
+                            str(row_dict.get("silence_kind") or ""),
+                            str(row_dict.get("silence_reason") or ""),
+                        )
+                        if part
+                    )
                     rank = _match_rank(haystack, q_lower, query_tokens)
                     if rank > 0:
-                        spk = (row["speaker"] or "").strip() or resolve_turn_speaker(
-                            row["role"],
-                            owner_username=row["owner_username"] or "",
+                        spk = (row_dict.get("speaker") or "").strip() or resolve_turn_speaker(
+                            row_dict["role"],
+                            owner_username=row_dict.get("owner_username") or "",
                             companion_name=comp_name,
                             primary_username=prim_user,
                             primary_display_name=prim_display,
                         )
-                        ts_val = float(row["started_at"] or 0.0)
-                        ts_iso = (row["created_at_utc"] or "").strip() or format_epoch_utc(ts_val)
+                        ts_val = float(row_dict.get("started_at") or 0.0)
+                        ts_iso = (row_dict.get("created_at_utc") or "").strip() or format_epoch_utc(ts_val)
                         match_item: dict[str, Any] = {
                             "source": "turns",
-                            "ref": f"session:{row['session_id']}/turn:{row['turn_id']}",
-                            "session_id": row["session_id"],
-                            "turn_id": row["turn_id"],
+                            "ref": f"session:{row_dict['session_id']}/turn:{row_dict['turn_id']}",
+                            "session_id": row_dict["session_id"],
+                            "turn_id": row_dict["turn_id"],
                             "speaker": spk,
                             "timestamp": ts_val,
                             "timestamp_utc": ts_iso,
-                            "excerpt": _excerpt(row["content"] or row["shadow_note"], q_lower),
+                            "excerpt": _excerpt(
+                                f"{base_body} {row_dict.get('shadow_note') or ''}".strip()
+                                if is_silent_row
+                                else (row_dict.get("content") or row_dict.get("shadow_note") or ""),
+                                q_lower,
+                            ),
                         }
+                        if is_silent_row:
+                            match_item["status"] = "read_no_reply"
+                            match_item["silence_kind"] = str(row_dict.get("silence_kind") or "")
+                            match_item["silence_reason"] = str(row_dict.get("silence_reason") or "")
                         rec_age = compute_record_age(ts_iso or ts_val, now_utc=ref_now)
                         if rec_age is not None:
                             match_item["age"], match_item["age_hours"] = rec_age
@@ -807,7 +836,10 @@ def read_session_turns_for_tool(
         ts_iso = (str(r.get("created_at_utc") or "")).strip() or format_epoch_utc(
             r.get("finished_at") or r.get("started_at")
         )
-        turn_content = r["content"]
+        from companion.guards.db import format_silence_turn_summary
+
+        is_silent = str(r.get("status") or "") == "read_no_reply"
+        turn_content = format_silence_turn_summary(r) if is_silent else r["content"]
         from companion.memory.attachments import (
             format_attachments_label,
             parse_attachments_json,
@@ -824,6 +856,15 @@ def read_session_turns_for_tool(
             "timestamp_utc": ts_iso,
             "content": turn_content,
         }
+        if is_silent:
+            turn_entry["status"] = "read_no_reply"
+            turn_entry["silence_kind"] = str(r.get("silence_kind") or "")
+            turn_entry["silence_reason"] = str(r.get("silence_reason") or "")
+            if str(r.get("shadow_note") or "").strip():
+                turn_entry["shadow_note"] = str(r.get("shadow_note") or "").strip()
+        if r.get("typing_char_count") is not None:
+            turn_entry["typing_char_count"] = int(r["typing_char_count"])
+            turn_entry["typing_checked_at_utc"] = str(r.get("typing_checked_at_utc") or "")
         t_age = compute_record_age(ts_iso, now_utc=ref_now)
         if t_age is not None:
             turn_entry["age"], turn_entry["age_hours"] = t_age

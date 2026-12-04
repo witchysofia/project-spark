@@ -843,7 +843,12 @@ def _format_compressed_older_digest(
             if ts_val is not None
             else ""
         )
-        raw_text = " ".join(str(row.get("content") or "").split())
+        if str(row.get("status") or "") == "read_no_reply":
+            from companion.guards.db import format_silence_turn_summary
+
+            raw_text = format_silence_turn_summary(row)
+        else:
+            raw_text = " ".join(str(row.get("content") or "").split())
         atts = parse_attachments_json(row.get("attachments_json"))
         if atts:
             att_note = f"[Attached image(s): {format_attachments_label(atts)}]"
@@ -918,7 +923,15 @@ def _format_unrecorded_transcript(
         else:
             author = companion_name
         prefix = f"[{ts_str}] " if ts_str else ""
-        turn_text = str(row.get("content") or "")
+        if str(row.get("status") or "") == "read_no_reply":
+            from companion.guards.db import format_silence_turn_summary
+
+            turn_text = format_silence_turn_summary(row)
+            sh_note = " ".join(str(row.get("shadow_note") or "").split()).strip()
+            if sh_note:
+                turn_text = f"{turn_text} [shadow: {sh_note}]"
+        else:
+            turn_text = str(row.get("content") or "")
         atts = parse_attachments_json(row.get("attachments_json"))
         if atts:
             att_note = f"[Attached image(s): {format_attachments_label(atts)}]"

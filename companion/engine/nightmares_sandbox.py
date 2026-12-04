@@ -663,7 +663,7 @@ def _readonly_turns_metrics(
     row_cnt = turns_con.execute(
         "SELECT COUNT(*) FROM turns t "
         "JOIN sessions s ON t.session_id = s.session_id "
-        "WHERE LOWER(s.owner_username) = ? AND t.status = 'done'",
+        "WHERE LOWER(s.owner_username) = ? AND t.status IN ('done', 'read_no_reply')",
         (speaker.username.lower(),),
     ).fetchone()
     prior_turns = int(row_cnt[0] or 0) if row_cnt is not None else 0
@@ -679,7 +679,7 @@ def _readonly_turns_metrics(
         "       COUNT(t.turn_id) AS turn_count, "
         "       MAX(COALESCE(t.finished_at, t.started_at)) AS last_ts "
         "FROM sessions s "
-        "LEFT JOIN turns t ON s.session_id = t.session_id AND t.status = 'done' "
+        "LEFT JOIN turns t ON s.session_id = t.session_id AND t.status IN ('done', 'read_no_reply') "
         "WHERE (? = 1 OR LOWER(s.owner_username) = ?) "
         "GROUP BY s.session_id "
         "ORDER BY COALESCE(last_ts, s.updated_at) DESC "
@@ -703,7 +703,7 @@ def _make_readonly_list_sessions(
             "SELECT s.session_id, s.title, s.owner_username, "
             "       COUNT(t.turn_id) AS turn_count "
             "FROM sessions s "
-            "LEFT JOIN turns t ON s.session_id = t.session_id AND t.status = 'done' "
+            "LEFT JOIN turns t ON s.session_id = t.session_id AND t.status IN ('done', 'read_no_reply') "
             "WHERE (? = 1 OR LOWER(s.owner_username) = ?) "
             "GROUP BY s.session_id "
             "ORDER BY s.updated_at DESC LIMIT ?",
@@ -740,12 +740,20 @@ def _make_readonly_session_turns(
             }
         cap = max(1, min(40, int(args.get("limit", 20) or 20)))
         rows = turns_con.execute(
-            "SELECT turn_id, session_id, role, speaker, created_at_utc, content "
-            "FROM turns WHERE session_id = ? AND status = 'done' "
+            "SELECT turn_id, session_id, role, status, speaker, created_at_utc, content, "
+            "       shadow_note, silence_kind, silence_reason, typing_char_count, typing_checked_at_utc "
+            "FROM turns WHERE session_id = ? AND status IN ('done', 'read_no_reply') "
             "ORDER BY started_at DESC LIMIT ?",
             (sid, cap),
         ).fetchall()
-        turns_out = [dict(r) for r in reversed(rows)]
+        from companion.guards.db import format_silence_turn_summary
+
+        turns_out: list[dict[str, Any]] = []
+        for r in reversed(rows):
+            item = dict(r)
+            if str(item.get("status") or "") == "read_no_reply":
+                item["content"] = format_silence_turn_summary(item)
+            turns_out.append(item)
         return {
             "found": True,
             "session_id": sid,
