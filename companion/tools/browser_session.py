@@ -827,6 +827,14 @@ def _read_state_file_raw(state_path: Path) -> dict[str, Any]:
         return {}
 
 
+def _is_path_inside_base(path: Path) -> bool:
+    try:
+        path.resolve().relative_to(get_base_dir().resolve())
+        return True
+    except ValueError:
+        return False
+
+
 def _inspect_house_browser_lock(
     *,
     self_entity_slug: str,
@@ -996,13 +1004,20 @@ class BrowserSessionManager:
             "error": err_msg,
         }
 
+    def _resolve_house_locks_db_path(self) -> Path:
+        if self._locks_db_path is not None:
+            return Path(self._locks_db_path)
+        if not _is_path_inside_base(self._state_path):
+            return self._state_path.parent / "house_locks.sqlite"
+        return get_base_dir() / "data" / "house_locks.sqlite"
+
     def _acquire_house_browser_lock(self) -> tuple[bool, dict[str, Any] | None]:
         if self._holds_house_browser_lock:
             return True, None
         if not self._should_serialize_house_browser():
             return True, None
         _sweep_idle_live_managers(exclude_slug=self._entity_slug)
-        lock_path = get_base_dir() / "data" / "house_locks.sqlite"
+        lock_path = self._resolve_house_locks_db_path()
         owner_meta = {
             "entity_slug": self._entity_slug,
             "display_name": self._entity_display_name,
@@ -1035,7 +1050,7 @@ class BrowserSessionManager:
     def _release_house_browser_lock(self) -> None:
         if not self._holds_house_browser_lock:
             return
-        lock_path = self._house_locks_db_path or (get_base_dir() / "data" / "house_locks.sqlite")
+        lock_path = self._house_locks_db_path or self._resolve_house_locks_db_path()
         try:
             con = open_locks_db(lock_path)
             try:
@@ -1264,7 +1279,10 @@ class BrowserSessionManager:
             running = self.is_live_running()
             tabs = self._worker.submit(lambda b: b.list_tabs()) if running else []
             saved = self._read_saved_tabs()
-            lock_info = _inspect_house_browser_lock(self_entity_slug=self._entity_slug)
+            lock_info = _inspect_house_browser_lock(
+                self_entity_slug=self._entity_slug,
+                lock_path=self._resolve_house_locks_db_path(),
+            )
             raw_state = _read_state_file_raw(self._state_path)
             state_says_open = bool(raw_state.get("session_open", False))
             state_stale = bool(state_says_open and not running and not (lock_info.get("held") and lock_info.get("held_by_self") and lock_info.get("holder_pid_alive")))
@@ -1701,7 +1719,12 @@ def read_browser_status_summary(
     raw_st = _read_state_file_raw(st_path)
     state_says_open = bool(raw_st.get("session_open", False))
     saved_tabs = _extract_http_tabs(raw_st.get("saved_tabs") or [], max_tabs=cfg.max_open_tabs)
-    lock_info = _inspect_house_browser_lock(self_entity_slug=eff_slug)
+    lock_path = (
+        (st_path.parent / "house_locks.sqlite")
+        if (state_path is not None and not _is_path_inside_base(st_path))
+        else None
+    )
+    lock_info = _inspect_house_browser_lock(self_entity_slug=eff_slug, lock_path=lock_path)
 
     live_mgr = peek_live_browser_manager(eff_slug)
     # Only consult live_mgr if it points at the same state file (respects isolated tmp_path tests).

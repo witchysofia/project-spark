@@ -342,6 +342,40 @@ class TestPersistentLifecycleLeaseAndSavedTabs:
         assert azoth_profile.parts[-3:] == ("azoth", "data", "browser_profile")
         assert second_profile.parts[-3:] == ("second", "data", "browser_profile")
 
+    def test_isolated_tmp_paths_never_touch_live_house_locks_db(self, tmp_path: Path) -> None:
+        house_root = tmp_path / "live_house"
+        isolated_root = tmp_path / "isolated_test"
+        _seed_two_entity_house(house_root)
+        isolated_root.mkdir(parents=True, exist_ok=True)
+        live_house_lock = house_root / "data" / "house_locks.sqlite"
+        iso_locks = isolated_root / "locks.sqlite"
+        iso_state = isolated_root / "browser_state.json"
+        iso_bm = isolated_root / "browser_bookmarks.json"
+
+        with override_settings(BASE_DIR=house_root):
+            mgr = BrowserSessionManager(
+                cfg=BrowserConfig(enabled=True, headless=False),
+                backend=_fake_backend_with_pages(),
+                locks_db_path=iso_locks,
+                state_path=iso_state,
+                bookmarks_path=iso_bm,
+                resolve_dns=False,
+            )
+            try:
+                assert mgr.navigate("https://example.org/phil")["ok"] is True
+                assert not live_house_lock.exists()
+                assert iso_locks.is_file()
+                # Status for a different isolated state_path must not inherit live house locks either
+                other_state = isolated_root / "other" / "browser_state.json"
+                summary = read_browser_status_summary(
+                    state_path=other_state,
+                    bookmarks_path=iso_bm,
+                )
+                assert summary["is_open"] is False
+                assert summary["house_lock"]["held"] is False
+            finally:
+                mgr.close()
+
 
 class TestCrashProofBrowserToolWrapper:
     def test_playwright_profile_lock_exception_returns_tool_error_instead_of_killing_turn(
