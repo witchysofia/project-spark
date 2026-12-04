@@ -59,7 +59,9 @@ from companion.memory.router import parse_cue_index_text
 from companion.memory.shelf import (
     FORMAT_SHELF_FILENAME,
     MAX_FORMAT_SHELF_TOKENS,
+    MAX_TRYOUTS_SHELF_TOKENS,
     PROTECTED_SHELF_FILES,
+    TRYOUTS_SHELF_FILENAME,
     estimate_tokens,
     resolve_shelf_dir,
 )
@@ -329,6 +331,14 @@ def validate_draft_target(
     ):
         return "format_shelf", "format", "data/shelf/format.md"
 
+    if lower_cleaned in (
+        "tryouts.md",
+        "shelf/tryouts.md",
+        "data/shelf/tryouts.md",
+        "shelf:tryouts",
+    ):
+        return "tryouts_shelf", "tryouts", "data/shelf/tryouts.md"
+
     block_id: str | None = None
     if lower_cleaned.startswith("data/library/") and lower_cleaned.endswith(".json"):
         block_id = lower_cleaned[len("data/library/") : -len(".json")]
@@ -516,6 +526,21 @@ def _validate_payload(
         if tok_est > MAX_FORMAT_SHELF_TOKENS:
             raise ValueError(
                 f"format.md content exceeds token discipline ({tok_est} > {MAX_FORMAT_SHELF_TOKENS} tokens)"
+            )
+        return
+
+    if target_kind == "tryouts_shelf":
+        if operation != "replace_file":
+            raise ValueError(
+                f"unsupported tryouts.md operation {operation!r}; expected 'replace_file'"
+            )
+        content = payload.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("tryouts.md replace_file requires a non-empty string 'content'")
+        tok_est = estimate_tokens(content.strip())
+        if tok_est > MAX_TRYOUTS_SHELF_TOKENS:
+            raise ValueError(
+                f"tryouts.md content exceeds token discipline ({tok_est} > {MAX_TRYOUTS_SHELF_TOKENS} tokens)"
             )
         return
 
@@ -854,6 +879,31 @@ def _simulate_format_shelf_mutation(
     return before_md, after_md
 
 
+def _simulate_tryouts_shelf_mutation(
+    *,
+    operation: str,
+    payload: dict[str, Any],
+    shelf_dir: Path,
+) -> tuple[str, str]:
+    """Compute `(before_md, after_md)` for a draft targeting `data/shelf/tryouts.md`."""
+    if operation != "replace_file":
+        raise ValueError(
+            f"unsupported tryouts.md operation {operation!r}; expected 'replace_file'"
+        )
+    content = payload.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("tryouts.md replace_file requires a non-empty string 'content'")
+    after_md = content.rstrip() + "\n"
+    tok_est = estimate_tokens(after_md)
+    if tok_est > MAX_TRYOUTS_SHELF_TOKENS:
+        raise ValueError(
+            f"tryouts.md content exceeds token discipline ({tok_est} > {MAX_TRYOUTS_SHELF_TOKENS} tokens)"
+        )
+    tryouts_path = shelf_dir / TRYOUTS_SHELF_FILENAME
+    before_md = tryouts_path.read_text(encoding="utf-8") if tryouts_path.is_file() else ""
+    return before_md, after_md
+
+
 def _validate_and_prepare_draft(
     *,
     target: str,
@@ -879,7 +929,7 @@ def _validate_and_prepare_draft(
     if (
         enforce_tier2a_only
         and not tainted_turn
-        and target_kind != "format_shelf"
+        and target_kind not in ("format_shelf", "tryouts_shelf")
         and block_id not in TIER2A_DRAFT_TARGETS
         and entry_schema != "belief"
     ):
@@ -913,6 +963,18 @@ def _validate_and_prepare_draft(
                 "data/shelf/format.md is opt-in and currently disabled (format_shelf_enabled=false)"
             )
         _simulate_format_shelf_mutation(
+            operation=operation,
+            payload=payload,
+            shelf_dir=resolve_shelf_dir(shelf_dir),
+        )
+    elif target_kind == "tryouts_shelf":
+        from companion.config import load_companion_config
+
+        if not load_companion_config().tryouts_draft_enabled:
+            raise PermissionError(
+                "data/shelf/tryouts.md draft lane is opt-in and currently disabled (tryouts_draft_enabled=false)"
+            )
+        _simulate_tryouts_shelf_mutation(
             operation=operation,
             payload=payload,
             shelf_dir=resolve_shelf_dir(shelf_dir),
@@ -1161,6 +1223,12 @@ def preview_draft_diff(
             payload=payload,
             shelf_dir=resolve_shelf_dir(shelf_dir),
         )
+    elif target_kind == "tryouts_shelf":
+        before_json, after_json = _simulate_tryouts_shelf_mutation(
+            operation=operation,
+            payload=payload,
+            shelf_dir=resolve_shelf_dir(shelf_dir),
+        )
     else:
         lib_dir = resolve_library_dir(library_dir)
         before_json, after_json, _, _ = _simulate_library_mutation(
@@ -1314,6 +1382,7 @@ def promote_draft(
     archive_dir: str | Path | None = None,
     backups_dir: str | Path | None = None,
     ops_db_path: str | Path | None = None,
+    changelog_path: str | Path | None = None,
     review_note: str = "",
 ) -> dict[str, Any]:
     """Promote a pending draft atomically through `ops.sqlite`, backing up the original."""
@@ -1399,6 +1468,68 @@ def promote_draft(
                         ext="md",
                     )
                 _atomic_write_text(target_file, after_md)
+                try:
+                    from companion.memory.changelog import record_changelog_event
+
+                    eff_cl = (
+                        Path(changelog_path)
+                        if changelog_path is not None
+                        else (Path(shelf_dir).parent / "changelog.json" if shelf_dir is not None else None)
+                    )
+                    cl_details = [f"via Pending Draft ({draft_id})"]
+                    if draft.get("rationale"):
+                        cl_details.append(f"rationale: {str(draft['rationale'])[:180]}")
+                    if backup_path is not None:
+                        cl_details.append(f"backup: {backup_path.name}")
+                    record_changelog_event(
+                        event_id=f"shelf:format:draft:{draft_id}",
+                        source="shelf_update",
+                        title="data/shelf/format.md updated (Pending Draft approved)",
+                        details=cl_details,
+                        changelog_path=eff_cl,
+                    )
+                except Exception:
+                    pass
+            elif target_kind == "tryouts_shelf":
+                s_dir = resolve_shelf_dir(shelf_dir)
+                s_dir.mkdir(parents=True, exist_ok=True)
+                before_md, after_md = _simulate_tryouts_shelf_mutation(
+                    operation=operation,
+                    payload=payload,
+                    shelf_dir=s_dir,
+                )
+                target_file = s_dir / TRYOUTS_SHELF_FILENAME
+                if target_file.is_file() and before_md:
+                    backup_path = _write_out_of_band_backup(
+                        block_id="tryouts",
+                        draft_id=draft_id,
+                        original_content=target_file.read_text(encoding="utf-8"),
+                        backups_dir=backups_dir,
+                        ext="md",
+                    )
+                _atomic_write_text(target_file, after_md)
+                try:
+                    from companion.memory.changelog import record_changelog_event
+
+                    eff_cl = (
+                        Path(changelog_path)
+                        if changelog_path is not None
+                        else (Path(shelf_dir).parent / "changelog.json" if shelf_dir is not None else None)
+                    )
+                    cl_details = [f"via Pending Draft ({draft_id})"]
+                    if draft.get("rationale"):
+                        cl_details.append(f"rationale: {str(draft['rationale'])[:180]}")
+                    if backup_path is not None:
+                        cl_details.append(f"backup: {backup_path.name}")
+                    record_changelog_event(
+                        event_id=f"shelf:tryouts:draft:{draft_id}",
+                        source="shelf_update",
+                        title="data/shelf/tryouts.md updated (Pending Draft approved)",
+                        details=cl_details,
+                        changelog_path=eff_cl,
+                    )
+                except Exception:
+                    pass
             else:
                 lib_dir = resolve_library_dir(library_dir)
                 lib_dir.mkdir(parents=True, exist_ok=True)
@@ -1614,9 +1745,10 @@ PROPOSE_MEMORY_UPDATE_TOOL_SCHEMA: dict[str, Any] = {
         "`data/library/beliefs.json`, use upsert_claim/add_reaffirmation/archive_claim with "
         "`chosen_on`, `commits_to`, `abandonment_condition` and NO `evidence` field) OR "
         "`data/shelf/cue_index.md` (using upsert_cue_entry/remove_cues to add or point cues "
-        "at blocks including `people/<slug>`), OR `data/shelf/format.md` (using `replace_file` "
-        "with `{content: '...'}` when `format_shelf_enabled` is active). Never modifies live "
-        "files directly and cannot target charter.md, voice_anchors.md, or stance.md."
+        "at blocks including `people/<slug>`), `data/shelf/format.md` (using `replace_file` "
+        "with `{content: '...'}` when `format_shelf_enabled` is active), OR `data/shelf/tryouts.md` "
+        "(using `replace_file` with `{content: '...'}` when `tryouts_draft_enabled` is active). "
+        "Never modifies live files directly and cannot target charter.md, voice_anchors.md, or stance.md."
     ),
     "parameters": {
         "type": "object",
@@ -1626,7 +1758,8 @@ PROPOSE_MEMORY_UPDATE_TOOL_SCHEMA: dict[str, Any] = {
                 "description": (
                     "Target library path such as 'data/library/positions.json', "
                     "'data/library/beliefs.json', a new block like 'data/library/music.json', "
-                    "'data/shelf/cue_index.md', or 'data/shelf/format.md' (when opted in)."
+                    "'data/shelf/cue_index.md', 'data/shelf/format.md' (when opted in), "
+                    "or 'data/shelf/tryouts.md' (when opted in)."
                 ),
             },
             "operation": {

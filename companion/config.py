@@ -161,6 +161,8 @@ class CompanionSettings:
     typewriter_enabled: bool = True
     mobile_sticky_portrait: bool = False
     format_shelf_enabled: bool = False
+    tryouts_draft_enabled: bool = False
+    read_no_reply_enabled: bool = False
     slug: str = ""
     theme: dict[str, str] = field(default_factory=dict)
     message_portrait_crop: dict[str, int | float] = field(
@@ -420,6 +422,14 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     if not isinstance(format_shelf_enabled, bool):
         raise ConfigError("companion.json 'format_shelf_enabled' must be a boolean")
 
+    tryouts_draft_enabled = raw.get("tryouts_draft_enabled", False)
+    if not isinstance(tryouts_draft_enabled, bool):
+        raise ConfigError("companion.json 'tryouts_draft_enabled' must be a boolean")
+
+    read_no_reply_enabled = raw.get("read_no_reply_enabled", False)
+    if not isinstance(read_no_reply_enabled, bool):
+        raise ConfigError("companion.json 'read_no_reply_enabled' must be a boolean")
+
     from companion.entities import validate_theme_dict
 
     try:
@@ -482,6 +492,8 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         typewriter_enabled=typewriter_enabled,
         mobile_sticky_portrait=mobile_sticky_portrait,
         format_shelf_enabled=format_shelf_enabled,
+        tryouts_draft_enabled=tryouts_draft_enabled,
+        read_no_reply_enabled=read_no_reply_enabled,
         slug=slug,
         theme=theme,
         message_portrait_crop=message_portrait_crop,

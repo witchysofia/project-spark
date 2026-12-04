@@ -35,6 +35,8 @@ EMOTIONS_SHELF_FILENAME = "emotions.md"
 MAX_EMOTIONS_SHELF_TOKENS = 600
 FORMAT_SHELF_FILENAME = "format.md"
 MAX_FORMAT_SHELF_TOKENS = 600
+TRYOUTS_SHELF_FILENAME = "tryouts.md"
+MAX_TRYOUTS_SHELF_TOKENS = 600
 
 
 def active_shelf_filenames(*, include_format: bool = False) -> tuple[str, ...]:

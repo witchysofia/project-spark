@@ -186,6 +186,8 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "typewriter_enabled": bool(raw.get("typewriter_enabled", True)),
             "mobile_sticky_portrait": bool(raw.get("mobile_sticky_portrait", False)),
             "format_shelf_enabled": bool(raw.get("format_shelf_enabled", False)),
+            "tryouts_draft_enabled": bool(raw.get("tryouts_draft_enabled", False)),
+            "read_no_reply_enabled": bool(raw.get("read_no_reply_enabled", False)),
         }
     if filename == "outbound.json":
         return {"enabled": bool(raw.get("enabled", False))}

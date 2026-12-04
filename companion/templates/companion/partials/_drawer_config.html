@@ -210,6 +210,14 @@
         <input type="checkbox" name="format_shelf_enabled" {% if companion_cfg.format_shelf_enabled %}checked{% endif %}>
         <span>Always-On <code>format.md</code> Shelf File (single source of truth for turn format; requires <code>data/shelf/format.md</code>)</span>
       </label>
+      <label class="config-check">
+        <input type="checkbox" name="tryouts_draft_enabled" {% if companion_cfg.tryouts_draft_enabled %}checked{% endif %}>
+        <span>Mutual-Review Draft Lane for <code>tryouts.md</code> (Pending Drafts + Reverse Shelf Proposals; requires <code>data/shelf/tryouts.md</code>)</span>
+      </label>
+      <label class="config-check">
+        <input type="checkbox" name="read_no_reply_enabled" {% if companion_cfg.read_no_reply_enabled %}checked{% endif %}>
+        <span>Deliberate Silence Action (<code>mark_read_no_reply</code>; zero reason required, shows quiet read receipt)</span>
+      </label>
     </div>
 
     <div style="margin-top: 10px; display: flex; justify-content: flex-end;">

@@ -31,7 +31,7 @@ from companion.memory.promotion import resolve_backups_dir
 from companion.memory.shelf import resolve_shelf_dir
 
 PROPOSABLE_SHELF_FILES: frozenset[str] = frozenset(
-    {"charter.md", "stance.md", "voice_anchors.md", "format.md"}
+    {"charter.md", "stance.md", "voice_anchors.md", "format.md", "tryouts.md"}
 )
 _PROPOSAL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _VALID_AZOTH_DECISIONS: frozenset[str] = frozenset(
@@ -315,6 +315,7 @@ def apply_shelf_proposal(
     shelf_dir: str | Path | None = None,
     backups_dir: str | Path | None = None,
     proposals_dir: str | Path | None = None,
+    changelog_path: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Sofia-only action: back up live anchor to `data/backups/shelf/` and write accepted edit."""
@@ -362,6 +363,33 @@ def apply_shelf_proposal(
     rec["applied_version"] = "counter" if use_counter else "proposed"
     rec["backup_path"] = backup_path_str
     _atomic_write_text(path, json.dumps(rec, indent=2, ensure_ascii=False) + "\n")
+    if fname in ("tryouts.md", "format.md"):
+        try:
+            from companion.memory.changelog import record_changelog_event
+
+            eff_cl = (
+                Path(changelog_path)
+                if changelog_path is not None
+                else (Path(shelf_dir).parent / "changelog.json" if shelf_dir is not None else None)
+            )
+            cl_details = [
+                f"via Reverse Shelf Proposal ({proposal_id}, version={rec['applied_version']})",
+                f"proposed_by: {rec.get('proposed_by') or 'host'}",
+            ]
+            if rec.get("rationale"):
+                cl_details.append(f"rationale: {str(rec['rationale'])[:180]}")
+            if backup_path_str:
+                cl_details.append(f"backup: {Path(backup_path_str).name}")
+            record_changelog_event(
+                event_id=f"shelf:{Path(fname).stem}:proposal:{proposal_id}",
+                source="shelf_update",
+                title=f"data/shelf/{fname} updated (Reverse Shelf Proposal applied)",
+                details=cl_details,
+                changelog_path=eff_cl,
+                now_utc=ts_dt,
+            )
+        except Exception:
+            pass
     return {
         "status": "applied",
         "proposal_id": proposal_id,

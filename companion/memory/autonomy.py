@@ -115,9 +115,10 @@ def normalize_autonomous_block_id(target: str) -> str:
 
     if (
         basename in NON_DRAFTABLE_SHELF_FILES
-        or basename == "format.md"
+        or basename in ("format.md", "tryouts.md")
         or "cue_index" in lower_cleaned
         or "format.md" in lower_cleaned
+        or "tryouts.md" in lower_cleaned
         or lower_cleaned == "shelf:format"
         or "shelf/" in lower_cleaned
         or any(protected in lower_cleaned for protected in NON_DRAFTABLE_SHELF_FILES)

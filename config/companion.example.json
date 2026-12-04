@@ -25,5 +25,7 @@
   "guest_readable_human_profile": false,
   "typewriter_enabled": true,
   "mobile_sticky_portrait": false,
-  "format_shelf_enabled": false
+  "format_shelf_enabled": false,
+  "tryouts_draft_enabled": false,
+  "read_no_reply_enabled": false
 }
