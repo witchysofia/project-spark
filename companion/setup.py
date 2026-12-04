@@ -269,7 +269,7 @@ def run_initial_setup(
         (shelf_root / fname).write_text(ex.read_text(encoding="utf-8"), encoding="utf-8")
         created.append(f"data/shelf/{fname}")
 
-    for fname in sorted(PROPOSABLE_SHELF_FILES):
+    for fname in sorted(_DAY0_STUBS):
         (shelf_root / fname).write_text(_DAY0_STUBS[fname], encoding="utf-8")
         created.append(f"data/shelf/{fname} (Day-0 stub)")
 

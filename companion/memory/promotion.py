@@ -102,9 +102,7 @@ def get_block_active_cap(block_id: str) -> int:
 SOFIA_GATED_LIBRARY_BLOCKS: frozenset[str] = frozenset(
     {"human", "project", "origin", "cosmology"}
 )
-TIER2A_DRAFT_TARGETS: frozenset[str] = SOFIA_GATED_LIBRARY_BLOCKS | frozenset(
-    {"cue_index", "format"}
-)
+TIER2A_DRAFT_TARGETS: frozenset[str] = SOFIA_GATED_LIBRARY_BLOCKS | frozenset({"cue_index"})
 
 # Automated drafts are hard-refused on all three identity/posture shelf files.
 NON_DRAFTABLE_SHELF_FILES: frozenset[str] = PROTECTED_SHELF_FILES | frozenset({"stance.md"})
@@ -881,6 +879,7 @@ def _validate_and_prepare_draft(
     if (
         enforce_tier2a_only
         and not tainted_turn
+        and target_kind != "format_shelf"
         and block_id not in TIER2A_DRAFT_TARGETS
         and entry_schema != "belief"
     ):
