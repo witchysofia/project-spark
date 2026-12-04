@@ -37,6 +37,8 @@ EMOTION_CLOSE_TAG = "</emotion>"
 _VALID_EMOTION_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _OPENED_PARTIAL_TAIL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}[ \t]*\r?$")
 _PARTIAL_CLOSE_EMOTION_RE = re.compile(r"</(?:e(?:m(?:o(?:t(?:i(?:o(?:n)?)?)?)?)?)?)?$", re.IGNORECASE)
+_SHADOW_BLANK_LINE_RE = re.compile(r"\r?\n[ \t]*\r?\n")
+_SHADOW_OPENED_LINE_RE = re.compile(r"(?im)(?:^|\r?\n)([ \t]*opened:[ \t]*)")
 
 
 def validate_opened_emotion(
@@ -113,6 +115,10 @@ class ShadowStreamParser:
         self._max_emotion_chars = max_emotion_chars
         self.shadow_note: str = ""
         self.shadow_emitted: bool = False
+        self.had_shadow_opener: bool = False
+        self.shadow_closed_explicitly: bool = False
+        self.shadow_auto_closed_reason: str = ""
+        self.orphaned_shadow_close_stripped: bool = False
         self.opened_emotion_raw: str = ""
         self.emotion_tags_raw: list[str] = []
         self.malformed_emotion_tag: bool = False
@@ -121,7 +127,7 @@ class ShadowStreamParser:
     @property
     def visible_text(self) -> str:
         text = "".join(self._body_parts)
-        if self.emotion_tags_raw:
+        if self.emotion_tags_raw or self.orphaned_shadow_close_stripped:
             return text.rstrip()
         return text
 
@@ -182,12 +188,14 @@ class ShadowStreamParser:
                 self._buf = ""
                 self._enter_start_tag_from_no_shadow(leftover, events)
         elif self._state == "IN_SHADOW":
-            # First check if a pending closing tag at EOF can finalize normally.
+            # First check if a pending closing tag or early boundary at EOF can finalize normally.
             self._process_in_shadow(events, eof=True)
             if self._state == "IN_SHADOW":
-                # Stream ended before `</shadow>`: keep inside shadow note, never leak raw tag.
+                # Stream ended before `</shadow>` with no early boundary: flag explicitly!
                 self.shadow_note = self._shadow_buf.strip()
                 self.shadow_emitted = True
+                self.shadow_closed_explicitly = False
+                self.shadow_auto_closed_reason = "eof_unclosed"
                 events.append(ParsedStreamEvent("shadow", self.shadow_note))
                 self._shadow_buf = ""
 
@@ -223,11 +231,18 @@ class ShadowStreamParser:
             if (
                 not self._in_code_fence
                 and self._inline_code_ticks == 0
-                and EMOTION_OPEN_TAG.startswith(lower_tail)
+                and (
+                    EMOTION_OPEN_TAG.startswith(lower_tail)
+                    or (self.had_shadow_opener and CLOSE_TAG.startswith(lower_tail))
+                )
             ):
-                # Truncated prefix like "<emo" at EOF is malformed tag rather than prose.
-                if len(lower_tail) > 1:
+                # Truncated prefix like "<emo" at EOF is malformed tag rather than prose;
+                # truncated "</sha" at EOF is emitted literally as text unless longer than 2 chars?
+                if EMOTION_OPEN_TAG.startswith(lower_tail) and len(lower_tail) > 1:
                     self.malformed_emotion_tag = True
+                    self._body_scan_buf = ""
+                elif self.had_shadow_opener and CLOSE_TAG.startswith(lower_tail) and len(lower_tail) > 2:
+                    self.orphaned_shadow_close_stripped = True
                     self._body_scan_buf = ""
                 else:
                     self._emit_visible(self._body_scan_buf, events)
@@ -398,8 +413,17 @@ class ShadowStreamParser:
                 self._body_scan_buf = self._body_scan_buf[len(EMOTION_OPEN_TAG) :]
                 continue
 
-            if EMOTION_OPEN_TAG.startswith(lower_tail):
-                # Potential split `<emotion>` prefix (`<`, `<e`, ..., `<emotion`). Wait for more.
+            if self.had_shadow_opener and lower_tail.startswith(CLOSE_TAG):
+                # Stray closing `</shadow>` placed after early-closed shadow block: strip silently
+                # while recording the placement defect for diagnostics.
+                self.orphaned_shadow_close_stripped = True
+                self._body_scan_buf = self._body_scan_buf[len(CLOSE_TAG) :]
+                continue
+
+            if EMOTION_OPEN_TAG.startswith(lower_tail) or (
+                self.had_shadow_opener and CLOSE_TAG.startswith(lower_tail)
+            ):
+                # Potential split `<emotion>` or `</shadow>` prefix across chunks; wait for more.
                 return
 
             # Not an `<emotion>` tag (e.g. `<notashadow>`); emit `<` and continue scanning.
@@ -416,6 +440,7 @@ class ShadowStreamParser:
         lower_trimmed = trimmed.lower()
         if lower_trimmed.startswith(OPEN_TAG):
             self._state = "IN_SHADOW"
+            self.had_shadow_opener = True
             self._shadow_buf = trimmed[len(OPEN_TAG) :]
             self._buf = ""
             self._process_in_shadow(events)
@@ -463,43 +488,131 @@ class ShadowStreamParser:
                     continue
             return idx
 
+    def _find_early_shadow_boundary(
+        self,
+        *,
+        close_idx: int,
+        eof: bool,
+    ) -> tuple[str, int, int, str]:
+        """Enforce Item 4 (`sug_3adfb8c5b2fb`): close shadow at first blank line or `opened:` line.
+
+        Returns `(status, cut_idx, remainder_idx, reason)` where `status` is:
+        - `"none"`: no early boundary before `close_idx`
+        - `"wait"`: buffer ends with whitespace or partial prefix of blank/`opened:`/`</shadow>`; wait for chunk
+        - `"close"`: close at `cut_idx`, hand `remainder_idx:` to `START_TAG` with `reason`.
+        """
+        buf = self._shadow_buf
+        limit = close_idx if close_idx != -1 else len(buf)
+        candidates: list[tuple[int, int, str]] = []
+
+        opened_m = _SHADOW_OPENED_LINE_RE.search(buf)
+        if opened_m is not None and opened_m.start() < limit:
+            candidates.append((opened_m.start(), opened_m.start(1), "opened_line"))
+
+        blank_m = _SHADOW_BLANK_LINE_RE.search(buf)
+        if blank_m is not None and blank_m.start() < limit:
+            after_blank = buf[blank_m.end() : limit]
+            if close_idx != -1:
+                if after_blank.strip():
+                    candidates.append((blank_m.start(), blank_m.end(), "blank_line"))
+            else:
+                if after_blank.strip():
+                    lower_after = after_blank.lstrip(" \t").lower()
+                    if not eof and CLOSE_TAG.startswith(lower_after) and len(lower_after) < len(CLOSE_TAG):
+                        return "wait", -1, -1, ""
+                    candidates.append((blank_m.start(), blank_m.end(), "blank_line"))
+                elif eof:
+                    candidates.append((blank_m.start(), blank_m.end(), "blank_line"))
+
+        if candidates:
+            # Close at whichever early boundary appeared first.
+            cut_idx, rem_idx, reason = min(candidates, key=lambda c: (c[0], 0 if c[2] == "opened_line" else 1))
+            return "close", cut_idx, rem_idx, reason
+
+        if not eof and close_idx == -1 and len(buf) <= self._max_shadow_chars:
+            # If the buffer currently ends at a trailing blank-line candidate or partial `opened:` / `</shadow>`,
+            # pause briefly for the next chunk rather than swallowing lines prematurely.
+            if blank_m is not None and not buf[blank_m.end() :].strip():
+                return "wait", -1, -1, ""
+            if buf.endswith(("\n", "\r")):
+                return "wait", -1, -1, ""
+            if "\n" in buf:
+                last_line = buf.rsplit("\n", 1)[-1].lstrip(" \t").lower()
+                if last_line and ("opened:".startswith(last_line) or CLOSE_TAG.startswith(last_line)):
+                    return "wait", -1, -1, ""
+            elif CLOSE_TAG.startswith(buf.lstrip(" \t").lower()) and buf.lstrip(" \t"):
+                return "wait", -1, -1, ""
+
+        return "none", -1, -1, ""
+
+    def _finalize_shadow_exit(
+        self,
+        events: list[ParsedStreamEvent],
+        *,
+        note_end: int,
+        remainder_start: int,
+        explicit_close: bool,
+        auto_reason: str = "",
+    ) -> None:
+        self.shadow_note = self._shadow_buf[:note_end].strip()
+        self.shadow_emitted = True
+        self.shadow_closed_explicitly = bool(explicit_close)
+        self.shadow_auto_closed_reason = str(auto_reason or "")
+        events.append(ParsedStreamEvent("shadow", self.shadow_note))
+
+        remainder = self._shadow_buf[remainder_start:]
+        self._shadow_buf = ""
+        stripped = remainder.lstrip(" \t\r\n")
+        if stripped:
+            self._state = "START_TAG"
+            self._opened_leading_ws = ""
+            self._opened_buf = stripped
+            self._process_start_tag(events)
+        else:
+            self._state = "AFTER_SHADOW_WS"
+
     def _process_in_shadow(self, events: list[ParsedStreamEvent], *, eof: bool = False) -> None:
         close_idx = self._find_real_shadow_close(eof=eof)
         if close_idx is None:
             if len(self._shadow_buf) <= self._max_shadow_chars:
                 return
             close_idx = -1
-        if close_idx != -1:
-            self.shadow_note = self._shadow_buf[:close_idx].strip()
-            self.shadow_emitted = True
-            events.append(ParsedStreamEvent("shadow", self.shadow_note))
 
-            remainder = self._shadow_buf[close_idx + len(CLOSE_TAG) :]
-            self._shadow_buf = ""
-            stripped = remainder.lstrip(" \t\r\n")
-            if stripped:
-                self._state = "START_TAG"
-                self._opened_leading_ws = ""
-                self._opened_buf = stripped
-                self._process_start_tag(events)
-            else:
-                self._state = "AFTER_SHADOW_WS"
+        early_status, cut_idx, rem_idx, early_reason = self._find_early_shadow_boundary(
+            close_idx=close_idx,
+            eof=eof,
+        )
+        if early_status == "wait" and len(self._shadow_buf) <= self._max_shadow_chars:
+            return
+        if early_status == "close":
+            self._finalize_shadow_exit(
+                events,
+                note_end=cut_idx,
+                remainder_start=rem_idx,
+                explicit_close=False,
+                auto_reason=early_reason,
+            )
+            return
+
+        if close_idx != -1:
+            self._finalize_shadow_exit(
+                events,
+                note_end=close_idx,
+                remainder_start=close_idx + len(CLOSE_TAG),
+                explicit_close=True,
+                auto_reason="",
+            )
             return
 
         if len(self._shadow_buf) > self._max_shadow_chars:
             # Safety guard against a runaway unclosed `<shadow>` tag.
-            self.shadow_note = self._shadow_buf[: self._max_shadow_chars].strip()
-            self.shadow_emitted = True
-            events.append(ParsedStreamEvent("shadow", self.shadow_note))
-            remainder = self._shadow_buf[self._max_shadow_chars :].lstrip(" \t\r\n")
-            self._shadow_buf = ""
-            if remainder:
-                self._state = "START_TAG"
-                self._opened_leading_ws = ""
-                self._opened_buf = remainder
-                self._process_start_tag(events)
-            else:
-                self._state = "AFTER_SHADOW_WS"
+            self._finalize_shadow_exit(
+                events,
+                note_end=self._max_shadow_chars,
+                remainder_start=self._max_shadow_chars,
+                explicit_close=False,
+                auto_reason="max_shadow_chars",
+            )
 
     def extract_validated_opened_emotion(
         self,
