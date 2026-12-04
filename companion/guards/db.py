@@ -16,6 +16,8 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import hmac
+import json
+import os
 import sqlite3
 import time
 import uuid
@@ -113,7 +115,8 @@ _LOCKS_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS active_locks (
         key        TEXT PRIMARY KEY,
-        started_at REAL NOT NULL
+        started_at REAL NOT NULL,
+        owner_meta TEXT NOT NULL DEFAULT ''
     )
     """,
     """
@@ -395,11 +398,31 @@ def open_ops_db(path: str | Path | None = None) -> sqlite3.Connection:
 
 
 def open_locks_db(path: str | Path | None = None) -> sqlite3.Connection:
-    return _open_guarded_db(
+    con = _open_guarded_db(
         _db_path("locks.sqlite", path),
         LOCKS_EXPECTED_TABLES,
         _LOCKS_SCHEMA_STATEMENTS,
     )
+    try:
+        cols = {
+            str(r["name"])
+            for r in con.execute("PRAGMA table_info(active_locks)").fetchall()
+        }
+        if "owner_meta" not in cols:
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                con.execute(
+                    "ALTER TABLE active_locks ADD COLUMN owner_meta TEXT NOT NULL DEFAULT ''"
+                )
+                con.execute("COMMIT")
+            except Exception:
+                if con.in_transaction:
+                    con.execute("ROLLBACK")
+                raise
+    except Exception:
+        con.close()
+        raise
+    return con
 
 
 def open_outbound_db(path: str | Path | None = None) -> sqlite3.Connection:
@@ -1256,45 +1279,132 @@ def run_operation(
 # ---------------------------------------------------------------------------
 
 
+def is_pid_alive(pid: int | None) -> bool:
+    """Return True if OS process `pid` is currently alive (cross-platform, zero external deps)."""
+    if pid is None or isinstance(pid, bool):
+        return False
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid_int <= 0:
+        return False
+    if pid_int == os.getpid():
+        return True
+    if os.name == "nt":
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        ERROR_ACCESS_DENIED = 5
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid_int)
+        if not handle:
+            err = kernel32.GetLastError()
+            return err == ERROR_ACCESS_DENIED
+        try:
+            exit_code = ctypes.c_ulong(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return int(exit_code.value) == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _decode_owner_meta(raw: Any) -> dict[str, Any]:
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        return {}
+
+
+def get_active_lock_info(
+    con: sqlite3.Connection,
+    key: str,
+    now: float | None = None,
+) -> dict[str, Any] | None:
+    """Inspect an active lock row including owner metadata and PID liveness."""
+    row = con.execute(
+        "SELECT key, started_at, owner_meta FROM active_locks WHERE key = ?",
+        (key,),
+    ).fetchone()
+    if row is None:
+        return None
+    ts = time.time() if now is None else float(now)
+    started_at = float(row["started_at"])
+    meta = _decode_owner_meta(row["owner_meta"])
+    raw_pid = meta.get("pid")
+    pid_val = int(raw_pid) if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) else None
+    return {
+        "key": str(row["key"]),
+        "started_at": started_at,
+        "started_at_utc": str(meta.get("started_at_utc") or format_epoch_utc(started_at)),
+        "age_s": max(0.0, ts - started_at),
+        "owner_meta": meta,
+        "pid": pid_val,
+        "pid_alive": is_pid_alive(pid_val) if pid_val is not None else None,
+    }
+
+
 def arm_once(
     con: sqlite3.Connection,
     key: str,
     now: float | None = None,
     *,
     stale_after_s: float = 900.0,
+    owner_meta: dict[str, Any] | None = None,
+    reclaim_if_dead_pid: bool = False,
 ) -> bool:
     """Claim `key` atomically in `locks.sqlite`.
 
-    - Returns True if no lock existed, recording `started_at = now`.
-    - Returns False if an active lock exists with `now - started_at < stale_after_s`.
-    - If `now - started_at >= stale_after_s`, recovers the stale lock by
-      overwriting `started_at`, inserting a visible row in `lock_recoveries`,
-      and returning True.
+    - Returns True if no lock existed, recording `started_at = now` and optional `owner_meta`.
+    - Returns False if an active lock exists with `now - started_at < stale_after_s`
+      (unless `reclaim_if_dead_pid=True` and the recorded owner PID is dead).
+    - If stale (or dead PID when enabled), recovers the lock by overwriting `started_at`
+      and `owner_meta`, inserting a visible row in `lock_recoveries`, and returning True.
     """
     ts = time.time() if now is None else float(now)
+    meta_json = json.dumps(owner_meta, ensure_ascii=False) if owner_meta else ""
     con.execute("BEGIN IMMEDIATE")
     try:
         row = con.execute(
-            "SELECT started_at FROM active_locks WHERE key = ?",
+            "SELECT started_at, owner_meta FROM active_locks WHERE key = ?",
             (key,),
         ).fetchone()
         if row is None:
             con.execute(
-                "INSERT INTO active_locks(key, started_at) VALUES (?, ?)",
-                (key, ts),
+                "INSERT INTO active_locks(key, started_at, owner_meta) VALUES (?, ?, ?)",
+                (key, ts, meta_json),
             )
             con.execute("COMMIT")
             return True
 
         started_at = float(row["started_at"])
-        stale_for = ts - started_at
-        if stale_for < stale_after_s:
+        stale_for = max(0.0, ts - started_at)
+        dead_owner = False
+        if reclaim_if_dead_pid and stale_for < stale_after_s:
+            existing_meta = _decode_owner_meta(row["owner_meta"])
+            raw_pid = existing_meta.get("pid")
+            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and not is_pid_alive(raw_pid):
+                dead_owner = True
+
+        if stale_for < stale_after_s and not dead_owner:
             con.execute("ROLLBACK")
             return False
 
         con.execute(
-            "UPDATE active_locks SET started_at = ? WHERE key = ?",
-            (ts, key),
+            "UPDATE active_locks SET started_at = ?, owner_meta = ? WHERE key = ?",
+            (ts, meta_json, key),
         )
         con.execute(
             "INSERT INTO lock_recoveries(key, stale_for, recovered_at) VALUES (?, ?, ?)",
@@ -1308,12 +1418,31 @@ def arm_once(
         raise
 
 
-def finish(con: sqlite3.Connection, key: str) -> None:
-    """Release an active lock key cleanly."""
+def finish(
+    con: sqlite3.Connection,
+    key: str,
+    *,
+    expected_manager_id: str | None = None,
+) -> bool:
+    """Release an active lock key cleanly (optionally guarding by `expected_manager_id`)."""
     con.execute("BEGIN IMMEDIATE")
     try:
-        con.execute("DELETE FROM active_locks WHERE key = ?", (key,))
+        if expected_manager_id:
+            row = con.execute(
+                "SELECT owner_meta FROM active_locks WHERE key = ?",
+                (key,),
+            ).fetchone()
+            if row is None:
+                con.execute("COMMIT")
+                return False
+            existing_meta = _decode_owner_meta(row["owner_meta"])
+            holder_mgr = str(existing_meta.get("manager_id") or "").strip()
+            if holder_mgr and holder_mgr != expected_manager_id:
+                con.execute("ROLLBACK")
+                return False
+        cur = con.execute("DELETE FROM active_locks WHERE key = ?", (key,))
         con.execute("COMMIT")
+        return bool(cur.rowcount)
     except Exception:
         if con.in_transaction:
             con.execute("ROLLBACK")
