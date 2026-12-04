@@ -1639,8 +1639,17 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                             ),
                         )
                 elif ev.event == "token":
-                    yield format_sse_event("token", _format_token_chunk_html(ev.data["text"]))
+                    chunk_html = _format_token_chunk_html(ev.data["text"])
+                    if ev.data.get("replay"):
+                        chunk_html = f'<span data-replay="1">{chunk_html}</span>'
+                    yield format_sse_event("token", chunk_html)
                 elif ev.event == "done":
+                    if ev.data.get("status") == "error":
+                        yield format_sse_event(
+                            "done",
+                            html.escape("system error | format fallback (excluded from history & diary)"),
+                        )
+                        continue
                     emotion_html = _render_emotion_partial(
                         emotion=ev.data.get("emotion", "neutral"),
                         emotion_reasoning=ev.data.get("emotion_reasoning", ""),

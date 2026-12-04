@@ -133,6 +133,10 @@ from companion.memory.emotion_telemetry import (
     format_emotion_display,
     record_emotion_telemetry_event,
 )
+from companion.memory.format_failures import (
+    record_format_failure_event,
+    summarize_recent_format_failures,
+)
 from companion.memory.carryover import (
     MAX_CARRYOVER_ITEMS,
     load_carryover_items,
@@ -323,6 +327,62 @@ _stream_chat_supports_kwarg = _callable_supports_kwarg
 def _stream_chat_supports_tool_choice(stream_chat_fn: Callable[..., Any]) -> bool:
     """Return True if `stream_chat_fn` accepts a `tool_choice` keyword argument."""
     return _callable_supports_kwarg(stream_chat_fn, "tool_choice")
+
+
+def _fence_raw_format_fallback(raw_output: str, failed_assertions: list[str]) -> str:
+    """Wrap raw swallowed/unclosed output in a safe visible Markdown fence (Item 1, `sug_3adfb8c5b2fb`)."""
+    reasons = ", ".join(failed_assertions) if failed_assertions else "empty_visible_reply"
+    raw = str(raw_output or "")
+    if not raw.strip():
+        return f"[Format fallback: model returned empty output ({reasons}).]"
+    # Use a backtick fence longer than any backtick run in `raw` so raw markdown cannot break out.
+    max_ticks = 3
+    for match in re.finditer(r"`+", raw):
+        if len(match.group(0)) >= max_ticks:
+            max_ticks = len(match.group(0)) + 1
+    fence = "`" * max(4, max_ticks)
+    return (
+        f"[Format fallback: visible reply was empty after shadow stripping ({reasons}). "
+        f"Displaying fenced raw output below:]\n\n{fence}text\n{raw}\n{fence}"
+    )
+
+
+def _evaluate_turn_format_assertions(
+    round_parser: ShadowStreamParser,
+    *,
+    allowed_emotions: Mapping[str, Any],
+    effective_opened_raw: str,
+) -> tuple[list[str], str, str]:
+    """Evaluate pre-send shadow/visible/emotion assertions; return `(assertions, inline_err, opened_err)`."""
+    assertions: list[str] = []
+    if round_parser.had_shadow_opener:
+        if round_parser.shadow_auto_closed_reason == "eof_unclosed":
+            assertions.append("missing_shadow_close")
+        elif round_parser.shadow_auto_closed_reason:
+            assertions.append(f"shadow_auto_closed:{round_parser.shadow_auto_closed_reason}")
+        if round_parser.orphaned_shadow_close_stripped:
+            assertions.append("misplaced_shadow_close")
+
+    if not round_parser.visible_text.strip():
+        assertions.append("empty_visible_reply")
+
+    _inline_lbl, _inline_rsn, inline_err = round_parser.extract_validated_emotion(
+        allowed_emotions.keys()
+    )
+    if round_parser.malformed_emotion_tag:
+        if "malformed_emotion_tag" not in assertions:
+            assertions.append("malformed_emotion_tag")
+    elif inline_err:
+        assertions.append(inline_err)
+
+    _opened_lbl, opened_err = validate_opened_emotion(
+        effective_opened_raw,
+        allowed_emotions.keys(),
+    )
+    if opened_err:
+        assertions.append(opened_err)
+
+    return assertions, inline_err, opened_err
 
 
 def _seed_browser_dom_links(
@@ -1012,6 +1072,15 @@ def _build_runtime_inventory(
         lines.append(
             f"native_thinking_debug: {'on' if native_thinking_debug else 'off'}"
         )
+        if speaker.is_primary:
+            try:
+                fmt_summary = summarize_recent_format_failures(
+                    stats_dir=stats_dir,
+                    now_utc=utc_dt,
+                )
+                lines.append(str(fmt_summary["inventory_line"]))
+            except Exception:
+                pass
         if turns_con is not None:
             try:
                 recent_s = list_sessions_with_counts(
@@ -2839,15 +2908,24 @@ def run_turn(
         )
         turn_reasoning_effort = "high" if effective_mode == "deep" else "low"
         overflow_retried = False
+        format_reemit_attempted = False
+        format_reemit_succeeded = False
+        format_retry_active = False
+        needs_stream_replay = False
+        format_discarded_chars = 0
+        initial_failed_assertions: list[str] = []
+        current_round_assertions: list[str] = []
 
         # Allow up to `base_tool_rounds` of tool calls (+up to `max_validation_retries` bonus rounds on schema validation retries).
         round_index = 0
         while True:
             max_tool_cap = base_tool_rounds + validation_bonus_rounds
-            if round_index > max_tool_cap:
+            if round_index > max_tool_cap and not format_retry_active:
                 break
-            allow_tools = round_index < max_tool_cap
-            is_forced_final = not allow_tools and tool_rounds_executed > 0
+            allow_tools = (not format_retry_active) and (round_index < max_tool_cap)
+            is_forced_final = (not format_retry_active) and (not allow_tools and tool_rounds_executed > 0)
+            pre_round_shadow_notes = list(round_shadow_notes)
+            pre_round_opened_raw = turn_opened_raw
 
             if is_forced_final:
                 final_round_notice = (
@@ -2935,7 +3013,11 @@ def run_turn(
                                 if not talking_emitted:
                                     yield TurnEvent("portrait", {"state": "talking"})
                                     talking_emitted = True
-                                yield TurnEvent("token", {"text": parsed.text})
+                                tok_ev: dict[str, Any] = {"text": parsed.text}
+                                if needs_stream_replay:
+                                    tok_ev["replay"] = True
+                                    needs_stream_replay = False
+                                yield TurnEvent("token", tok_ev)
                     elif chunk.kind == "done":
                         round_tool_calls = chunk.tool_calls
                         round_raw_assistant_blocks = tuple(
@@ -3242,15 +3324,221 @@ def run_turn(
                     if not talking_emitted:
                         yield TurnEvent("portrait", {"state": "talking"})
                         talking_emitted = True
-                    yield TurnEvent("token", {"text": parsed.text})
+                    tok_ev_end: dict[str, Any] = {"text": parsed.text}
+                    if needs_stream_replay:
+                        tok_ev_end["replay"] = True
+                        needs_stream_replay = False
+                    yield TurnEvent("token", tok_ev_end)
 
             parser = round_parser
             if round_parser.opened_emotion_raw:
                 turn_opened_raw = round_parser.opened_emotion_raw
             final_round_raw_parts = round_text_parts
+
+            if tool_rounds_executed > 0:
+                allowed_emotions = parse_emotions_shelf(shelf_dir=shelf_dir)
+            assertions, r_inline_err, r_opened_err = _evaluate_turn_format_assertions(
+                round_parser,
+                allowed_emotions=allowed_emotions,
+                effective_opened_raw=turn_opened_raw,
+            )
+            current_round_assertions = list(assertions)
+            has_unclosed_or_empty = (
+                "missing_shadow_close" in assertions
+                or "empty_visible_reply" in assertions
+                or round_parser.malformed_emotion_tag
+                or r_inline_err.startswith("multiple_emotion_tags")
+            )
+            both_emotions_missing_with_format_shelf = (
+                shelf.format_shelf_active
+                and round_parser.had_shadow_opener
+                and bool(r_opened_err)
+                and bool(r_inline_err)
+            )
+            if not format_reemit_attempted and (
+                has_unclosed_or_empty or both_emotions_missing_with_format_shelf
+            ):
+                raw_discarded = "".join(round_text_parts)
+                format_reemit_attempted = True
+                format_retry_active = True
+                needs_stream_replay = True
+                format_discarded_chars = len(raw_discarded)
+                initial_failed_assertions = list(assertions)
+                log_companion_event(
+                    category="format",
+                    level="warning",
+                    message=(
+                        f"[{turn_id}] Pre-send format self-check failed ({', '.join(assertions)}); "
+                        f"re-emitting once (discarded={format_discarded_chars} chars)"
+                    ),
+                    detail={
+                        "turn_id": turn_id,
+                        "session_id": session_id,
+                        "failed_assertions": list(assertions),
+                        "reemit_attempted": True,
+                        "discarded_draft_chars": format_discarded_chars,
+                    },
+                    logs_dir=effective_logs_dir,
+                    now_utc=round_now_utc,
+                )
+                round_shadow_notes = list(pre_round_shadow_notes)
+                turn_opened_raw = pre_round_opened_raw
+                messages.append({"role": "assistant", "content": raw_discarded})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "=== FORMAT SELF-CHECK FAILED (SINGLE RE-EMIT) ===\n"
+                            f"Failed assertion(s): {', '.join(assertions)}.\n"
+                            "Re-emit your reply cleanly now: open `<shadow>`, write 1-3 sentences, "
+                            "close `</shadow>` BEFORE `opened: <slug>`, output `opened: <slug>` on its own line, "
+                            "write your visible reply to the speaker, and end with `<emotion>label | brief reason</emotion>`."
+                        ),
+                    }
+                )
+                continue
+
+            if format_retry_active:
+                format_reemit_succeeded = bool(round_parser.visible_text.strip()) and (
+                    "missing_shadow_close" not in assertions
+                )
+            format_retry_active = False
             break
 
         visible_reply = parser.visible_text
+        raw_final_output = "".join(final_round_raw_parts)
+        empty_visible_fallback = not visible_reply.strip()
+        if empty_visible_fallback:
+            combined_assertions: list[str] = list(initial_failed_assertions)
+            for a in current_round_assertions:
+                if a not in combined_assertions:
+                    combined_assertions.append(a)
+            if "empty_visible_reply" not in combined_assertions:
+                combined_assertions.append("empty_visible_reply")
+            primary_fmt_reason = (
+                "missing_shadow_close"
+                if "missing_shadow_close" in combined_assertions
+                else "empty_visible_reply"
+            )
+            fenced_display = _fence_raw_format_fallback(raw_final_output, combined_assertions)
+            raw_discarded_len = format_discarded_chars or len(raw_final_output)
+            explicit_shadow = "\n\n".join(s for s in round_shadow_notes if s).strip()
+            err_shadow_note = explicit_shadow or (
+                f"[Format fallback: empty visible reply ({primary_fmt_reason})]"
+            )
+            yield TurnEvent("shadow", {"shadow_note": err_shadow_note})
+            yield TurnEvent("token", {"text": fenced_display, "replay": True})
+
+            fmt_staged = stage_raw_model_output(
+                turn_id,
+                raw_output=raw_final_output,
+                source="turn:format_empty_visible_fallback",
+                chip_id=tier.chip_id,
+                model=actual_model,
+                meta={
+                    "session_id": session_id,
+                    "failed_assertions": combined_assertions,
+                    "reemit_attempted": format_reemit_attempted,
+                    "fallback_used": True,
+                    "discarded_draft_chars": raw_discarded_len,
+                },
+                logs_dir=effective_logs_dir,
+                now_utc=clock_fn(),
+            )
+            log_apply_failure_with_raw(
+                staged_path=fmt_staged,
+                tick_id=turn_id,
+                category="format",
+                message=(
+                    f"Turn stripped to empty visible reply [{primary_fmt_reason}] "
+                    f"(reemit_attempted={format_reemit_attempted}, discarded_chars={raw_discarded_len})"
+                ),
+                error=primary_fmt_reason,
+                raw_output=raw_final_output,
+                source="turn:format_empty_visible_fallback",
+                chip_id=tier.chip_id,
+                model=actual_model,
+                meta={
+                    "session_id": session_id,
+                    "failed_assertions": combined_assertions,
+                    "reemit_attempted": format_reemit_attempted,
+                    "fallback_used": True,
+                    "discarded_draft_chars": raw_discarded_len,
+                },
+                logs_dir=effective_logs_dir,
+                now_utc=clock_fn(),
+            )
+            try:
+                record_format_failure_event(
+                    turn_id=turn_id,
+                    session_id=session_id,
+                    chip_id=tier.chip_id,
+                    model=actual_model,
+                    failed_assertions=combined_assertions,
+                    primary_reason=primary_fmt_reason,
+                    reemit_attempted=format_reemit_attempted,
+                    reemit_succeeded=False,
+                    fallback_used=True,
+                    rescued_by_parser=False,
+                    discarded_draft_chars=raw_discarded_len,
+                    raw_output_chars=len(raw_final_output),
+                    status_after="error",
+                    stats_dir=effective_stats_dir,
+                    now_utc=clock_fn(),
+                )
+            except Exception:
+                pass
+            completed_err = complete_turn(
+                turns_con,
+                turn_id,
+                status="error",
+                content=fenced_display,
+                shadow_note=err_shadow_note,
+                emotion="neutral",
+                emotion_reasoning=f"Format error fallback ({primary_fmt_reason}).",
+                emotion_source="fallback",
+                opened_emotion="",
+                chip_id=tier.chip_id,
+                model=actual_model,
+                endpoint=actual_endpoint,
+                prompt_tokens=total_prompt_tokens,
+                completion_tokens=total_completion_tokens,
+                finished_at=time.time(),
+            )
+            yield TurnEvent("portrait", {"state": "neutral"})
+            yield TurnEvent(
+                "done",
+                {
+                    "turn_id": completed_err["turn_id"],
+                    "session_id": session_id,
+                    "status": "error",
+                    "format_error": primary_fmt_reason,
+                    "failed_assertions": combined_assertions,
+                    "reemit_attempted": format_reemit_attempted,
+                    "fallback_used": True,
+                    "created_at_utc": completed_err.get("created_at_utc", ""),
+                    "emotion": "neutral",
+                    "emotion_display": "neutral",
+                    "emotion_reasoning": f"Format error fallback ({primary_fmt_reason}).",
+                    "emotion_source": "fallback",
+                    "opened_emotion": "",
+                    "emotion_outcome": "neither",
+                    "emotion_revised": False,
+                    "chip_id": completed_err["chip_id"],
+                    "model": completed_err["model"],
+                    "endpoint": completed_err["endpoint"],
+                    "prompt_tokens": completed_err["prompt_tokens"],
+                    "completion_tokens": completed_err["completion_tokens"],
+                    "shadow_note": err_shadow_note,
+                    "content": fenced_display,
+                    "tool_rounds": tool_rounds_executed,
+                    "turn_mode": effective_mode,
+                    "max_tokens": effective_max_tokens,
+                    "native_thinking_debug": debug_state_str,
+                },
+            )
+            return
+
         if _DSML_LEAK_RE.search(visible_reply) or (
             tool_rounds_executed > 0 and not visible_reply.strip()
         ):
@@ -3503,6 +3791,65 @@ def run_turn(
             )
         except Exception:
             pass
+
+        # Item 5 (`sug_3adfb8c5b2fb`): log every retry, parser rescue, and fallback to
+        # `format_failures.jsonl` + structured `companion.jsonl` trace.
+        rescued_by_parser = bool(
+            parser.had_shadow_opener
+            and (bool(parser.shadow_auto_closed_reason) or parser.orphaned_shadow_close_stripped)
+        )
+        fallback_was_used = settled_emotion_source == "fallback"
+        merged_assertions: list[str] = list(initial_failed_assertions)
+        for a in current_round_assertions:
+            if a not in merged_assertions:
+                merged_assertions.append(a)
+        if format_reemit_attempted or rescued_by_parser or fallback_was_used or emotion_outcome == "start_only":
+            if "missing_shadow_close" in merged_assertions:
+                primary_reason = "missing_shadow_close"
+            elif any(a.startswith("shadow_auto_closed:") for a in merged_assertions):
+                primary_reason = next(a for a in merged_assertions if a.startswith("shadow_auto_closed:"))
+            elif "misplaced_shadow_close" in merged_assertions:
+                primary_reason = "misplaced_shadow_close"
+            elif merged_assertions:
+                primary_reason = merged_assertions[0]
+            else:
+                primary_reason = f"emotion_{settled_emotion_source}"
+
+            try:
+                fmt_rec = record_format_failure_event(
+                    turn_id=turn_id,
+                    session_id=session_id,
+                    chip_id=tier.chip_id,
+                    model=actual_model,
+                    failed_assertions=merged_assertions,
+                    primary_reason=primary_reason,
+                    reemit_attempted=format_reemit_attempted,
+                    reemit_succeeded=format_reemit_succeeded,
+                    fallback_used=fallback_was_used,
+                    rescued_by_parser=rescued_by_parser,
+                    discarded_draft_chars=format_discarded_chars,
+                    raw_output_chars=len(raw_final_output),
+                    status_after="done",
+                    stats_dir=effective_stats_dir,
+                    now_utc=last_round_now_utc,
+                )
+                if rescued_by_parser or format_reemit_attempted:
+                    log_companion_event(
+                        category="format",
+                        level="warning",
+                        message=(
+                            f"[{turn_id}] Turn format recovery [{primary_reason}] "
+                            f"(reemit_attempted={format_reemit_attempted}, "
+                            f"rescued_by_parser={rescued_by_parser}, "
+                            f"fallback_used={fallback_was_used}, "
+                            f"discarded_chars={format_discarded_chars})"
+                        ),
+                        detail=fmt_rec,
+                        logs_dir=effective_logs_dir,
+                        now_utc=last_round_now_utc,
+                    )
+            except Exception:
+                pass
 
         completed = complete_turn(
             turns_con,
