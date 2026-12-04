@@ -2736,6 +2736,7 @@ def run_turn(
             instruction_style=getattr(tier, "instruction_style", "standard"),
             history_window_trimmed_note=trim_note,
             shadow_claim_anchor_trial=companion_cfg.shadow_claim_anchor_trial,
+            format_shelf_active=shelf.format_shelf_active,
         )
         stable_system_prompt = assembled.system_prompt
         messages = assembled.messages

@@ -182,11 +182,14 @@ class ShadowStreamParser:
                 self._buf = ""
                 self._enter_start_tag_from_no_shadow(leftover, events)
         elif self._state == "IN_SHADOW":
-            # Stream ended before `</shadow>`: keep inside shadow note, never leak raw tag.
-            self.shadow_note = self._shadow_buf.strip()
-            self.shadow_emitted = True
-            events.append(ParsedStreamEvent("shadow", self.shadow_note))
-            self._shadow_buf = ""
+            # First check if a pending closing tag at EOF can finalize normally.
+            self._process_in_shadow(events, eof=True)
+            if self._state == "IN_SHADOW":
+                # Stream ended before `</shadow>`: keep inside shadow note, never leak raw tag.
+                self.shadow_note = self._shadow_buf.strip()
+                self.shadow_emitted = True
+                events.append(ParsedStreamEvent("shadow", self.shadow_note))
+                self._shadow_buf = ""
 
         if self._state == "START_TAG":
             # Check if the buffered single line at EOF is a complete `opened: <slug>` start tag.
@@ -436,9 +439,36 @@ class ShadowStreamParser:
         else:
             self._state = "BODY"
 
-    def _process_in_shadow(self, events: list[ParsedStreamEvent]) -> None:
-        lower_shadow = self._shadow_buf.lower()
-        close_idx = lower_shadow.find(CLOSE_TAG)
+    def _find_real_shadow_close(self, *, eof: bool = False) -> int | None:
+        """Return index of real `</shadow>`, skipping backtick-quoted `` `</shadow>` `` mentions.
+
+        Returns `None` when a `</shadow>` immediately preceded by a backtick lands right at
+        the end of the current chunk and needs one more character (or EOF) to disambiguate.
+        """
+        buf = self._shadow_buf
+        lower_shadow = buf.lower()
+        search_from = 0
+        while True:
+            idx = lower_shadow.find(CLOSE_TAG, search_from)
+            if idx == -1:
+                return -1
+            if idx > 0 and buf[idx - 1] == "`":
+                after_idx = idx + len(CLOSE_TAG)
+                if after_idx == len(buf):
+                    if not eof:
+                        return None
+                    return idx
+                if buf[after_idx] == "`":
+                    search_from = after_idx + 1
+                    continue
+            return idx
+
+    def _process_in_shadow(self, events: list[ParsedStreamEvent], *, eof: bool = False) -> None:
+        close_idx = self._find_real_shadow_close(eof=eof)
+        if close_idx is None:
+            if len(self._shadow_buf) <= self._max_shadow_chars:
+                return
+            close_idx = -1
         if close_idx != -1:
             self.shadow_note = self._shadow_buf[:close_idx].strip()
             self.shadow_emitted = True
