@@ -37,6 +37,7 @@
   class="msg msg-assistant msg-streaming"
   id="turn-{{ assistant_turn.turn_id }}"
   data-turn-id="{{ assistant_turn.turn_id }}"
+  {% if dispatch_delay_active %}data-dispatch-waiting="1" hidden{% endif %}
   hx-ext="sse"
   sse-connect="{% room_url 'turn_stream' assistant_turn.turn_id %}{% if output_mode == 'deep' %}?mode=deep{% endif %}"
   sse-close="done"
@@ -65,6 +66,8 @@
   <div class="msg-emotion-slot" sse-swap="emotion" hx-swap="innerHTML"></div>
 </article>
 
+{% if not dispatch_delay_active %}
 <div id="portrait-stage" hx-swap-oob="innerHTML">
   {% include "companion/partials/_portrait_stage.html" with portrait_state="thinking" %}
 </div>
+{% endif %}

@@ -509,7 +509,34 @@
         }
         var swapType = elt.getAttribute("sse-swap");
         var ctrl = getTurnController(turnArticle);
-        if (turnArticle.classList.contains("msg-streaming")) {
+        if (turnArticle.getAttribute("data-dispatch-waiting") === "1") {
+          var shouldReveal = false;
+          if (swapType === "portrait") {
+            var pHtml = String(sseEvent.data || "");
+            if (
+              pHtml.indexOf('data-portrait-state="thinking"') !== -1 ||
+              pHtml.indexOf('data-portrait-state="talking"') !== -1
+            ) {
+              shouldReveal = true;
+            }
+          } else if (
+            swapType === "shadow" ||
+            swapType === "token" ||
+            swapType === "thought" ||
+            swapType === "emotion"
+          ) {
+            shouldReveal = true;
+          }
+          if (shouldReveal) {
+            turnArticle.removeAttribute("data-dispatch-waiting");
+            turnArticle.hidden = false;
+            scrollChatToBottom(false);
+          }
+        }
+        if (
+          turnArticle.classList.contains("msg-streaming") &&
+          turnArticle.getAttribute("data-dispatch-waiting") !== "1"
+        ) {
           activeStreamingArticle = turnArticle;
         }
 
@@ -1037,7 +1064,7 @@
 
           function canSubmitComposer() {
             var streamEl = document.getElementById("chat-stream");
-            if (streamEl && streamEl.querySelector(".msg-streaming[sse-connect]")) {
+            if (streamEl && streamEl.querySelector(".msg-streaming[sse-connect]:not([data-dispatch-waiting='1'])")) {
               setAttachmentError("Please wait for the current reply to finish.");
               return false;
             }
@@ -1050,6 +1077,7 @@
               syncVisionUiState();
               return false;
             }
+            setAttachmentError("");
             syncFileInput();
             return true;
           }
@@ -2064,22 +2092,46 @@
           }
 
           var typingDebounceId = null;
-          chatInputEl.addEventListener("input", function () {
-            if (!isTypingShareEnabled()) return;
-            var len = (chatInputEl.value || "").length;
+          var lastTypingPingAt = 0;
+          var lastTypingPingLen = -1;
+          var TYPING_THROTTLE_MS = 500;
+          var TYPING_TRAILING_MS = 350;
+          var flushTypingPingNow = function () {
             if (typingDebounceId !== null) {
               window.clearTimeout(typingDebounceId);
               typingDebounceId = null;
             }
+            if (!isTypingShareEnabled()) return;
+            var curLen = (chatInputEl.value || "").length;
+            lastTypingPingAt = Date.now();
+            lastTypingPingLen = curLen;
+            sendTypingPing(curLen, true);
+          };
+          chatInputEl.addEventListener("input", function () {
+            if (!isTypingShareEnabled()) return;
+            var len = (chatInputEl.value || "").length;
             if (len === 0) {
-              sendTypingPing(0, true);
+              flushTypingPingNow();
               return;
+            }
+            var nowMs = Date.now();
+            if (lastTypingPingLen <= 0 || (nowMs - lastTypingPingAt) >= TYPING_THROTTLE_MS) {
+              flushTypingPingNow();
+              return;
+            }
+            if (typingDebounceId !== null) {
+              window.clearTimeout(typingDebounceId);
             }
             typingDebounceId = window.setTimeout(function () {
               typingDebounceId = null;
               if (!isTypingShareEnabled()) return;
-              sendTypingPing((chatInputEl.value || "").length, true);
-            }, 600);
+              var curLen = (chatInputEl.value || "").length;
+              if (curLen !== lastTypingPingLen) {
+                lastTypingPingAt = Date.now();
+                lastTypingPingLen = curLen;
+                sendTypingPing(curLen, true);
+              }
+            }, TYPING_TRAILING_MS);
           });
 
           typingToggleBtn.addEventListener("click", function () {
@@ -2092,16 +2144,22 @@
               window.clearTimeout(typingDebounceId);
               typingDebounceId = null;
             }
-            sendTypingPing(next ? (chatInputEl.value || "").length : 0, next);
+            var nextLen = next ? (chatInputEl.value || "").length : 0;
+            lastTypingPingAt = Date.now();
+            lastTypingPingLen = nextLen;
+            sendTypingPing(nextLen, next);
           });
 
           if (composerFormEl) {
-            composerFormEl.addEventListener("submit", function () {
+            composerFormEl.addEventListener("submit", function (ev) {
+              if (ev.defaultPrevented) return;
               stopBufferingReassessPoll();
               if (typingDebounceId !== null) {
                 window.clearTimeout(typingDebounceId);
                 typingDebounceId = null;
               }
+              lastTypingPingLen = 0;
+              lastTypingPingAt = Date.now();
               if (isTypingShareEnabled()) {
                 sendTypingPing(0, true);
               }

@@ -387,3 +387,152 @@ class TestReassessmentFailsafe:
         assert cancel_buffering_reassessment("morgana", sid_cancel) is True
         t.join(timeout=1.0)
         assert called == []
+
+
+class TestDispatchDelayUiAndBurstSuperseding:
+    def test_post_message_hides_assistant_during_dispatch_delay_and_allows_rapid_followup(
+        self, tmp_path: Path
+    ) -> None:
+        ws = _setup_room(tmp_path, typing_indicator_enabled=True, typing_dispatch_delay_seconds=2.5)
+        con = open_turns_db(ws["turns_db"])
+        try:
+            sid = create_session(con, owner_username="sofia", title="Burst UI")["session_id"]
+        finally:
+            con.close()
+
+        User = get_user_model()
+        sofia, _ = User.objects.get_or_create(username="sofia")
+        sofia.set_password("pw")
+        sofia.save()
+
+        with override_settings(
+            BASE_DIR=tmp_path,
+            COMPANION_CONFIG_DIR=ws["cfg_dir"],
+            COMPANION_DATA_DIR=ws["data_dir"],
+        ):
+            client = Client()
+            client.force_login(sofia)
+
+            # Message 1 enters dispatch delay: assistant article hidden + no eager thinking portrait swap
+            r1 = client.post(f"/sessions/{sid}/messages/", {"message": "first part"})
+            assert r1.status_code == 200
+            html1 = r1.content.decode("utf-8")
+            assert 'data-dispatch-waiting="1" hidden' in html1
+            assert 'id="portrait-stage" hx-swap-oob="innerHTML"' not in html1
+
+            # Extract first pending assistant turn ID
+            import re
+
+            m1 = re.search(r'data-turn-id="([a-f0-9]+)"', html1)
+            assert m1 is not None
+            asst1_id = m1.group(1)
+
+            # Message 2 immediately follows during dispatch delay: allowed (200), cancels asst1
+            r2 = client.post(f"/sessions/{sid}/messages/", {"message": "second part"})
+            assert r2.status_code == 200
+            html2 = r2.content.decode("utf-8")
+            assert 'data-dispatch-waiting="1" hidden' in html2
+            m2 = re.search(r'data-turn-id="([a-f0-9]+)"', html2)
+            assert m2 is not None
+            asst2_id = m2.group(1)
+            assert asst2_id != asst1_id
+
+            # asst1 was cancelled in DB and its SSE endpoint returns clean superseded done event
+            con_check = open_turns_db(ws["turns_db"])
+            try:
+                assert get_turn(con_check, asst1_id) is None
+                assert get_turn(con_check, asst2_id) is not None
+            finally:
+                con_check.close()
+
+            r_stream_old = client.get(f"/turns/{asst1_id}/stream/")
+            assert r_stream_old.status_code == 200
+            stream_body = b"".join(r_stream_old.streaming_content).decode("utf-8")
+            assert 'data-turn-status="superseded"' in stream_body
+
+    def test_post_message_without_typing_indicator_keeps_eager_thinking_card(
+        self, tmp_path: Path
+    ) -> None:
+        ws = _setup_room(tmp_path, typing_indicator_enabled=False, typing_dispatch_delay_seconds=2.5)
+        con = open_turns_db(ws["turns_db"])
+        try:
+            sid = create_session(con, owner_username="sofia", title="No Delay")["session_id"]
+        finally:
+            con.close()
+
+        User = get_user_model()
+        sofia, _ = User.objects.get_or_create(username="sofia")
+        sofia.set_password("pw")
+        sofia.save()
+
+        with override_settings(
+            BASE_DIR=tmp_path,
+            COMPANION_CONFIG_DIR=ws["cfg_dir"],
+            COMPANION_DATA_DIR=ws["data_dir"],
+        ):
+            client = Client()
+            client.force_login(sofia)
+            r1 = client.post(f"/sessions/{sid}/messages/", {"message": "hello"})
+            assert r1.status_code == 200
+            html1 = r1.content.decode("utf-8")
+            assert 'data-dispatch-waiting="1"' not in html1
+            assert 'id="portrait-stage" hx-swap-oob="innerHTML"' in html1
+
+    def test_stream_turn_emits_thinking_portrait_after_dispatch_delay_elapses(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        ws = _setup_room(tmp_path, typing_indicator_enabled=True, typing_dispatch_delay_seconds=0.15)
+        con = open_turns_db(ws["turns_db"])
+        try:
+            sid = create_session(con, owner_username="sofia", title="Delay Stream")["session_id"]
+        finally:
+            con.close()
+
+        User = get_user_model()
+        sofia, _ = User.objects.get_or_create(username="sofia")
+        sofia.set_password("pw")
+        sofia.save()
+
+        llm = _ScriptedTypingLLM(
+            stream_rounds=[
+                [
+                    StreamChunk(
+                        kind="text",
+                        text="<shadow>waited cleanly</shadow>\nGot it.",
+                    ),
+                    StreamChunk(
+                        kind="done",
+                        prompt_tokens=10,
+                        completion_tokens=5,
+                        model="deepseek-flash",
+                        endpoint="https://api.deepseek.com",
+                    ),
+                ]
+            ]
+        )
+        monkeypatch.setattr("companion.views.get_llm_client", lambda: llm)
+
+        with override_settings(
+            BASE_DIR=tmp_path,
+            COMPANION_CONFIG_DIR=ws["cfg_dir"],
+            COMPANION_DATA_DIR=ws["data_dir"],
+        ):
+            client = Client()
+            client.force_login(sofia)
+            r1 = client.post(f"/sessions/{sid}/messages/", {"message": "ping"})
+            assert r1.status_code == 200
+            import re
+
+            m1 = re.search(r'data-turn-id="([a-f0-9]+)"', r1.content.decode("utf-8"))
+            assert m1 is not None
+            asst_id = m1.group(1)
+
+            t_start = time.monotonic()
+            r_stream = client.get(f"/turns/{asst_id}/stream/")
+            assert r_stream.status_code == 200
+            sse_text = b"".join(r_stream.streaming_content).decode("utf-8")
+            elapsed = time.monotonic() - t_start
+
+            assert elapsed >= 0.12
+            assert 'data-portrait-state="thinking"' in sse_text
+            assert "Got it." in sse_text

@@ -1382,11 +1382,22 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
         )
 
     companion_cfg = load_companion_config()
+    dispatch_delay_active = bool(
+        speaker.is_primary
+        and companion_cfg.typing_indicator_enabled
+        and float(companion_cfg.typing_dispatch_delay_seconds) > 0
+    )
+    active_ent = get_active_entity()
+    ent_slug = active_ent.slug if active_ent is not None else "default"
     saved_attachments: list[dict[str, Any]] = []
     con = open_turns_db()
     try:
         sess = _require_owned_session(con, session_id, speaker)
-        from companion.guards.db import has_active_lock_prefix, open_locks_db
+        from companion.guards.db import (
+            cancel_pending_session_assistant_turns,
+            has_active_lock_prefix,
+            open_locks_db,
+        )
 
         locks_con = open_locks_db()
         try:
@@ -1397,6 +1408,21 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
                 )
         finally:
             locks_con.close()
+
+        if dispatch_delay_active:
+            try:
+                from companion.engine.typing_state import (
+                    cancel_buffering_reassessment,
+                    mark_dispatch_superseded,
+                    supersede_dispatch_waiters,
+                )
+
+                cancel_buffering_reassessment(ent_slug, session_id)
+                supersede_dispatch_waiters(ent_slug, session_id)
+                for old_tid in cancel_pending_session_assistant_turns(con, session_id):
+                    mark_dispatch_superseded(ent_slug, old_tid)
+            except Exception:
+                pass
 
         if uploaded_files:
             try:
@@ -1517,6 +1543,7 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
             "is_primary_user": speaker.is_primary,
             "portrait_scale": companion_cfg.portrait_scale,
             "portrait_state": "thinking",
+            "dispatch_delay_active": dispatch_delay_active,
             "user_turn": user_turn,
             "assistant_turn": assistant_turn,
             "output_mode": selected_mode,
@@ -1591,10 +1618,22 @@ def typing_signal_view(request: HttpRequest, session_id: str) -> HttpResponse:
 @require_GET
 def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpResponse:
     speaker = resolve_speaker_from_user(request.user)
+    active_entity = get_active_entity()
+    ent_slug = active_entity.slug if active_entity is not None else "default"
     con = open_turns_db()
     try:
         turn_row = get_turn(con, turn_id)
         if turn_row is None:
+            from companion.engine.typing_state import is_dispatch_superseded
+
+            if speaker.is_primary and is_dispatch_superseded(ent_slug, turn_id):
+                resp = StreamingHttpResponse(
+                    iter([format_sse_event("done", '<span data-turn-status="superseded"></span>')]),
+                    content_type="text/event-stream",
+                )
+                resp["Cache-Control"] = "no-cache"
+                resp["X-Accel-Buffering"] = "no"
+                return resp
             raise Http404(f"Turn not found: {turn_id}")
         sess_row = _require_owned_session(con, turn_row["session_id"], speaker)
         opening_turns = list_session_turns(con, turn_row["session_id"], limit=3)
@@ -1707,13 +1746,15 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
         )
 
         client = get_llm_client()
-        ent_slug = active_entity.slug if active_entity is not None else "default"
         typing_enabled_for_turn = bool(
             speaker.is_primary and companion_cfg.typing_indicator_enabled
         )
+        dispatch_delay_active = bool(
+            typing_enabled_for_turn and float(companion_cfg.typing_dispatch_delay_seconds) > 0
+        )
 
         # Optional dispatch delay (`sug_268d3d954c48`) so follow-up typing can register before read.
-        if typing_enabled_for_turn and companion_cfg.typing_dispatch_delay_seconds > 0:
+        if dispatch_delay_active:
             from companion.engine.typing_state import (
                 register_dispatch_waiter,
                 unregister_dispatch_waiter,
@@ -1741,6 +1782,18 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                     yield ": keepalive\n\n"
             finally:
                 unregister_dispatch_waiter(ent_slug, session_id, turn_id)
+
+            con_chk = open_turns_db()
+            try:
+                still_row = get_turn(con_chk, turn_id)
+            finally:
+                con_chk.close()
+            if still_row is None or still_row.get("status") != "pending":
+                yield format_sse_event(
+                    "done",
+                    '<span data-turn-status="superseded"></span>',
+                )
+                return
 
         typing_snap = None
         if typing_enabled_for_turn:
@@ -1800,7 +1853,7 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                 ev = payload
                 if ev.event == "portrait":
                     state = ev.data["state"]
-                    if state == "thinking":
+                    if state == "thinking" and not dispatch_delay_active:
                         continue
                     portrait_html = _render_portrait_partial(
                         state,

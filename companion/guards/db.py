@@ -793,6 +793,31 @@ def cancel_pending_turn(con: sqlite3.Connection, turn_id: str) -> bool:
         raise
 
 
+def cancel_pending_session_assistant_turns(
+    con: sqlite3.Connection,
+    session_id: str,
+) -> list[str]:
+    """Delete unstarted `status='pending'` assistant turns in `session_id` and return their turn IDs."""
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        rows = con.execute(
+            "SELECT turn_id FROM turns WHERE session_id = ? AND role = 'assistant' AND status = 'pending'",
+            (str(session_id),),
+        ).fetchall()
+        cancelled_ids = [str(r["turn_id"]) for r in rows]
+        if cancelled_ids:
+            con.execute(
+                "DELETE FROM turns WHERE session_id = ? AND role = 'assistant' AND status = 'pending'",
+                (str(session_id),),
+            )
+        con.execute("COMMIT")
+        return cancelled_ids
+    except Exception:
+        if con.in_transaction:
+            con.execute("ROLLBACK")
+        raise
+
+
 def complete_turn(
     con: sqlite3.Connection,
     turn_id: str,

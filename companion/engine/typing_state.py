@@ -108,7 +108,9 @@ def _format_utc(now_utc: dt.datetime | None = None) -> str:
 _LOCK = threading.Lock()
 _TYPING_SIGNALS: dict[tuple[str, str, str], dict[str, Any]] = {}
 _DISPATCH_WAITERS: dict[tuple[str, str], dict[str, threading.Event]] = {}
+_SUPERSEDED_TURNS: dict[tuple[str, str], float] = {}
 _REASSESS_EVENTS: dict[tuple[str, str], threading.Event] = {}
+_SUPERSEDED_TTL_SECONDS = 120.0
 
 
 def update_typing_signal(
@@ -221,6 +223,8 @@ def supersede_dispatch_waiters(
 ) -> list[str]:
     """Cancel any earlier unstarted pending turns still in dispatch delay for this session."""
     skey = _sess_key(entity_slug, session_id)
+    ent_key = skey[0]
+    now_m = time.monotonic()
     superseded: list[str] = []
     with _LOCK:
         bucket = _DISPATCH_WAITERS.get(skey)
@@ -229,8 +233,42 @@ def supersede_dispatch_waiters(
                 if except_turn_id and tid == except_turn_id:
                     continue
                 ev.set()
+                _SUPERSEDED_TURNS[(ent_key, tid)] = now_m
                 superseded.append(tid)
     return superseded
+
+
+def mark_dispatch_superseded(entity_slug: str, turn_id: str) -> None:
+    """Remember that `turn_id` was cancelled during dispatch delay before or during SSE connect."""
+    ent_key = str(entity_slug or "default").strip().lower() or "default"
+    tid = str(turn_id or "").strip()
+    if not tid:
+        return
+    now_m = time.monotonic()
+    with _LOCK:
+        _SUPERSEDED_TURNS[(ent_key, tid)] = now_m
+        if len(_SUPERSEDED_TURNS) > 256:
+            cutoff = now_m - _SUPERSEDED_TTL_SECONDS
+            stale_keys = [k for k, ts in _SUPERSEDED_TURNS.items() if ts < cutoff]
+            for k in stale_keys:
+                _SUPERSEDED_TURNS.pop(k, None)
+
+
+def is_dispatch_superseded(entity_slug: str, turn_id: str) -> bool:
+    """Return True if `turn_id` was recently superseded during dispatch delay."""
+    ent_key = str(entity_slug or "default").strip().lower() or "default"
+    tid = str(turn_id or "").strip()
+    if not tid:
+        return False
+    now_m = time.monotonic()
+    with _LOCK:
+        ts = _SUPERSEDED_TURNS.get((ent_key, tid))
+        if ts is None:
+            return False
+        if (now_m - ts) > _SUPERSEDED_TTL_SECONDS:
+            _SUPERSEDED_TURNS.pop((ent_key, tid), None)
+            return False
+        return True
 
 
 def cancel_buffering_reassessment(entity_slug: str, session_id: str) -> bool:
@@ -336,4 +374,5 @@ def clear_all_typing_state() -> None:
             for ev in bucket.values():
                 ev.set()
         _DISPATCH_WAITERS.clear()
+        _SUPERSEDED_TURNS.clear()
         _TYPING_SIGNALS.clear()
