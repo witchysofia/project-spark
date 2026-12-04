@@ -226,8 +226,8 @@ def test_inhouse_direct_mailbox_daily_cap_privacy_and_health_check(tmp_path: Pat
             assert ext["status"] == "awaiting_host_approval"
             assert ext["delivery_mode"] == DELIVERY_MODE_EXTERNAL
 
-            # 4. Daily cap = 4 per resident per UTC day
-            for n in range(2, 5):
+            # 4. Daily cap = 8 per resident per UTC day
+            for n in range(2, 9):
                 r = queue_outbound_letter(
                     body=f"Letter #{n}",
                     recipient="azoth",
@@ -236,7 +236,7 @@ def test_inhouse_direct_mailbox_daily_cap_privacy_and_health_check(tmp_path: Pat
                 assert r["status"] == "delivered"
             with pytest.raises(ValueError, match="daily limit"):
                 queue_outbound_letter(
-                    body="Fifth letter today should fail",
+                    body="Ninth letter today should fail",
                     recipient="azoth",
                     now_utc=t0 + dt.timedelta(minutes=10),
                 )
@@ -271,7 +271,7 @@ def test_inhouse_direct_mailbox_daily_cap_privacy_and_health_check(tmp_path: Pat
         corr_json = json.dumps(corr)
         assert '"opened"' not in corr_json
         assert "opened_at_utc" not in corr_json
-        assert len(corr["letters"]) == 4
+        assert len(corr["letters"]) == 8
         assert any("Hello Azoth from the pastel room." in lt["body_text"] for lt in corr["letters"])
         assert "External secret note." not in corr_json
         assert corr["overall_health_ok"] is True

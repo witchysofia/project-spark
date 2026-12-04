@@ -2,7 +2,7 @@
   "house_name": "Companion House",
   "house_mailbox": {
     "direct_inhouse_delivery": true,
-    "max_inhouse_letters_per_day": 4,
+    "max_inhouse_letters_per_day": 8,
     "host_expose_opened_status": false
   },
   "serialize_headed_browser": false,

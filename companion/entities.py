@@ -121,7 +121,7 @@ THEME_PRESETS: dict[str, dict[str, str]] = {
 @dataclass(frozen=True)
 class HouseMailboxConfig:
     direct_inhouse_delivery: bool = True
-    max_inhouse_letters_per_day: int = 4
+    max_inhouse_letters_per_day: int = 8
     host_expose_opened_status: bool = False
 
 
@@ -288,7 +288,7 @@ def load_entity_registry(*, base_dir: str | Path | None = None) -> EntityRegistr
     raw_mb = raw.get("house_mailbox") or {}
     if not isinstance(raw_mb, dict):
         raise ValueError("entities registry 'house_mailbox' must be an object")
-    max_per_day = int(raw_mb.get("max_inhouse_letters_per_day", 4))
+    max_per_day = int(raw_mb.get("max_inhouse_letters_per_day", 8))
     if max_per_day < 1:
         max_per_day = 1
     house_mailbox = HouseMailboxConfig(
