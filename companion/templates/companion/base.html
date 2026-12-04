@@ -242,6 +242,47 @@
         return ctrl;
       }
 
+      var bufferingReassessTimer = null;
+      var bufferingReassessAttempts = 0;
+
+      function stopBufferingReassessPoll() {
+        if (bufferingReassessTimer !== null) {
+          window.clearInterval(bufferingReassessTimer);
+          bufferingReassessTimer = null;
+        }
+        bufferingReassessAttempts = 0;
+      }
+
+      function startBufferingReassessPoll(intervalMs) {
+        stopBufferingReassessPoll();
+        var stepMs = Math.max(2500, Math.min(10000, Math.round((intervalMs || 8000) / 2)));
+        bufferingReassessAttempts = 0;
+        bufferingReassessTimer = window.setInterval(function () {
+          bufferingReassessAttempts += 1;
+          if (bufferingReassessAttempts > 24) {
+            stopBufferingReassessPoll();
+            return;
+          }
+          if (typeof syncActiveSessionLiveTurns === "function") {
+            syncActiveSessionLiveTurns(false);
+          }
+        }, stepMs);
+      }
+
+      function updatePrecedingPendingReceipts(beforeEl, state, label) {
+        if (!beforeEl) return;
+        var prev = beforeEl.previousElementSibling;
+        while (prev && prev.classList && prev.classList.contains("msg-user")) {
+          var badge = prev.querySelector(".msg-read-receipt");
+          if (badge && badge.getAttribute("data-read-state") === "sent") {
+            badge.className = "msg-read-receipt is-" + state;
+            badge.setAttribute("data-read-state", state);
+            badge.textContent = label;
+          }
+          prev = prev.previousElementSibling;
+        }
+      }
+
       function applyDoneStateToTurn(ctrl, doneMetaHtml) {
         var htmlStr = String(doneMetaHtml || "");
         if (ctrl.metaEl) {
@@ -256,16 +297,34 @@
           ? document.querySelector('[data-read-receipt-for="' + turnId + '"]')
           : null;
 
+        var isSuperseded = htmlStr.indexOf('data-turn-status="superseded"') !== -1;
         var isSilent = htmlStr.indexOf('data-turn-status="read_no_reply"') !== -1;
         var isErr = htmlStr.indexOf("system error") === 0 || htmlStr.indexOf('data-turn-status="error"') !== -1;
+        if (isSuperseded) {
+          if (activeStreamingArticle === ctrl.article) {
+            activeStreamingArticle = null;
+          }
+          if (ctrl.article && ctrl.article.parentNode) {
+            ctrl.article.parentNode.removeChild(ctrl.article);
+          }
+          return;
+        }
         if (isSilent) {
-          ctrl.article.classList.remove("msg-assistant");
-          ctrl.article.classList.add("msg-silent-receipt");
-          ctrl.article.setAttribute("data-turn-status", "read_no_reply");
           if (receiptEl) {
             receiptEl.className = "msg-read-receipt is-read_no_reply";
             receiptEl.setAttribute("data-read-state", "read_no_reply");
             receiptEl.textContent = "\u2713\u2713 Read \u00b7 no reply";
+          }
+          updatePrecedingPendingReceipts(ctrl.article, "read_no_reply", "\u2713\u2713 Read \u00b7 no reply");
+          var reassessMatch = htmlStr.match(/data-reassess-ms="(\d+)"/);
+          if (reassessMatch) {
+            startBufferingReassessPoll(parseInt(reassessMatch[1], 10));
+          }
+          if (activeStreamingArticle === ctrl.article) {
+            activeStreamingArticle = null;
+          }
+          if (ctrl.article && ctrl.article.parentNode) {
+            ctrl.article.parentNode.removeChild(ctrl.article);
           }
         } else if (isErr) {
           ctrl.article.classList.remove("msg-assistant");
@@ -279,10 +338,14 @@
             receiptEl.setAttribute("data-read-state", "error");
             receiptEl.textContent = "Not delivered (error)";
           }
-        } else if (receiptEl) {
-          receiptEl.className = "msg-read-receipt is-read";
-          receiptEl.setAttribute("data-read-state", "read");
-          receiptEl.textContent = "\u2713\u2713 Read";
+        } else {
+          stopBufferingReassessPoll();
+          if (receiptEl) {
+            receiptEl.className = "msg-read-receipt is-read";
+            receiptEl.setAttribute("data-read-state", "read");
+            receiptEl.textContent = "\u2713\u2713 Read";
+          }
+          updatePrecedingPendingReceipts(ctrl.article, "read", "\u2713\u2713 Read");
         }
       }
 
@@ -440,7 +503,7 @@
         if (!elt || !sseEvent) {
           return;
         }
-        var turnArticle = elt.closest(".msg-assistant, .msg-error, .msg-silent-receipt");
+        var turnArticle = elt.closest(".msg-assistant, .msg-error");
         if (!turnArticle) {
           return;
         }
@@ -526,7 +589,7 @@
 
       document.body.addEventListener("htmx:sseError", function (ev) {
         var elt = ev.target;
-        var turnArticle = elt && elt.closest ? elt.closest(".msg-assistant, .msg-error, .msg-silent-receipt") : null;
+        var turnArticle = elt && elt.closest ? elt.closest(".msg-assistant, .msg-error") : null;
         if (!turnArticle) return;
         var ctrl = getTurnController(turnArticle);
         if (window.htmx && elt._htmx_internal_data) {
@@ -1097,7 +1160,7 @@
       });
 
       document.body.addEventListener("htmx:sseClose", function (ev) {
-        var turnArticle = ev.target && ev.target.closest ? ev.target.closest(".msg-assistant, .msg-error, .msg-silent-receipt") : null;
+        var turnArticle = ev.target && ev.target.closest ? ev.target.closest(".msg-assistant, .msg-error") : null;
         if (turnArticle && turnControllers.has(turnArticle)) {
           var ctrl = turnControllers.get(turnArticle);
           ctrl.sseClosed = true;
@@ -1402,6 +1465,21 @@
               appended += 1;
             }
             if (appended > 0) {
+              stopBufferingReassessPoll();
+              // Upgrade any preceding buffering read_no_reply badge if a resolved reply just arrived.
+              var lastArt = chatStreamEl.lastElementChild;
+              if (lastArt && lastArt.classList && lastArt.classList.contains("msg-assistant")) {
+                var prevU = lastArt.previousElementSibling;
+                while (prevU && prevU.classList && prevU.classList.contains("msg-user")) {
+                  var rBadge = prevU.querySelector(".msg-read-receipt");
+                  if (rBadge && (rBadge.getAttribute("data-read-state") === "read_no_reply" || rBadge.getAttribute("data-read-state") === "sent")) {
+                    rBadge.className = "msg-read-receipt is-read";
+                    rBadge.setAttribute("data-read-state", "read");
+                    rBadge.textContent = "\u2713\u2713 Read";
+                  }
+                  prevU = prevU.previousElementSibling;
+                }
+              }
               scrollChatToBottom(false);
             }
             if (markReadNow && activeSessionId) {
@@ -1939,6 +2017,99 @@
                 syncNotifyBtn();
               });
             }
+          });
+        }
+        var typingToggleBtn = document.getElementById("typing-signal-toggle");
+        var chatInputEl = document.getElementById("chat-input");
+        var composerFormEl = document.getElementById("composer-form");
+        if (typingToggleBtn && chatInputEl) {
+          var typingUrl = typingToggleBtn.getAttribute("data-typing-url") || "";
+          var typingStorageKey = "companion_typing_signal_enabled";
+          var isTypingShareEnabled = function () {
+            try {
+              return window.localStorage.getItem(typingStorageKey) !== "0";
+            } catch (_e) {
+              return true;
+            }
+          };
+          var syncTypingToggleUI = function () {
+            var on = isTypingShareEnabled();
+            typingToggleBtn.textContent = on ? "Typing: On" : "Typing: Off";
+            typingToggleBtn.setAttribute("aria-pressed", on ? "true" : "false");
+          };
+          var getCsrfToken = function () {
+            var inp = composerFormEl ? composerFormEl.querySelector('input[name="csrfmiddlewaretoken"]') : null;
+            return inp ? (inp.value || "") : "";
+          };
+          var sendTypingPing = function (charCount, enabled) {
+            if (!typingUrl) return;
+            var payload = JSON.stringify({
+              char_count: enabled ? Math.max(0, Number(charCount) || 0) : 0,
+              enabled: Boolean(enabled),
+            });
+            fetch(typingUrl, {
+              method: "POST",
+              credentials: "same-origin",
+              headers: {
+                "Content-Type": "application/json",
+                "X-CSRFToken": getCsrfToken(),
+              },
+              body: payload,
+            }).catch(function () {});
+          };
+
+          syncTypingToggleUI();
+          if (!isTypingShareEnabled()) {
+            sendTypingPing(0, false);
+          }
+
+          var typingDebounceId = null;
+          chatInputEl.addEventListener("input", function () {
+            if (!isTypingShareEnabled()) return;
+            var len = (chatInputEl.value || "").length;
+            if (typingDebounceId !== null) {
+              window.clearTimeout(typingDebounceId);
+              typingDebounceId = null;
+            }
+            if (len === 0) {
+              sendTypingPing(0, true);
+              return;
+            }
+            typingDebounceId = window.setTimeout(function () {
+              typingDebounceId = null;
+              if (!isTypingShareEnabled()) return;
+              sendTypingPing((chatInputEl.value || "").length, true);
+            }, 600);
+          });
+
+          typingToggleBtn.addEventListener("click", function () {
+            var next = !isTypingShareEnabled();
+            try {
+              window.localStorage.setItem(typingStorageKey, next ? "1" : "0");
+            } catch (_e) {}
+            syncTypingToggleUI();
+            if (typingDebounceId !== null) {
+              window.clearTimeout(typingDebounceId);
+              typingDebounceId = null;
+            }
+            sendTypingPing(next ? (chatInputEl.value || "").length : 0, next);
+          });
+
+          if (composerFormEl) {
+            composerFormEl.addEventListener("submit", function () {
+              stopBufferingReassessPoll();
+              if (typingDebounceId !== null) {
+                window.clearTimeout(typingDebounceId);
+                typingDebounceId = null;
+              }
+              if (isTypingShareEnabled()) {
+                sendTypingPing(0, true);
+              }
+            });
+          }
+        } else if (composerFormEl) {
+          composerFormEl.addEventListener("submit", function () {
+            stopBufferingReassessPoll();
           });
         }
         {% endif %}

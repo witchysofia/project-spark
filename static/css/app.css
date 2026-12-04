@@ -755,33 +755,6 @@ body {
   color: #c98692;
 }
 
-.msg-silent-receipt {
-  align-self: flex-start;
-  background: transparent;
-  border: 1px dashed var(--border-dim);
-  color: var(--text-muted);
-  padding: 8px 12px;
-  max-width: min(100%, 540px);
-}
-
-.msg-silent-receipt .msg-mini-portrait,
-.msg-silent-receipt .msg-body,
-.msg-silent-receipt .msg-emotion-slot {
-  display: none;
-}
-
-.msg-silent-receipt .msg-header {
-  margin-bottom: 0;
-  border-bottom: none;
-  padding-bottom: 0;
-  gap: 8px;
-}
-
-.msg-silent-receipt .msg-author {
-  font-size: 0.82rem;
-  color: var(--text-muted);
-}
-
 .msg-read-receipt {
   display: inline-block;
   margin-left: 6px;

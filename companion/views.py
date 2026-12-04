@@ -287,6 +287,7 @@ def _theme_context(companion_cfg: Any | None = None) -> dict[str, Any]:
         "is_light_theme": is_light_theme(theme_dict),
         "typewriter_enabled": bool(getattr(companion_cfg, "typewriter_enabled", True)),
         "mobile_sticky_portrait": bool(getattr(companion_cfg, "mobile_sticky_portrait", False)),
+        "typing_indicator_enabled": bool(getattr(companion_cfg, "typing_indicator_enabled", False)),
     }
 
 
@@ -1138,25 +1139,39 @@ def _enrich_turns_for_template(turns: list[dict[str, Any]]) -> list[dict[str, An
             else ""
         )
         if t.get("role") == "user":
-            # Pair user message with the next assistant turn (handling multi-message bursts).
+            # Pair user message with assistant turns before the next user message (supporting
+            # multi-message bursts and buffering silences later resolved by a reply).
             next_asst: dict[str, Any] | None = None
+            resolved_done_after_buffer: dict[str, Any] | None = None
             for later in turns[idx + 1 :]:
                 if later.get("role") == "assistant":
-                    next_asst = later
+                    if next_asst is None:
+                        next_asst = later
+                    if (
+                        next_asst.get("status") == "read_no_reply"
+                        and str(next_asst.get("silence_kind") or "") == "buffering"
+                        and later.get("status") == "done"
+                    ):
+                        resolved_done_after_buffer = later
+                        break
+                    if next_asst.get("status") != "read_no_reply" or str(next_asst.get("silence_kind") or "") != "buffering":
+                        break
+                elif later.get("role") == "user" and next_asst is not None:
                     break
-            if next_asst is None or next_asst.get("status") == "pending":
+            effective_asst = resolved_done_after_buffer or next_asst
+            if effective_asst is None or effective_asst.get("status") == "pending":
                 t["read_receipt"] = {
                     "state": "sent",
                     "label": "Sent",
                     "read_at_utc": "",
                 }
-            elif next_asst.get("status") == "read_no_reply":
+            elif effective_asst.get("status") == "read_no_reply":
                 t["read_receipt"] = {
                     "state": "read_no_reply",
                     "label": "✓✓ Read · no reply",
-                    "read_at_utc": str(next_asst.get("created_at_utc") or ""),
+                    "read_at_utc": str(effective_asst.get("created_at_utc") or ""),
                 }
-            elif next_asst.get("status") == "error":
+            elif effective_asst.get("status") == "error":
                 t["read_receipt"] = {
                     "state": "error",
                     "label": "Not delivered (error)",
@@ -1166,7 +1181,7 @@ def _enrich_turns_for_template(turns: list[dict[str, Any]]) -> list[dict[str, An
                 t["read_receipt"] = {
                     "state": "read",
                     "label": "✓✓ Read",
-                    "read_at_utc": str(next_asst.get("created_at_utc") or ""),
+                    "read_at_utc": str(effective_asst.get("created_at_utc") or ""),
                 }
     return turns
 
@@ -1233,6 +1248,7 @@ def session_turns_after_view(request: HttpRequest, session_id: str) -> HttpRespo
     finally:
         con.close()
 
+    _enrich_turns_for_template(all_turns)
     completed_turns = [t for t in all_turns if t.get("status") in ("done", "error", "read_no_reply")]
     if after_turn_id:
         # Resolve cursor against all_turns so an orphaned `pending` turn never stalls live append.
@@ -1463,6 +1479,34 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
             reset_reachout_schedule_on_user_message(session_id, now_epoch=now)
         except Exception:
             pass
+        try:
+            from companion.engine.typing_state import (
+                cancel_buffering_reassessment,
+                read_typing_snapshot,
+                supersede_dispatch_waiters,
+                update_typing_signal,
+            )
+
+            active_ent = get_active_entity()
+            ent_slug = active_ent.slug if active_ent is not None else "default"
+            cancel_buffering_reassessment(ent_slug, session_id)
+            supersede_dispatch_waiters(
+                ent_slug,
+                session_id,
+                except_turn_id=str(assistant_turn["turn_id"]),
+            )
+            prev_snap = read_typing_snapshot(ent_slug, session_id, speaker.username)
+            if prev_snap.enabled:
+                update_typing_signal(
+                    ent_slug,
+                    session_id,
+                    speaker.username,
+                    char_count=0,
+                    enabled=True,
+                    now_epoch=now,
+                )
+        except Exception:
+            pass
 
     return render(
         request,
@@ -1479,6 +1523,68 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
             "native_thinking_debug": speaker.is_primary and is_native_thinking_debug_enabled(),
         },
     )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def typing_signal_view(request: HttpRequest, session_id: str) -> HttpResponse:
+    """Primary-only live composer character-count signal (`sug_268d3d954c48`; zero draft text)."""
+    speaker = resolve_speaker_from_user(request.user)
+    con = open_turns_db()
+    try:
+        _require_owned_session(con, session_id, speaker)
+    finally:
+        con.close()
+
+    raw_body = request.body or b""
+    payload: dict[str, Any] = {}
+    if raw_body:
+        try:
+            parsed = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return HttpResponseBadRequest("Invalid JSON payload.")
+        if not isinstance(parsed, dict):
+            return HttpResponseBadRequest("Payload must be a JSON object.")
+        payload = parsed
+    else:
+        payload = {
+            "char_count": request.POST.get("char_count", 0),
+            "enabled": request.POST.get("enabled", "true"),
+        }
+
+    # Strictly enforce boundary privacy: refuse any draft text key.
+    for forbidden_key in ("text", "message", "draft", "content", "body"):
+        if forbidden_key in payload:
+            return HttpResponseBadRequest("Draft text is not accepted on the typing endpoint.")
+
+    raw_enabled = payload.get("enabled", True)
+    if isinstance(raw_enabled, bool):
+        enabled = raw_enabled
+    elif isinstance(raw_enabled, str):
+        enabled = raw_enabled.strip().lower() not in ("0", "false", "off", "no")
+    else:
+        enabled = bool(raw_enabled)
+
+    try:
+        char_count = int(payload.get("char_count", 0) or 0)
+    except (TypeError, ValueError):
+        return HttpResponseBadRequest("char_count must be an integer.")
+    if char_count < 0:
+        char_count = 0
+
+    from companion.engine.typing_state import update_typing_signal
+
+    active_ent = get_active_entity()
+    ent_slug = active_ent.slug if active_ent is not None else "default"
+    update_typing_signal(
+        ent_slug,
+        session_id,
+        speaker.username,
+        char_count=char_count,
+        enabled=enabled,
+    )
+    return HttpResponse(status=204)
 
 
 @login_required
@@ -1532,29 +1638,16 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
             return
 
         if turn_row["status"] == "read_no_reply":
-            if speaker.is_primary and turn_row.get("shadow_note"):
-                shadow_html = _render_shadow_partial(
-                    shadow_note=turn_row["shadow_note"] or "",
-                    chip_id=turn_row["chip_id"] or "",
-                    model=turn_row["model"] or "",
-                    endpoint=turn_row["endpoint"] or "",
-                )
-                yield format_sse_event("shadow", shadow_html)
             portrait_html = _render_portrait_partial(
                 "neutral",
                 companion_name=companion_cfg.effective_name,
                 portrait_scale=companion_cfg.portrait_scale,
             )
             yield format_sse_event("portrait", portrait_html)
-            ts_str = str(turn_row.get("created_at_utc") or "")
-            ts_html = (
-                f'<time class="local-time" datetime="{html.escape(ts_str)}" title="{html.escape(ts_str)}">{html.escape(ts_str)}</time> &middot; '
-                if ts_str
-                else ""
-            )
+            sk_attr = html.escape(str(turn_row.get("silence_kind") or ""))
             yield format_sse_event(
                 "done",
-                f'<span data-turn-status="read_no_reply">{ts_html}Read &mdash; no reply</span>',
+                f'<span data-turn-status="read_no_reply" data-silence-kind="{sk_attr}"></span>',
             )
             return
 
@@ -1614,6 +1707,47 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
         )
 
         client = get_llm_client()
+        ent_slug = active_entity.slug if active_entity is not None else "default"
+        typing_enabled_for_turn = bool(
+            speaker.is_primary and companion_cfg.typing_indicator_enabled
+        )
+
+        # Optional dispatch delay (`sug_268d3d954c48`) so follow-up typing can register before read.
+        if typing_enabled_for_turn and companion_cfg.typing_dispatch_delay_seconds > 0:
+            from companion.engine.typing_state import (
+                register_dispatch_waiter,
+                unregister_dispatch_waiter,
+            )
+            from companion.guards.db import cancel_pending_turn
+
+            wait_ev = register_dispatch_waiter(ent_slug, session_id, turn_id)
+            try:
+                deadline = time.monotonic() + float(companion_cfg.typing_dispatch_delay_seconds)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    if wait_ev.wait(timeout=min(0.15, remaining)):
+                        con_cancel = open_turns_db()
+                        try:
+                            cancel_pending_turn(con_cancel, turn_id)
+                        finally:
+                            con_cancel.close()
+                        yield format_sse_event(
+                            "done",
+                            '<span data-turn-status="superseded"></span>',
+                        )
+                        return
+                    yield ": keepalive\n\n"
+            finally:
+                unregister_dispatch_waiter(ent_slug, session_id, turn_id)
+
+        typing_snap = None
+        if typing_enabled_for_turn:
+            from companion.engine.typing_state import read_typing_snapshot
+
+            typing_snap = read_typing_snapshot(ent_slug, session_id, speaker.username)
+
         debug_flag_enabled = is_native_thinking_debug_enabled()
         track_thinking = speaker.is_primary and debug_flag_enabled
         if track_thinking:
@@ -1642,6 +1776,7 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                     extra_tool_handlers=extra_handlers,
                     include_thoughts=speaker.is_primary,
                     native_thinking_debug=debug_flag_enabled,
+                    typing_snapshot=typing_snap,
                 ):
                     event_q.put(("ev", ev))
                 event_q.put(("end", None))
@@ -1711,15 +1846,73 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                     yield format_sse_event("token", chunk_html)
                 elif ev.event == "done":
                     if ev.data.get("status") == "read_no_reply":
-                        ts_str = str(ev.data.get("created_at_utc") or "")
-                        ts_html = (
-                            f'<time class="local-time" datetime="{html.escape(ts_str)}" title="{html.escape(ts_str)}">{html.escape(ts_str)}</time> &middot; '
-                            if ts_str
-                            else ""
-                        )
+                        sk_val = str(ev.data.get("silence_kind") or "")
+                        reassess_attr = ""
+                        if typing_enabled_for_turn and sk_val == "buffering":
+                            from companion.engine.typing_state import schedule_buffering_reassessment
+
+                            init_cnt = int(ev.data.get("typing_char_count") or 0)
+                            init_ts = str(ev.data.get("typing_checked_at_utc") or "")
+                            reassess_delay = float(companion_cfg.typing_reassess_delay_seconds)
+                            reassess_max = int(companion_cfg.typing_reassess_max_checks)
+                            reassess_attr = f' data-reassess-ms="{int(reassess_delay * 1000)}"'
+
+                            def _resolve_reassessment(final_snap: Any, meta: dict[str, Any]) -> None:
+                                with entity_context(active_entity):
+                                    con_r = open_turns_db()
+                                    try:
+                                        now_r = time.time()
+                                        asst_r = create_turn(
+                                            con_r,
+                                            session_id=session_id,
+                                            role="assistant",
+                                            speaker=companion_cfg.name,
+                                            status="pending",
+                                            content="",
+                                            shadow_note="",
+                                            emotion="neutral",
+                                            chip_id=tier_id,
+                                            started_at=now_r,
+                                            speaker_username_at_turn=speaker.username,
+                                            trust_tier_at_turn=speaker.trust_tier,
+                                        )
+                                        r_tid = str(asst_r["turn_id"])
+                                    finally:
+                                        con_r.close()
+                                    try:
+                                        for _r_ev in run_turn(
+                                            session_id=session_id,
+                                            turn_id=r_tid,
+                                            tier_id=tier_id,
+                                            turn_mode=selected_mode,
+                                            speaker=speaker,
+                                            client=client,
+                                            models_cfg=models_cfg,
+                                            extra_tool_schemas=extra_schemas,
+                                            extra_tool_handlers=extra_handlers,
+                                            include_thoughts=speaker.is_primary,
+                                            native_thinking_debug=debug_flag_enabled,
+                                            typing_snapshot=final_snap,
+                                            typing_reassessment=meta,
+                                        ):
+                                            pass
+                                    except Exception:
+                                        pass
+
+                            schedule_buffering_reassessment(
+                                entity_slug=ent_slug,
+                                session_id=session_id,
+                                username=speaker.username,
+                                initial_char_count=init_cnt,
+                                initial_checked_at_utc=init_ts,
+                                reassess_delay_seconds=reassess_delay,
+                                max_checks=reassess_max,
+                                resolve_fn=_resolve_reassessment,
+                            )
+
                         yield format_sse_event(
                             "done",
-                            f'<span data-turn-status="read_no_reply">{ts_html}Read &mdash; no reply</span>',
+                            f'<span data-turn-status="read_no_reply" data-silence-kind="{html.escape(sk_val)}"{reassess_attr}></span>',
                         )
                         continue
                     if ev.data.get("status") == "error":
@@ -2224,6 +2417,16 @@ def save_companion_config_view(request: HttpRequest) -> HttpResponse:
             "format_shelf_enabled": request.POST.get("format_shelf_enabled") == "on",
             "tryouts_draft_enabled": request.POST.get("tryouts_draft_enabled") == "on",
             "read_no_reply_enabled": request.POST.get("read_no_reply_enabled") == "on",
+            "typing_indicator_enabled": request.POST.get("typing_indicator_enabled") == "on",
+            "typing_dispatch_delay_seconds": float(
+                request.POST.get("typing_dispatch_delay_seconds", 2.5)
+            ),
+            "typing_reassess_delay_seconds": float(
+                request.POST.get("typing_reassess_delay_seconds", 8.0)
+            ),
+            "typing_reassess_max_checks": int(
+                request.POST.get("typing_reassess_max_checks", 6)
+            ),
         }
         if updates["format_shelf_enabled"]:
             from companion.memory.shelf import FORMAT_SHELF_FILENAME, resolve_shelf_dir

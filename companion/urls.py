@@ -33,6 +33,7 @@ _ROOM_ROUTE_SPECS: tuple[tuple[str, Callable[..., Any], str], ...] = (
     ("partials/sessions/", views.sessions_list_partial_view, "sessions_list_partial"),
     ("sessions/<str:session_id>/delete/", views.delete_session_view, "delete_session"),
     ("sessions/<str:session_id>/messages/", views.post_message_view, "post_message"),
+    ("sessions/<str:session_id>/typing/", views.typing_signal_view, "typing_signal"),
     (
         "sessions/<str:session_id>/attachments/<str:att_id>/",
         views.turn_attachment_view,

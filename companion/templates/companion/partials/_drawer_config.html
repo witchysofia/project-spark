@@ -183,6 +183,21 @@
         <span>Dim Turns</span>
         <input type="number" name="associative_dim_turns" min="1" max="200" step="1" value="{{ companion_cfg.associative_dim_turns }}">
       </label>
+
+      <label class="config-field">
+        <span>Typing Dispatch Delay (s)</span>
+        <input type="number" name="typing_dispatch_delay_seconds" min="0" max="15" step="0.5" value="{{ companion_cfg.typing_dispatch_delay_seconds }}">
+      </label>
+
+      <label class="config-field">
+        <span>Typing Reassess Interval (s)</span>
+        <input type="number" name="typing_reassess_delay_seconds" min="2" max="60" step="1" value="{{ companion_cfg.typing_reassess_delay_seconds }}">
+      </label>
+
+      <label class="config-field">
+        <span>Typing Reassess Max Checks</span>
+        <input type="number" name="typing_reassess_max_checks" min="1" max="20" step="1" value="{{ companion_cfg.typing_reassess_max_checks }}">
+      </label>
     </div>
 
     <div class="config-toggles">
@@ -216,7 +231,11 @@
       </label>
       <label class="config-check">
         <input type="checkbox" name="read_no_reply_enabled" {% if companion_cfg.read_no_reply_enabled %}checked{% endif %}>
-        <span>Deliberate Silence Action (<code>mark_read_no_reply</code>; zero reason required, shows quiet read receipt)</span>
+        <span>Deliberate Silence Action (<code>mark_read_no_reply</code>; optional kind/reason, shows user-side read receipt)</span>
+      </label>
+      <label class="config-check">
+        <input type="checkbox" name="typing_indicator_enabled" {% if companion_cfg.typing_indicator_enabled %}checked{% endif %}>
+        <span>Typing-Cadence Buffering (primary host send-box char count only, dispatch delay, reassessment failsafe)</span>
       </label>
     </div>
 

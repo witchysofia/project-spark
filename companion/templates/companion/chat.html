@@ -274,6 +274,16 @@
           <div class="composer-toolbar-meta">
             <span id="tier-vision-hint" class="tier-vision-hint composer-hint" aria-live="polite"></span>
             <span id="mode-hint" class="mode-hint composer-hint" aria-live="polite"></span>
+            {% if is_primary_user and typing_indicator_enabled %}
+            <button
+              type="button"
+              id="typing-signal-toggle"
+              class="btn btn-small"
+              data-typing-url="{% room_url 'typing_signal' active_session.session_id %}"
+              aria-pressed="true"
+              title="Share send-box character count only (never draft text) for conversational buffering"
+            >Typing: On</button>
+            {% endif %}
             <button type="button" id="typewriter-skip-btn" class="btn btn-small" hidden>Skip</button>
           </div>
         </div>
