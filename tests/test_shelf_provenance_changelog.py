@@ -576,3 +576,73 @@ def test_manual_user_prompt_reflection_bypasses_and_skips_workload_budget_while_
         and str(ev.get("timestamp_utc") or "").startswith(day_key)
         for ev in telemetry
     )
+
+
+def test_emotions_shelf_header_uses_companion_name_placeholder_and_refuses_bulletless_clobber(
+    tmp_path: Path,
+) -> None:
+    from companion.guards.engine_policy import validate_write_sink_payload
+    from companion.memory.shelf import load_shelf, parse_emotions_shelf
+
+    ws = _setup_workspace(tmp_path)
+    emo_path = ws["shelf_dir"] / "emotions.md"
+    cfg_path = ws["cfg_dir"] / "companion.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["name"] = "Morgana"
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+    # Preserve custom label + description across upsert_emotion and verify header uses {{COMPANION_NAME}}
+    update_emotions_shelf(
+        operation="upsert_emotion",
+        label="chastened",
+        description="Caught wrong by a fair correction.",
+        rationale="Add chastened",
+        shelf_dir=ws["shelf_dir"],
+        backups_dir=ws["backups_dir"],
+        changes_dir=ws["changes_dir"],
+        changelog_path=ws["changelog_path"],
+    )
+    raw_written = emo_path.read_text(encoding="utf-8")
+    assert raw_written.splitlines()[0] == "# Emotion Labels ({{COMPANION_NAME}}-Owned)"
+    assert "(Azoth-Owned)" not in raw_written
+
+    # Loader renders live resident name and preserves existing descriptions
+    bundle = load_shelf(shelf_dir=ws["shelf_dir"], companion_cfg_path=cfg_path)
+    emo_file = bundle.get_file("emotions.md")
+    assert emo_file is not None
+    assert emo_file.content.splitlines()[0] == "# Emotion Labels (Morgana-Owned)"
+    assert parse_emotions_shelf(emo_file.content)["chastened"] == "Caught wrong by a fair correction."
+
+    # Switching name in config immediately updates rendered owner header without touching disk file
+    cfg["name"] = "Rowan"
+    cfg_path.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    bundle2 = load_shelf(shelf_dir=ws["shelf_dir"], companion_cfg_path=cfg_path)
+    assert bundle2.get_file("emotions.md").content.splitlines()[0] == "# Emotion Labels (Rowan-Owned)"
+
+    # Non-empty bulletless emotions.md is refused by both writer and engine_policy dry-run (no silent overwrite)
+    emo_path.write_text("# Corrupted prose without bullets\nDo not lose me.\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="no valid"):
+        update_emotions_shelf(
+            operation="upsert_emotion",
+            label="sad",
+            description="Quiet loss.",
+            rationale="Should refuse overwrite",
+            shelf_dir=ws["shelf_dir"],
+            backups_dir=ws["backups_dir"],
+            changes_dir=ws["changes_dir"],
+            changelog_path=ws["changelog_path"],
+        )
+    ok_bad, err_bad = validate_write_sink_payload(
+        "self_reflection",
+        "emotions",
+        {"operation": "upsert_emotion", "label": "sad", "description": "Quiet loss.", "rationale": "x"},
+        shelf_dir=ws["shelf_dir"],
+    )
+    assert ok_bad is False
+    ok_repl_bad, _ = validate_write_sink_payload(
+        "self_reflection",
+        "emotions",
+        {"operation": "replace_content", "content": "# No bullets at all\n", "rationale": "x"},
+        shelf_dir=ws["shelf_dir"],
+    )
+    assert ok_repl_bad is False

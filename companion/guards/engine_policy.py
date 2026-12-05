@@ -29,11 +29,12 @@ from companion.memory.carryover import MAX_CARRYOVER_TEXT_CHARS
 from companion.memory.changelog import record_changelog_event
 from companion.memory.promotion import dry_run_memory_draft
 from companion.memory.shelf import (
-    DEFAULT_EMOTION_DESCRIPTIONS,
     EMOTIONS_SHELF_FILENAME,
     MAX_EMOTIONS_SHELF_TOKENS,
+    NAME_PLACEHOLDER,
     estimate_tokens,
-    parse_emotions_shelf,
+    extract_emotion_bullets,
+    initial_emotions_map,
     resolve_shelf_dir,
 )
 
@@ -284,21 +285,25 @@ def _dry_run_emotions_sink(
     s_dir = resolve_shelf_dir(shelf_dir)
     emo_path = s_dir / EMOTIONS_SHELF_FILENAME
     before_text = emo_path.read_text(encoding="utf-8") if emo_path.is_file() else ""
-    current_map = (
-        parse_emotions_shelf(before_text)
-        if before_text.strip()
-        else dict(DEFAULT_EMOTION_DESCRIPTIONS)
-    )
 
     if op == "replace_content":
         after_text = str(payload.get("content") or "").rstrip() + "\n"
-        new_map = parse_emotions_shelf(after_text) if after_text.strip() else {}
+        new_map = extract_emotion_bullets(after_text)
         if not new_map or "neutral" not in new_map:
             return (
                 False,
                 "emotions.md content must define bullet entries including 'neutral'",
             )
     else:
+        if before_text.strip():
+            current_map = extract_emotion_bullets(before_text)
+            if not current_map:
+                return (
+                    False,
+                    "emotions.md has existing non-empty content with no valid bullet entries",
+                )
+        else:
+            current_map = initial_emotions_map(shelf_dir=s_dir)
         label = str(payload.get("label") or "").strip().lower()
         if not label or not _EMOTION_SLUG_RE.fullmatch(label):
             return False, f"invalid emotion label slug: {label!r}"
@@ -315,7 +320,7 @@ def _dry_run_emotions_sink(
             del current_map[label]
 
         lines = [
-            "# Emotion Labels (Companion-Owned)",
+            f"# Emotion Labels ({NAME_PLACEHOLDER}-Owned)",
             "",
             *[f"- `{k}`: {v}" for k, v in current_map.items()],
         ]

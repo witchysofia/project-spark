@@ -46,14 +46,14 @@ def active_shelf_filenames(*, include_format: bool = False) -> tuple[str, ...]:
     return SHELF_FILENAMES
 
 DEFAULT_EMOTION_DESCRIPTIONS: dict[str, str] = {
-    "neutral": "calm, matter-of-fact, or routine baseline.",
-    "smug": "understated wit, irony, dry teasing, or quiet self-satisfaction.",
-    "displeased": "firm refusal, blunt pushback, or visible annoyance.",
-    "intrigued": "sharp curiosity or probing follow-up.",
-    "guarded": "defensive distance, suspicion, or boundary enforcement.",
-    "happy": "genuine, understated pleasure or quiet gladness.",
-    "flustered": "genuinely caught off guard, embarrassed, or momentarily losing composure.",
-    "flustered_happy": "caught off guard by sincere praise or warmth and quietly pleased underneath.",
+    "neutral": "calm, matter-of-fact, or steady baseline.",
+    "smug": "understated irony, playful self-assurance, or dry amusement.",
+    "displeased": "clear disagreement, firm refusal, or frustration.",
+    "intrigued": "genuine curiosity or wanting to look closer.",
+    "guarded": "cautious distance or holding a boundary.",
+    "happy": "quiet gladness or genuine warmth.",
+    "flustered": "caught off guard or momentarily thrown off balance.",
+    "flustered_happy": "caught off guard by kindness and quietly pleased.",
 }
 
 _EMOTION_BULLET_RE = re.compile(
@@ -346,6 +346,27 @@ def load_stance_summary(
     return text[: max_chars - 3].rstrip() + "..."
 
 
+def extract_emotion_bullets(raw: str | None) -> dict[str, str]:
+    """Parse strict `- `label`: description` lines from markdown without applying defaults."""
+    parsed: dict[str, str] = {}
+    for match in _EMOTION_BULLET_RE.finditer(raw or ""):
+        label = match.group(1).strip().lower()
+        desc = " ".join(match.group(2).split())
+        if label and desc:
+            parsed[label] = desc
+    return parsed
+
+
+def initial_emotions_map(*, shelf_dir: str | Path | None = None) -> dict[str, str]:
+    """Return initial emotions mapping from `emotions.example.md` when present, else defaults."""
+    ex_path = resolve_shelf_dir(shelf_dir) / example_shelf_filename(EMOTIONS_SHELF_FILENAME)
+    if ex_path.is_file():
+        parsed_ex = extract_emotion_bullets(ex_path.read_text(encoding="utf-8"))
+        if parsed_ex and "neutral" in parsed_ex:
+            return parsed_ex
+    return dict(DEFAULT_EMOTION_DESCRIPTIONS)
+
+
 def parse_emotions_shelf(
     text: str | None = None,
     *,
@@ -364,14 +385,9 @@ def parse_emotions_shelf(
             raw = emo_path.read_text(encoding="utf-8")
         else:
             raw = ""
-    parsed: dict[str, str] = {}
-    for match in _EMOTION_BULLET_RE.finditer(raw or ""):
-        label = match.group(1).strip().lower()
-        desc = " ".join(match.group(2).split())
-        if label and desc:
-            parsed[label] = desc
+    parsed = extract_emotion_bullets(raw)
     if not parsed:
-        return dict(DEFAULT_EMOTION_DESCRIPTIONS)
+        return initial_emotions_map(shelf_dir=shelf_dir) if raw == "" else dict(DEFAULT_EMOTION_DESCRIPTIONS)
     return parsed
 
 
@@ -415,16 +431,24 @@ def update_emotions_shelf(
     s_dir = resolve_shelf_dir(shelf_dir)
     emo_path = s_dir / EMOTIONS_SHELF_FILENAME
     before_text = emo_path.read_text(encoding="utf-8") if emo_path.is_file() else ""
-    current_map = parse_emotions_shelf(before_text) if before_text.strip() else dict(DEFAULT_EMOTION_DESCRIPTIONS)
 
     if op == "replace_content":
         after_text = (content or "").rstrip() + "\n"
-        new_map = parse_emotions_shelf(after_text) if _EMOTION_BULLET_RE.search(after_text) else {}
+        new_map = extract_emotion_bullets(after_text)
         if not new_map or "neutral" not in new_map:
             raise ValueError(
                 "emotions.md content must define bullet entries `- `label`: description` including `neutral`"
             )
     else:
+        if before_text.strip():
+            current_map = extract_emotion_bullets(before_text)
+            if not current_map:
+                raise ValueError(
+                    "emotions.md has existing non-empty content with no valid `- `label`: description` entries; "
+                    "repair via replace_content instead of overwriting"
+                )
+        else:
+            current_map = initial_emotions_map(shelf_dir=s_dir)
         clean_label = (label or "").strip().lower()
         if not clean_label or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", clean_label):
             raise ValueError(f"invalid emotion label slug: {label!r}")
@@ -441,7 +465,7 @@ def update_emotions_shelf(
             del current_map[clean_label]
 
         lines = [
-            "# Emotion Labels (Azoth-Owned)",
+            f"# Emotion Labels ({NAME_PLACEHOLDER}-Owned)",
             "",
             "Emit exactly one `<emotion>label | brief reasoning</emotion>` tag at the end of each reply (stripped before display). Adding a new lowercase slug here uses the `no portrait` placeholder until art exists.",
             "",
