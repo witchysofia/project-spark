@@ -59,6 +59,11 @@ class SpeakerIdentity:
         return self.trust_tier == TRUST_PERMANENT
 
     @property
+    def is_typing_cadence_eligible(self) -> bool:
+        """Primary human, family, and trusted accounts (never guests)."""
+        return bool(self.is_primary or self.is_family or self.is_trusted)
+
+    @property
     def role_label(self) -> str:
         if self.is_primary:
             return "primary_human"

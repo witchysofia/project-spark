@@ -2070,6 +2070,7 @@
             }
           });
         }
+        {% endif %}
         var typingToggleBtn = document.getElementById("typing-signal-toggle");
         var chatInputEl = document.getElementById("chat-input");
         var composerFormEl = document.getElementById("composer-form");
@@ -2223,7 +2224,6 @@
             }
           };
         }
-        {% endif %}
       });
 
       document.addEventListener("keydown", function (ev) {

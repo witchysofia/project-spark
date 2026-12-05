@@ -1225,13 +1225,17 @@ def _build_runtime_inventory(
                     lines.append(f"read_no_reply_recent: {rnr_cnt} (7d)")
                 except Exception:
                     pass
-            if typ_on and typing_snapshot is not None:
-                try:
-                    lines.append(
-                        typing_snapshot.to_prompt_line(reassessment=typing_reassessment)
-                    )
-                except Exception:
-                    pass
+    if (
+        speaker.is_typing_cadence_eligible
+        and bool(getattr(companion_cfg, "typing_indicator_enabled", False))
+        and typing_snapshot is not None
+    ):
+        try:
+            lines.append(
+                typing_snapshot.to_prompt_line(reassessment=typing_reassessment)
+            )
+        except Exception:
+            pass
     if incoming_burst_line:
         lines.append(incoming_burst_line)
         if turns_con is not None:
@@ -2867,12 +2871,12 @@ def run_turn(
 
         effective_typing_snapshot = (
             typing_snapshot
-            if active_speaker.is_primary and companion_cfg.typing_indicator_enabled
+            if active_speaker.is_typing_cadence_eligible and companion_cfg.typing_indicator_enabled
             else None
         )
         effective_typing_reassessment = (
             typing_reassessment
-            if active_speaker.is_primary and companion_cfg.typing_indicator_enabled
+            if active_speaker.is_typing_cadence_eligible and companion_cfg.typing_indicator_enabled
             else None
         )
         measured_typing_count: int | None = None

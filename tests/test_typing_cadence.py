@@ -698,3 +698,125 @@ class TestDispatchDelayUiAndBurstSuperseding:
         assert meta["wake_reason"] == "max_checks_reached"
         assert meta["still_active"] is True
         assert "still_typing at max reassessment ceiling" in snap.to_prompt_line(reassessment=meta)
+
+    def test_family_and_trusted_users_enabled_while_guests_remain_excluded(
+        self, tmp_path: Path
+    ) -> None:
+        from django.contrib.auth.models import Group
+
+        from companion.auth import (
+            FAMILY_GROUP_NAME,
+            TRUST_PERMANENT,
+            TRUSTED_GROUP_NAME,
+        )
+
+        ws = _setup_room(tmp_path, typing_indicator_enabled=True, typing_dispatch_delay_seconds=2.5)
+        User = get_user_model()
+        fam_group, _ = Group.objects.get_or_create(name=FAMILY_GROUP_NAME)
+        tr_group, _ = Group.objects.get_or_create(name=TRUSTED_GROUP_NAME)
+
+        lucas, _ = User.objects.get_or_create(username="lucas")
+        lucas.groups.add(fam_group)
+        sasha, _ = User.objects.get_or_create(username="sasha")
+        sasha.groups.add(tr_group)
+        guest, _ = User.objects.get_or_create(username="plain_guest")
+
+        con = open_turns_db(ws["turns_db"])
+        try:
+            sid_lucas = create_session(con, owner_username="lucas", title="Lucas")["session_id"]
+            sid_sasha = create_session(con, owner_username="sasha", title="Sasha")["session_id"]
+            sid_guest = create_session(con, owner_username="plain_guest", title="Guest")["session_id"]
+        finally:
+            con.close()
+
+        sasha_turn_id = ""
+        with override_settings(
+            BASE_DIR=tmp_path,
+            COMPANION_CONFIG_DIR=ws["cfg_dir"],
+            COMPANION_DATA_DIR=ws["data_dir"],
+        ):
+            import re
+
+            for user, sid in ((lucas, sid_lucas), (sasha, sid_sasha)):
+                c = Client()
+                c.force_login(user)
+                r_page = c.get(f"/sessions/{sid}/")
+                assert r_page.status_code == 200
+                assert 'id="typing-signal-toggle"' in r_page.content.decode("utf-8")
+
+                r_ping = c.post(
+                    f"/sessions/{sid}/typing/",
+                    data=json.dumps({"char_count": 33, "enabled": True, "seq": 1}),
+                    content_type="application/json",
+                )
+                assert r_ping.status_code == 204
+                snap = read_typing_snapshot("default", sid, user.username)
+                assert snap.char_count == 33
+
+                r_msg = c.post(f"/sessions/{sid}/messages/", {"message": "first", "typing_seq": "2"})
+                assert r_msg.status_code == 200
+                html_msg = r_msg.content.decode("utf-8")
+                assert 'data-dispatch-waiting="1" hidden' in html_msg
+                if user.username == "sasha":
+                    sasha_turn_id = re.search(r'data-turn-id="([a-f0-9]+)"', html_msg).group(1)
+
+            # Guest stays completely excluded
+            cg = Client()
+            cg.force_login(guest)
+            r_gpage = cg.get(f"/sessions/{sid_guest}/")
+            assert r_gpage.status_code == 200
+            assert 'id="typing-signal-toggle"' not in r_gpage.content.decode("utf-8")
+            r_gping = cg.post(
+                f"/sessions/{sid_guest}/typing/",
+                data=json.dumps({"char_count": 15, "enabled": True}),
+                content_type="application/json",
+            )
+            assert r_gping.status_code == 403
+            r_gmsg = cg.post(f"/sessions/{sid_guest}/messages/", {"message": "hi"})
+            assert r_gmsg.status_code == 200
+            assert 'data-dispatch-waiting="1"' not in r_gmsg.content.decode("utf-8")
+
+        # Confirm trusted speaker's turn_loop injects composer_typing into <turn_context>
+        t0 = dt.datetime(2026, 12, 4, 23, 5, 0, tzinfo=dt.timezone.utc)
+        update_typing_signal("default", sid_sasha, "sasha", char_count=19, enabled=True, now_epoch=t0.timestamp())
+        snap_s = read_typing_snapshot("default", sid_sasha, "sasha", now_utc=t0)
+        llm = _ScriptedTypingLLM(
+            [
+                [
+                    StreamChunk(kind="text", text="<shadow>Sasha is typing</shadow>\nHey Sasha!\n<emotion>warm | greeting</emotion>"),
+                    StreamChunk(
+                        kind="done",
+                        prompt_tokens=60,
+                        completion_tokens=15,
+                        model="deepseek-flash",
+                        endpoint="https://api.deepseek.com",
+                    ),
+                ]
+            ]
+        )
+        list(
+            run_turn(
+                session_id=sid_sasha,
+                turn_id=sasha_turn_id,
+                tier_id="cheap",
+                client=llm,
+                models_cfg=load_models_config(ws["cfg_dir"] / "models.json"),
+                turns_db_path=ws["turns_db"],
+                locks_db_path=ws["locks_db"],
+                shelf_dir=ws["shelf_dir"],
+                library_dir=ws["library_dir"],
+                stats_dir=ws["data_dir"] / "stats",
+                logs_dir=ws["data_dir"] / "logs",
+                companion_cfg_path=ws["cfg_dir"] / "companion.json",
+                speaker=SpeakerIdentity(
+                    username="sasha",
+                    display_name="Sasha",
+                    is_primary=False,
+                    is_trusted=True,
+                    trust_tier=TRUST_PERMANENT,
+                ),
+                typing_snapshot=snap_s,
+            )
+        )
+        b3 = str(llm.stream_calls[0]["messages"][-1]["content"])
+        assert "composer_typing: 19 chars in send box" in b3

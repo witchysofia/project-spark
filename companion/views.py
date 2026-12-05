@@ -712,6 +712,9 @@ def _base_sidebar_context(
         "speaker_username": speaker.username,
         "speaker_display_name": speaker.display_name,
         "is_primary_user": speaker.is_primary,
+        "typing_indicator_allowed": bool(
+            speaker.is_typing_cadence_eligible and companion_cfg.typing_indicator_enabled
+        ),
         "active_session": active_session,
         "sessions": sessions,
         "selected_tier": selected_tier,
@@ -1382,8 +1385,9 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
         )
 
     companion_cfg = load_companion_config()
+    typing_eligible = speaker.is_typing_cadence_eligible
     dispatch_delay_active = bool(
-        speaker.is_primary
+        typing_eligible
         and companion_cfg.typing_indicator_enabled
         and float(companion_cfg.typing_dispatch_delay_seconds) > 0
     )
@@ -1505,6 +1509,7 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
             reset_reachout_schedule_on_user_message(session_id, now_epoch=now)
         except Exception:
             pass
+    if typing_eligible:
         try:
             from companion.engine.typing_state import (
                 cancel_buffering_reassessment,
@@ -1558,11 +1563,14 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
 
 
 @login_required
-@require_primary_user
 @require_POST
 def typing_signal_view(request: HttpRequest, session_id: str) -> HttpResponse:
-    """Primary-only live composer character-count signal (`sug_268d3d954c48`; zero draft text)."""
+    """Live composer character-count signal for primary/family/trusted users (`sug_268d3d954c48`; zero draft text)."""
     speaker = resolve_speaker_from_user(request.user)
+    if not speaker.is_typing_cadence_eligible:
+        return HttpResponseForbidden(
+            "Typing indicator is available to primary, family, and trusted accounts only."
+        )
     con = open_turns_db()
     try:
         _require_owned_session(con, session_id, speaker)
@@ -1639,7 +1647,7 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
         if turn_row is None:
             from companion.engine.typing_state import is_dispatch_superseded
 
-            if speaker.is_primary and is_dispatch_superseded(ent_slug, turn_id):
+            if speaker.is_typing_cadence_eligible and is_dispatch_superseded(ent_slug, turn_id):
                 resp = StreamingHttpResponse(
                     iter([format_sse_event("done", '<span data-turn-status="superseded"></span>')]),
                     content_type="text/event-stream",
@@ -1760,7 +1768,7 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
 
         client = get_llm_client()
         typing_enabled_for_turn = bool(
-            speaker.is_primary and companion_cfg.typing_indicator_enabled
+            speaker.is_typing_cadence_eligible and companion_cfg.typing_indicator_enabled
         )
         dispatch_delay_active = bool(
             typing_enabled_for_turn and float(companion_cfg.typing_dispatch_delay_seconds) > 0

@@ -275,7 +275,7 @@
           <div class="composer-toolbar-meta">
             <span id="tier-vision-hint" class="tier-vision-hint composer-hint" aria-live="polite"></span>
             <span id="mode-hint" class="mode-hint composer-hint" aria-live="polite"></span>
-            {% if is_primary_user and typing_indicator_enabled %}
+            {% if typing_indicator_allowed %}
             <button
               type="button"
               id="typing-signal-toggle"
