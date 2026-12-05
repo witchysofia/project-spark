@@ -1554,6 +1554,7 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
             "portrait_scale": companion_cfg.portrait_scale,
             "portrait_state": "thinking",
             "dispatch_delay_active": dispatch_delay_active,
+            "defer_bubble_until_reply": bool(companion_cfg.read_no_reply_enabled),
             "user_turn": user_turn,
             "assistant_turn": assistant_turn,
             "output_mode": selected_mode,

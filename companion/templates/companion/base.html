@@ -327,6 +327,15 @@
             ctrl.article.parentNode.removeChild(ctrl.article);
           }
         } else if (isErr) {
+          if (ctrl.article && ctrl.article.hidden) {
+            var errWasNearBottom = isNearChatBottom(document.getElementById("chat-stream"));
+            ctrl.article.removeAttribute("data-dispatch-waiting");
+            ctrl.article.removeAttribute("data-awaiting-reply");
+            ctrl.article.hidden = false;
+            if (errWasNearBottom) {
+              scrollChatToBottom(true);
+            }
+          }
           ctrl.article.classList.remove("msg-assistant");
           ctrl.article.classList.add("msg-error");
           var authorEl = ctrl.article.querySelector(".msg-author");
@@ -339,6 +348,15 @@
             receiptEl.textContent = "Not delivered (error)";
           }
         } else {
+          if (ctrl.article && ctrl.article.hidden) {
+            var doneWasNearBottom = isNearChatBottom(document.getElementById("chat-stream"));
+            ctrl.article.removeAttribute("data-dispatch-waiting");
+            ctrl.article.removeAttribute("data-awaiting-reply");
+            ctrl.article.hidden = false;
+            if (doneWasNearBottom) {
+              scrollChatToBottom(true);
+            }
+          }
           stopBufferingReassessPoll();
           if (receiptEl) {
             receiptEl.className = "msg-read-receipt is-read";
@@ -523,14 +541,14 @@
         }
         var ctrl = getTurnController(turnArticle);
         if (turnArticle.getAttribute("data-dispatch-waiting") === "1") {
-          var shouldReveal = false;
+          var delayFinished = false;
           if (swapType === "portrait") {
             var pHtml = String(sseEvent.data || "");
             if (
               pHtml.indexOf('data-portrait-state="thinking"') !== -1 ||
               pHtml.indexOf('data-portrait-state="talking"') !== -1
             ) {
-              shouldReveal = true;
+              delayFinished = true;
             }
           } else if (
             swapType === "shadow" ||
@@ -538,10 +556,30 @@
             swapType === "thought" ||
             swapType === "emotion"
           ) {
-            shouldReveal = true;
+            delayFinished = true;
           }
-          if (shouldReveal) {
+          if (delayFinished) {
             turnArticle.removeAttribute("data-dispatch-waiting");
+            if (turnArticle.getAttribute("data-awaiting-reply") !== "1") {
+              turnArticle.hidden = false;
+              if (sseWasNearBottom) {
+                scrollChatToBottom(true);
+              }
+            }
+          }
+        }
+        if (turnArticle.getAttribute("data-awaiting-reply") === "1") {
+          var shouldRevealBubble = false;
+          if (swapType === "token") {
+            shouldRevealBubble = true;
+          } else if (swapType === "portrait") {
+            var pHtml2 = String(sseEvent.data || "");
+            if (pHtml2.indexOf('data-portrait-state="talking"') !== -1) {
+              shouldRevealBubble = true;
+            }
+          }
+          if (shouldRevealBubble) {
+            turnArticle.removeAttribute("data-awaiting-reply");
             turnArticle.hidden = false;
             if (sseWasNearBottom) {
               scrollChatToBottom(true);
@@ -639,6 +677,11 @@
         }
         if (ctrl.metaEl && ctrl.metaEl.textContent.indexOf("thinking") !== -1) {
           ctrl.metaEl.textContent = "stream interrupted — reload to check saved status";
+        }
+        if (ctrl.article && ctrl.article.hidden) {
+          ctrl.article.removeAttribute("data-dispatch-waiting");
+          ctrl.article.removeAttribute("data-awaiting-reply");
+          ctrl.article.hidden = false;
         }
         ctrl.article.classList.remove("msg-streaming");
         if (activeStreamingArticle === ctrl.article) {

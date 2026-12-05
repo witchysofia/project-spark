@@ -417,7 +417,9 @@ class TestDispatchDelayUiAndBurstSuperseding:
             r1 = client.post(f"/sessions/{sid}/messages/", {"message": "first part"})
             assert r1.status_code == 200
             html1 = r1.content.decode("utf-8")
-            assert 'data-dispatch-waiting="1" hidden' in html1
+            assert 'data-dispatch-waiting="1"' in html1
+            assert 'data-awaiting-reply="1"' in html1
+            assert "\n  hidden\n" in html1 or " hidden\n" in html1
             assert 'id="portrait-stage" hx-swap-oob="innerHTML"' not in html1
 
             # Extract first pending assistant turn ID
@@ -431,7 +433,8 @@ class TestDispatchDelayUiAndBurstSuperseding:
             r2 = client.post(f"/sessions/{sid}/messages/", {"message": "second part"})
             assert r2.status_code == 200
             html2 = r2.content.decode("utf-8")
-            assert 'data-dispatch-waiting="1" hidden' in html2
+            assert 'data-dispatch-waiting="1"' in html2
+            assert 'data-awaiting-reply="1"' in html2
             m2 = re.search(r'data-turn-id="([a-f0-9]+)"', html2)
             assert m2 is not None
             asst2_id = m2.group(1)
@@ -476,6 +479,8 @@ class TestDispatchDelayUiAndBurstSuperseding:
             assert r1.status_code == 200
             html1 = r1.content.decode("utf-8")
             assert 'data-dispatch-waiting="1"' not in html1
+            # read_no_reply_enabled=True still defers chat bubble until prose starts while portrait thinks eagerly
+            assert 'data-awaiting-reply="1"' in html1
             assert 'id="portrait-stage" hx-swap-oob="innerHTML"' in html1
 
     def test_stream_turn_emits_thinking_portrait_after_dispatch_delay_elapses(
@@ -756,7 +761,8 @@ class TestDispatchDelayUiAndBurstSuperseding:
                 r_msg = c.post(f"/sessions/{sid}/messages/", {"message": "first", "typing_seq": "2"})
                 assert r_msg.status_code == 200
                 html_msg = r_msg.content.decode("utf-8")
-                assert 'data-dispatch-waiting="1" hidden' in html_msg
+                assert 'data-dispatch-waiting="1"' in html_msg
+                assert 'data-awaiting-reply="1"' in html_msg
                 if user.username == "sasha":
                     sasha_turn_id = re.search(r'data-turn-id="([a-f0-9]+)"', html_msg).group(1)
 

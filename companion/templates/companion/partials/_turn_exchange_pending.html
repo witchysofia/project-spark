@@ -37,7 +37,9 @@
   class="msg msg-assistant msg-streaming"
   id="turn-{{ assistant_turn.turn_id }}"
   data-turn-id="{{ assistant_turn.turn_id }}"
-  {% if dispatch_delay_active %}data-dispatch-waiting="1" hidden{% endif %}
+  {% if dispatch_delay_active %}data-dispatch-waiting="1"{% endif %}
+  {% if defer_bubble_until_reply %}data-awaiting-reply="1"{% endif %}
+  {% if dispatch_delay_active or defer_bubble_until_reply %}hidden{% endif %}
   hx-ext="sse"
   sse-connect="{% room_url 'turn_stream' assistant_turn.turn_id %}{% if output_mode == 'deep' %}?mode=deep{% endif %}"
   sse-close="done"
