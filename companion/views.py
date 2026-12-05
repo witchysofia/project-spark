@@ -1508,9 +1508,8 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
         try:
             from companion.engine.typing_state import (
                 cancel_buffering_reassessment,
-                read_typing_snapshot,
+                reset_typing_signal_on_submit,
                 supersede_dispatch_waiters,
-                update_typing_signal,
             )
 
             active_ent = get_active_entity()
@@ -1521,16 +1520,22 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
                 session_id,
                 except_turn_id=str(assistant_turn["turn_id"]),
             )
-            prev_snap = read_typing_snapshot(ent_slug, session_id, speaker.username)
-            if prev_snap.enabled:
-                update_typing_signal(
-                    ent_slug,
-                    session_id,
-                    speaker.username,
-                    char_count=0,
-                    enabled=True,
-                    now_epoch=now,
-                )
+            raw_tseq = (request.POST.get("typing_seq") or "").strip()
+            submitted_seq: int | None = None
+            if raw_tseq:
+                try:
+                    parsed_seq = int(raw_tseq)
+                    if parsed_seq > 0:
+                        submitted_seq = parsed_seq
+                except ValueError:
+                    submitted_seq = None
+            reset_typing_signal_on_submit(
+                ent_slug,
+                session_id,
+                speaker.username,
+                min_seq=submitted_seq,
+                now_epoch=now,
+            )
         except Exception:
             pass
 
@@ -1600,6 +1605,13 @@ def typing_signal_view(request: HttpRequest, session_id: str) -> HttpResponse:
     if char_count < 0:
         char_count = 0
 
+    ping_seq: int | None = None
+    if "seq" in payload and payload.get("seq") is not None:
+        try:
+            ping_seq = int(payload.get("seq"))
+        except (TypeError, ValueError):
+            return HttpResponseBadRequest("seq must be an integer.")
+
     from companion.engine.typing_state import update_typing_signal
 
     active_ent = get_active_entity()
@@ -1610,6 +1622,7 @@ def typing_signal_view(request: HttpRequest, session_id: str) -> HttpResponse:
         speaker.username,
         char_count=char_count,
         enabled=enabled,
+        seq=ping_seq,
     )
     return HttpResponse(status=204)
 
@@ -1753,19 +1766,23 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
             typing_enabled_for_turn and float(companion_cfg.typing_dispatch_delay_seconds) > 0
         )
 
-        # Optional dispatch delay (`sug_268d3d954c48`) so follow-up typing can register before read.
+        # Optional dispatch delay + pure-Python active-typing hold (`sug_268d3d954c48`).
+        # Stays completely silent (0 LLM calls, hidden card, portrait calm, composer unlocked)
+        # while the primary host is actively typing/editing a follow-up message.
+        held_for_active_typing = False
+        hit_active_wait_ceiling = False
+        wait_started_m = time.monotonic()
         if dispatch_delay_active:
-            from companion.engine.typing_state import (
-                register_dispatch_waiter,
-                unregister_dispatch_waiter,
-            )
+            from companion.engine import typing_state as _ts_mod
             from companion.guards.db import cancel_pending_turn
 
-            wait_ev = register_dispatch_waiter(ent_slug, session_id, turn_id)
+            wait_ev = _ts_mod.register_dispatch_waiter(ent_slug, session_id, turn_id)
+            last_keepalive_m = wait_started_m
             try:
-                deadline = time.monotonic() + float(companion_cfg.typing_dispatch_delay_seconds)
+                # Stage 1: initial dispatch delay so follow-up typing can begin registering.
+                init_deadline = wait_started_m + float(companion_cfg.typing_dispatch_delay_seconds)
                 while True:
-                    remaining = deadline - time.monotonic()
+                    remaining = init_deadline - time.monotonic()
                     if remaining <= 0:
                         break
                     if wait_ev.wait(timeout=min(0.15, remaining)):
@@ -1779,9 +1796,61 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                             '<span data-turn-status="superseded"></span>',
                         )
                         return
-                    yield ": keepalive\n\n"
+                    now_m = time.monotonic()
+                    if (now_m - last_keepalive_m) >= 1.5:
+                        last_keepalive_m = now_m
+                        yield ": keepalive\n\n"
+
+                # Stage 2: while actively typing/editing (char_count > 0 and recent keystroke),
+                # keep waiting quietly in pure Python until they send, clear to 0, pause past
+                # idle grace, or hit the max active-wait ceiling.
+                idle_grace = max(0.05, float(_ts_mod.ACTIVE_TYPING_IDLE_GRACE_SECONDS))
+                max_active_wait = max(
+                    float(companion_cfg.typing_dispatch_delay_seconds),
+                    float(companion_cfg.typing_reassess_delay_seconds)
+                    * max(1, int(companion_cfg.typing_reassess_max_checks)),
+                )
+                while True:
+                    live_snap = _ts_mod.read_typing_snapshot(
+                        ent_slug, session_id, speaker.username
+                    )
+                    if (
+                        not live_snap.enabled
+                        or live_snap.stale
+                        or (live_snap.char_count or 0) <= 0
+                    ):
+                        break
+                    now_m = time.monotonic()
+                    total_waited = now_m - wait_started_m
+                    if total_waited >= max_active_wait:
+                        hit_active_wait_ceiling = True
+                        break
+                    idle_s = max(0.0, time.time() - float(live_snap.updated_at))
+                    if idle_s >= idle_grace:
+                        break
+                    held_for_active_typing = True
+                    step = min(
+                        0.25,
+                        max(0.02, idle_grace - idle_s),
+                        max(0.02, max_active_wait - total_waited),
+                    )
+                    if wait_ev.wait(timeout=step):
+                        con_cancel = open_turns_db()
+                        try:
+                            cancel_pending_turn(con_cancel, turn_id)
+                        finally:
+                            con_cancel.close()
+                        yield format_sse_event(
+                            "done",
+                            '<span data-turn-status="superseded"></span>',
+                        )
+                        return
+                    now_m = time.monotonic()
+                    if (now_m - last_keepalive_m) >= 1.5:
+                        last_keepalive_m = now_m
+                        yield ": keepalive\n\n"
             finally:
-                unregister_dispatch_waiter(ent_slug, session_id, turn_id)
+                _ts_mod.unregister_dispatch_waiter(ent_slug, session_id, turn_id)
 
             con_chk = open_turns_db()
             try:
@@ -1800,6 +1869,23 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
             from companion.engine.typing_state import read_typing_snapshot
 
             typing_snap = read_typing_snapshot(ent_slug, session_id, speaker.username)
+            if (
+                held_for_active_typing
+                and typing_snap.enabled
+                and not typing_snap.stale
+                and (typing_snap.char_count or 0) > 0
+            ):
+                total_waited_int = max(1, int(round(time.monotonic() - wait_started_m)))
+                if hit_active_wait_ceiling:
+                    typing_snap = typing_snap.with_hold_note(
+                        f"actively typing for {total_waited_int}s; max pre-read hold ceiling reached — "
+                        "you may answer or call mark_read_no_reply(silence_kind='buffering') to rest passively"
+                    )
+                else:
+                    idle_int = max(1, int(round(max(0.0, time.time() - float(typing_snap.updated_at)))))
+                    typing_snap = typing_snap.with_hold_note(
+                        f"held {total_waited_int}s while typing, now paused ~{idle_int}s"
+                    )
 
         debug_flag_enabled = is_native_thinking_debug_enabled()
         track_thinking = speaker.is_primary and debug_flag_enabled

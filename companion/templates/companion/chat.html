@@ -224,11 +224,12 @@
         hx-post="{% room_url 'post_message' active_session.session_id %}"
         hx-target="#chat-stream"
         hx-swap="beforeend"
-        hx-on::after-request="if(event.detail.successful){ this.reset(); if(window.clearComposerAttachments){ window.clearComposerAttachments(); } document.getElementById('composer-tier').value = document.getElementById('tier-select').value; if(window.syncComposerMode){ window.syncComposerMode(); } }"
+        hx-on::after-request="if(event.detail.successful){ this.reset(); if(window.clearComposerAttachments){ window.clearComposerAttachments(); } document.getElementById('composer-tier').value = document.getElementById('tier-select').value; if(window.syncComposerMode){ window.syncComposerMode(); } } if(window.onComposerAfterRequest){ window.onComposerAfterRequest(Boolean(event.detail && event.detail.successful)); }"
       >
         {% csrf_token %}
         <input type="hidden" id="composer-tier" name="tier" value="{{ selected_tier }}">
         <input type="hidden" id="composer-mode" name="mode" value="{{ selected_mode|default:'chat' }}">
+        <input type="hidden" id="composer-typing-seq" name="typing_seq" value="0">
         <div id="composer-attachments" class="composer-attachments" hidden></div>
         <div id="composer-attachment-error" class="composer-attachment-error" role="alert" hidden></div>
         <div class="composer-toolbar">

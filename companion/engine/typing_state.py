@@ -22,6 +22,7 @@ from typing import Any
 
 MAX_TYPING_CHAR_COUNT = 100_000
 DEFAULT_TYPING_STALE_SECONDS = 60.0
+ACTIVE_TYPING_IDLE_GRACE_SECONDS = 4.0
 
 
 @dataclass(frozen=True)
@@ -31,6 +32,17 @@ class TypingSnapshot:
     updated_at: float
     checked_at_utc: str
     stale: bool = False
+    hold_note: str = ""
+
+    def with_hold_note(self, note: str) -> "TypingSnapshot":
+        return TypingSnapshot(
+            enabled=self.enabled,
+            char_count=self.char_count,
+            updated_at=self.updated_at,
+            checked_at_utc=self.checked_at_utc,
+            stale=self.stale,
+            hold_note=str(note or "").strip(),
+        )
 
     def to_prompt_line(
         self,
@@ -48,6 +60,9 @@ class TypingSnapshot:
                 f"(checked {self.checked_at_utc})"
             )
 
+        if self.hold_note and not reassessment:
+            return f"{base} [{self.hold_note}]"
+
         if not reassessment:
             return base
 
@@ -56,6 +71,7 @@ class TypingSnapshot:
         prev_ts = str(reassessment.get("prev_checked_at_utc") or "").strip()
         checks_done = int(reassessment.get("checks_done") or 0)
         max_checks = int(reassessment.get("max_checks") or 0)
+        still_active = bool(reassessment.get("still_active", False))
 
         curr_num = self.char_count if (self.enabled and not self.stale and self.char_count is not None) else 0
         delta_part = ""
@@ -64,7 +80,9 @@ class TypingSnapshot:
             sign = "+" if delta > 0 else ""
             delta_part = f"; prev_buffering_count={int(prev_cnt)} at {prev_ts} -> delta={sign}{delta}"
 
-        if reason == "max_checks_reached" and curr_num > 0 and prev_cnt is not None and curr_num > int(prev_cnt):
+        if reason == "max_checks_reached" and curr_num > 0 and (
+            still_active or (prev_cnt is not None and curr_num > int(prev_cnt))
+        ):
             guidance = (
                 "still_typing at max reassessment ceiling — you may either answer what was "
                 "received or call mark_read_no_reply(silence_kind='buffering') to rest passively until send"
@@ -120,22 +138,43 @@ def update_typing_signal(
     *,
     char_count: int,
     enabled: bool = True,
+    seq: int | None = None,
     now_epoch: float | None = None,
 ) -> TypingSnapshot:
-    """Record live composer character count (integer only; zero text)."""
+    """Record live composer character count (integer only; zero text).
+
+    When `seq` is provided, out-of-order stale pings (`seq < last_seq`) are ignored so
+    in-flight pre-submit HTTP pings can never overwrite a post-submit reset.
+    """
     clean_enabled = bool(enabled)
     raw_cnt = max(0, min(MAX_TYPING_CHAR_COUNT, int(char_count or 0)))
     effective_cnt: int | None = raw_cnt if clean_enabled else None
     ts_epoch = float(now_epoch) if now_epoch is not None else time.time()
     ts_iso = _format_utc(dt.datetime.fromtimestamp(ts_epoch, tz=dt.timezone.utc))
+    clean_seq = int(seq) if seq is not None else None
 
     key = _norm_key(entity_slug, session_id, username)
     with _LOCK:
+        existing = _TYPING_SIGNALS.get(key)
+        if existing is not None and clean_seq is not None:
+            prev_seq = existing.get("seq")
+            if prev_seq is not None and clean_seq < int(prev_seq):
+                return TypingSnapshot(
+                    enabled=bool(existing["enabled"]),
+                    char_count=existing["char_count"],
+                    updated_at=float(existing["updated_at"]),
+                    checked_at_utc=ts_iso,
+                    stale=False,
+                )
+        next_seq = clean_seq
+        if next_seq is None and existing is not None:
+            next_seq = existing.get("seq")
         _TYPING_SIGNALS[key] = {
             "enabled": clean_enabled,
             "char_count": effective_cnt,
             "updated_at": ts_epoch,
             "updated_at_utc": ts_iso,
+            "seq": next_seq,
         }
     return TypingSnapshot(
         enabled=clean_enabled,
@@ -144,6 +183,35 @@ def update_typing_signal(
         checked_at_utc=ts_iso,
         stale=False,
     )
+
+
+def reset_typing_signal_on_submit(
+    entity_slug: str,
+    session_id: str,
+    username: str,
+    *,
+    min_seq: int | None = None,
+    now_epoch: float | None = None,
+) -> None:
+    """Atomically reset `char_count` to 0 on message submit and advance the `seq` floor.
+
+    Respects `enabled=False` (never re-enables a user who toggled Typing: Off).
+    """
+    ts_epoch = float(now_epoch) if now_epoch is not None else time.time()
+    ts_iso = _format_utc(dt.datetime.fromtimestamp(ts_epoch, tz=dt.timezone.utc))
+    key = _norm_key(entity_slug, session_id, username)
+    with _LOCK:
+        existing = _TYPING_SIGNALS.get(key)
+        prev_enabled = bool(existing["enabled"]) if existing is not None else True
+        prev_seq = int(existing["seq"]) if (existing is not None and existing.get("seq") is not None) else 0
+        next_seq = max(prev_seq, int(min_seq)) if min_seq is not None else prev_seq
+        _TYPING_SIGNALS[key] = {
+            "enabled": prev_enabled,
+            "char_count": 0 if prev_enabled else None,
+            "updated_at": ts_epoch,
+            "updated_at_utc": ts_iso,
+            "seq": next_seq if (min_seq is not None or (existing is not None and existing.get("seq") is not None)) else None,
+        }
 
 
 def read_typing_snapshot(
@@ -314,6 +382,13 @@ def schedule_buffering_reassessment(
     def _worker() -> None:
         prev_count = max(0, int(initial_char_count or 0))
         prev_ts = str(initial_checked_at_utc or _format_utc())
+        init_snap = read_typing_snapshot(
+            entity_slug,
+            session_id,
+            username,
+            stale_after_seconds=stale_after_seconds,
+        )
+        prev_updated_at = float(init_snap.updated_at)
         checks_done = 0
         try:
             while checks_done < cap_checks:
@@ -326,13 +401,16 @@ def schedule_buffering_reassessment(
                     username,
                     stale_after_seconds=stale_after_seconds,
                 )
+                still_active = False
                 if not snap.enabled:
                     wake_reason = "disabled_by_user"
                 elif snap.stale or (snap.char_count or 0) <= 0:
                     wake_reason = "cleared_to_zero"
-                elif (snap.char_count or 0) > prev_count:
+                elif (snap.char_count or 0) > prev_count or snap.updated_at > prev_updated_at:
+                    still_active = True
                     if checks_done < cap_checks:
                         prev_count = int(snap.char_count or 0)
+                        prev_updated_at = float(snap.updated_at)
                         prev_ts = snap.checked_at_utc
                         continue
                     wake_reason = "max_checks_reached"
@@ -347,6 +425,7 @@ def schedule_buffering_reassessment(
                     "max_checks": cap_checks,
                     "prev_char_count": prev_count,
                     "prev_checked_at_utc": prev_ts,
+                    "still_active": still_active,
                 }
                 resolve_fn(snap, meta)
                 return

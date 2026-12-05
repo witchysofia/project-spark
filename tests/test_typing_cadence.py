@@ -536,3 +536,165 @@ class TestDispatchDelayUiAndBurstSuperseding:
             assert elapsed >= 0.12
             assert 'data-portrait-state="thinking"' in sse_text
             assert "Got it." in sse_text
+
+    def test_stale_out_of_order_typing_ping_ignored_after_submit_seq_reset(
+        self, tmp_path: Path
+    ) -> None:
+        ws = _setup_room(tmp_path, typing_indicator_enabled=True, typing_dispatch_delay_seconds=2.5)
+        con = open_turns_db(ws["turns_db"])
+        try:
+            sid = create_session(con, owner_username="sofia", title="Seq Reset")["session_id"]
+        finally:
+            con.close()
+
+        User = get_user_model()
+        sofia, _ = User.objects.get_or_create(username="sofia")
+        sofia.set_password("pw")
+        sofia.save()
+
+        with override_settings(
+            BASE_DIR=tmp_path,
+            COMPANION_CONFIG_DIR=ws["cfg_dir"],
+            COMPANION_DATA_DIR=ws["data_dir"],
+        ):
+            client = Client()
+            client.force_login(sofia)
+
+            # Submit advances seq floor to 10 and resets char_count to 0
+            r_msg = client.post(
+                f"/sessions/{sid}/messages/",
+                {"message": "aaaa", "typing_seq": "10"},
+            )
+            assert r_msg.status_code == 200
+            snap0 = read_typing_snapshot("default", sid, "sofia")
+            assert snap0.char_count == 0
+
+            # Late-arriving pre-submit ping (seq=9) MUST be ignored
+            r_stale = client.post(
+                f"/sessions/{sid}/typing/",
+                data=json.dumps({"char_count": 77, "enabled": True, "seq": 9}),
+                content_type="application/json",
+            )
+            assert r_stale.status_code == 204
+            snap1 = read_typing_snapshot("default", sid, "sofia")
+            assert snap1.char_count == 0
+
+            # Fresh post-submit ping (seq=11) IS accepted
+            r_fresh = client.post(
+                f"/sessions/{sid}/typing/",
+                data=json.dumps({"char_count": 12, "enabled": True, "seq": 11}),
+                content_type="application/json",
+            )
+            assert r_fresh.status_code == 204
+            snap2 = read_typing_snapshot("default", sid, "sofia")
+            assert snap2.char_count == 12
+
+    def test_active_typing_extends_dispatch_hold_silently_even_across_backspaces(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from companion.engine import typing_state as ts_mod
+
+        monkeypatch.setattr(ts_mod, "ACTIVE_TYPING_IDLE_GRACE_SECONDS", 0.25)
+        ws = _setup_room(
+            tmp_path,
+            typing_indicator_enabled=True,
+            typing_dispatch_delay_seconds=0.10,
+            typing_reassess_delay_seconds=2.0,
+            typing_reassess_max_checks=2,
+        )
+        con = open_turns_db(ws["turns_db"])
+        try:
+            sid = create_session(con, owner_username="sofia", title="Active Hold")["session_id"]
+        finally:
+            con.close()
+
+        User = get_user_model()
+        sofia, _ = User.objects.get_or_create(username="sofia")
+        sofia.set_password("pw")
+        sofia.save()
+
+        llm = _ScriptedTypingLLM(
+            stream_rounds=[
+                [
+                    StreamChunk(
+                        kind="text",
+                        text="<shadow>held until pause</shadow>\nReady now.\n<emotion>neutral | paused after typing</emotion>",
+                    ),
+                    StreamChunk(
+                        kind="done",
+                        prompt_tokens=10,
+                        completion_tokens=5,
+                        model="deepseek-flash",
+                        endpoint="https://api.deepseek.com",
+                    ),
+                ]
+            ]
+        )
+        monkeypatch.setattr("companion.views.get_llm_client", lambda: llm)
+
+        with override_settings(
+            BASE_DIR=tmp_path,
+            COMPANION_CONFIG_DIR=ws["cfg_dir"],
+            COMPANION_DATA_DIR=ws["data_dir"],
+        ):
+            client = Client()
+            client.force_login(sofia)
+            r1 = client.post(f"/sessions/{sid}/messages/", {"message": "hold on"})
+            assert r1.status_code == 200
+            import re
+
+            asst_id = re.search(r'data-turn-id="([a-f0-9]+)"', r1.content.decode("utf-8")).group(1)
+
+            # Simulate continuous typing + a backspace (30 -> 18 -> 45) for ~0.35s, then pause
+            def _keep_typing() -> None:
+                for cnt in (10, 30, 18, 45):
+                    time.sleep(0.08)
+                    update_typing_signal("default", sid, "sofia", char_count=cnt, enabled=True)
+
+            t_typer = threading.Thread(target=_keep_typing, daemon=True)
+            t_typer.start()
+
+            t_start = time.monotonic()
+            r_stream = client.get(f"/turns/{asst_id}/stream/")
+            assert r_stream.status_code == 200
+            sse_text = b"".join(r_stream.streaming_content).decode("utf-8")
+            elapsed = time.monotonic() - t_start
+            t_typer.join(timeout=1.0)
+
+            # Must have held through all 4 pings (~0.32s) + idle grace (0.25s) > 0.50s
+            assert elapsed >= 0.45
+            assert len(llm.stream_calls) == 1
+            b3 = str(llm.stream_calls[0]["messages"][-1]["content"])
+            assert "45 chars in send box" in b3
+            assert "now paused" in b3
+            assert "Ready now." in sse_text
+
+    def test_reassessment_treats_backspacing_with_fresh_updated_at_as_still_active(self) -> None:
+        sid = "sess_backspace"
+        update_typing_signal("morgana", sid, "sofia", char_count=20, enabled=True)
+        resolved: list[tuple[Any, dict[str, Any]]] = []
+        done_ev = threading.Event()
+
+        def _editor() -> None:
+            # Backspace from 20 -> 12 -> 8 while actively editing (fresh timestamps!)
+            for cnt in (12, 8):
+                time.sleep(0.05)
+                update_typing_signal("morgana", sid, "sofia", char_count=cnt, enabled=True)
+
+        threading.Thread(target=_editor, daemon=True).start()
+        schedule_buffering_reassessment(
+            entity_slug="morgana",
+            session_id=sid,
+            username="sofia",
+            initial_char_count=20,
+            initial_checked_at_utc="2026-12-04T23:05:00Z",
+            reassess_delay_seconds=0.07,
+            max_checks=2,
+            resolve_fn=lambda snap, meta: (resolved.append((snap, meta)), done_ev.set()),
+        )
+        assert done_ev.wait(timeout=2.0)
+        assert len(resolved) == 1
+        snap, meta = resolved[0]
+        assert meta["wake_reason"] == "max_checks_reached"
+        assert meta["still_active"] is True
+        assert "still_typing at max reassessment ceiling" in snap.to_prompt_line(reassessment=meta)

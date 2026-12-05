@@ -255,11 +255,11 @@
 
       function startBufferingReassessPoll(intervalMs) {
         stopBufferingReassessPoll();
-        var stepMs = Math.max(2500, Math.min(10000, Math.round((intervalMs || 8000) / 2)));
+        var stepMs = Math.max(1500, Math.min(2500, Math.round((intervalMs || 8000) / 4)));
         bufferingReassessAttempts = 0;
         bufferingReassessTimer = window.setInterval(function () {
           bufferingReassessAttempts += 1;
-          if (bufferingReassessAttempts > 24) {
+          if (bufferingReassessAttempts > 40) {
             stopBufferingReassessPoll();
             return;
           }
@@ -2050,9 +2050,12 @@
         var typingToggleBtn = document.getElementById("typing-signal-toggle");
         var chatInputEl = document.getElementById("chat-input");
         var composerFormEl = document.getElementById("composer-form");
+        var composerTypingSeqEl = document.getElementById("composer-typing-seq");
         if (typingToggleBtn && chatInputEl) {
           var typingUrl = typingToggleBtn.getAttribute("data-typing-url") || "";
           var typingStorageKey = "companion_typing_signal_enabled";
+          var typingSeq = 0;
+          var isSubmittingMessage = false;
           var isTypingShareEnabled = function () {
             try {
               return window.localStorage.getItem(typingStorageKey) !== "0";
@@ -2071,9 +2074,11 @@
           };
           var sendTypingPing = function (charCount, enabled) {
             if (!typingUrl) return;
+            typingSeq += 1;
             var payload = JSON.stringify({
               char_count: enabled ? Math.max(0, Number(charCount) || 0) : 0,
               enabled: Boolean(enabled),
+              seq: typingSeq,
             });
             fetch(typingUrl, {
               method: "POST",
@@ -2101,14 +2106,14 @@
               window.clearTimeout(typingDebounceId);
               typingDebounceId = null;
             }
-            if (!isTypingShareEnabled()) return;
+            if (!isTypingShareEnabled() || isSubmittingMessage) return;
             var curLen = (chatInputEl.value || "").length;
             lastTypingPingAt = Date.now();
             lastTypingPingLen = curLen;
             sendTypingPing(curLen, true);
           };
           chatInputEl.addEventListener("input", function () {
-            if (!isTypingShareEnabled()) return;
+            if (!isTypingShareEnabled() || isSubmittingMessage) return;
             var len = (chatInputEl.value || "").length;
             if (len === 0) {
               flushTypingPingNow();
@@ -2124,7 +2129,7 @@
             }
             typingDebounceId = window.setTimeout(function () {
               typingDebounceId = null;
-              if (!isTypingShareEnabled()) return;
+              if (!isTypingShareEnabled() || isSubmittingMessage) return;
               var curLen = (chatInputEl.value || "").length;
               if (curLen !== lastTypingPingLen) {
                 lastTypingPingAt = Date.now();
@@ -2151,24 +2156,49 @@
           });
 
           if (composerFormEl) {
-            composerFormEl.addEventListener("submit", function (ev) {
+            composerFormEl.addEventListener("htmx:configRequest", function (ev) {
               if (ev.defaultPrevented) return;
-              stopBufferingReassessPoll();
+              isSubmittingMessage = true;
               if (typingDebounceId !== null) {
                 window.clearTimeout(typingDebounceId);
                 typingDebounceId = null;
               }
+              typingSeq += 1;
+              if (composerTypingSeqEl) {
+                composerTypingSeqEl.value = String(typingSeq);
+              }
+              if (ev.detail && ev.detail.parameters) {
+                ev.detail.parameters["typing_seq"] = String(typingSeq);
+              }
               lastTypingPingLen = 0;
               lastTypingPingAt = Date.now();
-              if (isTypingShareEnabled()) {
-                sendTypingPing(0, true);
-              }
+            });
+            composerFormEl.addEventListener("htmx:sendError", function () {
+              isSubmittingMessage = false;
+            });
+            composerFormEl.addEventListener("htmx:timeout", function () {
+              isSubmittingMessage = false;
             });
           }
+
+          window.onComposerAfterRequest = function (successful) {
+            isSubmittingMessage = false;
+            if (successful) {
+              stopBufferingReassessPoll();
+              var postResetLen = (chatInputEl.value || "").length;
+              lastTypingPingLen = postResetLen;
+              lastTypingPingAt = Date.now();
+              if (isTypingShareEnabled()) {
+                sendTypingPing(postResetLen, true);
+              }
+            }
+          };
         } else if (composerFormEl) {
-          composerFormEl.addEventListener("submit", function () {
-            stopBufferingReassessPoll();
-          });
+          window.onComposerAfterRequest = function (successful) {
+            if (successful) {
+              stopBufferingReassessPoll();
+            }
+          };
         }
         {% endif %}
       });
