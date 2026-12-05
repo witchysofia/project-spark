@@ -43,6 +43,24 @@ def test_starter_browser_and_permanence_configs() -> None:
     assert bcfg.headless is False
     assert bcfg.max_open_tabs == 12
     assert bcfg.allow_guests is False
+    assert bcfg.reduce_automation_fingerprint is True
+
+    from companion.tools.browser_session import _build_playwright_launch_kwargs
+
+    kw = _build_playwright_launch_kwargs(bcfg, Path("data/browser_profile"))
+    assert kw["channel"] == "msedge"
+    assert kw["headless"] is False
+    assert kw["no_viewport"] is True
+    assert "--enable-automation" in kw["ignore_default_args"]
+    assert "--disable-blink-features=AutomationControlled" in kw["args"]
+
+    kw_raw = _build_playwright_launch_kwargs(
+        BrowserConfig(headless=True, reduce_automation_fingerprint=False),
+        Path("data/browser_profile"),
+    )
+    assert "no_viewport" not in kw_raw
+    assert "ignore_default_args" not in kw_raw
+    assert "args" not in kw_raw
 
     perm = json.loads((_REPO_ROOT / "config" / "permanence.json").read_text(encoding="utf-8"))
     assert perm["enabled"] is False

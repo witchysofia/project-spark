@@ -151,6 +151,7 @@ class BrowserConfig:
     allow_guests: bool = False
     idle_close_minutes: int = 30
     restore_tabs_on_start: bool = True
+    reduce_automation_fingerprint: bool = True
 
 
 def resolve_browser_config_path(cfg_path: str | Path | None = None) -> Path:
@@ -194,6 +195,7 @@ def load_browser_config(cfg_path: str | Path | None = None) -> BrowserConfig:
         allow_guests=bool(raw.get("allow_guests", False)),
         idle_close_minutes=max(0, int(raw.get("idle_close_minutes", 30))),
         restore_tabs_on_start=bool(raw.get("restore_tabs_on_start", True)),
+        reduce_automation_fingerprint=bool(raw.get("reduce_automation_fingerprint", True)),
     )
 
 
@@ -483,6 +485,23 @@ class FakeBrowserBackend:
         return list(self._history[-max(1, int(limit)) :])
 
 
+def _build_playwright_launch_kwargs(cfg: BrowserConfig, profile_path: Path) -> dict[str, Any]:
+    """Build Playwright `launch_persistent_context` options from `BrowserConfig`."""
+    launch_kwargs: dict[str, Any] = {
+        "user_data_dir": str(profile_path),
+        "headless": cfg.headless,
+        "accept_downloads": False,
+    }
+    if cfg.channel:
+        launch_kwargs["channel"] = cfg.channel
+    if not cfg.headless:
+        launch_kwargs["no_viewport"] = True
+    if cfg.reduce_automation_fingerprint:
+        launch_kwargs["ignore_default_args"] = ["--enable-automation"]
+        launch_kwargs["args"] = ["--disable-blink-features=AutomationControlled"]
+    return launch_kwargs
+
+
 class PlaywrightBrowserBackend:
     """Real Playwright persistent headed browser backend (runs strictly inside `BrowserWorkerThread`)."""
 
@@ -536,13 +555,7 @@ class PlaywrightBrowserBackend:
         profile_path = _resolve_repo_relative(self._cfg.profile_dir)
         profile_path.mkdir(parents=True, exist_ok=True)
         self._pw = sync_playwright().start()
-        launch_kwargs: dict[str, Any] = {
-            "user_data_dir": str(profile_path),
-            "headless": self._cfg.headless,
-            "accept_downloads": False,
-        }
-        if self._cfg.channel:
-            launch_kwargs["channel"] = self._cfg.channel
+        launch_kwargs = _build_playwright_launch_kwargs(self._cfg, profile_path)
         self._context = self._pw.chromium.launch_persistent_context(**launch_kwargs)
         self._context.route("**/*", self._route_guard)
         self._tabs.clear()

@@ -328,6 +328,7 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "max_open_tabs": raw.get("max_open_tabs", 12),
             "challenge_backoff_minutes": raw.get("challenge_backoff_minutes", 30),
             "allow_guests": bool(raw.get("allow_guests", False)),
+            "reduce_automation_fingerprint": bool(raw.get("reduce_automation_fingerprint", True)),
         }
     if filename == "permanence.json":
         feeds = raw.get("feeds") if isinstance(raw.get("feeds"), list) else []
