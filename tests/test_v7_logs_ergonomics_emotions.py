@@ -851,3 +851,77 @@ def test_fallback_classifier_and_reachout_prompt_honor_custom_emotions_md() -> N
     # Reach-out prompt Option B instructs inline emotion + emotion_reasoning.
     assert '"emotion":' in _REACHOUT_SYSTEM_SUFFIX
     assert '"emotion_reasoning":' in _REACHOUT_SYSTEM_SUFFIX
+
+
+def test_update_emotions_with_parallel_tool_call_keeps_tool_messages_contiguous(
+    tmp_path: Path,
+) -> None:
+    ws = _setup_workspace(tmp_path)
+    con = open_turns_db(ws["turns_db"])
+    try:
+        sess = create_session(con, title="Parallel emotions update", owner_username="sofia")
+        create_turn(con, session_id=sess["session_id"], role="user", content="Need more emotions")
+        pt = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+    finally:
+        con.close()
+
+    llm = ScriptedLLM(
+        stream_rounds=[
+            [
+                StreamChunk("text", "<shadow>Adding bittersweet alongside checking stances.</shadow>"),
+                StreamChunk(
+                    "done",
+                    tool_calls=(
+                        ToolCall(
+                            id="call_upd",
+                            name="update_emotions",
+                            arguments={
+                                "operation": "upsert_emotion",
+                                "label": "bittersweet",
+                                "description": "Warmth and ache arriving together.",
+                                "rationale": "Adding missing nuance.",
+                            },
+                        ),
+                        ToolCall(
+                            id="call_tel",
+                            name="read_telemetry_summary",
+                            arguments={"stream": "emotion"},
+                        ),
+                    ),
+                ),
+            ],
+            [
+                StreamChunk("text", "Added bittersweet.<emotion>bittersweet | settled after update</emotion>"),
+                StreamChunk("done"),
+            ],
+        ],
+        completions=[],
+    )
+    evs = list(
+        run_turn(
+            session_id=sess["session_id"],
+            turn_id=pt["turn_id"],
+            tier_id="cheap",
+            client=llm,
+            turns_db_path=ws["turns_db"],
+            locks_db_path=ws["locks_db"],
+            shelf_dir=ws["shelf_dir"],
+            library_dir=ws["library_dir"],
+            archive_dir=ws["archive_dir"],
+            backups_dir=ws["backups_dir"],
+            changes_dir=ws["changes_dir"],
+            logs_dir=ws["logs_dir"],
+        )
+    )
+    done_ev = next(e.data for e in evs if e.event == "done")
+    assert done_ev["emotion"] == "bittersweet"
+
+    # Verify Round 1 messages have BOTH tool responses contiguous right after assistant tool_calls
+    round1_msgs = llm.stream_calls[1]["messages"]
+    asst_idx = next(i for i, m in enumerate(round1_msgs) if m.get("role") == "assistant" and m.get("tool_calls"))
+    assert round1_msgs[asst_idx + 1]["role"] == "tool"
+    assert round1_msgs[asst_idx + 1]["tool_call_id"] == "call_upd"
+    assert round1_msgs[asst_idx + 2]["role"] == "tool"
+    assert round1_msgs[asst_idx + 2]["tool_call_id"] == "call_tel"
+    assert round1_msgs[asst_idx + 3]["role"] == "user"
+    assert "EMOTIONS UPDATED MID-TURN" in round1_msgs[asst_idx + 3]["content"]

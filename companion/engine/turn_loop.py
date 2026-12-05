@@ -3428,6 +3428,7 @@ def run_turn(
                     assistant_tool_msg["raw_assistant_blocks"] = list(round_raw_assistant_blocks)
                 messages.append(assistant_tool_msg)
                 round_annotated_results: list[dict[str, Any]] = []
+                emotions_updated_mid_turn = False
                 for tc in round_tool_calls:
                     raw_tool_result = _execute_tool_call(
                         tc,
@@ -3527,21 +3528,23 @@ def run_turn(
                     )
                     if tc.name == "update_emotions" and raw_tool_result.get("status") == "updated":
                         allowed_emotions = parse_emotions_shelf(shelf_dir=shelf_dir)
-                        updated_labels = ", ".join(allowed_emotions.keys()) if allowed_emotions else "neutral"
-                        # Append delta in Block 4 so Block 1 system prefix stays cache-identical!
-                        messages.append(
-                            {
-                                "role": "user",
-                                "content": (
-                                    "=== EMOTIONS UPDATED MID-TURN ===\n"
-                                    f"Your updated allowed <emotion> labels are now: {updated_labels}"
-                                ),
-                            }
-                        )
+                        emotions_updated_mid_turn = True
                     if read_no_reply_state["triggered"]:
                         break
                 if read_no_reply_state["triggered"]:
                     break
+                if emotions_updated_mid_turn:
+                    # Append AFTER every `role: "tool"` message so `tool_calls` -> `tool` stays contiguous.
+                    updated_labels = ", ".join(allowed_emotions.keys()) if allowed_emotions else "neutral"
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "=== EMOTIONS UPDATED MID-TURN ===\n"
+                                f"Your updated allowed <emotion> labels are now: {updated_labels}"
+                            ),
+                        }
+                    )
                 if (
                     active_speaker.is_primary
                     and block_filter("mistakes")
