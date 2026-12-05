@@ -1416,15 +1416,30 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
         if dispatch_delay_active:
             try:
                 from companion.engine.typing_state import (
+                    advance_burst_countdown,
                     cancel_buffering_reassessment,
                     mark_dispatch_superseded,
                     supersede_dispatch_waiters,
                 )
 
                 cancel_buffering_reassessment(ent_slug, session_id)
-                supersede_dispatch_waiters(ent_slug, session_id)
-                for old_tid in cancel_pending_session_assistant_turns(con, session_id):
+                superseded_w = supersede_dispatch_waiters(ent_slug, session_id)
+                cancelled_tids = cancel_pending_session_assistant_turns(con, session_id)
+                for old_tid in cancelled_tids:
                     mark_dispatch_superseded(ent_slug, old_tid)
+                base_wait_s = float(companion_cfg.typing_dispatch_delay_seconds)
+                burst_cap_s = max(
+                    base_wait_s,
+                    float(companion_cfg.typing_reassess_delay_seconds)
+                    * max(1, int(companion_cfg.typing_reassess_max_checks)),
+                )
+                advance_burst_countdown(
+                    ent_slug,
+                    session_id,
+                    base_delay_seconds=base_wait_s,
+                    max_burst_seconds=burst_cap_s,
+                    is_continuation=bool(superseded_w or cancelled_tids),
+                )
             except Exception:
                 pass
 
@@ -1776,20 +1791,39 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
         )
 
         # Optional dispatch delay + pure-Python active-typing hold (`sug_268d3d954c48`).
-        # Stays completely silent (0 LLM calls, hidden card, portrait calm, composer unlocked)
-        # while the primary host is actively typing/editing a follow-up message.
+        # Stage 1 uses a diminishing-returns burst countdown (bounded by `max_active_wait`) so
+        # rapid-fire sends cannot defer the LLM forever; Stage 2 preserves the full `max_active_wait`
+        # ceiling for single-box typing.
         held_for_active_typing = False
         hit_active_wait_ceiling = False
-        wait_started_m = time.monotonic()
+        hit_burst_wait_ceiling = False
+        burst_msg_count = 1
+        burst_started_m = time.monotonic()
+        typing_hold_started_m = burst_started_m
+        wait_started_m = burst_started_m
         if dispatch_delay_active:
             from companion.engine import typing_state as _ts_mod
             from companion.guards.db import cancel_pending_turn
 
             wait_ev = _ts_mod.register_dispatch_waiter(ent_slug, session_id, turn_id)
             last_keepalive_m = wait_started_m
+            max_active_wait = max(
+                float(companion_cfg.typing_dispatch_delay_seconds),
+                float(companion_cfg.typing_reassess_delay_seconds)
+                * max(1, int(companion_cfg.typing_reassess_max_checks)),
+            )
             try:
-                # Stage 1: initial dispatch delay so follow-up typing can begin registering.
-                init_deadline = wait_started_m + float(companion_cfg.typing_dispatch_delay_seconds)
+                burst_rec = _ts_mod.get_burst_countdown(ent_slug, session_id)
+                if burst_rec is not None:
+                    burst_started_m = float(burst_rec["started_m"])
+                    burst_ceiling_m = float(burst_rec["ceiling_m"])
+                    init_deadline = min(burst_ceiling_m, float(burst_rec["deadline_m"]))
+                    burst_msg_count = int(burst_rec["count"])
+                else:
+                    burst_ceiling_m = wait_started_m + max_active_wait
+                    init_deadline = wait_started_m + float(companion_cfg.typing_dispatch_delay_seconds)
+
+                # Stage 1: burst countdown with diminishing per-message additions.
                 while True:
                     remaining = init_deadline - time.monotonic()
                     if remaining <= 0:
@@ -1809,16 +1843,14 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                     if (now_m - last_keepalive_m) >= 1.5:
                         last_keepalive_m = now_m
                         yield ": keepalive\n\n"
+                if burst_msg_count > 1 and time.monotonic() >= burst_ceiling_m - 0.05:
+                    hit_burst_wait_ceiling = True
 
                 # Stage 2: while actively typing/editing (char_count > 0 and recent keystroke),
                 # keep waiting quietly in pure Python until they send, clear to 0, pause past
-                # idle grace, or hit the max active-wait ceiling.
+                # idle grace, or hit the configured single-box typing ceiling (e.g. 48s).
+                typing_hold_started_m = time.monotonic()
                 idle_grace = max(0.05, float(_ts_mod.ACTIVE_TYPING_IDLE_GRACE_SECONDS))
-                max_active_wait = max(
-                    float(companion_cfg.typing_dispatch_delay_seconds),
-                    float(companion_cfg.typing_reassess_delay_seconds)
-                    * max(1, int(companion_cfg.typing_reassess_max_checks)),
-                )
                 while True:
                     live_snap = _ts_mod.read_typing_snapshot(
                         ent_slug, session_id, speaker.username
@@ -1830,8 +1862,8 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                     ):
                         break
                     now_m = time.monotonic()
-                    total_waited = now_m - wait_started_m
-                    if total_waited >= max_active_wait:
+                    typing_waited = now_m - typing_hold_started_m
+                    if typing_waited >= max_active_wait:
                         hit_active_wait_ceiling = True
                         break
                     idle_s = max(0.0, time.time() - float(live_snap.updated_at))
@@ -1841,7 +1873,7 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                     step = min(
                         0.25,
                         max(0.02, idle_grace - idle_s),
-                        max(0.02, max_active_wait - total_waited),
+                        max(0.02, max_active_wait - typing_waited),
                     )
                     if wait_ev.wait(timeout=step):
                         con_cancel = open_turns_db()
@@ -1872,29 +1904,38 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                     '<span data-turn-status="superseded"></span>',
                 )
                 return
+            _ts_mod.clear_burst_countdown(ent_slug, session_id)
 
         typing_snap = None
         if typing_enabled_for_turn:
             from companion.engine.typing_state import read_typing_snapshot
 
             typing_snap = read_typing_snapshot(ent_slug, session_id, speaker.username)
+            hold_notes: list[str] = []
+            if hit_burst_wait_ceiling:
+                burst_span_int = max(1, int(round(time.monotonic() - burst_started_m)))
+                hold_notes.append(
+                    f"burst wait ceiling reached after {burst_msg_count} messages ({burst_span_int}s)"
+                )
             if (
                 held_for_active_typing
                 and typing_snap.enabled
                 and not typing_snap.stale
                 and (typing_snap.char_count or 0) > 0
             ):
-                total_waited_int = max(1, int(round(time.monotonic() - wait_started_m)))
+                total_waited_int = max(1, int(round(time.monotonic() - typing_hold_started_m)))
                 if hit_active_wait_ceiling:
-                    typing_snap = typing_snap.with_hold_note(
+                    hold_notes.append(
                         f"actively typing for {total_waited_int}s; max pre-read hold ceiling reached — "
                         "you may answer or call mark_read_no_reply(silence_kind='buffering') to rest passively"
                     )
                 else:
                     idle_int = max(1, int(round(max(0.0, time.time() - float(typing_snap.updated_at)))))
-                    typing_snap = typing_snap.with_hold_note(
+                    hold_notes.append(
                         f"held {total_waited_int}s while typing, now paused ~{idle_int}s"
                     )
+            if hold_notes:
+                typing_snap = typing_snap.with_hold_note("; ".join(hold_notes))
 
         debug_flag_enabled = is_native_thinking_debug_enabled()
         track_thinking = speaker.is_primary and debug_flag_enabled

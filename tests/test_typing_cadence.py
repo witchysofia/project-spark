@@ -603,7 +603,7 @@ class TestDispatchDelayUiAndBurstSuperseding:
         ws = _setup_room(
             tmp_path,
             typing_indicator_enabled=True,
-            typing_dispatch_delay_seconds=0.10,
+            typing_dispatch_delay_seconds=0.25,
             typing_reassess_delay_seconds=2.0,
             typing_reassess_max_checks=2,
         )
@@ -826,3 +826,143 @@ class TestDispatchDelayUiAndBurstSuperseding:
         )
         b3 = str(llm.stream_calls[0]["messages"][-1]["content"])
         assert "composer_typing: 19 chars in send box" in b3
+
+    def test_burst_countdown_diminishing_additions_and_ceiling_then_fresh_reset(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from companion.engine.typing_state import (
+            advance_burst_countdown,
+            clear_burst_countdown,
+            get_burst_countdown,
+        )
+
+        # Unit verification of diminishing returns (+5.0, +2.5, +1.25...) and hard ceiling (18.0s)
+        sid = "sess_burst_math"
+        r1 = advance_burst_countdown(
+            "morgana",
+            sid,
+            base_delay_seconds=10.0,
+            max_burst_seconds=18.0,
+            is_continuation=False,
+            now_monotonic=100.0,
+        )
+        assert r1["count"] == 1
+        assert r1["deadline_m"] == 110.0
+        assert r1["ceiling_m"] == 118.0
+
+        # Message 2 arrives at t=109.0 (1s left) -> adds 5.0s -> deadline 115.0 (6s left)
+        r2 = advance_burst_countdown(
+            "morgana",
+            sid,
+            base_delay_seconds=10.0,
+            max_burst_seconds=18.0,
+            is_continuation=True,
+            now_monotonic=109.0,
+        )
+        assert r2["count"] == 2
+        assert r2["deadline_m"] == 115.0
+
+        # Message 3 arrives at t=114.0 (1s left) -> adds 2.5s -> deadline 117.5 (3.5s left)
+        r3 = advance_burst_countdown(
+            "morgana",
+            sid,
+            base_delay_seconds=10.0,
+            max_burst_seconds=18.0,
+            is_continuation=True,
+            now_monotonic=114.0,
+        )
+        assert r3["count"] == 3
+        assert r3["deadline_m"] == 117.5
+
+        # Message 4 arrives at t=117.0 (0.5s left) -> +1.25s would be 118.75, clamped at ceiling 118.0
+        r4 = advance_burst_countdown(
+            "morgana",
+            sid,
+            base_delay_seconds=10.0,
+            max_burst_seconds=18.0,
+            is_continuation=True,
+            now_monotonic=117.0,
+        )
+        assert r4["count"] == 4
+        assert r4["deadline_m"] == 118.0
+
+        # Clearing once read starts makes next message start a fresh 10.0s countdown
+        clear_burst_countdown("morgana", sid)
+        assert get_burst_countdown("morgana", sid) is None
+        r_fresh = advance_burst_countdown(
+            "morgana",
+            sid,
+            base_delay_seconds=10.0,
+            max_burst_seconds=18.0,
+            is_continuation=False,
+            now_monotonic=150.0,
+        )
+        assert r_fresh["count"] == 1
+        assert r_fresh["deadline_m"] == 160.0
+
+        # Integration check: stream_turn_view wakes cleanly within bounded burst countdown
+        ws = _setup_room(
+            tmp_path,
+            typing_indicator_enabled=True,
+            typing_dispatch_delay_seconds=0.20,
+            typing_reassess_delay_seconds=2.0,
+            typing_reassess_max_checks=1,
+        )
+        con = open_turns_db(ws["turns_db"])
+        try:
+            sid_int = create_session(con, owner_username="sofia", title="Burst Cap")["session_id"]
+        finally:
+            con.close()
+
+        User = get_user_model()
+        sofia, _ = User.objects.get_or_create(username="sofia")
+        sofia.set_password("pw")
+        sofia.save()
+
+        llm = _ScriptedTypingLLM(
+            stream_rounds=[
+                [
+                    StreamChunk(
+                        kind="text",
+                        text="<shadow>burst finished</shadow>\nGot all four.\n<emotion>neutral | ready</emotion>",
+                    ),
+                    StreamChunk(
+                        kind="done",
+                        prompt_tokens=15,
+                        completion_tokens=6,
+                        model="deepseek-flash",
+                        endpoint="https://api.deepseek.com",
+                    ),
+                ]
+            ]
+        )
+        monkeypatch.setattr("companion.views.get_llm_client", lambda: llm)
+
+        with override_settings(
+            BASE_DIR=tmp_path,
+            COMPANION_CONFIG_DIR=ws["cfg_dir"],
+            COMPANION_DATA_DIR=ws["data_dir"],
+        ):
+            client = Client()
+            client.force_login(sofia)
+            import re
+
+            last_tid = ""
+            for i in range(4):
+                r_p = client.post(f"/sessions/{sid_int}/messages/", {"message": f"msg {i+1}"})
+                assert r_p.status_code == 200
+                last_tid = re.search(r'data-turn-id="([a-f0-9]+)"', r_p.content.decode("utf-8")).group(1)
+                time.sleep(0.04)
+
+            rec = get_burst_countdown("default", sid_int)
+            assert rec is not None
+            assert rec["count"] == 4
+
+            t_stream_start = time.monotonic()
+            r_stream = client.get(f"/turns/{last_tid}/stream/")
+            assert r_stream.status_code == 200
+            sse_text = b"".join(r_stream.streaming_content).decode("utf-8")
+            stream_elapsed = time.monotonic() - t_stream_start
+            assert stream_elapsed < 1.5
+            assert "Got all four." in sse_text
+            assert get_burst_countdown("default", sid_int) is None

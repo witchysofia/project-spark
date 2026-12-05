@@ -126,6 +126,7 @@ def _format_utc(now_utc: dt.datetime | None = None) -> str:
 _LOCK = threading.Lock()
 _TYPING_SIGNALS: dict[tuple[str, str, str], dict[str, Any]] = {}
 _DISPATCH_WAITERS: dict[tuple[str, str], dict[str, threading.Event]] = {}
+_BURST_COUNTDOWNS: dict[tuple[str, str], dict[str, Any]] = {}
 _SUPERSEDED_TURNS: dict[tuple[str, str], float] = {}
 _REASSESS_EVENTS: dict[tuple[str, str], threading.Event] = {}
 _SUPERSEDED_TTL_SECONDS = 120.0
@@ -443,6 +444,79 @@ def schedule_buffering_reassessment(
     return t
 
 
+def advance_burst_countdown(
+    entity_slug: str,
+    session_id: str,
+    *,
+    base_delay_seconds: float,
+    max_burst_seconds: float,
+    is_continuation: bool,
+    now_monotonic: float | None = None,
+) -> dict[str, Any]:
+    """Start or extend a diminishing-returns burst countdown for `(entity_slug, session_id)`.
+
+    Message 1 starts counting down from `base_delay_seconds` (bounded by `max_burst_seconds`).
+    Each subsequent message `k >= 2` in the same unstarted burst adds `base_delay_seconds * 0.5**(k-1)`,
+    clamped so remaining wait never exceeds `base_delay_seconds` and the total burst span never
+    exceeds `max_burst_seconds`.
+    """
+    skey = _sess_key(entity_slug, session_id)
+    now_m = float(now_monotonic) if now_monotonic is not None else time.monotonic()
+    base_s = max(0.0, float(base_delay_seconds))
+    cap_s = max(base_s, float(max_burst_seconds))
+
+    with _LOCK:
+        existing = _BURST_COUNTDOWNS.get(skey) if is_continuation else None
+        if existing is None:
+            started_m = now_m
+            ceiling_m = started_m + cap_s
+            deadline_m = min(ceiling_m, now_m + base_s)
+            rec = {
+                "started_m": started_m,
+                "ceiling_m": ceiling_m,
+                "deadline_m": deadline_m,
+                "count": 1,
+                "last_added_s": base_s,
+            }
+            _BURST_COUNTDOWNS[skey] = rec
+            return dict(rec)
+
+        count = int(existing["count"]) + 1
+        started_m = float(existing["started_m"])
+        ceiling_m = float(existing["ceiling_m"])
+        prev_deadline_m = float(existing["deadline_m"])
+        remaining_s = max(0.0, prev_deadline_m - now_m)
+        bonus_s = base_s * (0.5 ** (count - 1))
+        next_remaining_s = min(base_s, remaining_s + bonus_s)
+        next_deadline_m = min(ceiling_m, now_m + next_remaining_s)
+        rec = {
+            "started_m": started_m,
+            "ceiling_m": ceiling_m,
+            "deadline_m": next_deadline_m,
+            "count": count,
+            "last_added_s": round(max(0.0, next_deadline_m - prev_deadline_m), 4)
+            if next_deadline_m > prev_deadline_m
+            else 0.0,
+        }
+        _BURST_COUNTDOWNS[skey] = rec
+        return dict(rec)
+
+
+def get_burst_countdown(entity_slug: str, session_id: str) -> dict[str, Any] | None:
+    """Return a copy of the active burst countdown for `(entity_slug, session_id)` if present."""
+    skey = _sess_key(entity_slug, session_id)
+    with _LOCK:
+        rec = _BURST_COUNTDOWNS.get(skey)
+        return dict(rec) if rec is not None else None
+
+
+def clear_burst_countdown(entity_slug: str, session_id: str) -> None:
+    """Clear the active burst countdown once a turn actually proceeds to read/run."""
+    skey = _sess_key(entity_slug, session_id)
+    with _LOCK:
+        _BURST_COUNTDOWNS.pop(skey, None)
+
+
 def clear_all_typing_state() -> None:
     """Test helper: cancel all active timers and clear in-memory state."""
     with _LOCK:
@@ -453,5 +527,6 @@ def clear_all_typing_state() -> None:
             for ev in bucket.values():
                 ev.set()
         _DISPATCH_WAITERS.clear()
+        _BURST_COUNTDOWNS.clear()
         _SUPERSEDED_TURNS.clear()
         _TYPING_SIGNALS.clear()
