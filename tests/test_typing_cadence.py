@@ -650,9 +650,12 @@ class TestDispatchDelayUiAndBurstSuperseding:
 
             asst_id = re.search(r'data-turn-id="([a-f0-9]+)"', r1.content.decode("utf-8")).group(1)
 
-            # Simulate continuous typing + a backspace (30 -> 18 -> 45) for ~0.35s, then pause
+            # Seed active typing right as SSE connects so Stage 2 never races POST turnaround,
+            # then continue typing + a backspace (30 -> 18 -> 45) for ~0.32s before pausing.
+            update_typing_signal("default", sid, "sofia", char_count=10, enabled=True)
+
             def _keep_typing() -> None:
-                for cnt in (10, 30, 18, 45):
+                for cnt in (22, 30, 18, 45):
                     time.sleep(0.08)
                     update_typing_signal("default", sid, "sofia", char_count=cnt, enabled=True)
 
