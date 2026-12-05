@@ -121,6 +121,10 @@ from companion.memory.associative import (
     recall_associative_memories,
 )
 from companion.memory.stats import load_decision_events, record_decision_event
+from companion.memory.autonomy import (
+    READ_RECENT_CHANGES_TOOL_SCHEMA,
+    make_read_recent_changes_tool_handler,
+)
 from companion.memory.cache_telemetry import (
     build_prompt_segments,
     record_cache_telemetry_event,
@@ -134,6 +138,7 @@ from companion.memory.emotion_telemetry import (
     record_emotion_telemetry_event,
 )
 from companion.memory.format_failures import (
+    find_format_failure_for_turn,
     record_format_failure_event,
     summarize_recent_format_failures,
 )
@@ -149,6 +154,7 @@ from companion.memory.changelog import (
     make_read_changelog_tool_handler,
     mark_changelog_events_seen,
     render_unseen_changelog_block,
+    summarize_recent_shelf_changes,
     sync_changelog,
 )
 from companion.memory.diary import (
@@ -1038,6 +1044,9 @@ def _build_runtime_inventory(
     typing_snapshot: Any | None = None,
     typing_reassessment: dict[str, Any] | None = None,
     incoming_burst_line: str = "",
+    session_id: str = "",
+    changelog_path: str | Path | None = None,
+    prev_assistant_turn_id: str = "",
 ) -> str:
     """Build a `[RUNTIME INVENTORY]` snapshot (measured once at turn start in Block 3)."""
     utc_dt = (
@@ -1205,6 +1214,39 @@ def _build_runtime_inventory(
                 lines.append(str(fmt_summary["inventory_line"]))
             except Exception:
                 pass
+            if prev_assistant_turn_id:
+                try:
+                    prev_fmt = find_format_failure_for_turn(
+                        prev_assistant_turn_id,
+                        stats_dir=stats_dir,
+                    )
+                    if prev_fmt is not None:
+                        lines.append(str(prev_fmt["notice_line"]))
+                except Exception:
+                    pass
+            try:
+                sess_start_ts: float | None = None
+                if turns_con is not None and session_id:
+                    row_s0 = turns_con.execute(
+                        "SELECT MIN(started_at) FROM turns WHERE session_id = ? AND status != 'pending'",
+                        (session_id,),
+                    ).fetchone()
+                    if row_s0 and row_s0[0] is not None:
+                        sess_start_ts = float(row_s0[0])
+                eff_cl_path = (
+                    Path(changelog_path)
+                    if changelog_path is not None
+                    else (shelf.files[0].path.parent.parent / "changelog.json" if shelf.files else None)
+                )
+                shelf_changes_line = summarize_recent_shelf_changes(
+                    changelog_path=eff_cl_path,
+                    session_started_at=sess_start_ts,
+                    now_utc=utc_dt,
+                )
+                if shelf_changes_line:
+                    lines.append(shelf_changes_line)
+            except Exception:
+                pass
             fmt_on = bool(
                 getattr(companion_cfg, "format_shelf_enabled", shelf.format_shelf_active)
                 if companion_cfg is not None
@@ -1238,53 +1280,53 @@ def _build_runtime_inventory(
             pass
     if incoming_burst_line:
         lines.append(incoming_burst_line)
-        if turns_con is not None:
-            try:
-                recent_s = list_sessions_with_counts(
-                    turns_con,
-                    owner_username=speaker.username,
-                    limit=3,
-                )
-                if not recent_s:
-                    recent_s = list_sessions_with_counts(turns_con, limit=3)
-                if recent_s:
-                    s_parts: list[str] = []
-                    for s in recent_s:
-                        ts_raw = s.get("updated_at") if s.get("updated_at") is not None else s.get("updated_at_utc")
-                        ts_label = format_dual_timestamp(ts_raw, timezone_name=timezone_name) or str(s.get("updated_at_utc") or "")
-                        base_s = f"{s['session_id']}:{s['title'][:28]} ({s['turn_count']}t, {ts_label})"
-                        last_two = get_session_turns_window(turns_con, s["session_id"], limit=2)
-                        if last_two:
-                            snips: list[str] = []
-                            for idx, trow in enumerate(last_two):
-                                who = speaker.display_name if trow.get("role") == "user" else shelf.companion_name
-                                raw_turn_text = _sanitize_leaked_tool_markup(
-                                    str(trow.get("content") or "")
-                                )
-                                trow_atts = parse_attachments_json(trow.get("attachments_json"))
-                                if trow_atts:
-                                    att_tag = f"[Image(s): {format_attachments_label(trow_atts)}]"
-                                    raw_turn_text = f"{raw_turn_text} {att_tag}".strip()
-                                snip = _format_turn_edge_snippet(raw_turn_text)
-                                snips.append(f'{idx}:"{who}: {snip}"')
-                            base_s += f" last_turns_summary({';'.join(snips)})"
-                        s_parts.append(base_s)
-                    lines.append("recent_sessions: " + " | ".join(s_parts))
-            except Exception:
-                pass
-        if locks_con is not None:
-            try:
-                active_sups = list_active_suppressions(locks_con, now=utc_dt.timestamp())
-                if active_sups:
-                    sup_parts = [
-                        f"{s['target_channel']}({s['mode']},{s['reason']},{int(round(s['remaining_s']))}s)"
-                        for s in active_sups[:6]
-                    ]
-                    if len(active_sups) > 6:
-                        sup_parts.append(f"+{len(active_sups) - 6} more")
-                    lines.append("active_suppressions: " + ", ".join(sup_parts))
-            except Exception:
-                pass
+    if turns_con is not None:
+        try:
+            recent_s = list_sessions_with_counts(
+                turns_con,
+                owner_username=speaker.username,
+                limit=3,
+            )
+            if not recent_s:
+                recent_s = list_sessions_with_counts(turns_con, limit=3)
+            if recent_s:
+                s_parts: list[str] = []
+                for s in recent_s:
+                    ts_raw = s.get("updated_at") if s.get("updated_at") is not None else s.get("updated_at_utc")
+                    ts_label = format_dual_timestamp(ts_raw, timezone_name=timezone_name) or str(s.get("updated_at_utc") or "")
+                    base_s = f"{s['session_id']}:{s['title'][:28]} ({s['turn_count']}t, {ts_label})"
+                    last_two = get_session_turns_window(turns_con, s["session_id"], limit=2)
+                    if last_two:
+                        snips: list[str] = []
+                        for idx, trow in enumerate(last_two):
+                            who = speaker.display_name if trow.get("role") == "user" else shelf.companion_name
+                            raw_turn_text = _sanitize_leaked_tool_markup(
+                                str(trow.get("content") or "")
+                            )
+                            trow_atts = parse_attachments_json(trow.get("attachments_json"))
+                            if trow_atts:
+                                att_tag = f"[Image(s): {format_attachments_label(trow_atts)}]"
+                                raw_turn_text = f"{raw_turn_text} {att_tag}".strip()
+                            snip = _format_turn_edge_snippet(raw_turn_text)
+                            snips.append(f'{idx}:"{who}: {snip}"')
+                        base_s += f" last_turns_summary({';'.join(snips)})"
+                    s_parts.append(base_s)
+                lines.append("recent_sessions: " + " | ".join(s_parts))
+        except Exception:
+            pass
+    if locks_con is not None:
+        try:
+            active_sups = list_active_suppressions(locks_con, now=utc_dt.timestamp())
+            if active_sups:
+                sup_parts = [
+                    f"{s['target_channel']}({s['mode']},{s['reason']},{int(round(s['remaining_s']))}s)"
+                    for s in active_sups[:6]
+                ]
+                if len(active_sups) > 6:
+                    sup_parts.append(f"+{len(active_sups) - 6} more")
+                lines.append("active_suppressions: " + ", ".join(sup_parts))
+        except Exception:
+            pass
     lines.append(f"outbound_enabled: {out_str}")
     vision_tag = "vision" if supports_vision else "text-only"
     lines.append(f"active_chip: {chip_id} ({model}, {vision_tag})")
@@ -1646,6 +1688,11 @@ def _make_default_tool_handlers(
             changelog_path=changelog_path
         )
 
+        schemas.append(READ_RECENT_CHANGES_TOOL_SCHEMA)
+        handlers["read_recent_changes"] = make_read_recent_changes_tool_handler(
+            changes_dir=changes_dir
+        )
+
         schemas.append(FILE_DESIGN_OBJECTION_TOOL_SCHEMA)
         handlers["file_design_objection"] = make_file_design_objection_tool_handler(
             objections_dir=objections_dir
@@ -1711,6 +1758,7 @@ def _make_default_tool_handlers(
             shelf_dir=shelf_dir,
             backups_dir=backups_dir,
             changes_dir=changes_dir,
+            changelog_path=changelog_path,
             now_fn=now_fn,
         )
 
@@ -2925,6 +2973,13 @@ def run_turn(
             typing_snapshot=effective_typing_snapshot,
             typing_reassessment=effective_typing_reassessment,
             incoming_burst_line=_build_incoming_burst_line(selected_turns),
+            session_id=session_id,
+            changelog_path=effective_changelog_path,
+            prev_assistant_turn_id=(
+                str(completed_assistant_before[-1].get("turn_id") or "")
+                if completed_assistant_before
+                else ""
+            ),
         )
 
         # Log native_thinking_debug state initialization / transitions with turn_id (`sug_8de7196616dd`).

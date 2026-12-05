@@ -180,3 +180,120 @@ def summarize_recent_format_failures(
         "last_timestamp_utc": str(last.get("timestamp_utc") or ""),
         "inventory_line": line,
     }
+
+
+def find_format_failure_for_turn(
+    turn_id: str,
+    *,
+    stats_dir: str | Path | None = None,
+    lookback: int = 50,
+) -> dict[str, Any] | None:
+    """Return a concise in-band notice dict if `turn_id` logged a format failure, else None."""
+    target = str(turn_id or "").strip()
+    if not target:
+        return None
+    recent = load_format_failure_events(stats_dir=stats_dir, limit=max(1, int(lookback)))
+    match: dict[str, Any] | None = None
+    for ev in reversed(recent):
+        if str(ev.get("turn_id") or "").strip() == target:
+            match = ev
+            break
+    if match is None:
+        return None
+
+    ts_utc = str(match.get("timestamp_utc") or "")
+    reason = str(match.get("primary_reason") or "format_error").strip()
+    assertions = [str(a) for a in (match.get("failed_assertions") or []) if str(a).strip()]
+    rescued = bool(match.get("rescued_by_parser", False))
+    fallback = bool(match.get("fallback_used", False))
+    reemit_tried = bool(match.get("reemit_attempted", False))
+    reemit_ok = bool(match.get("reemit_succeeded", False))
+    assert_str = ",".join(assertions) if assertions else reason
+    notice_line = (
+        f"prev_turn_format_notice: your last reply ({target[:8]} at {ts_utc or 'unknown'}) "
+        f"recorded {reason} (assertions={assert_str}; "
+        f"rescued_by_parser={'true' if rescued else 'false'}; "
+        f"fallback_used={'true' if fallback else 'false'}; "
+        f"reemit_attempted={'true' if reemit_tried else 'false'}; entity-scoped)"
+    )
+    return {
+        "turn_id": target,
+        "timestamp_utc": ts_utc,
+        "primary_reason": reason,
+        "failed_assertions": assertions,
+        "rescued_by_parser": rescued,
+        "fallback_used": fallback,
+        "reemit_attempted": reemit_tried,
+        "reemit_succeeded": reemit_ok,
+        "notice_line": notice_line,
+    }
+
+
+def summarize_format_failures_for_tool(
+    *,
+    stats_dir: str | Path | None = None,
+    recent_limit: int = 10,
+    max_age_hours: int = DEFAULT_MAX_AGE_HOURS,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Summarize entity-scoped `format_failures.jsonl` for `read_telemetry_summary(stream='format')`."""
+    all_events = load_format_failure_events(stats_dir=stats_dir)
+    ref_now = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=dt.timezone.utc)
+    else:
+        ref_now = ref_now.astimezone(dt.timezone.utc)
+    cutoff = ref_now - dt.timedelta(hours=max(1, int(max_age_hours)))
+
+    by_reason: dict[str, int] = {}
+    recent_72h = 0
+    fallback_total = 0
+    rescued_total = 0
+    reemit_attempted_total = 0
+    for ev in all_events:
+        reason = str(ev.get("primary_reason") or "unknown")
+        by_reason[reason] = by_reason.get(reason, 0) + 1
+        if ev.get("fallback_used"):
+            fallback_total += 1
+        if ev.get("rescued_by_parser"):
+            rescued_total += 1
+        if ev.get("reemit_attempted"):
+            reemit_attempted_total += 1
+        ev_dt = _parse_iso_utc(ev.get("timestamp_utc"))
+        if ev_dt is None or ev_dt >= cutoff:
+            recent_72h += 1
+
+    limit = max(1, min(50, int(recent_limit or 10)))
+    recent_rows = [
+        {
+            "timestamp_utc": str(ev.get("timestamp_utc") or ""),
+            "turn_id": str(ev.get("turn_id") or ""),
+            "session_id": str(ev.get("session_id") or ""),
+            "chip_id": str(ev.get("chip_id") or ""),
+            "model": str(ev.get("model") or ""),
+            "primary_reason": str(ev.get("primary_reason") or ""),
+            "failed_assertions": list(ev.get("failed_assertions") or []),
+            "rescued_by_parser": bool(ev.get("rescued_by_parser", False)),
+            "fallback_used": bool(ev.get("fallback_used", False)),
+            "reemit_attempted": bool(ev.get("reemit_attempted", False)),
+            "reemit_succeeded": bool(ev.get("reemit_succeeded", False)),
+            "status_after": str(ev.get("status_after") or "done"),
+        }
+        for ev in all_events[-limit:]
+    ]
+    return {
+        "ok": True,
+        "evidence": "MEASURED",
+        "stream": "format",
+        "entity_scoped": True,
+        "summary": {
+            "total_events": len(all_events),
+            "recent_72h_count": recent_72h,
+            "fallback_count": fallback_total,
+            "rescued_by_parser_count": rescued_total,
+            "reemit_attempted_count": reemit_attempted_total,
+            "by_primary_reason": by_reason,
+        },
+        "recent": recent_rows,
+        "recent_returned": len(recent_rows),
+    }

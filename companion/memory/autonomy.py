@@ -893,6 +893,7 @@ def revert_change_to_backup(
     shelf_dir: str | Path | None = None,
     backups_dir: str | Path | None = None,
     changes_dir: str | Path | None = None,
+    changelog_path: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """1-click restore from out-of-band backup (or remove brand-new file), queuing reason for Azoth."""
@@ -930,6 +931,41 @@ def revert_change_to_backup(
         )
         if restored.strip():
             _atomic_write_text(emo_file, restored)
+            try:
+                from companion.memory.changelog import record_changelog_event, refresh_shelf_hash
+
+                eff_cl = (
+                    Path(changelog_path)
+                    if changelog_path is not None
+                    else (
+                        Path(shelf_dir).parent / "changelog.json"
+                        if shelf_dir is not None
+                        else (
+                            Path(changes_dir).parent / "changelog.json"
+                            if changes_dir is not None
+                            else None
+                        )
+                    )
+                )
+                record_changelog_event(
+                    event_id=f"shelf:emotions:revert:{change_id}:{ts_dt.strftime('%Y%m%d%H%M%S')}",
+                    source="shelf_direct",
+                    title="data/shelf/emotions.md reverted to backup",
+                    details=[
+                        f"change_id: {change_id}",
+                        "reverted_by: host",
+                        f"reason: {clean_reason[:180]}",
+                    ],
+                    changelog_path=eff_cl,
+                    now_utc=ts_dt,
+                )
+                refresh_shelf_hash(
+                    EMOTIONS_SHELF_FILENAME,
+                    restored,
+                    changelog_path=eff_cl,
+                )
+            except Exception:
+                pass
     else:
         norm_block = normalize_autonomous_block_id(block_id)
         lib_dir = resolve_library_dir(library_dir)
@@ -1060,3 +1096,87 @@ def respond_to_flagged_change(
         "review_status": rec["review_status"],
         "follow_up_change_id": follow_up_change_id,
     }
+
+
+READ_RECENT_CHANGES_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "read_recent_changes",
+    "description": (
+        "Read-only primary-user tool: inspect your own autonomous `data/changes/` audit feed "
+        "(Tier 2 blocks and `shelf:emotions`) including Sofia's host review status, review timestamps, "
+        "host comments (`sofia_comment`), and your recorded responses — complementary to `read_changelog`."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "block_id": {
+                "type": "string",
+                "description": "Optional block filter (e.g. 'shelf:emotions', 'positions', 'threads', 'mistakes').",
+            },
+            "review_status": {
+                "type": "string",
+                "enum": ["all", "unreviewed", "acknowledged", "flagged_for_revision", "reverted"],
+                "description": "Optional host review status filter (default 'all').",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum most recent records to return (1 to 30, default 10).",
+            },
+        },
+    },
+}
+
+
+def make_read_recent_changes_tool_handler(
+    *,
+    changes_dir: str | Path | None = None,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    def _handler(args: dict[str, Any]) -> dict[str, Any]:
+        raw_bid = str(args.get("block_id") or "").strip() or None
+        raw_status = str(args.get("review_status") or "all").strip()
+        eff_status = None if not raw_status or raw_status == "all" else raw_status
+        try:
+            limit = max(1, min(30, int(args.get("limit", 10))))
+        except (TypeError, ValueError):
+            limit = 10
+
+        all_matching = list_autonomous_changes(
+            changes_dir=changes_dir,
+            review_status=eff_status,
+            block_id=raw_bid,
+        )
+        sliced = all_matching[:limit]
+        out_rows: list[dict[str, Any]] = []
+        for rec in sliced:
+            rev_at_raw = rec.get("reviewed_at")
+            rev_at_utc = ""
+            if isinstance(rev_at_raw, (int, float)) and float(rev_at_raw) > 0:
+                rev_at_utc = dt.datetime.fromtimestamp(
+                    float(rev_at_raw), tz=dt.timezone.utc
+                ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            diff_obj = rec.get("diff") if isinstance(rec.get("diff"), dict) else {}
+            out_rows.append(
+                {
+                    "change_id": str(rec.get("change_id") or ""),
+                    "block_id": str(rec.get("block_id") or ""),
+                    "target_path": str(rec.get("target_path") or ""),
+                    "operation": str(rec.get("operation") or ""),
+                    "source": str(rec.get("source") or ""),
+                    "timestamp_utc": str(rec.get("timestamp_utc") or ""),
+                    "rationale": str(rec.get("rationale") or "")[:240],
+                    "review_status": str(rec.get("review_status") or "unreviewed"),
+                    "reviewed_at_utc": rev_at_utc,
+                    "sofia_comment": str(rec.get("sofia_comment") or ""),
+                    "azoth_decision": str(rec.get("azoth_decision") or ""),
+                    "diff_summary": {
+                        "claim_id": str(diff_obj.get("claim_id") or ""),
+                        "after": str(diff_obj.get("after") or "")[:200],
+                    },
+                }
+            )
+        return {
+            "changes": out_rows,
+            "returned": len(out_rows),
+            "total_matching": len(all_matching),
+        }
+
+    return _handler

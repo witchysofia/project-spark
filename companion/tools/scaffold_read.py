@@ -865,10 +865,10 @@ def read_telemetry_summary(
 ) -> dict[str, Any]:
     """Return measured aggregate statistics + recent numeric/label rows (zero raw prose)."""
     clean_stream = str(stream or "").strip().lower()
-    if clean_stream not in ("cache", "emotion", "associative", "utilization"):
+    if clean_stream not in ("cache", "emotion", "associative", "utilization", "format"):
         err = (
             f"unsupported telemetry stream {clean_stream!r}; "
-            "expected 'cache', 'emotion', 'associative', or 'utilization'"
+            "expected 'cache', 'emotion', 'associative', 'utilization', or 'format'"
         )
         _audit_log(
             tool="read_telemetry_summary",
@@ -1011,6 +1011,28 @@ def read_telemetry_summary(
             "recent": recent,
             "recent_returned": len(recent),
         }
+
+    if clean_stream == "format":
+        from companion.memory.format_failures import summarize_format_failures_for_tool
+
+        payload = summarize_format_failures_for_tool(
+            stats_dir=stats_dir,
+            recent_limit=limit,
+            now_utc=now_utc,
+        )
+        _audit_log(
+            tool="read_telemetry_summary",
+            status="ok",
+            detail={
+                "stream": "format",
+                "total_events": payload["summary"]["total_events"],
+                "recent_returned": payload["recent_returned"],
+            },
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=now_utc,
+        )
+        return payload
 
     if clean_stream == "associative":
         import statistics
@@ -1610,9 +1632,9 @@ SCAFFOLD_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "properties": {
                 "stream": {
                     "type": "string",
-                    "enum": ["cache", "emotion", "associative", "utilization"],
+                    "enum": ["cache", "emotion", "associative", "utilization", "format"],
                     "description": (
-                        "Telemetry stream to summarize ('cache', 'emotion', 'associative', or 'utilization')."
+                        "Telemetry stream to summarize ('cache', 'emotion', 'associative', 'utilization', or 'format')."
                     ),
                 },
                 "recent_limit": {
