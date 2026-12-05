@@ -75,6 +75,7 @@ from companion.guards.engine_policy import (
 )
 from companion.guards.workload_budgets import (
     check_workload_budget,
+    is_workload_switched_off,
     record_workload_usage,
 )
 from companion.llm.client import CompletionResult, LLMClient, is_abnormal_finish_reason
@@ -2618,6 +2619,11 @@ def _execute_emotions_action(
             {"operation": op_v, "label": lbl_v, "description": desc_v, "rationale": rat_v},
             shelf_dir=shelf_dir,
         )
+        eff_cl_refl = (
+            Path(shelf_dir).parent / "changelog.json"
+            if shelf_dir is not None
+            else (Path(changes_dir).parent / "changelog.json" if changes_dir is not None else None)
+        )
         out = update_emotions_shelf(
             operation=op_v,
             label=lbl_v,
@@ -2627,6 +2633,7 @@ def _execute_emotions_action(
             shelf_dir=shelf_dir,
             backups_dir=backups_dir,
             changes_dir=changes_dir,
+            changelog_path=eff_cl_refl,
             now_utc=now_utc,
         )
         return {
@@ -3342,29 +3349,50 @@ def run_self_reflection(
         except ValueError:
             prev_reflection_ts = 0.0
 
-        # Phase 02d/03c: enforce WorkloadBudget("self_reflection") + self_reflection.OFF pre-flight.
-        budget_chk = check_workload_budget(
-            "self_reflection",
-            stats_dir=effective_stats_dir,
-            switches_dir=effective_switches_dir,
-            now_utc=now_utc,
-        )
-        if not budget_chk.allowed:
-            return SelfReflectionResult(
-                ran=False,
-                reason="switched_off" if budget_chk.switched_off else "budget_exhausted",
-                chosen_actions=(),
-                action_outcomes=(),
-                turns_reviewed=0,
-                diary_wrote=False,
-                chip_id=tier.chip_id,
-                model=tier.model,
-                endpoint=tier.endpoint,
-                prompt_tokens=0,
-                completion_tokens=0,
-                skip_reason=budget_chk.reason,
-                llm_calls=0,
+        # Phase 02d/03c: enforce WorkloadBudget("self_reflection") + self_reflection.OFF pre-flight
+        # for automated/self-tool runs; manual `user_prompt` bypasses token ceilings (and does not
+        # charge the workload budget) while still recording spenditure in `cache_telemetry.jsonl`.
+        is_manual_prompt = trigger == "user_prompt"
+        if is_manual_prompt:
+            if is_workload_switched_off("self_reflection", switches_dir=effective_switches_dir):
+                return SelfReflectionResult(
+                    ran=False,
+                    reason="switched_off",
+                    chosen_actions=(),
+                    action_outcomes=(),
+                    turns_reviewed=0,
+                    diary_wrote=False,
+                    chip_id=tier.chip_id,
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    skip_reason="Workload 'self_reflection' is switched off via kill switch.",
+                    llm_calls=0,
+                )
+        else:
+            budget_chk = check_workload_budget(
+                "self_reflection",
+                stats_dir=effective_stats_dir,
+                switches_dir=effective_switches_dir,
+                now_utc=now_utc,
             )
+            if not budget_chk.allowed:
+                return SelfReflectionResult(
+                    ran=False,
+                    reason="switched_off" if budget_chk.switched_off else "budget_exhausted",
+                    chosen_actions=(),
+                    action_outcomes=(),
+                    turns_reviewed=0,
+                    diary_wrote=False,
+                    chip_id=tier.chip_id,
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    skip_reason=budget_chk.reason,
+                    llm_calls=0,
+                )
 
         # 4.1A Weekly 14-day posture digest: inject once every >= 7 days (advisory only).
         posture_digest_text = ""
@@ -3482,15 +3510,16 @@ def run_self_reflection(
             tool_handlers=ro_handlers,
             scope="reflection:triage",
         )
-        record_workload_usage(
-            "self_reflection",
-            input_tokens=triage_res.prompt_tokens,
-            output_tokens=triage_res.completion_tokens,
-            cached_tokens=int(getattr(triage_res, "cache_read_tokens", 0) or 0),
-            stats_dir=effective_stats_dir,
-            logs_dir=effective_logs_dir,
-            now_utc=now_utc,
-        )
+        if not is_manual_prompt:
+            record_workload_usage(
+                "self_reflection",
+                input_tokens=triage_res.prompt_tokens,
+                output_tokens=triage_res.completion_tokens,
+                cached_tokens=int(getattr(triage_res, "cache_read_tokens", 0) or 0),
+                stats_dir=effective_stats_dir,
+                logs_dir=effective_logs_dir,
+                now_utc=now_utc,
+            )
         triage_retried = False
         triage_llm_calls = 1 + int(getattr(triage_res, "tool_rounds", 0))
         if not (triage_res.content or "").strip():
@@ -3546,16 +3575,17 @@ def run_self_reflection(
                 )
                 triage_retried = True
                 triage_llm_calls += 1
-                record_workload_usage(
-                    "self_reflection",
-                    input_tokens=retry_res.prompt_tokens,
-                    output_tokens=retry_res.completion_tokens,
-                    cached_tokens=int(getattr(retry_res, "cache_read_tokens", 0) or 0),
-                    is_retry=True,
-                    stats_dir=effective_stats_dir,
-                    logs_dir=effective_logs_dir,
-                    now_utc=now_utc,
-                )
+                if not is_manual_prompt:
+                    record_workload_usage(
+                        "self_reflection",
+                        input_tokens=retry_res.prompt_tokens,
+                        output_tokens=retry_res.completion_tokens,
+                        cached_tokens=int(getattr(retry_res, "cache_read_tokens", 0) or 0),
+                        is_retry=True,
+                        stats_dir=effective_stats_dir,
+                        logs_dir=effective_logs_dir,
+                        now_utc=now_utc,
+                    )
                 triage_res = CompletionResult(
                     content=retry_res.content,
                     tool_calls=retry_res.tool_calls,
@@ -4129,7 +4159,7 @@ def run_self_reflection(
 
         phase2_pt = max(0, total_prompt_tokens - triage_res.prompt_tokens)
         phase2_ct = max(0, total_completion_tokens - triage_res.completion_tokens)
-        if phase2_pt > 0 or phase2_ct > 0:
+        if not is_manual_prompt and (phase2_pt > 0 or phase2_ct > 0):
             record_workload_usage(
                 "self_reflection",
                 input_tokens=phase2_pt,
