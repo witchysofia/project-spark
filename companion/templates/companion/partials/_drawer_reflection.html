@@ -199,8 +199,22 @@
     hx-post="{% room_url 'run_reflection' %}"
     hx-target="#drawer-content"
     hx-swap="innerHTML"
+    style="display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px;"
   >
     {% csrf_token %}
+    {% if reflection_tier_options %}
+    <select
+      name="tier"
+      class="tier-select"
+      aria-label="Model for manual self-reflection"
+      title="Select which model runs when clicking Ask to Self-Reflect"
+      style="font-size: 0.75rem; padding: 3px 6px;"
+    >
+      {% for opt in reflection_tier_options %}
+      <option value="{{ opt.value }}" {% if opt.value == selected_reflection_tier %}selected{% endif %}>{{ opt.value }} ({{ opt.model }})</option>
+      {% endfor %}
+    </select>
+    {% endif %}
     <button type="submit" class="btn btn-primary btn-small">Ask to Self-Reflect</button>
   </form>
   <form

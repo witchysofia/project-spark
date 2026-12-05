@@ -167,6 +167,7 @@ class CompanionSettings:
     typing_dispatch_delay_seconds: float = 2.5
     typing_reassess_delay_seconds: float = 8.0
     typing_reassess_max_checks: int = 6
+    manual_reflection_tier: str = ""
     slug: str = ""
     theme: dict[str, str] = field(default_factory=dict)
     message_portrait_crop: dict[str, int | float] = field(
@@ -459,6 +460,15 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     if not (1 <= typing_reassess_max_checks <= 20):
         raise ConfigError("companion.json 'typing_reassess_max_checks' must be between 1 and 20")
 
+    raw_manual_refl_tier = raw.get("manual_reflection_tier", "")
+    if raw_manual_refl_tier is None:
+        raw_manual_refl_tier = ""
+    if not isinstance(raw_manual_refl_tier, str):
+        raise ConfigError("companion.json 'manual_reflection_tier' must be a string")
+    manual_reflection_tier = raw_manual_refl_tier.strip()
+    if manual_reflection_tier:
+        manual_reflection_tier = resolve_chat_tier(manual_reflection_tier)
+
     from companion.entities import validate_theme_dict
 
     try:
@@ -527,6 +537,7 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         typing_dispatch_delay_seconds=typing_dispatch_delay_seconds,
         typing_reassess_delay_seconds=typing_reassess_delay_seconds,
         typing_reassess_max_checks=typing_reassess_max_checks,
+        manual_reflection_tier=manual_reflection_tier,
         slug=slug,
         theme=theme,
         message_portrait_crop=message_portrait_crop,

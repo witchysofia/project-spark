@@ -209,6 +209,7 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "typing_dispatch_delay_seconds": float(raw.get("typing_dispatch_delay_seconds", 2.5)),
             "typing_reassess_delay_seconds": float(raw.get("typing_reassess_delay_seconds", 8.0)),
             "typing_reassess_max_checks": int(raw.get("typing_reassess_max_checks", 6)),
+            "manual_reflection_tier": str(raw.get("manual_reflection_tier", "") or "").strip(),
         }
     if filename == "outbound.json":
         return {"enabled": bool(raw.get("enabled", False))}

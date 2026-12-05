@@ -198,6 +198,16 @@
         <span>Typing Reassess Max Checks</span>
         <input type="number" name="typing_reassess_max_checks" min="1" max="20" step="1" value="{{ companion_cfg.typing_reassess_max_checks }}">
       </label>
+
+      <label class="config-field">
+        <span>Manual Self-Reflection Model</span>
+        <select name="manual_reflection_tier">
+          <option value="" {% if not companion_cfg.manual_reflection_tier %}selected{% endif %}>Default ({{ reflection_bg_default_tier|default:"premium" }})</option>
+          {% for opt in reflection_tier_options %}
+          <option value="{{ opt.value }}" {% if companion_cfg.manual_reflection_tier == opt.value %}selected{% endif %}>{{ opt.value }} ({{ opt.model }})</option>
+          {% endfor %}
+        </select>
+      </label>
     </div>
 
     <div class="config-toggles">

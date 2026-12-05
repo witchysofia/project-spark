@@ -2535,6 +2535,16 @@ def _config_drawer_context(*, notice: str = "", error: str = "") -> dict[str, An
     if not preview_states:
         preview_states.append({"state": "neutral", "url": resolve_portrait_url("neutral")})
 
+    try:
+        models_cfg = load_models_config()
+        tier_options = [
+            {"value": tid, "model": t.model}
+            for tid, t in models_cfg.tiers.items()
+        ]
+        bg_default = models_cfg.background_jobs.get("self_reflection", "premium")
+    except (ConfigError, OSError):
+        tier_options = []
+        bg_default = "premium"
     return {
         "companion_cfg": cfg,
         "companion_name": cfg.effective_name,
@@ -2542,6 +2552,8 @@ def _config_drawer_context(*, notice: str = "", error: str = "") -> dict[str, An
         "default_crop": dict(DEFAULT_MESSAGE_PORTRAIT_CROP),
         "preview_states": preview_states,
         "default_preview_url": preview_states[0]["url"],
+        "reflection_tier_options": tier_options,
+        "reflection_bg_default_tier": bg_default,
         "notice": notice,
         "error": error,
     }
@@ -2616,6 +2628,9 @@ def save_companion_config_view(request: HttpRequest) -> HttpResponse:
             "typing_reassess_max_checks": int(
                 request.POST.get("typing_reassess_max_checks", 6)
             ),
+            "manual_reflection_tier": (
+                request.POST.get("manual_reflection_tier") or ""
+            ).strip(),
         }
         if updates["format_shelf_enabled"]:
             from companion.memory.shelf import FORMAT_SHELF_FILENAME, resolve_shelf_dir
@@ -2946,13 +2961,60 @@ def _read_recent_reading_entries(limit: int = 12) -> list[dict[str, Any]]:
         return []
 
 
+def _resolve_manual_reflection_tier(
+    companion_cfg: Any,
+    models_cfg: Any,
+    *,
+    requested_tier: str = "",
+) -> str:
+    """Resolve the tier for `Ask to Self-Reflect` (`POST tier` -> `companion.json` -> `models.json`)."""
+    fallback = str(models_cfg.background_jobs.get("self_reflection", "premium") or "premium").strip()
+    if fallback not in models_cfg.tiers:
+        fallback = (
+            models_cfg.default_chat_tier
+            if models_cfg.default_chat_tier in models_cfg.tiers
+            else next(iter(models_cfg.tiers.keys()))
+        )
+    candidate = str(requested_tier or "").strip()
+    if not candidate:
+        candidate = str(getattr(companion_cfg, "manual_reflection_tier", "") or "").strip()
+    if not candidate:
+        return fallback
+    resolved = resolve_chat_tier(candidate)
+    if resolved not in models_cfg.tiers:
+        raise ConfigError(f"Configured reflection tier {resolved!r} is not defined in models.json.")
+    return resolved
+
+
 def _reflection_drawer_context(
     *,
     notice: str = "",
     error: str = "",
     outcomes: list[dict[str, Any]] | None = None,
+    selected_tier: str = "",
 ) -> dict[str, Any]:
     companion_cfg = load_companion_config()
+    try:
+        models_cfg = load_models_config()
+        reflection_tier_options = [
+            {"value": tid, "model": t.model}
+            for tid, t in models_cfg.tiers.items()
+        ]
+        try:
+            effective_reflection_tier = _resolve_manual_reflection_tier(
+                companion_cfg,
+                models_cfg,
+                requested_tier=selected_tier,
+            )
+        except ConfigError:
+            effective_reflection_tier = str(
+                models_cfg.background_jobs.get("self_reflection", "premium") or "premium"
+            )
+    except (ConfigError, OSError):
+        reflection_tier_options = []
+        effective_reflection_tier = str(
+            getattr(companion_cfg, "manual_reflection_tier", "") or "premium"
+        )
     now_epoch = time.time()
     con = open_turns_db()
     try:
@@ -3063,6 +3125,8 @@ def _reflection_drawer_context(
         "nightmares_status": get_nightmares_safety_status(),
         "nightmare_waking_reviews": list_waking_reviews(status="open"),
         "decision_stats": summarize_decision_stats(),
+        "reflection_tier_options": reflection_tier_options,
+        "selected_reflection_tier": effective_reflection_tier,
         "outcomes": outcomes or [],
         "notice": notice,
         "error": error,
@@ -3277,13 +3341,21 @@ def drawer_hub_view(request: HttpRequest, hub_slug: str) -> HttpResponse:
 @require_POST
 def run_reflection_view(request: HttpRequest) -> HttpResponse:
     companion_cfg = load_companion_config()
+    models_cfg = load_models_config()
+    requested_tier = (request.POST.get("tier") or "").strip()
+    selected_tier = ""
     notice = ""
     error = ""
     outcomes: list[dict[str, Any]] = []
     try:
+        selected_tier = _resolve_manual_reflection_tier(
+            companion_cfg,
+            models_cfg,
+            requested_tier=requested_tier,
+        )
         res = run_self_reflection(
             trigger="user_prompt",
-            explicit_user_tier="premium",
+            explicit_user_tier=selected_tier,
             client=get_llm_client(),
         )
         outcomes = list(res.action_outcomes)
@@ -3311,7 +3383,12 @@ def run_reflection_view(request: HttpRequest) -> HttpResponse:
     return render(
         request,
         "companion/partials/_drawer_reflection.html",
-        _reflection_drawer_context(notice=notice, error=error, outcomes=outcomes),
+        _reflection_drawer_context(
+            notice=notice,
+            error=error,
+            outcomes=outcomes,
+            selected_tier=selected_tier,
+        ),
     )
 
 
