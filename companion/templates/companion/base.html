@@ -368,6 +368,8 @@
           // Pause mouth flaps if waiting briefly for another chunk or classifier result.
           setTalkingPaused(true, ctrl);
         }
+        var finalizeStreamEl = document.getElementById("chat-stream");
+        var finalizeWasNearBottom = isNearChatBottom(finalizeStreamEl);
         if (ctrl.pendingEmotionHtml && ctrl.emotionSlotEl) {
           ctrl.emotionSlotEl.innerHTML = ctrl.pendingEmotionHtml;
           ctrl.pendingEmotionHtml = null;
@@ -395,7 +397,7 @@
               chatInput.focus();
             }
           }
-          scrollChatToBottom(false);
+          scrollChatToBottom(finalizeWasNearBottom);
           var isErrTurn = ctrl.article.classList.contains("msg-error") ||
             Boolean(ctrl.metaEl && ctrl.metaEl.textContent && ctrl.metaEl.textContent.indexOf("system error") === 0);
           if (window.notifyMessageArrival && !isErrTurn) {
@@ -432,12 +434,15 @@
           return;
         }
         if (ctrl.queue.length > 0) {
+          var flushWasNearBottom = isNearChatBottom(document.getElementById("chat-stream"));
           ctrl.renderedText += ctrl.queue;
           ctrl.queue = "";
           if (ctrl.bodyEl) {
             ctrl.bodyEl.textContent = ctrl.renderedText;
           }
-          scrollChatToBottom(false);
+          if (flushWasNearBottom) {
+            scrollChatToBottom(true);
+          }
         }
         finalizeTurnIfComplete(ctrl);
       }
@@ -478,10 +483,13 @@
         ctrl.queue = ctrl.queue.slice(charLen);
         ctrl.renderedText += ch;
 
+        var pumpWasNearBottom = isNearChatBottom(document.getElementById("chat-stream"));
         if (ctrl.bodyEl) {
           ctrl.bodyEl.textContent = ctrl.renderedText;
         }
-        scrollChatToBottom(false);
+        if (pumpWasNearBottom) {
+          scrollChatToBottom(true);
+        }
 
         var delay = computeCharDelayMs(ch, nextCh, ctrl.queue.length);
         ctrl.timerId = window.setTimeout(function () {
@@ -508,6 +516,11 @@
           return;
         }
         var swapType = elt.getAttribute("sse-swap");
+        var sseStreamEl = document.getElementById("chat-stream");
+        var sseWasNearBottom = isNearChatBottom(sseStreamEl);
+        if (sseStreamEl) {
+          sseStreamEl.dataset.sseWasNearBottom = sseWasNearBottom ? "1" : "0";
+        }
         var ctrl = getTurnController(turnArticle);
         if (turnArticle.getAttribute("data-dispatch-waiting") === "1") {
           var shouldReveal = false;
@@ -530,7 +543,9 @@
           if (shouldReveal) {
             turnArticle.removeAttribute("data-dispatch-waiting");
             turnArticle.hidden = false;
-            scrollChatToBottom(false);
+            if (sseWasNearBottom) {
+              scrollChatToBottom(true);
+            }
           }
         }
         if (
@@ -1184,7 +1199,12 @@
         if (ev.target) {
           formatLocalTimestamps(ev.target);
         }
-        scrollChatToBottom(false);
+        var streamEl = document.getElementById("chat-stream");
+        var stickBottom = Boolean(streamEl && streamEl.dataset.sseWasNearBottom === "1");
+        if (streamEl) {
+          delete streamEl.dataset.sseWasNearBottom;
+        }
+        scrollChatToBottom(stickBottom);
       });
 
       document.body.addEventListener("htmx:sseClose", function (ev) {
@@ -1479,6 +1499,7 @@
               setPortraitHtml(portraitTpl.innerHTML, null);
             }
             var newArticles = probe.querySelectorAll("article.msg[id]");
+            var liveWasNearBottom = isNearChatBottom(chatStreamEl);
             var appended = 0;
             for (var idx = 0; idx < newArticles.length; idx++) {
               var art = newArticles[idx];
@@ -1508,7 +1529,9 @@
                   prevU = prevU.previousElementSibling;
                 }
               }
-              scrollChatToBottom(false);
+              if (liveWasNearBottom) {
+                scrollChatToBottom(true);
+              }
             }
             if (markReadNow && activeSessionId) {
               delete currentUnreadSet[activeSessionId];
