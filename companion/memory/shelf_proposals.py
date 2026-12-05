@@ -357,39 +357,40 @@ def apply_shelf_proposal(
         _atomic_write_text(bpath, live_path.read_text(encoding="utf-8"))
         backup_path_str = str(bpath)
 
-    _atomic_write_text(live_path, content_to_write.rstrip() + "\n")
+    written_text = content_to_write.rstrip() + "\n"
+    _atomic_write_text(live_path, written_text)
     rec["status"] = "applied"
     rec["applied_at_utc"] = ts_iso
     rec["applied_version"] = "counter" if use_counter else "proposed"
     rec["backup_path"] = backup_path_str
     _atomic_write_text(path, json.dumps(rec, indent=2, ensure_ascii=False) + "\n")
-    if fname in ("tryouts.md", "format.md"):
-        try:
-            from companion.memory.changelog import record_changelog_event
+    try:
+        from companion.memory.changelog import record_changelog_event, refresh_shelf_hash
 
-            eff_cl = (
-                Path(changelog_path)
-                if changelog_path is not None
-                else (Path(shelf_dir).parent / "changelog.json" if shelf_dir is not None else None)
-            )
-            cl_details = [
-                f"via Reverse Shelf Proposal ({proposal_id}, version={rec['applied_version']})",
-                f"proposed_by: {rec.get('proposed_by') or 'host'}",
-            ]
-            if rec.get("rationale"):
-                cl_details.append(f"rationale: {str(rec['rationale'])[:180]}")
-            if backup_path_str:
-                cl_details.append(f"backup: {Path(backup_path_str).name}")
-            record_changelog_event(
-                event_id=f"shelf:{Path(fname).stem}:proposal:{proposal_id}",
-                source="shelf_update",
-                title=f"data/shelf/{fname} updated (Reverse Shelf Proposal applied)",
-                details=cl_details,
-                changelog_path=eff_cl,
-                now_utc=ts_dt,
-            )
-        except Exception:
-            pass
+        eff_cl = (
+            Path(changelog_path)
+            if changelog_path is not None
+            else (Path(shelf_dir).parent / "changelog.json" if shelf_dir is not None else None)
+        )
+        cl_details = [
+            f"via Reverse Shelf Proposal ({proposal_id}, version={rec['applied_version']})",
+            f"proposed_by: {rec.get('proposed_by') or 'host'}",
+        ]
+        if rec.get("rationale"):
+            cl_details.append(f"rationale: {str(rec['rationale'])[:180]}")
+        if backup_path_str:
+            cl_details.append(f"backup: {Path(backup_path_str).name}")
+        record_changelog_event(
+            event_id=f"shelf:{Path(fname).stem}:proposal:{proposal_id}",
+            source="shelf_update",
+            title=f"data/shelf/{fname} updated (Reverse Shelf Proposal applied)",
+            details=cl_details,
+            changelog_path=eff_cl,
+            now_utc=ts_dt,
+        )
+        refresh_shelf_hash(fname, written_text, changelog_path=eff_cl)
+    except Exception:
+        pass
     return {
         "status": "applied",
         "proposal_id": proposal_id,

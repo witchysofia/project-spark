@@ -398,9 +398,10 @@ def update_emotions_shelf(
     shelf_dir: str | Path | None = None,
     backups_dir: str | Path | None = None,
     changes_dir: str | Path | None = None,
+    changelog_path: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Autonomously update `data/shelf/emotions.md` (Azoth-owned) with backup + audit feed."""
+    """Autonomously update `data/shelf/emotions.md` with backup, audit feed, and changelog."""
     op = (operation or "").strip().lower()
     if op not in ("upsert_emotion", "remove_emotion", "replace_content"):
         raise ValueError(
@@ -524,6 +525,40 @@ def update_emotions_shelf(
         cdir / f"{cid}.json",
         json.dumps(change_record, indent=2, ensure_ascii=False) + "\n",
     )
+    try:
+        from companion.memory.changelog import record_changelog_event, refresh_shelf_hash
+
+        eff_cl = (
+            Path(changelog_path)
+            if changelog_path is not None
+            else (Path(shelf_dir).parent / "changelog.json" if shelf_dir is not None else None)
+        )
+        clean_lbl = (label or "").strip().lower() if op != "replace_content" else ""
+        cl_details: list[str] = [
+            f"change_id: {cid}",
+            f"via: {str(source or 'chat')}",
+            f"operation: {op}",
+        ]
+        if clean_lbl:
+            cl_details.append(f"label: {clean_lbl}")
+        cl_details.append(f"rationale: {clean_rationale[:180]}")
+        if backup_path_str:
+            cl_details.append(f"backup: {Path(backup_path_str).name}")
+        record_changelog_event(
+            event_id=f"shelf:emotions:direct:{cid}",
+            source="shelf_direct",
+            title=f"data/shelf/emotions.md updated ({op}: {clean_lbl or 'full_content'})",
+            details=cl_details,
+            changelog_path=eff_cl,
+            now_utc=ts_dt,
+        )
+        refresh_shelf_hash(
+            EMOTIONS_SHELF_FILENAME,
+            after_text,
+            changelog_path=eff_cl,
+        )
+    except Exception:
+        pass
     return {
         "status": "updated",
         "change_id": cid,
@@ -539,9 +574,9 @@ UPDATE_EMOTIONS_TOOL_SCHEMA: dict[str, Any] = {
     "name": "update_emotions",
     "description": (
         "Update your own Tier 1 shelf file `data/shelf/emotions.md` (add or refine emotion "
-        "labels and one-line descriptions, or remove custom labels). Backed up automatically "
-        "and logged to Sofia's Recent Changes feed. New custom labels use a `no portrait` "
-        "placeholder until portrait art exists. Keep `emotions.md` concise."
+        "labels and one-line descriptions, or remove custom labels). Backed up automatically, "
+        "logged to Sofia's Recent Changes feed, and recorded in `data/changelog.json`. "
+        "New custom labels use a `no portrait` placeholder until portrait art exists. Keep `emotions.md` concise."
     ),
     "parameters": {
         "type": "object",
@@ -573,6 +608,7 @@ def make_update_emotions_tool_handler(
     shelf_dir: str | Path | None = None,
     backups_dir: str | Path | None = None,
     changes_dir: str | Path | None = None,
+    changelog_path: str | Path | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     def _handler(args: dict[str, Any]) -> dict[str, Any]:
@@ -587,6 +623,7 @@ def make_update_emotions_tool_handler(
                 shelf_dir=shelf_dir,
                 backups_dir=backups_dir,
                 changes_dir=changes_dir,
+                changelog_path=changelog_path,
                 now_utc=now_fn() if now_fn is not None else None,
             )
         except (PermissionError, KeyError) as exc:

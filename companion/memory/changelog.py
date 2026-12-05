@@ -55,24 +55,41 @@ _REDACTED_PATH_PREFIXES: tuple[str, ...] = (
     "data/browser_profile/",
 )
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_TRACKED_SHELF_FILES: tuple[str, ...] = (
+    "charter.md",
+    "tryouts.md",
+    "voice_anchors.md",
+    "stance.md",
+    "cue_index.md",
+    "emotions.md",
+    "format.md",
+)
+_SHELF_PATH_IN_TITLE_RE = re.compile(r"data/shelf/([a-z0-9_.-]+\.md)", re.I)
 
 
 @dataclass(frozen=True)
 class ChangelogEvent:
     id: str
     timestamp_utc: str
-    source: str  # "git_commit" | "config_change" | "migration"
+    source: str
     title: str
     details: tuple[str, ...] = ()
+    backfilled: bool = False
+    backfilled_at_utc: str = ""
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "id": self.id,
             "timestamp_utc": self.timestamp_utc,
             "source": self.source,
             "title": self.title,
             "details": list(self.details),
         }
+        if self.backfilled:
+            out["backfilled"] = True
+            if self.backfilled_at_utc:
+                out["backfilled_at_utc"] = self.backfilled_at_utc
+        return out
 
 
 def resolve_changelog_path(changelog_path: str | Path | None = None) -> Path:
@@ -118,6 +135,7 @@ def _empty_store() -> dict[str, Any]:
         "last_synced_sha": "",
         "config_hashes": {},
         "config_snapshots": {},
+        "shelf_hashes": {},
         "events": [],
     }
 
@@ -135,6 +153,7 @@ def _load_store(path: Path) -> dict[str, Any]:
         "last_synced_sha": str(raw.get("last_synced_sha") or ""),
         "config_hashes": dict(raw.get("config_hashes") or {}),
         "config_snapshots": dict(raw.get("config_snapshots") or {}),
+        "shelf_hashes": dict(raw.get("shelf_hashes") or {}),
         "events": list(raw.get("events") or []),
     }
 
@@ -575,18 +594,131 @@ def _collect_git_events(
     return head_sha, events
 
 
+def _hash_shelf_text(content: str) -> str:
+    return hashlib.sha256(content.replace("\r\n", "\n").encode("utf-8")).hexdigest()
+
+
+def refresh_shelf_hash(
+    filename: str,
+    content: str,
+    *,
+    changelog_path: str | Path | None = None,
+) -> None:
+    """Record the expected post-write SHA-256 hash of a tracked shelf file so `sync_changelog`
+    only logs out-of-band disk edits (`shelf_external`) and never double-logs known writes."""
+    fname = Path(str(filename or "")).name
+    if not fname:
+        return
+    path = resolve_changelog_path(changelog_path)
+    store = _load_store(path)
+    hashes = dict(store.get("shelf_hashes") or {})
+    digest = _hash_shelf_text(content)
+    if hashes.get(fname) == digest and path.is_file():
+        return
+    hashes[fname] = digest
+    store["shelf_hashes"] = hashes
+    _atomic_write_json(path, store)
+
+
+def backfill_direct_shelf_changes_into_changelog(
+    *,
+    changelog_path: str | Path | None = None,
+    changes_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> list[str]:
+    """Idempotently backfill existing `shelf:emotions` `chg_*.json` records into `changelog.json`.
+
+    Marks each backfilled event with `backfilled=True` + `backfilled_at_utc` while preserving
+    the original change's UTC `Z` `timestamp_utc`, and sorts the store chronologically.
+    Returns the list of newly backfilled event IDs.
+    """
+    path = resolve_changelog_path(changelog_path)
+    eff_changes_dir = (
+        Path(changes_dir)
+        if changes_dir is not None
+        else (path.parent / "changes" if changelog_path is not None else (get_data_dir() / "changes"))
+    )
+    if not eff_changes_dir.is_dir():
+        return []
+
+    store = _load_store(path)
+    existing_ids = {str(item.get("id")) for item in store["events"] if isinstance(item, dict)}
+    now_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=dt.timezone.utc)
+    else:
+        now_dt = now_dt.astimezone(dt.timezone.utc)
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    added_ids: list[str] = []
+    for chg_path in sorted(eff_changes_dir.glob("chg_*.json")):
+        try:
+            rec = json.loads(chg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(rec, dict) or str(rec.get("block_id") or "") != "shelf:emotions":
+            continue
+        cid = str(rec.get("change_id") or chg_path.stem).strip()
+        if not cid:
+            continue
+        ev_id = f"shelf:emotions:direct:{cid}"
+        if ev_id in existing_ids:
+            continue
+        op = str(rec.get("operation") or "update").strip()
+        payload = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+        label = str(payload.get("label") or "").strip()
+        rationale = " ".join(str(rec.get("rationale") or "").split())[:180]
+        src_via = str(rec.get("source") or "chat").strip() or "chat"
+        ts_iso = _normalize_timestamp_utc(str(rec.get("timestamp_utc") or "")) or now_iso
+        details: list[str] = [
+            f"change_id: {cid}",
+            f"via: {src_via}",
+            f"operation: {op}",
+        ]
+        if label:
+            details.append(f"label: {label}")
+        if rationale:
+            details.append(f"rationale: {rationale}")
+        b_raw = str(rec.get("backup_path") or "").strip()
+        if b_raw:
+            details.append(f"backup: {Path(b_raw).name}")
+        details.append(f"backfilled_at: {now_iso}")
+        ev = ChangelogEvent(
+            id=ev_id,
+            timestamp_utc=ts_iso,
+            source="shelf_direct",
+            title=f"data/shelf/emotions.md updated ({op}: {label or 'full_content'})",
+            details=tuple(details),
+            backfilled=True,
+            backfilled_at_utc=now_iso,
+        )
+        store["events"].append(ev.to_dict())
+        existing_ids.add(ev_id)
+        added_ids.append(ev_id)
+
+    if added_ids:
+        store["events"].sort(
+            key=lambda item: _normalize_timestamp_utc(str((item or {}).get("timestamp_utc") or ""))
+        )
+        _atomic_write_json(path, store)
+    return added_ids
+
+
 def sync_changelog(
     *,
     changelog_path: str | Path | None = None,
     repo_dir: str | Path | None = None,
     config_dir: str | Path | None = None,
+    shelf_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
     baseline_sha: str | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Sync `data/changelog.json` from real Git commits and non-secret config diffs.
+    """Sync `data/changelog.json` from real Git commits, non-secret config diffs,
+    observational shelf hash checks, and missing `shelf:emotions` audit records.
 
     Safe to call at deploy time or turn start: if `git` is unavailable or `repo_dir`
-    is not a Git repo, silently skips Git sync while still tracking config changes.
+    is not a Git repo, silently skips Git sync while still tracking config/shelf changes.
     """
     path = resolve_changelog_path(changelog_path)
     store = _load_store(path)
@@ -605,7 +737,11 @@ def sync_changelog(
             changed = True
 
     now_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
-    now_iso = now_dt.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=dt.timezone.utc)
+    else:
+        now_dt = now_dt.astimezone(dt.timezone.utc)
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     # 1. Sync real Git commits
     effective_repo = Path(repo_dir) if repo_dir is not None else get_base_dir()
@@ -675,13 +811,66 @@ def sync_changelog(
                 store["config_snapshots"][filename] = sanitized
                 changed = True
 
+    # 3. Observational shelf hash check (baseline silently on first sync; emit `shelf_external`
+    # only if content changed without matching logged write — never guess an unattributed cause).
+    eff_shelf_dir = (
+        Path(shelf_dir)
+        if shelf_dir is not None
+        else (path.parent / "shelf" if changelog_path is not None else (get_data_dir() / "shelf"))
+    )
+    if eff_shelf_dir.is_dir():
+        shelf_hashes = dict(store.get("shelf_hashes") or {})
+        for sname in _TRACKED_SHELF_FILES:
+            spath = eff_shelf_dir / sname
+            if not spath.is_file():
+                continue
+            try:
+                raw_text = spath.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            digest = _hash_shelf_text(raw_text)
+            prior_hash = shelf_hashes.get(sname)
+            if prior_hash is None:
+                shelf_hashes[sname] = digest
+                changed = True
+            elif prior_hash != digest:
+                ev = ChangelogEvent(
+                    id=f"shelf:{Path(sname).stem}:ext:{digest[:10]}",
+                    timestamp_utc=now_iso,
+                    source="shelf_external",
+                    title=f"data/shelf/{sname} content changed without a matching logged write",
+                    details=(
+                        "observed via shelf hash mismatch during sync_changelog "
+                        "(cause unattributed: could be direct disk edit, restore, migration, or interrupted write)",
+                        f"sha256_prefix: {digest[:12]}",
+                    ),
+                )
+                if ev.id not in existing_ids:
+                    store["events"].append(ev.to_dict())
+                    existing_ids.add(ev.id)
+                    added_events.append(ev)
+                shelf_hashes[sname] = digest
+                changed = True
+        store["shelf_hashes"] = shelf_hashes
+
     if changed or not path.is_file():
         _atomic_write_json(path, store)
+
+    # 4. Idempotently backfill historical `shelf:emotions` audit records (`backfilled=True`).
+    backfilled_ids = backfill_direct_shelf_changes_into_changelog(
+        changelog_path=path,
+        changes_dir=changes_dir,
+        now_utc=now_dt,
+    )
+    if backfilled_ids:
+        store = _load_store(path)
 
     return {
         "path": str(path),
         "last_synced_sha": store["last_synced_sha"],
         "added_count": len(added_events),
+        "backfilled_count": len(backfilled_ids),
+        "backfilled_ids": backfilled_ids,
         "total_events": len(store["events"]),
     }
 
@@ -694,12 +883,18 @@ def record_changelog_event(
     details: Sequence[str] = (),
     changelog_path: str | Path | None = None,
     now_utc: dt.datetime | None = None,
+    backfilled: bool = False,
+    backfilled_at_utc: str = "",
 ) -> ChangelogEvent:
-    """Append a factual runtime/migration event to `data/changelog.json` idempotently."""
+    """Append a factual runtime/migration/shelf event to `data/changelog.json` idempotently."""
     path = resolve_changelog_path(changelog_path)
     store = _load_store(path)
     now_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
-    now_iso = now_dt.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=dt.timezone.utc)
+    else:
+        now_dt = now_dt.astimezone(dt.timezone.utc)
+    now_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     ev = ChangelogEvent(
         id=event_id.strip(),
@@ -707,6 +902,8 @@ def record_changelog_event(
         source=source.strip(),
         title=title.strip(),
         details=tuple(str(d).strip() for d in details if str(d).strip()),
+        backfilled=bool(backfilled),
+        backfilled_at_utc=_normalize_timestamp_utc(backfilled_at_utc) if backfilled_at_utc else "",
     )
     existing_ids = {str(item.get("id")) for item in store["events"] if isinstance(item, dict)}
     if ev.id not in existing_ids:
@@ -732,9 +929,102 @@ def load_changelog_events(
                 source=str(item.get("source") or "unknown"),
                 title=str(item.get("title") or ""),
                 details=tuple(str(d) for d in (item.get("details") or [])),
+                backfilled=bool(item.get("backfilled", False)),
+                backfilled_at_utc=_normalize_timestamp_utc(str(item.get("backfilled_at_utc") or "")),
             )
         )
     return out
+
+
+def _describe_shelf_provenance(ev: ChangelogEvent) -> str:
+    if ev.source == "shelf_direct":
+        if ":revert:" in ev.id or "reverted" in ev.title.lower():
+            return "reverted by host"
+        return "mine via update_emotions"
+    if ev.source == "shelf_update":
+        if ":proposal:" in ev.id:
+            return "proposal-applied"
+        return "draft-approved"
+    if ev.source == "shelf_external":
+        return "unlogged content change"
+    return ev.source
+
+
+def summarize_recent_shelf_changes(
+    *,
+    changelog_path: str | Path | None = None,
+    session_started_at: float | None = None,
+    now_utc: dt.datetime | None = None,
+    max_age_days: int = 7,
+) -> str:
+    """Render one cache-safe Block 3 line summarizing recent Tier 1 shelf changes + authorship."""
+    events = load_changelog_events(changelog_path=changelog_path)
+    ref_now = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=dt.timezone.utc)
+    else:
+        ref_now = ref_now.astimezone(dt.timezone.utc)
+    cutoff_ts = (ref_now - dt.timedelta(days=max(1, int(max_age_days)))).timestamp()
+
+    by_file: dict[str, dict[str, Any]] = {}
+    for ev in events:
+        if ev.source not in ("shelf_direct", "shelf_update", "shelf_external"):
+            continue
+        m = _SHELF_PATH_IN_TITLE_RE.search(ev.title)
+        if m:
+            fname = m.group(1)
+        elif ev.id.startswith("shelf:"):
+            stem = ev.id.split(":", 2)[1]
+            fname = f"{stem}.md"
+        else:
+            continue
+        ev_ts = 0.0
+        if ev.timestamp_utc:
+            try:
+                iso = ev.timestamp_utc[:-1] + "+00:00" if ev.timestamp_utc.endswith("Z") else ev.timestamp_utc
+                ev_ts = dt.datetime.fromisoformat(iso).timestamp()
+            except ValueError:
+                ev_ts = 0.0
+        in_session = bool(
+            session_started_at is not None and ev_ts > 0.0 and ev_ts >= float(session_started_at) - 1.0
+        )
+        if ev_ts > 0.0 and ev_ts < cutoff_ts and not in_session:
+            continue
+        bucket = by_file.get(fname)
+        if bucket is None:
+            bucket = {
+                "count": 0,
+                "latest_ts": ev_ts,
+                "latest_iso": ev.timestamp_utc,
+                "latest_prov": _describe_shelf_provenance(ev),
+                "in_session": in_session,
+            }
+            by_file[fname] = bucket
+        bucket["count"] += 1
+        if in_session:
+            bucket["in_session"] = True
+        if ev_ts >= float(bucket["latest_ts"]):
+            bucket["latest_ts"] = ev_ts
+            bucket["latest_iso"] = ev.timestamp_utc
+            bucket["latest_prov"] = _describe_shelf_provenance(ev)
+
+    if not by_file:
+        return f"shelf_recent_changes: none in last {int(max_age_days)}d"
+
+    ordered = sorted(by_file.items(), key=lambda kv: float(kv[1]["latest_ts"]), reverse=True)
+    parts: list[str] = []
+    for fname, info in ordered[:6]:
+        tags: list[str] = [str(info["latest_prov"])]
+        if info["latest_iso"]:
+            tags.append(f"last {info['latest_iso']}")
+        if int(info["count"]) > 1:
+            tags.append(f"{info['count']} edits in {int(max_age_days)}d")
+        if info["in_session"]:
+            tags.append("changed in this session")
+        parts.append(f"{fname} ({', '.join(tags)})")
+    if len(ordered) > 6:
+        parts.append(f"+{len(ordered) - 6} more")
+    return "shelf_recent_changes: " + "; ".join(parts)
 
 
 def _get_seen_ids(turns_con: sqlite3.Connection) -> set[str]:
@@ -800,7 +1090,8 @@ READ_CHANGELOG_TOOL_SCHEMA: dict[str, Any] = {
     "name": "read_changelog",
     "description": (
         "Read-only tool to inspect measured system changelog events (Git commits, "
-        "non-secret config diffs, and state migrations) recorded in `data/changelog.json`."
+        "non-secret config diffs, state migrations, direct/approved shelf updates, "
+        "and Tier 2 reference-block promotions) recorded in `data/changelog.json`."
     ),
     "parameters": {
         "type": "object",
@@ -811,12 +1102,26 @@ READ_CHANGELOG_TOOL_SCHEMA: dict[str, Any] = {
             },
             "source": {
                 "type": "string",
-                "enum": ["all", "git_commit", "config_change", "migration"],
+                "enum": [
+                    "all",
+                    "git_commit",
+                    "config_change",
+                    "migration",
+                    "shelf_update",
+                    "shelf_direct",
+                    "shelf_external",
+                    "memory_promotion",
+                    "rate_table_update",
+                ],
                 "description": "Optional filter by event source.",
             },
             "since_date": {
                 "type": "string",
                 "description": "Optional ISO date prefix YYYY-MM-DD to return events on or after that date.",
+            },
+            "query": {
+                "type": "string",
+                "description": "Optional case-insensitive substring filter matched across id, title, and details.",
             },
         },
     },
@@ -836,6 +1141,16 @@ def make_read_changelog_tool_handler(
         since_date = str(args.get("since_date") or "").strip()
         if since_date:
             events = [e for e in events if e.timestamp_utc[:10] >= since_date]
+
+        query = str(args.get("query") or "").strip().lower()
+        if query:
+            events = [
+                e
+                for e in events
+                if query in e.id.lower()
+                or query in e.title.lower()
+                or any(query in d.lower() for d in e.details)
+            ]
 
         raw_limit = args.get("limit", 10)
         try:

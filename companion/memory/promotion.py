@@ -1450,6 +1450,29 @@ def promote_draft(
                     )
                     archived_to = arch_path.name
                 _atomic_write_text(target_file, after_md)
+                try:
+                    from companion.memory.changelog import record_changelog_event, refresh_shelf_hash
+
+                    eff_cl = (
+                        Path(changelog_path)
+                        if changelog_path is not None
+                        else (Path(shelf_dir).parent / "changelog.json" if shelf_dir is not None else None)
+                    )
+                    cl_details = [f"via Pending Draft ({draft_id})", f"operation: {operation}"]
+                    if draft.get("rationale"):
+                        cl_details.append(f"rationale: {str(draft['rationale'])[:180]}")
+                    if backup_path is not None:
+                        cl_details.append(f"backup: {backup_path.name}")
+                    record_changelog_event(
+                        event_id=f"shelf:cue_index:draft:{draft_id}",
+                        source="shelf_update",
+                        title="data/shelf/cue_index.md updated (Pending Draft approved)",
+                        details=cl_details,
+                        changelog_path=eff_cl,
+                    )
+                    refresh_shelf_hash("cue_index.md", after_md, changelog_path=eff_cl)
+                except Exception:
+                    pass
             elif target_kind == "format_shelf":
                 s_dir = resolve_shelf_dir(shelf_dir)
                 s_dir.mkdir(parents=True, exist_ok=True)
@@ -1469,7 +1492,7 @@ def promote_draft(
                     )
                 _atomic_write_text(target_file, after_md)
                 try:
-                    from companion.memory.changelog import record_changelog_event
+                    from companion.memory.changelog import record_changelog_event, refresh_shelf_hash
 
                     eff_cl = (
                         Path(changelog_path)
@@ -1488,6 +1511,7 @@ def promote_draft(
                         details=cl_details,
                         changelog_path=eff_cl,
                     )
+                    refresh_shelf_hash("format.md", after_md, changelog_path=eff_cl)
                 except Exception:
                     pass
             elif target_kind == "tryouts_shelf":
@@ -1509,7 +1533,7 @@ def promote_draft(
                     )
                 _atomic_write_text(target_file, after_md)
                 try:
-                    from companion.memory.changelog import record_changelog_event
+                    from companion.memory.changelog import record_changelog_event, refresh_shelf_hash
 
                     eff_cl = (
                         Path(changelog_path)
@@ -1528,6 +1552,7 @@ def promote_draft(
                         details=cl_details,
                         changelog_path=eff_cl,
                     )
+                    refresh_shelf_hash("tryouts.md", after_md, changelog_path=eff_cl)
                 except Exception:
                     pass
             else:
@@ -1561,6 +1586,28 @@ def promote_draft(
                     archived_to = arch_path.name
 
                 _atomic_write_text(target_file, after_json)
+                try:
+                    from companion.memory.changelog import record_changelog_event
+
+                    eff_cl = (
+                        Path(changelog_path)
+                        if changelog_path is not None
+                        else (Path(library_dir).parent / "changelog.json" if library_dir is not None else None)
+                    )
+                    cl_details = [f"via Pending Draft ({draft_id})", f"operation: {operation}"]
+                    if draft.get("rationale"):
+                        cl_details.append(f"rationale: {str(draft['rationale'])[:180]}")
+                    if backup_path is not None:
+                        cl_details.append(f"backup: {backup_path.name}")
+                    record_changelog_event(
+                        event_id=f"memory:{block_id}:draft:{draft_id}",
+                        source="memory_promotion",
+                        title=f"{normalized_target} updated (Pending Draft approved)",
+                        details=cl_details,
+                        changelog_path=eff_cl,
+                    )
+                except Exception:
+                    pass
 
             draft["status"] = "promoted"
             draft["reviewed_at"] = time.time()
