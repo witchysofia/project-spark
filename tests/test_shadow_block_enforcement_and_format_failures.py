@@ -490,3 +490,110 @@ class TestStartTagReclassifiedAndEmDashMeasurement:
             f"start_tag_reclassified_as_body (+{extra_cnt}); fallbacks=0; nonzero=defect)"
         ) in inv_msg
         assert len(load_format_failure_events(stats_dir=ws["stats_dir"])) == 1
+
+    def test_em_dash_measurement_unit_and_turn_loop_logging_without_rewriting(self, tmp_path: Path) -> None:
+        from companion.engine.em_dash import measure_em_dashes
+
+        sample = (
+            "Plain prose — unprotected dash — right here.\n"
+            "Don't panic — contractions don't swallow — and dogs' — possessives stay outside.\n"
+            '"Double quoted — protected" and \'Single quoted — also protected\'.\n'
+            "> Blockquote — protected line\n"
+            "Inline `code — protected` span.\n"
+            "```\n"
+            "fence — protected\n"
+            "```\n"
+            '"Unclosed ambiguous quote — leaves tail protected\n'
+        )
+        m = measure_em_dashes(sample)
+        assert m["rewriting_enabled"] is False
+        assert m["raw_count"] == 11
+        assert m["unprotected_count"] == 5
+        assert m["protected_count"] == 6
+        assert len(m["excerpts"]) == 10
+        assert m["excerpts_truncated"] is True
+
+        many = ("word — " * 15).strip()
+        m_cap = measure_em_dashes(many)
+        assert m_cap["raw_count"] == 15
+        assert len(m_cap["excerpts"]) == 10
+        assert m_cap["excerpts_truncated"] is True
+        assert all(len(e["excerpt"]) <= 121 for e in m_cap["excerpts"])
+
+        # Integration in turn_loop: verbatim storage + style log + Block 3 `prev_turn_em_dashes_stripped`
+        ws = _setup_workspace(tmp_path)
+        cfg = load_models_config()
+        con = open_turns_db(ws["turns_db"])
+        try:
+            sess = create_session(con, title="Em Dash Gate", owner_username="host")
+            create_turn(con, session_id=sess["session_id"], role="user", content="Speak normally.")
+            pt1 = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+            create_turn(con, session_id=sess["session_id"], role="user", content="Next?")
+            pt2 = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+        finally:
+            con.close()
+
+        reply1 = (
+            "<shadow>Noted.</shadow>\n"
+            "opened: neutral\n"
+            'First thought — second thought, and "quoted — thought".\n'
+            "<emotion>neutral | clear</emotion>"
+        )
+        llm1 = _ScriptedFormatLLM(stream_rounds=[[StreamChunk("text", reply1), StreamChunk("done")]])
+        evs1 = list(
+            run_turn(
+                session_id=sess["session_id"],
+                turn_id=pt1["turn_id"],
+                tier_id="cheap",
+                client=llm1,
+                models_cfg=cfg,
+                **{k: v for k, v in ws.items() if k != "turns_db" and k != "locks_db"},
+                turns_db_path=ws["turns_db"],
+                locks_db_path=ws["locks_db"],
+            )
+        )
+        done1 = next(e.data for e in evs1 if e.event == "done")
+        # Reply text stays completely unstripped while stripper is unbuilt
+        assert done1["content"] == 'First thought — second thought, and "quoted — thought".'
+
+        con = open_turns_db(ws["turns_db"])
+        try:
+            row1 = get_turn(con, pt1["turn_id"])
+            assert row1 is not None
+            assert row1["content"] == 'First thought — second thought, and "quoted — thought".'
+        finally:
+            con.close()
+
+        style_logs = read_logs(source="companion", category="style", logs_dir=ws["logs_dir"])
+        assert style_logs["companion_count"] == 1
+        style_ev = style_logs["companion_events"][0]
+        assert "raw=2, unprotected=1, stripped=0 (rewriting=off)" in style_ev["message"]
+        assert style_ev["detail"]["raw_count"] == 2
+        assert style_ev["detail"]["unprotected_count"] == 1
+        assert style_ev["detail"]["protected_count"] == 1
+        assert style_ev["detail"]["em_dashes_stripped"] == 0
+        assert style_ev["detail"]["rewriting_enabled"] is False
+        assert len(style_ev["detail"]["excerpts"]) == 2
+
+        llm2 = _ScriptedFormatLLM(
+            stream_rounds=[
+                [
+                    StreamChunk("text", "<shadow>Ok.</shadow>\nopened: neutral\nClean.\n<emotion>neutral | ok</emotion>"),
+                    StreamChunk("done"),
+                ]
+            ]
+        )
+        list(
+            run_turn(
+                session_id=sess["session_id"],
+                turn_id=pt2["turn_id"],
+                tier_id="cheap",
+                client=llm2,
+                models_cfg=cfg,
+                **{k: v for k, v in ws.items() if k != "turns_db" and k != "locks_db"},
+                turns_db_path=ws["turns_db"],
+                locks_db_path=ws["locks_db"],
+            )
+        )
+        inv2 = llm2.stream_calls[0]["messages"][-1]["content"]
+        assert "prev_turn_em_dashes_stripped: 0 (measured_unprotected=1, raw=2, rewriting=off)" in inv2

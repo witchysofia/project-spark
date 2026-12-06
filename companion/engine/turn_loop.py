@@ -50,6 +50,7 @@ from companion.config import (
     load_models_config,
 )
 from companion.engine.clock import build_clock_block, format_dual_timestamp
+from companion.engine.em_dash import measure_em_dashes
 from companion.engine.context_fit import (
     BASE_HISTORY_TURN_WINDOW,
     DEFAULT_STEPPED_EVICTION_CHUNK,
@@ -1316,6 +1317,18 @@ def _build_runtime_inventory(
                         lines.append(str(prev_fmt["notice_line"]))
                 except Exception:
                     pass
+                if turns_con is not None:
+                    try:
+                        prev_row = get_turn(turns_con, prev_assistant_turn_id)
+                        if prev_row and prev_row.get("status") == "done":
+                            em_stats = measure_em_dashes(str(prev_row.get("content") or ""))
+                            lines.append(
+                                "prev_turn_em_dashes_stripped: 0 "
+                                f"(measured_unprotected={em_stats['unprotected_count']}, "
+                                f"raw={em_stats['raw_count']}, rewriting=off)"
+                            )
+                    except Exception:
+                        pass
             try:
                 sess_start_ts: float | None = None
                 if turns_con is not None and session_id:
@@ -4570,6 +4583,36 @@ def run_turn(
             completion_tokens=total_completion_tokens,
             finished_at=time.time(),
         )
+
+        # Measurement gate for `sug_597fd03c5b08` (4B condition): count em-dashes per completed turn
+        # without rewriting or stripping while leaving `turns.sqlite` verbatim.
+        try:
+            em_stats = measure_em_dashes(visible_reply)
+            log_companion_event(
+                category="style",
+                level="info",
+                message=(
+                    f"[{turn_id}] Reply em-dash measurement: raw={em_stats['raw_count']}, "
+                    f"unprotected={em_stats['unprotected_count']}, stripped=0 (rewriting=off)"
+                ),
+                detail={
+                    "turn_id": turn_id,
+                    "session_id": session_id,
+                    "chip_id": tier.chip_id,
+                    "model": actual_model,
+                    "raw_count": em_stats["raw_count"],
+                    "unprotected_count": em_stats["unprotected_count"],
+                    "protected_count": em_stats["protected_count"],
+                    "em_dashes_stripped": 0,
+                    "rewriting_enabled": False,
+                    "excerpts": em_stats["excerpts"],
+                    "excerpts_truncated": em_stats["excerpts_truncated"],
+                },
+                logs_dir=effective_logs_dir,
+                now_utc=clock_fn(),
+            )
+        except Exception:
+            pass
 
         # Persist primary-user native thinking for 30 days (`sug_d754e4361c95`, `sug_21dd1f7544f8`).
         if active_speaker.is_primary and per_round_thoughts:
