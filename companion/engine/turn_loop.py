@@ -229,7 +229,9 @@ from companion.memory.mistakes import (
 )
 from companion.memory.thinking_store import (
     ATTACH_THINKING_TOOL_SCHEMA,
-    READ_THINKING_TOOL_SCHEMA,
+    READ_MISTAKE_THINKING_TOOL_SCHEMA,
+    READ_SESSION_THINKING_TOOL_SCHEMA,
+    has_ephemeral_thinking,
     make_thinking_tool_handlers,
     save_ephemeral_thinking,
 )
@@ -1047,6 +1049,9 @@ def _build_runtime_inventory(
     session_id: str = "",
     changelog_path: str | Path | None = None,
     prev_assistant_turn_id: str = "",
+    current_turn_id: str = "",
+    current_turn_ordinal: int = 0,
+    thinking_dir: str | Path | None = None,
 ) -> str:
     """Build a `[RUNTIME INVENTORY]` snapshot (measured once at turn start in Block 3)."""
     utc_dt = (
@@ -1206,6 +1211,34 @@ def _build_runtime_inventory(
             f"native_thinking_debug: {'on' if native_thinking_debug else 'off'}"
         )
         if speaker.is_primary:
+            if current_turn_id:
+                if prev_assistant_turn_id and current_turn_ordinal > 1:
+                    prev_part = f"previous=#{current_turn_ordinal - 1} {prev_assistant_turn_id}"
+                elif prev_assistant_turn_id:
+                    prev_part = f"previous={prev_assistant_turn_id}"
+                else:
+                    prev_part = "previous=none"
+                cur_label = (
+                    f"current=#{current_turn_ordinal} {current_turn_id}"
+                    if current_turn_ordinal > 0
+                    else f"current={current_turn_id}"
+                )
+                lines.append(
+                    f"session_turn_ids: {cur_label}, {prev_part} "
+                    "(addresses only — an ID in view is not evidence that you read that turn)"
+                )
+            if prev_assistant_turn_id:
+                try:
+                    if has_ephemeral_thinking(
+                        prev_assistant_turn_id,
+                        thinking_dir=thinking_dir,
+                        now_utc=utc_dt,
+                    ):
+                        lines.append(
+                            "prior_turn_thinking: stored (ephemeral, not in context)"
+                        )
+                except Exception:
+                    pass
             try:
                 fmt_summary = summarize_recent_format_failures(
                     stats_dir=stats_dir,
@@ -1590,6 +1623,7 @@ def _make_default_tool_handlers(
     nightmares_dir: str | Path | None = None,
     nightmares_cfg_path: str | Path | None = None,
     thinking_dir: str | Path | None = None,
+    session_id: str = "",
     turn_id: str = "",
     url_allowlist: UrlProvenanceAllowlist | None = None,
     turn_taint: TurnTaintState | None = None,
@@ -1782,13 +1816,23 @@ def _make_default_tool_handlers(
             now_fn=now_fn,
         )
 
-        # Mistake-gated 7-day native thinking tools (`sug_d754e4361c95`) — PRIMARY ONLY.
-        schemas.extend([ATTACH_THINKING_TOOL_SCHEMA, READ_THINKING_TOOL_SCHEMA])
+        # Native thinking tools (`sug_d754e4361c95`, `sug_21dd1f7544f8`) — PRIMARY ONLY.
+        schemas.extend(
+            [
+                ATTACH_THINKING_TOOL_SCHEMA,
+                READ_MISTAKE_THINKING_TOOL_SCHEMA,
+                READ_SESSION_THINKING_TOOL_SCHEMA,
+            ]
+        )
         handlers.update(
             make_thinking_tool_handlers(
                 is_primary=speaker.is_primary,
+                session_id=session_id,
+                active_turn_id=turn_id,
+                turns_db_path=turns_db_path,
                 thinking_dir=thinking_dir,
                 library_dir=library_dir,
+                logs_dir=logs_dir,
                 now_fn=now_fn,
             )
         )
@@ -2250,7 +2294,7 @@ def _execute_tool_call(
         is_readonly_list = (
             tc.name in ("manage_threads", "manage_mistakes")
             and str(tc.arguments.get("action") or "").strip().lower() == "list"
-        ) or tc.name in ("read_thinking", "read_shared")
+        ) or tc.name in ("read_mistake_thinking", "read_session_thinking", "read_shared")
         if not is_readonly_list:
             check_args = dict(tc.arguments)
             if (
@@ -2841,6 +2885,7 @@ def run_turn(
             vectors_db_path=effective_vectors_db_path,
             nightmares_dir=effective_nightmares_dir,
             nightmares_cfg_path=nightmares_cfg_path,
+            session_id=session_id,
             turn_id=turn_id,
         )
         if extra_tool_schemas:
@@ -2980,6 +3025,9 @@ def run_turn(
                 if completed_assistant_before
                 else ""
             ),
+            current_turn_id=turn_id,
+            current_turn_ordinal=len(completed_assistant_before) + 1,
+            thinking_dir=effective_thinking_dir,
         )
 
         # Log native_thinking_debug state initialization / transitions with turn_id (`sug_8de7196616dd`).
@@ -3775,6 +3823,23 @@ def run_turn(
                 completion_tokens=total_completion_tokens,
                 finished_at=time.time(),
             )
+            if active_speaker.is_primary and per_round_thoughts:
+                try:
+                    save_ephemeral_thinking(
+                        turn_id=turn_id,
+                        session_id=session_id,
+                        chip_id=tier.chip_id,
+                        model=actual_model,
+                        turn_mode=effective_mode,
+                        rounds=per_round_thoughts,
+                        is_summary=(tier.provider == "gemini"),
+                        created_at=float(completed_silent.get("started_at") or time.time()),
+                        created_at_utc=str(completed_silent.get("created_at_utc") or ""),
+                        thinking_dir=effective_thinking_dir,
+                        now_utc=clock_fn(),
+                    )
+                except Exception:
+                    pass
             yield TurnEvent("portrait", {"state": "neutral"})
             yield TurnEvent(
                 "done",
@@ -4279,7 +4344,7 @@ def run_turn(
             finished_at=time.time(),
         )
 
-        # Persist primary-user native thinking for 7 days (`sug_d754e4361c95`), retrievable only via mistakes.
+        # Persist primary-user native thinking for 30 days (`sug_d754e4361c95`, `sug_21dd1f7544f8`).
         if active_speaker.is_primary and per_round_thoughts:
             try:
                 save_ephemeral_thinking(

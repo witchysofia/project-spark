@@ -797,7 +797,7 @@ def annotate_tool_result(
         out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
         return out
 
-    if tool_name == "read_thinking":
+    if tool_name == "read_mistake_thinking":
         if not out.get("found"):
             out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
             out["result_line"] = (
@@ -809,6 +809,31 @@ def annotate_tool_result(
             out["result_line"] = (
                 f"SUCCEEDED (READ-ONLY): loaded {cnt} attached thinking trace(s) for {out.get('mistake_id', '')}"
             ).strip()
+        return out
+
+    if tool_name == "read_session_thinking":
+        found_cnt = int(out.get("found_count") or 0)
+        miss_cnt = int(out.get("missing_count") or 0)
+        avail_note = str(out.get("availability_note") or "").strip()
+        trunc_tag = "; truncated" if out.get("any_truncated") else ""
+        note_tag = f" ({avail_note})" if avail_note else ""
+        if found_cnt == 0 and miss_cnt == 0:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = (
+                f"RAN BUT FOUND NOTHING / NO-OP: no prior assistant turns in this session{note_tag}"
+            )
+        elif found_cnt == 0:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = (
+                f"RAN BUT FOUND NOTHING / NO-OP: {miss_cnt} turn(s) checked, trace(s) not kept{note_tag}"
+            )
+        else:
+            miss_part = f", {miss_cnt} not kept" if miss_cnt else ""
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): loaded {found_cnt} session thinking trace(s)"
+                f"{miss_part}{note_tag}{trunc_tag}"
+            )
         return out
 
     if tool_name == "review_dream_candidates":
