@@ -499,3 +499,121 @@ class TestUiRefinementV2:
         body_idx = html_body.index("<strong>world</strong>")
         emotion_idx = html_body.index("Noticed a pattern")
         assert shadow_idx < body_idx < emotion_idx
+
+    def test_streaming_markdown_incremental_renderer_via_node(self) -> None:
+        """`sug_cc1a5af1c1bc`: verify incremental streaming markdown, selection/scroll safety, and fail-soft in Node.js."""
+        import json
+        import subprocess
+
+        node_bin = shutil.which("node")
+        assert node_bin, "Node.js binary is required to verify client markdown streaming JS"
+
+        base_path = (
+            Path(__file__).resolve().parent.parent
+            / "companion"
+            / "templates"
+            / "companion"
+            / "base.html"
+        )
+        html_src = base_path.read_text(encoding="utf-8")
+        start_tok = "      function escapeHtmlStr(s) {"
+        end_tok = "      // Per-turn spoken-cadence typewriter controller"
+        assert start_tok in html_src and end_tok in html_src
+        js_excerpt = html_src.split(start_tok, 1)[1].split(end_tok, 1)[0]
+        js_excerpt = start_tok + js_excerpt
+
+        harness = (
+            "var timers = [];\n"
+            "var fakeNow = 1000;\n"
+            "Date.now = function () { return fakeNow; };\n"
+            "var streamEl = { scrollHeight: 1000, scrollTop: 950, clientHeight: 100 };\n"
+            "var mockSel = { isCollapsed: true, rangeCount: 0, anchorNode: null, focusNode: null };\n"
+            "var window = {\n"
+            "  getSelection: function () { return mockSel; },\n"
+            "  setTimeout: function (fn, ms) { var id = timers.length + 1; timers.push({ id: id, fn: fn, ms: ms, cleared: false }); return id; },\n"
+            "  clearTimeout: function (id) { timers.forEach(function (t) { if (t.id === id) t.cleared = true; }); }\n"
+            "};\n"
+            "var document = {\n"
+            "  getElementById: function (id) { return id === 'chat-stream' ? streamEl : null; }\n"
+            "};\n"
+            + js_excerpt
+            + "\n"
+            "var assert = require('assert');\n"
+            "// 1. Incomplete constructs during streaming\n"
+            "var openFence = renderSafeMarkdown('Here:\\n```python\\ndef f():\\n    return 1', { streaming: true });\n"
+            "assert(openFence.includes('<pre class=\"md-code-block\"><code>def f():\\n    return 1</code></pre>'), openFence);\n"
+            "var fenceHeaderOnly = renderSafeMarkdown('Start\\n```python', { streaming: true });\n"
+            "assert(!fenceHeaderOnly.includes('<pre'), fenceHeaderOnly);\n"
+            "assert(fenceHeaderOnly.includes('```python'), fenceHeaderOnly);\n"
+            "var unclosedInline = renderSafeMarkdown('Use `a*b*', { streaming: true });\n"
+            "assert(!unclosedInline.includes('<em>'), unclosedInline);\n"
+            "assert(!unclosedInline.includes('<strong>'), unclosedInline);\n"
+            "var closedInline = renderSafeMarkdown('Use `a*b*`', { streaming: true });\n"
+            "assert(closedInline.includes('<code class=\"md-inline-code\">a*b*</code>'), closedInline);\n"
+            "var unclosedBold = renderSafeMarkdown('Look **not closed*', { streaming: true });\n"
+            "assert(!unclosedBold.includes('<em>'), unclosedBold);\n"
+            "assert(!unclosedBold.includes('<strong>'), unclosedBold);\n"
+            "var bareBullet = renderSafeMarkdown('- ', { streaming: true });\n"
+            "assert(!bareBullet.includes('<ul'), bareBullet);\n"
+            "var listWithTrailing = renderSafeMarkdown('- one\\n- ', { streaming: true });\n"
+            "assert(listWithTrailing === '<ul class=\"md-list\"><li>one</li><li></li></ul>', listWithTrailing);\n"
+            "// XSS escaping preserved while streaming and final\n"
+            "var xss = renderSafeMarkdown('<script>x</script> **ok**', { streaming: true });\n"
+            "assert(!xss.includes('<script>') && xss.includes('&lt;script&gt;x&lt;/script&gt; <strong>ok</strong>'), xss);\n"
+            "// 2. Tick throttle (80ms) + trailing flush\n"
+            "var bodyEl = { _innerHTML: '', _textContent: '', contains: function (n) { return n === bodyEl; } };\n"
+            "Object.defineProperty(bodyEl, 'innerHTML', {\n"
+            "  get: function () { return bodyEl._innerHTML; },\n"
+            "  set: function (v) { bodyEl._innerHTML = v; }\n"
+            "});\n"
+            "Object.defineProperty(bodyEl, 'textContent', {\n"
+            "  get: function () { return bodyEl._textContent; },\n"
+            "  set: function (v) { bodyEl._textContent = v; }\n"
+            "});\n"
+            "var ctrl = { article: { isConnected: true }, bodyEl: bodyEl, renderedText: '**H', mdTimerId: null, lastMdRenderMs: 0, mdStreamFailed: false, mdRenderDeferred: false, sseClosed: false };\n"
+            "applyMarkdownBody(ctrl, { force: false }); // first tick renders immediately\n"
+            "assert(ctrl.lastMdRenderMs === 1000 && bodyEl.innerHTML === '**H');\n"
+            "fakeNow = 1020;\n"
+            "ctrl.renderedText = '**Hi**';\n"
+            "applyMarkdownBody(ctrl, { force: false }); // throttled at +20ms (< 80ms)\n"
+            "assert(bodyEl.innerHTML === '**H');\n"
+            "assert(ctrl.mdTimerId !== null);\n"
+            "fakeNow = 1090;\n"
+            "applyMarkdownBody(ctrl, { force: false }); // >= 80ms -> renders bold\n"
+            "assert(bodyEl.innerHTML === '<strong>Hi</strong>', bodyEl.innerHTML);\n"
+            "// 3. Selection preservation defers non-final DOM overwrite\n"
+            "mockSel = { isCollapsed: false, rangeCount: 1, anchorNode: bodyEl, focusNode: bodyEl };\n"
+            "ctrl.renderedText = '**Hi** and *more*';\n"
+            "fakeNow = 1200;\n"
+            "applyMarkdownBody(ctrl, { force: false });\n"
+            "assert(ctrl.mdRenderDeferred === true && bodyEl.innerHTML === '<strong>Hi</strong>');\n"
+            "mockSel = { isCollapsed: true, rangeCount: 0, anchorNode: null, focusNode: null };\n"
+            "// 4. Scrolled-up reader stays anchored; near-bottom reader auto-scrolls\n"
+            "streamEl.scrollHeight = 1200; streamEl.scrollTop = 200; streamEl.clientHeight = 100;\n"
+            "fakeNow = 1250;\n"
+            "applyMarkdownBody(ctrl, { force: false });\n"
+            "assert(bodyEl.innerHTML === '<strong>Hi</strong> and <em>more</em>');\n"
+            "assert(streamEl.scrollTop === 200);\n"
+            "streamEl.scrollTop = 1080;\n"
+            "ctrl.renderedText = 'done';\n"
+            "applyMarkdownBody(ctrl, { final: true, force: true });\n"
+            "assert(streamEl.scrollTop === 1200);\n"
+            "// 5. Fail-soft recovery on render throw\n"
+            "var origEscape = escapeHtmlStr;\n"
+            "escapeHtmlStr = function () { throw new Error('boom'); };\n"
+            "ctrl.renderedText = 'safe fallback text';\n"
+            "applyMarkdownBody(ctrl, { force: true });\n"
+            "assert(ctrl.mdStreamFailed === true && bodyEl.textContent === 'safe fallback text');\n"
+            "escapeHtmlStr = origEscape;\n"
+            "applyMarkdownBody(ctrl, { final: true, force: true });\n"
+            "assert(ctrl.mdStreamFailed === false && bodyEl.innerHTML === 'safe fallback text');\n"
+            "console.log(JSON.stringify({ ok: true }));\n"
+        )
+        proc = subprocess.run(
+            [node_bin, "-e", harness],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Node harness failed: stdout={proc.stdout!r} stderr={proc.stderr!r}"
+        assert json.loads(proc.stdout.strip()) == {"ok": True}

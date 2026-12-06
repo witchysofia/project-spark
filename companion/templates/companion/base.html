@@ -34,9 +34,10 @@
           .replace(/'/g, "&#39;");
       }
 
-      function renderSafeMarkdown(raw) {
+      function renderSafeMarkdown(raw, opts) {
         var text = String(raw || "");
         if (!text) return "";
+        var streaming = Boolean(opts && opts.streaming);
         var escaped = escapeHtmlStr(text);
         var codeBlocks = [];
         escaped = escaped.replace(/```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g, function (_m, _lang, code) {
@@ -44,20 +45,46 @@
           codeBlocks.push('<pre class="md-code-block"><code>' + code.replace(/^\n+|\n+$/g, "") + "</code></pre>");
           return "\u0000CODEBLOCK" + idx + "\u0000";
         });
+        var plainMasks = [];
+        if (streaming) {
+          // Stream open triple-backtick code block as a growing <pre><code> once header newline arrives.
+          escaped = escaped.replace(/(^|\n)```[a-zA-Z0-9_-]*\n([\s\S]*)$/, function (_m, lead, code) {
+            var idx = codeBlocks.length;
+            codeBlocks.push('<pre class="md-code-block"><code>' + code.replace(/^\n+|\n+$/g, "") + "</code></pre>");
+            return lead + "\u0000CODEBLOCK" + idx + "\u0000";
+          });
+          // Hold a partial opening fence line (` ```lang ` before its newline) as plain text until '\n'.
+          escaped = escaped.replace(/(^|\n)(```[a-zA-Z0-9_-]*)$/, function (_m, lead, fenceHead) {
+            var idx = plainMasks.length;
+            plainMasks.push(fenceHead);
+            return lead + "\u0000PLAINMASK" + idx + "\u0000";
+          });
+        }
         var inlineCodes = [];
         escaped = escaped.replace(/`([^`\n]+)`/g, function (_m, code) {
           var idx = inlineCodes.length;
           inlineCodes.push('<code class="md-inline-code">' + code + "</code>");
           return "\u0000INLINECODE" + idx + "\u0000";
         });
+        if (streaming) {
+          // Keep trailing unclosed backtick span literal so '*' inside it never flashes as italics.
+          escaped = escaped.replace(/`[^`\n]*$/, function (fragment) {
+            var idx = plainMasks.length;
+            plainMasks.push(fragment);
+            return "\u0000PLAINMASK" + idx + "\u0000";
+          });
+        }
         escaped = escaped.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
         escaped = escaped.replace(/(^|[^*])\*([^*\n]+?)\*(?!\*)/g, "$1<em>$2</em>");
         var lines = escaped.split("\n");
         var out = [];
         var inList = false;
+        var lastIdx = lines.length - 1;
         for (var i = 0; i < lines.length; i++) {
           var stripped = lines[i].replace(/^\s+/, "");
-          if ((stripped.indexOf("- ") === 0 || stripped.indexOf("* ") === 0) && stripped.indexOf("---") !== 0) {
+          var isBullet = (stripped.indexOf("- ") === 0 || stripped.indexOf("* ") === 0) && stripped.indexOf("---") !== 0;
+          var isEmptyTrailingBullet = streaming && i === lastIdx && !inList && isBullet && stripped.length <= 2;
+          if (isBullet && !isEmptyTrailingBullet) {
             if (!inList) {
               out.push('<ul class="md-list">');
               inList = true;
@@ -84,7 +111,102 @@
         for (var c = 0; c < inlineCodes.length; c++) {
           joined = joined.replace("\u0000INLINECODE" + c + "\u0000", inlineCodes[c]);
         }
+        for (var p = 0; p < plainMasks.length; p++) {
+          joined = joined.replace("\u0000PLAINMASK" + p + "\u0000", plainMasks[p]);
+        }
         return joined;
+      }
+
+      var MD_RENDER_INTERVAL_MS = 80;
+
+      function selectionIntersectsElement(el) {
+        if (!el || !window.getSelection) return false;
+        var sel = window.getSelection();
+        if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false;
+        var anchor = sel.anchorNode;
+        var focus = sel.focusNode;
+        if ((anchor && el.contains(anchor)) || (focus && el.contains(focus))) {
+          return true;
+        }
+        try {
+          return Boolean(sel.containsNode && sel.containsNode(el, true));
+        } catch (_err) {
+          return false;
+        }
+      }
+
+      function clearControllerMdTimer(ctrl) {
+        if (ctrl && ctrl.mdTimerId !== null && ctrl.mdTimerId !== undefined) {
+          window.clearTimeout(ctrl.mdTimerId);
+          ctrl.mdTimerId = null;
+        }
+      }
+
+      function applyMarkdownBody(ctrl, opts) {
+        if (!ctrl || !ctrl.bodyEl) return;
+        var isFinal = Boolean(opts && opts.final);
+        var force = Boolean(opts && opts.force);
+        var text = String(ctrl.renderedText || "");
+
+        if (!isFinal && selectionIntersectsElement(ctrl.bodyEl)) {
+          ctrl.mdRenderDeferred = true;
+          return;
+        }
+
+        var now = Date.now();
+        if (
+          !isFinal &&
+          !force &&
+          !ctrl.mdRenderDeferred &&
+          ctrl.lastMdRenderMs > 0 &&
+          (now - ctrl.lastMdRenderMs) < MD_RENDER_INTERVAL_MS
+        ) {
+          if (ctrl.mdTimerId === null) {
+            ctrl.mdTimerId = window.setTimeout(function () {
+              ctrl.mdTimerId = null;
+              if (ctrl.article && ctrl.article.isConnected && !ctrl.sseClosed) {
+                applyMarkdownBody(ctrl, { force: true });
+              }
+            }, MD_RENDER_INTERVAL_MS);
+          }
+          return;
+        }
+
+        clearControllerMdTimer(ctrl);
+        var stream = document.getElementById("chat-stream");
+        var wasNearBottom = isNearChatBottom(stream);
+        var prevScrollTop = stream ? stream.scrollTop : 0;
+
+        if (!ctrl.mdStreamFailed || isFinal) {
+          try {
+            var renderedHtml = isFinal
+              ? renderSafeMarkdown(text)
+              : renderSafeMarkdown(text, { streaming: true });
+            ctrl.bodyEl.innerHTML = renderedHtml;
+            ctrl.mdRenderDeferred = false;
+            ctrl.lastMdRenderMs = now;
+            if (isFinal) {
+              ctrl.mdStreamFailed = false;
+            }
+          } catch (_err) {
+            if (!isFinal) {
+              ctrl.mdStreamFailed = true;
+            }
+            ctrl.bodyEl.textContent = text;
+            ctrl.lastMdRenderMs = now;
+          }
+        } else {
+          ctrl.bodyEl.textContent = text;
+          ctrl.lastMdRenderMs = now;
+        }
+
+        if (stream) {
+          if (wasNearBottom) {
+            stream.scrollTop = stream.scrollHeight;
+          } else {
+            stream.scrollTop = prevScrollTop;
+          }
+        }
       }
 
       function isNearChatBottom(stream) {
@@ -230,6 +352,10 @@
             queue: "",
             renderedText: "",
             timerId: null,
+            mdTimerId: null,
+            lastMdRenderMs: 0,
+            mdStreamFailed: false,
+            mdRenderDeferred: false,
             talkingHtml: null,
             talkingActive: false,
             pendingSettledPortraitHtml: null,
@@ -373,6 +499,7 @@
             window.clearTimeout(ctrl.timerId);
             ctrl.timerId = null;
           }
+          clearControllerMdTimer(ctrl);
           return;
         }
         if (ctrl.queue.length > 0 || ctrl.timerId !== null) {
@@ -397,12 +524,13 @@
           ctrl.pendingDoneMetaHtml = null;
         }
         if (ctrl.sseClosed) {
+          clearControllerMdTimer(ctrl);
           ctrl.article.classList.remove("msg-streaming");
           if (activeStreamingArticle === ctrl.article) {
             activeStreamingArticle = null;
           }
           if (ctrl.bodyEl && ctrl.renderedText) {
-            ctrl.bodyEl.innerHTML = renderSafeMarkdown(ctrl.renderedText);
+            applyMarkdownBody(ctrl, { final: true, force: true });
           }
           var skipBtn = document.getElementById("typewriter-skip-btn");
           if (skipBtn) skipBtn.hidden = true;
@@ -442,24 +570,22 @@
         return base;
       }
 
-      function flushTypewriterImmediate(ctrl) {
+      function flushTypewriterImmediate(ctrl, forceRender) {
         if (ctrl.timerId !== null) {
           window.clearTimeout(ctrl.timerId);
           ctrl.timerId = null;
         }
+        clearControllerMdTimer(ctrl);
         if (!ctrl.article || !ctrl.article.isConnected) {
           ctrl.queue = "";
           return;
         }
+        var shouldForce = forceRender === undefined ? true : Boolean(forceRender);
         if (ctrl.queue.length > 0) {
-          var flushWasNearBottom = isNearChatBottom(document.getElementById("chat-stream"));
           ctrl.renderedText += ctrl.queue;
           ctrl.queue = "";
-          if (ctrl.bodyEl) {
-            ctrl.bodyEl.textContent = ctrl.renderedText;
-          }
-          if (flushWasNearBottom) {
-            scrollChatToBottom(true);
+          if (!ctrl.sseClosed) {
+            applyMarkdownBody(ctrl, { force: shouldForce });
           }
         }
         finalizeTurnIfComplete(ctrl);
@@ -471,6 +597,7 @@
             window.clearTimeout(ctrl.timerId);
             ctrl.timerId = null;
           }
+          clearControllerMdTimer(ctrl);
           return;
         }
         if (ctrl.timerId !== null) {
@@ -482,7 +609,7 @@
         }
         // In background tabs or when typewriter is disabled, flush immediately.
         if (document.hidden || document.body.dataset.typewriterEnabled === "0") {
-          flushTypewriterImmediate(ctrl);
+          flushTypewriterImmediate(ctrl, document.hidden);
           return;
         }
         var skipBtn = document.getElementById("typewriter-skip-btn");
@@ -501,13 +628,7 @@
         ctrl.queue = ctrl.queue.slice(charLen);
         ctrl.renderedText += ch;
 
-        var pumpWasNearBottom = isNearChatBottom(document.getElementById("chat-stream"));
-        if (ctrl.bodyEl) {
-          ctrl.bodyEl.textContent = ctrl.renderedText;
-        }
-        if (pumpWasNearBottom) {
-          scrollChatToBottom(true);
-        }
+        applyMarkdownBody(ctrl, { force: (ch === "\n" || ctrl.queue.length === 0) });
 
         var delay = computeCharDelayMs(ch, nextCh, ctrl.queue.length);
         ctrl.timerId = window.setTimeout(function () {
@@ -540,6 +661,18 @@
           sseStreamEl.dataset.sseWasNearBottom = sseWasNearBottom ? "1" : "0";
         }
         var ctrl = getTurnController(turnArticle);
+        if (ctrl.timerId !== null) {
+          window.clearTimeout(ctrl.timerId);
+          ctrl.timerId = null;
+        }
+        clearControllerMdTimer(ctrl);
+        if (ctrl.queue.length > 0) {
+          ctrl.renderedText += ctrl.queue;
+          ctrl.queue = "";
+        }
+        if (ctrl.bodyEl && ctrl.renderedText) {
+          applyMarkdownBody(ctrl, { final: true, force: true });
+        }
         if (turnArticle.getAttribute("data-dispatch-waiting") === "1") {
           var delayFinished = false;
           if (swapType === "portrait") {
@@ -599,10 +732,14 @@
           if (rawToken.indexOf('data-replay="1"') !== -1) {
             ctrl.queue = "";
             ctrl.renderedText = "";
+            ctrl.lastMdRenderMs = 0;
+            ctrl.mdStreamFailed = false;
+            ctrl.mdRenderDeferred = false;
             if (ctrl.timerId !== null) {
               window.clearTimeout(ctrl.timerId);
               ctrl.timerId = null;
             }
+            clearControllerMdTimer(ctrl);
             if (ctrl.bodyEl) ctrl.bodyEl.textContent = "";
           }
           var textChunk = decodeTokenHtmlToText(rawToken);
@@ -672,6 +809,18 @@
         var turnArticle = elt && elt.closest ? elt.closest(".msg-assistant, .msg-error") : null;
         if (!turnArticle) return;
         var ctrl = getTurnController(turnArticle);
+        if (ctrl.timerId !== null) {
+          window.clearTimeout(ctrl.timerId);
+          ctrl.timerId = null;
+        }
+        clearControllerMdTimer(ctrl);
+        if (ctrl.queue.length > 0) {
+          ctrl.renderedText += ctrl.queue;
+          ctrl.queue = "";
+        }
+        if (ctrl.bodyEl && ctrl.renderedText) {
+          applyMarkdownBody(ctrl, { final: true, force: true });
+        }
         if (window.htmx && elt._htmx_internal_data) {
           elt._htmx_internal_data.sseStopRetry = true;
         }
