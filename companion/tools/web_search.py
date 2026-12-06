@@ -1006,6 +1006,10 @@ def fetch_webpage(
     security_cfg: SecurityConfig | None = None,
     dns_resolver: Callable[[str, int], list[Any]] | None = None,
     connect_fn: Callable[..., socket.socket] | None = None,
+    cache_dir: str | Path | None = None,
+    library_dir: str | Path | None = None,
+    session_id: str = "",
+    turn_id: str = "",
 ) -> dict[str, Any]:
     """Read-only SSRF-protected fetch of a single public webpage (`READ` provenance).
 
@@ -1170,8 +1174,11 @@ def fetch_webpage(
         anomalous_zero_width_threshold=sec_cfg.anomalous_zero_width_threshold,
     ).with_hidden_stats(nodes=hidden_nodes, chars=hidden_chars)
 
-    truncated = len(body_rep.text) > char_cap
-    excerpt = body_rep.text[:char_cap].rstrip() + ("\n...[truncated]" if truncated else "")
+    full_san_text = body_rep.text
+    total_chars = len(full_san_text)
+    returned_end = min(total_chars, char_cap)
+    truncated = total_chars > char_cap
+    excerpt = full_san_text[:char_cap].rstrip() + ("\n...[truncated]" if truncated else "")
     final_report = SanitizeReport(
         text=excerpt,
         invisible_unicode_stripped=(
@@ -1183,6 +1190,35 @@ def fetch_webpage(
         hidden_stripped_nodes=body_rep.hidden_stripped_nodes,
         hidden_stripped_chars=body_rep.hidden_stripped_chars,
     )
+    receipt_meta: dict[str, Any] | None = None
+    if cache_dir is not None:
+        try:
+            from companion.memory.reading_log import mark_reading_receipts_evicted
+            from companion.memory.source_receipts import STORE_PAGE, capture_receipt
+
+            receipt_meta = capture_receipt(
+                store_kind=STORE_PAGE,
+                url=final_url,
+                full_text=full_san_text,
+                title=title_rep.text,
+                tool="fetch_webpage",
+                read_window=(0, returned_end) if returned_end > 0 else None,
+                sanitizer_counts={
+                    "hidden_stripped_nodes": final_report.hidden_stripped_nodes,
+                    "hidden_stripped_chars": final_report.hidden_stripped_chars,
+                    "invisible_unicode_stripped": final_report.invisible_unicode_stripped,
+                },
+                session_id=session_id,
+                turn_id=turn_id,
+                cache_dir=cache_dir,
+                on_evict=(
+                    (lambda evs: mark_reading_receipts_evicted(evs, library_dir=library_dir))
+                    if library_dir is not None
+                    else None
+                ),
+            )
+        except Exception:
+            receipt_meta = None
     fenced_content = fence_external_data(
         excerpt,
         source="fetch_webpage",
@@ -1190,17 +1226,25 @@ def fetch_webpage(
         provenance="READ",
         report=final_report,
     )
-    return {
+    out_res: dict[str, Any] = {
         "ok": True,
         "url": clean_url,
         "final_url": final_url,
         "title": escape_untrusted_tags(title_rep.text),
         "content": fenced_content,
         "truncated": truncated,
+        "total_chars": total_chars,
+        "returned_chars": returned_end,
         "evidence": "READ",
         "measured_at_utc": measured_at,
         "sanitize_report": final_report.to_dict(),
     }
+    if receipt_meta is not None:
+        out_res["receipt_id"] = str(receipt_meta.get("receipt_id") or "")
+        out_res["content_sha256"] = str(receipt_meta.get("sha256") or "")
+        out_res["stored_chars"] = int(receipt_meta.get("stored_chars") or 0)
+        out_res["read_ranges"] = list(receipt_meta.get("read_ranges") or [])
+    return out_res
 
 
 WEB_SEARCH_TOOL_SCHEMA: dict[str, Any] = {
@@ -1296,6 +1340,10 @@ def make_fetch_webpage_tool_handler(
     http_client: httpx.Client | None = None,
     allowlist: UrlProvenanceAllowlist | None = None,
     security_cfg: SecurityConfig | None = None,
+    cache_dir: str | Path | None = None,
+    library_dir: str | Path | None = None,
+    session_id: str = "",
+    turn_id: str = "",
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     effective_cfg = cfg if cfg is not None else load_web_search_config(cfg_path)
     calls_used = {"count": 0}
@@ -1324,6 +1372,10 @@ def make_fetch_webpage_tool_handler(
             max_chars=parsed_chars,
             allowlist=allowlist,
             security_cfg=security_cfg,
+            cache_dir=cache_dir,
+            library_dir=library_dir,
+            session_id=session_id,
+            turn_id=turn_id,
         )
 
     return _handler

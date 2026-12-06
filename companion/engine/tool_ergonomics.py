@@ -725,8 +725,33 @@ def annotate_tool_result(
             out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
             out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: reading entry already recorded"
         else:
+            rid = str(out.get("receipt_id") or "").strip()
+            rc_note = f" (anchored receipt={rid})" if rid else ""
             out["outcome_state"] = "SUCCEEDED AND WROTE"
-            out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+            out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}{rc_note}"
+        return out
+
+    if tool_name == "read_reading_source":
+        if status == "integrity_error":
+            out["outcome_state"] = "FAILED"
+            out["result_line"] = f"FAILED: {out.get('error') or 'receipt SHA-256 mismatch'}"
+        elif status in ("receipt_evicted", "receipt_truncated", "not_found", "no_receipt", "refused"):
+            out["outcome_state"] = "REFUSED"
+            out["result_line"] = f"REFUSED: {out.get('error') or status}"
+        elif out.get("ok") is True:
+            off = int(out.get("offset_used") or 0)
+            ret = int(out.get("returned_chars") or 0)
+            tot = int(out.get("total_chars") or 0)
+            sto = int(out.get("stored_chars") or tot)
+            trunc_tag = f" [truncated at {sto}/{tot}]" if out.get("receipt_truncated") else ""
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): read_reading_source read offset {off}..{off + ret}/{tot} "
+                f"({ret} chars{trunc_tag}, sha256={str(out.get('sha256') or '')[:12]})"
+            )
+        else:
+            out["outcome_state"] = "FAILED"
+            out["result_line"] = f"FAILED: {out.get('error') or 'read_reading_source failed'}"
         return out
 
     if tool_name == "browser_bookmark":

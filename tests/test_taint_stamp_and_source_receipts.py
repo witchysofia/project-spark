@@ -280,3 +280,200 @@ def test_taint_gate_fail_closed_blocks_commitments_and_stamps_intake_with_drawer
     assert rblock is not None
     assert rblock.claims[0].web_tainted is True
     assert rblock.claims[0].taint_sources == ("https://arxiv.org/abs/2606.24322",)
+
+
+def test_page_receipt_capture_anchoring_truncation_eviction_integrity_and_taint_parity(
+    tmp_path: Path,
+) -> None:
+    """`sug_4bc69e5e7263` + `sug_91f6ee979e53`: browser receipt capture, merged read_ranges, metadata-only reading_log, SHA-256 verification, distinct truncation vs eviction, and taint parity."""
+    from companion.engine.turn_loop import _execute_tool_call
+    from companion.llm.client import ToolCall
+    from companion.memory.library import load_library_block, materialize_starter_library
+    from companion.memory.reading_log import (
+        make_read_reading_source_tool_handler,
+        mark_reading_receipts_evicted,
+        read_reading_source,
+        record_reading_entry,
+    )
+    from companion.memory.source_receipts import (
+        STORE_PAGE,
+        capture_receipt,
+        resolve_receipt_store_dir,
+    )
+    from companion.security.untrusted import SecurityConfig, TurnTaintState
+    from companion.tools.browser_session import (
+        BrowserConfig,
+        BrowserSessionManager,
+        FakeBrowserBackend,
+    )
+
+    lib_dir = materialize_starter_library(tmp_path / "library")
+    cache_dir = tmp_path / "cache"
+    arch_dir = tmp_path / "archive"
+    bk_dir = tmp_path / "backups"
+    chg_dir = tmp_path / "changes"
+
+    long_body = ("Alpha section. " * 200) + ("Beta section. " * 200)
+    url = "https://example.org/papers/provenance-v1"
+    backend = FakeBrowserBackend(
+        pages={
+            url: {
+                "title": "Provenance Paper v1",
+                "text": long_body,
+                "status_code": 200,
+                "links": [],
+            }
+        }
+    )
+    mgr = BrowserSessionManager(
+        cfg=BrowserConfig(enabled=True, max_page_chars=1000),
+        backend=backend,
+        locks_db_path=tmp_path / "db" / "locks.sqlite",
+        state_path=tmp_path / "browser_state.json",
+        bookmarks_path=tmp_path / "browser_bookmarks.json",
+        resolve_dns=False,
+        cache_dir=cache_dir,
+        library_dir=lib_dir,
+    )
+    try:
+        mgr.begin_turn("turn_1", session_id="sess_read", cache_dir=cache_dir, library_dir=lib_dir)
+        nav = mgr.navigate(url)
+        assert nav["ok"] is True
+        r1 = mgr.read_page(offset=0, limit=500)
+        assert r1["receipt_id"].startswith("pr_")
+        r2 = mgr.read_page(offset=500, limit=500)
+        r3 = mgr.read_page(offset=2000, limit=400)
+        assert r1["receipt_id"] == r2["receipt_id"] == r3["receipt_id"]
+        # Merged contiguous [0,1000] plus separate [2000,2400]
+        assert r3["read_ranges"] == [[0, 1000], [2000, 2400]]
+    finally:
+        mgr.close()
+
+    # Record reading entry -> auto-links harness receipt metadata with ZERO page prose in reading_log.json
+    rec = record_reading_entry(
+        source_url=url,
+        title="Provenance Paper v1",
+        summary="Read opening abstract and middle section.",
+        cache_dir=cache_dir,
+        session_id="sess_read",
+        library_dir=lib_dir,
+        archive_dir=arch_dir,
+        backups_dir=bk_dir,
+        changes_dir=chg_dir,
+    )
+    assert rec["status"] == "recorded"
+    assert rec["receipt_id"] == r3["receipt_id"]
+    assert rec["retrieved_chars"] == len(long_body)
+    assert rec["read_ranges"] == [[0, 1000], [2000, 2400]]
+    raw_ledger_txt = (lib_dir / "reading_log.json").read_text(encoding="utf-8")
+    assert "Alpha section. Alpha section." not in raw_ledger_txt  # zero page prose in reading_log.json!
+
+    # Lookup-by-id read_reading_source + taint parity inside _execute_tool_call
+    taint = TurnTaintState()
+    seen: dict[tuple[str, str], bool] = {}
+    handlers = {
+        "read_reading_source": make_read_reading_source_tool_handler(
+            library_dir=lib_dir, archive_dir=arch_dir, cache_dir=cache_dir
+        ),
+        "update_person_notes": lambda _args: {"status": "applied"},
+    }
+    read_out = _execute_tool_call(
+        ToolCall(id="c1", name="read_reading_source", arguments={"entry_id": rec["entry_id"], "offset": 0, "limit": 300}),
+        handlers=handlers,
+        seen_tools=seen,
+        turn_id="turn_clean_later",
+        taint_state=taint,
+        security_cfg=SecurityConfig(),
+    )
+    assert read_out["ok"] is True
+    assert "<external_data " in read_out["content"]
+    assert "Alpha section." in read_out["content"]
+    assert read_out["total_chars"] == len(long_body)
+    assert read_out["stored_chars"] == len(long_body)
+    assert taint.web_tainted is True  # Constraint (a): taint parity!
+
+    # Subsequent direct write in the same turn MUST be blocked!
+    blocked_write = _execute_tool_call(
+        ToolCall(id="c2", name="update_person_notes", arguments={"username": "host", "operation": "add_claim"}),
+        handlers=handlers,
+        seen_tools=seen,
+        turn_id="turn_clean_later",
+        taint_state=taint,
+        security_cfg=SecurityConfig(),
+    )
+    assert blocked_write["status"] == "refused"
+    assert blocked_write["tainted_turn"] is True
+
+    # Integrity failure: tamper with stored receipt bytes -> refused with integrity_error
+    store_dir = resolve_receipt_store_dir(STORE_PAGE, cache_dir=cache_dir)
+    txt_file = store_dir / f"{rec['content_sha256']}.txt"
+    orig_bytes = txt_file.read_bytes()
+    txt_file.write_bytes(b"TAMPERED BYTES")
+    tampered = read_reading_source(entry_id=rec["entry_id"], library_dir=lib_dir, cache_dir=cache_dir)
+    assert tampered["ok"] is False
+    assert tampered["status"] == "integrity_error"
+    txt_file.write_bytes(orig_bytes)
+
+    # Distinct truncation state (`stored_chars < total_chars`): refuse offset >= stored_chars!
+    trunc_meta = capture_receipt(
+        store_kind=STORE_PAGE,
+        url="https://example.org/huge",
+        full_text="X" * 1000,
+        tool="fetch_webpage",
+        cache_dir=cache_dir,
+        max_receipt_bytes=200,
+        max_store_bytes=10_000_000,
+    )
+    assert trunc_meta["total_chars"] == 1000
+    assert trunc_meta["stored_chars"] == 200
+    assert trunc_meta["receipt_truncated"] is True
+    trunc_refusal = read_reading_source(
+        receipt_id=trunc_meta["receipt_id"],
+        offset=200,
+        limit=100,
+        library_dir=lib_dir,
+        cache_dir=cache_dir,
+    )
+    assert trunc_refusal["ok"] is False
+    assert trunc_refusal["status"] == "receipt_truncated"
+    assert trunc_refusal["stored_chars"] == 200
+    assert trunc_refusal["total_chars"] == 1000
+
+    # Distinct LRU eviction state: forcing tiny store cap evicts earlier receipt & stamps reading_log.json!
+    ev_cache = tmp_path / "ev_cache"
+    m_old = capture_receipt(
+        store_kind=STORE_PAGE,
+        url="https://example.org/old-doc",
+        full_text="A" * 400,
+        tool="fetch_webpage",
+        cache_dir=ev_cache,
+        max_store_bytes=500,
+    )
+    rec_old = record_reading_entry(
+        source_url="https://example.org/old-doc",
+        title="Old Doc",
+        summary="Will be evicted.",
+        cache_dir=ev_cache,
+        library_dir=lib_dir,
+        archive_dir=arch_dir,
+        backups_dir=bk_dir,
+        changes_dir=chg_dir,
+    )
+    assert rec_old["receipt_id"] == m_old["receipt_id"]
+    capture_receipt(
+        store_kind=STORE_PAGE,
+        url="https://example.org/new-doc",
+        full_text="B" * 400,
+        tool="fetch_webpage",
+        cache_dir=ev_cache,
+        max_store_bytes=500,
+        on_evict=lambda evs: mark_reading_receipts_evicted(evs, library_dir=lib_dir),
+    )
+    rblock_after = load_library_block("reading_log", library_dir=lib_dir)
+    assert rblock_after is not None
+    old_claim = next(c for c in rblock_after.claims if c.id == rec_old["entry_id"])
+    assert old_claim.receipt_evicted is True
+    assert old_claim.receipt_evicted_at_utc
+    ev_res = read_reading_source(entry_id=rec_old["entry_id"], library_dir=lib_dir, cache_dir=ev_cache)
+    assert ev_res["ok"] is False
+    assert ev_res["status"] == "receipt_evicted"

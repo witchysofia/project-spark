@@ -157,6 +157,9 @@ def record_reading_entry(
     source_refs: Sequence[str] = (),
     web_tainted: bool | None = None,
     taint_sources: Sequence[str] = (),
+    receipt_id: str | None = None,
+    cache_dir: str | Path | None = None,
+    session_id: str = "",
     source: str = "reading_log",
     resolve_dns: bool = False,
     library_dir: str | Path | None = None,
@@ -287,6 +290,47 @@ def record_reading_entry(
     if source_refs:
         entry_payload["source_refs"] = [str(r).strip() for r in source_refs if str(r).strip()]
 
+    # Harness-authored receipt linkage (`sug_4bc69e5e7263` + `sug_91f6ee979e53`):
+    # metadata only — ZERO page text enters `reading_log.json`.
+    resolved_receipt: dict[str, Any] | None = None
+    clean_rid = str(receipt_id or "").strip()
+    if clean_rid or cache_dir is not None:
+        try:
+            from companion.memory.source_receipts import (
+                STORE_PAGE,
+                get_receipt_metadata,
+                resolve_latest_receipt_for_url,
+            )
+
+            if clean_rid:
+                resolved_receipt = get_receipt_metadata(
+                    clean_rid, store_kind=STORE_PAGE, cache_dir=cache_dir
+                )
+            else:
+                resolved_receipt = resolve_latest_receipt_for_url(
+                    clean_url,
+                    store_kind=STORE_PAGE,
+                    session_id=session_id,
+                    cache_dir=cache_dir,
+                )
+        except Exception:
+            resolved_receipt = None
+
+    if resolved_receipt is not None:
+        entry_payload["receipt_id"] = str(resolved_receipt["receipt_id"])
+        entry_payload["receipt_kind"] = str(resolved_receipt.get("receipt_kind") or "page")
+        entry_payload["content_sha256"] = str(resolved_receipt.get("sha256") or "")
+        entry_payload["retrieved_chars"] = int(resolved_receipt.get("total_chars") or 0)
+        entry_payload["stored_chars"] = int(resolved_receipt.get("stored_chars") or 0)
+        if resolved_receipt.get("read_ranges"):
+            entry_payload["read_ranges"] = list(resolved_receipt["read_ranges"])
+        if resolved_receipt.get("receipt_truncated"):
+            entry_payload["receipt_truncated"] = True
+        if resolved_receipt.get("evicted"):
+            entry_payload["receipt_evicted"] = True
+            if resolved_receipt.get("evicted_at_utc"):
+                entry_payload["receipt_evicted_at_utc"] = str(resolved_receipt["evicted_at_utc"])
+
     applied = apply_autonomous_library_change(
         block_id=READING_LOG_BLOCK_ID,
         operation="add_claim",
@@ -329,7 +373,135 @@ def record_reading_entry(
     if entry_payload.get("web_tainted") is True:
         out_res["web_tainted"] = True
         out_res["taint_sources"] = list(entry_payload.get("taint_sources") or [])
+    if entry_payload.get("receipt_id"):
+        out_res["receipt_id"] = entry_payload["receipt_id"]
+        out_res["content_sha256"] = entry_payload.get("content_sha256")
+        out_res["retrieved_chars"] = entry_payload.get("retrieved_chars")
+        out_res["stored_chars"] = entry_payload.get("stored_chars")
+        out_res["read_ranges"] = entry_payload.get("read_ranges", [])
     return out_res
+
+
+def mark_reading_receipts_evicted(
+    evicted_events: Sequence[tuple[str, str]],
+    *,
+    library_dir: str | Path | None = None,
+) -> int:
+    """Stamp `receipt_evicted: true` + `receipt_evicted_at_utc` on linked `reading_log.json` entries."""
+    ev_map = {str(rid).strip(): str(ts).strip() for rid, ts in evicted_events if str(rid).strip()}
+    if not ev_map:
+        return 0
+    lib_dir = resolve_library_dir(library_dir)
+    path = lib_dir / f"{READING_LOG_BLOCK_ID}.json"
+    if not path.is_file():
+        return 0
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(raw, dict) or not isinstance(raw.get("claims"), list):
+        return 0
+    updated = 0
+    for item in raw["claims"]:
+        if not isinstance(item, dict):
+            continue
+        rid = str(item.get("receipt_id") or "").strip()
+        if rid and rid in ev_map:
+            item["receipt_evicted"] = True
+            item["receipt_evicted_at_utc"] = ev_map[rid]
+            updated += 1
+    if updated > 0:
+        _atomic_write_text(path, json.dumps(raw, indent=2, ensure_ascii=False) + "\n")
+    return updated
+
+
+def read_reading_source(
+    *,
+    entry_id: str = "",
+    receipt_id: str = "",
+    offset: int = 0,
+    limit: int = 4000,
+    library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    cache_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Lookup-by-id reader for harness-captured page receipts (`sug_91f6ee979e53`)."""
+    from companion.memory.source_receipts import STORE_PAGE, read_receipt_window
+
+    clean_eid = str(entry_id or "").strip()
+    clean_rid = str(receipt_id or "").strip()
+    if not clean_eid and not clean_rid:
+        return {
+            "ok": False,
+            "status": "refused",
+            "error": "read_reading_source requires either 'entry_id' or 'receipt_id'",
+        }
+
+    linked_entry: dict[str, Any] | None = None
+    if not clean_rid and clean_eid:
+        block = load_library_block(READING_LOG_BLOCK_ID, library_dir=library_dir)
+        if block is not None:
+            for c in block.claims:
+                if c.id == clean_eid:
+                    linked_entry = c.to_dict()
+                    break
+        if linked_entry is None:
+            arch_path = resolve_archive_dir(archive_dir) / READING_ARCHIVE_FILENAME
+            if arch_path.is_file():
+                try:
+                    raw_arch = json.loads(arch_path.read_text(encoding="utf-8"))
+                    for row in raw_arch.get("entries") or []:
+                        if isinstance(row, dict) and str(row.get("evicted_id") or "") == clean_eid:
+                            if isinstance(row.get("entry"), dict):
+                                linked_entry = dict(row["entry"])
+                                break
+                except (OSError, ValueError):
+                    pass
+        if linked_entry is None:
+            return {
+                "ok": False,
+                "status": "not_found",
+                "entry_id": clean_eid,
+                "error": f"reading entry {clean_eid!r} not found in reading_log or reading_archive",
+            }
+        clean_rid = str(linked_entry.get("receipt_id") or "").strip()
+        if not clean_rid:
+            return {
+                "ok": False,
+                "status": "no_receipt",
+                "entry_id": clean_eid,
+                "error": (
+                    f"reading entry {clean_eid!r} has no captured source receipt recorded "
+                    "(legacy entry or recorded without a harness fetch)"
+                ),
+            }
+        if linked_entry.get("receipt_evicted"):
+            ev_at = str(linked_entry.get("receipt_evicted_at_utc") or "unknown")
+            return {
+                "ok": False,
+                "status": "receipt_evicted",
+                "entry_id": clean_eid,
+                "receipt_id": clean_rid,
+                "evicted_at_utc": ev_at,
+                "error": (
+                    f"Receipt {clean_rid!r} for entry {clean_eid!r} was evicted from the "
+                    f"bounded cache on {ev_at}; ledger summary remains intact."
+                ),
+            }
+
+    res = read_receipt_window(
+        receipt_id=clean_rid,
+        store_kind=STORE_PAGE,
+        offset=offset,
+        limit=limit,
+        source_label="read_reading_source",
+        cache_dir=cache_dir,
+        now_utc=now_utc,
+    )
+    if clean_eid:
+        res["entry_id"] = clean_eid
+    return res
 
 
 def list_share_worthy_readings(
@@ -467,8 +639,46 @@ RECORD_READING_TOOL_SCHEMA: dict[str, Any] = {
             "companion_take": {"type": "string", "description": "Optional honest reaction or critique."},
             "share_worthy": {"type": "boolean", "description": "Whether this is a candidate for reach-out."},
             "topic": {"type": "string", "description": "Optional lowercase topic slug."},
+            "receipt_id": {
+                "type": "string",
+                "description": (
+                    "Optional harness page receipt_id returned by browser_read_page/fetch_webpage; "
+                    "if omitted, auto-resolves to the newest receipt captured for source_url."
+                ),
+            },
         },
         "required": ["source_url", "title", "summary"],
+    },
+}
+
+READ_READING_SOURCE_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "read_reading_source",
+    "description": (
+        "Lookup-by-id read-only tool to inspect the harness-captured sanitized page receipt "
+        "behind a reading_log entry (`entry_id` or `receipt_id`) without refetching the web page. "
+        "Verifies SHA-256 on read, returns fenced external content in the same offset coordinate "
+        "space as `browser_read_page`, and taints the turn (identical taint parity to browser reads)."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "entry_id": {
+                "type": "string",
+                "description": "Reading ledger entry ID (from `reading_log.json` or `reading_archive.json`).",
+            },
+            "receipt_id": {
+                "type": "string",
+                "description": "Direct page receipt ID (`pr_...`) if known.",
+            },
+            "offset": {
+                "type": "integer",
+                "description": "Character offset into the sanitized receipt text (default 0).",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Max characters to return in this window (default 4000, max 12000).",
+            },
+        },
     },
 }
 
@@ -483,6 +693,8 @@ def make_record_reading_tool_handler(
     changes_dir: str | Path | None = None,
     vectors_db_path: str | Path | None = None,
     embedding_client: Any = None,
+    cache_dir: str | Path | None = None,
+    session_id: str = "",
     turn_taint: Any = None,
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
@@ -501,6 +713,9 @@ def make_record_reading_tool_handler(
                 topic=str(args.get("topic") or "") or None,
                 web_tainted=is_tainted,
                 taint_sources=t_sources,
+                receipt_id=str(args.get("receipt_id") or "") or None,
+                cache_dir=cache_dir,
+                session_id=session_id,
                 source=source,
                 library_dir=library_dir,
                 archive_dir=archive_dir,
@@ -512,5 +727,27 @@ def make_record_reading_tool_handler(
             )
         except (ValueError, PermissionError, KeyError) as exc:
             return {"status": "refused", "error": str(exc)}
+
+    return _handler
+
+
+def make_read_reading_source_tool_handler(
+    *,
+    library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    cache_dir: str | Path | None = None,
+    now_fn: Callable[[], dt.datetime] | None = None,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    def _handler(args: dict[str, Any]) -> dict[str, Any]:
+        return read_reading_source(
+            entry_id=str(args.get("entry_id") or ""),
+            receipt_id=str(args.get("receipt_id") or ""),
+            offset=args.get("offset", 0),
+            limit=args.get("limit", 4000),
+            library_dir=library_dir,
+            archive_dir=archive_dir,
+            cache_dir=cache_dir,
+            now_utc=now_fn() if now_fn is not None else None,
+        )
 
     return _handler

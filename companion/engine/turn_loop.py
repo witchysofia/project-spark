@@ -192,7 +192,9 @@ from companion.memory.people import (
 )
 from companion.memory.promotion import list_drafts, resolve_drafts_dir
 from companion.memory.reading_log import (
+    READ_READING_SOURCE_TOOL_SCHEMA,
     RECORD_READING_TOOL_SCHEMA,
+    make_read_reading_source_tool_handler,
     make_record_reading_tool_handler,
 )
 from companion.memory.router import (
@@ -1734,6 +1736,7 @@ def _make_default_tool_handlers(
     mailbox_dir: str | Path | None = None,
     dreams_dir: str | Path | None = None,
     carryover_path: str | Path | None = None,
+    cache_dir: str | Path | None = None,
     nightmares_dir: str | Path | None = None,
     nightmares_cfg_path: str | Path | None = None,
     thinking_dir: str | Path | None = None,
@@ -1996,6 +1999,15 @@ def _make_default_tool_handlers(
         schemas.extend(SCAFFOLD_TOOL_SCHEMAS)
         handlers.update(scaffold_handlers)
 
+        # Lookup-by-id reader for harness-captured page receipts (`sug_91f6ee979e53`; taint parity enforced in `_execute_tool_call`).
+        schemas.append(READ_READING_SOURCE_TOOL_SCHEMA)
+        handlers["read_reading_source"] = make_read_reading_source_tool_handler(
+            library_dir=library_dir,
+            archive_dir=archive_dir,
+            cache_dir=cache_dir,
+            now_fn=now_fn,
+        )
+
         # Waking headed browser (14 tools) + `record_reading` — PRIMARY ONLY (HARD-BLOCKED on guests)!
         try:
             browser_cfg = load_browser_config(browser_cfg_path)
@@ -2051,7 +2063,12 @@ def _make_default_tool_handlers(
                     resolve_dns=False if browser_backend is not None else None,
                     source="waking_chat",
                 )
-            browser_mgr.begin_turn(turn_id)
+            browser_mgr.begin_turn(
+                turn_id,
+                session_id=session_id,
+                cache_dir=cache_dir,
+                library_dir=library_dir,
+            )
             raw_browser_handlers = make_browser_tool_handlers(
                 manager=browser_mgr,
                 is_primary=True,
@@ -2124,6 +2141,8 @@ def _make_default_tool_handlers(
                 backups_dir=backups_dir,
                 changes_dir=changes_dir,
                 vectors_db_path=vectors_db_path,
+                cache_dir=cache_dir,
+                session_id=session_id,
                 turn_taint=turn_taint,
                 now_fn=now_fn,
             )
@@ -2363,6 +2382,10 @@ def _make_default_tool_handlers(
                     http_client=web_search_http_client,
                     allowlist=url_allowlist,
                     security_cfg=security_cfg,
+                    cache_dir=cache_dir,
+                    library_dir=library_dir,
+                    session_id=session_id,
+                    turn_id=turn_id,
                 )
             )
 
@@ -2531,6 +2554,15 @@ def _execute_tool_call(
                     or result.get("url")
                     or tc.arguments.get("url")
                     or "fetch_webpage"
+                ).strip()
+                taint_state.mark_tainted(src_u)
+        elif tc.name == "read_reading_source" and result.get("ok") is True:
+            # Taint parity (`sug_91f6ee979e53` constraint a): reading a cached external page
+            # receipt brings external content into context and taints the turn just like browser reads.
+            if taint_state is not None:
+                src_u = str(
+                    result.get("url")
+                    or f"read_reading_source:{result.get('receipt_id', '')}"
                 ).strip()
                 taint_state.mark_tainted(src_u)
         elif tc.name == "mailbox_open_letter":
@@ -3062,6 +3094,7 @@ def run_turn(
             dreams_dir=effective_dreams_dir,
             thinking_dir=effective_thinking_dir,
             carryover_path=effective_carryover_path,
+            cache_dir=(base_data_dir / "cache" if base_data_dir is not None else None),
             url_allowlist=url_allowlist,
             turn_taint=taint_state,
             security_cfg=security_cfg,

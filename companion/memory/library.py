@@ -100,6 +100,20 @@ class Claim:
     human_reviewed: bool = False
     web_tainted: bool | None = None
     taint_sources: tuple[str, ...] = ()
+    # Harness-anchored source receipt metadata (`sug_4bc69e5e7263`, `sug_91f6ee979e53`, & watching_log).
+    receipt_id: str | None = None
+    receipt_kind: str | None = None
+    content_sha256: str | None = None
+    retrieved_chars: int | None = None
+    stored_chars: int | None = None
+    read_ranges: tuple[tuple[int, int], ...] = ()
+    receipt_truncated: bool = False
+    receipt_evicted: bool = False
+    receipt_evicted_at_utc: str | None = None
+    video_id: str | None = None
+    processing_mode: str | None = None
+    clip_window: dict[str, Any] | None = None
+    question_asked: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         if self.entry_schema == "belief":
@@ -143,6 +157,24 @@ class Claim:
             elif self.web_tainted is False:
                 data["web_tainted"] = False
                 data["taint_sources"] = []
+            if self.receipt_id is not None:
+                data["receipt_id"] = self.receipt_id
+            if self.receipt_kind is not None:
+                data["receipt_kind"] = self.receipt_kind
+            if self.content_sha256 is not None:
+                data["content_sha256"] = self.content_sha256
+            if self.retrieved_chars is not None:
+                data["retrieved_chars"] = int(self.retrieved_chars)
+            if self.stored_chars is not None:
+                data["stored_chars"] = int(self.stored_chars)
+            if self.read_ranges:
+                data["read_ranges"] = [[int(lo), int(hi)] for lo, hi in self.read_ranges]
+            if self.receipt_truncated:
+                data["receipt_truncated"] = True
+            if self.receipt_evicted:
+                data["receipt_evicted"] = True
+                if self.receipt_evicted_at_utc:
+                    data["receipt_evicted_at_utc"] = self.receipt_evicted_at_utc
             if self.date is not None:
                 data["date"] = self.date
             if self.topic is not None:
@@ -538,6 +570,41 @@ def parse_library_block(
                 if isinstance(raw_tsrc, list)
                 else ()
             )
+            raw_rid = item.get("receipt_id")
+            rid_val = str(raw_rid).strip() if raw_rid is not None and str(raw_rid).strip() else None
+            raw_rkind = item.get("receipt_kind")
+            rkind_val = str(raw_rkind).strip() if raw_rkind is not None and str(raw_rkind).strip() else None
+            raw_sha = item.get("content_sha256")
+            sha_val = str(raw_sha).strip() if raw_sha is not None and str(raw_sha).strip() else None
+            raw_ret_ch = item.get("retrieved_chars")
+            ret_ch_val = (
+                max(0, int(raw_ret_ch))
+                if raw_ret_ch is not None and not isinstance(raw_ret_ch, bool)
+                else None
+            )
+            raw_sto_ch = item.get("stored_chars")
+            sto_ch_val = (
+                max(0, int(raw_sto_ch))
+                if raw_sto_ch is not None and not isinstance(raw_sto_ch, bool)
+                else None
+            )
+            raw_ranges = item.get("read_ranges")
+            ranges_val: tuple[tuple[int, int], ...] = ()
+            if isinstance(raw_ranges, list):
+                parsed_r: list[tuple[int, int]] = []
+                for pair in raw_ranges:
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                        try:
+                            lo, hi = max(0, int(pair[0])), max(0, int(pair[1]))
+                            if hi > lo:
+                                parsed_r.append((lo, hi))
+                        except (TypeError, ValueError):
+                            pass
+                ranges_val = tuple(parsed_r)
+            r_trunc = bool(item.get("receipt_truncated", False))
+            r_evict = bool(item.get("receipt_evicted", False))
+            raw_ev_at = item.get("receipt_evicted_at_utc")
+            r_ev_at = str(raw_ev_at).strip() if raw_ev_at is not None and str(raw_ev_at).strip() else None
             claims.append(
                 Claim(
                     id=cid,
@@ -560,6 +627,15 @@ def parse_library_block(
                     human_reviewed=human_reviewed,
                     web_tainted=wt_val,
                     taint_sources=tsrc_val,
+                    receipt_id=rid_val,
+                    receipt_kind=rkind_val,
+                    content_sha256=sha_val,
+                    retrieved_chars=ret_ch_val,
+                    stored_chars=sto_ch_val,
+                    read_ranges=ranges_val,
+                    receipt_truncated=r_trunc,
+                    receipt_evicted=r_evict,
+                    receipt_evicted_at_utc=r_ev_at,
                 )
             )
             continue
@@ -830,6 +906,19 @@ def _format_claim_meta(claim: Claim) -> str:
             parts.append(f"shared:{claim.shared_in_reachout_at}")
         if claim.web_tainted is True:
             parts.append("external_input_turn")
+        if claim.receipt_id:
+            if claim.receipt_evicted:
+                parts.append(f"receipt:{claim.receipt_id}(evicted:{claim.receipt_evicted_at_utc or 'yes'})")
+            elif claim.retrieved_chars is not None:
+                rng_txt = ""
+                if claim.read_ranges:
+                    seen_chars = sum(hi - lo for lo, hi in claim.read_ranges)
+                    rng_txt = f",{seen_chars}/{claim.retrieved_chars}ch"
+                else:
+                    rng_txt = f",{claim.retrieved_chars}ch"
+                parts.append(f"receipt:{claim.receipt_id}{rng_txt}")
+            else:
+                parts.append(f"receipt:{claim.receipt_id}")
         return " | ".join(p for p in parts if p)
 
     parts = [claim.id, str(claim.evidence or ""), claim.status]

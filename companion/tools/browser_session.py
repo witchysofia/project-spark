@@ -987,6 +987,8 @@ class BrowserSessionManager:
         entity_slug: str | None = None,
         entity_display_name: str | None = None,
         source: str = "waking_chat",
+        cache_dir: str | Path | None = None,
+        library_dir: str | Path | None = None,
     ) -> None:
         self.cfg = cfg if cfg is not None else load_browser_config(cfg_path)
         self._locks_db_path = locks_db_path
@@ -1020,18 +1022,34 @@ class BrowserSessionManager:
         self._active_lock_key: str | None = None
         self._house_locks_db_path: Path | None = None
         self._active_turn_id = "standalone"
+        self._active_session_id = ""
+        self._cache_dir: Path | None = Path(cache_dir) if cache_dir is not None else None
+        self._library_dir: Path | None = Path(library_dir) if library_dir is not None else None
         self._current_turn_loaded_tabs: set[str] = set()
         self._restored_tab_urls: dict[str, str] = {}
 
     def _touch(self) -> None:
         self._last_activity_monotonic = time.monotonic()
 
-    def begin_turn(self, turn_id: str) -> None:
+    def begin_turn(
+        self,
+        turn_id: str,
+        *,
+        session_id: str = "",
+        cache_dir: str | Path | None = None,
+        library_dir: str | Path | None = None,
+    ) -> None:
         """Start a fresh turn scope so pre-existing open tabs no longer seed links."""
         clean = str(turn_id or "").strip() or "standalone"
         if clean != self._active_turn_id:
             self._active_turn_id = clean
             self._current_turn_loaded_tabs.clear()
+        if session_id:
+            self._active_session_id = str(session_id)
+        if cache_dir is not None:
+            self._cache_dir = Path(cache_dir)
+        if library_dir is not None:
+            self._library_dir = Path(library_dir)
 
     def _record_current_turn_tab(self, tab_id: str) -> None:
         clean_id = str(tab_id or "").strip()
@@ -1385,6 +1403,41 @@ class BrowserSessionManager:
         body_slice = san_text[offset_int:end_offset] if offset_int < total_chars else ""
         truncated = has_more
         excerpt = body_slice + ("\n...[truncated]" if has_more else "")
+
+        # Harness-authored page receipt capture (`sug_4bc69e5e7263` + `sug_91f6ee979e53`):
+        # persist the full sanitized text once per (canonical_url, sha256) and accumulate
+        # exact `[offset, end]` windows actually handed to the model.
+        receipt_meta: dict[str, Any] | None = None
+        try:
+            from companion.memory.reading_log import mark_reading_receipts_evicted
+            from companion.memory.source_receipts import STORE_PAGE, capture_receipt
+
+            eff_cache = self._cache_dir if self._cache_dir is not None else (self._state_path.parent / "cache")
+            eff_lib = self._library_dir
+            receipt_meta = capture_receipt(
+                store_kind=STORE_PAGE,
+                url=url,
+                full_text=san_text,
+                title=title,
+                tool="browser_read_page",
+                read_window=(offset_int, end_offset) if end_offset > offset_int else None,
+                sanitizer_counts={
+                    "hidden_stripped_nodes": merged_report.hidden_stripped_nodes,
+                    "hidden_stripped_chars": merged_report.hidden_stripped_chars,
+                    "invisible_unicode_stripped": merged_report.invisible_unicode_stripped,
+                },
+                session_id=self._active_session_id,
+                turn_id=self._active_turn_id,
+                cache_dir=eff_cache,
+                on_evict=(
+                    (lambda evs: mark_reading_receipts_evicted(evs, library_dir=eff_lib))
+                    if eff_lib is not None
+                    else None
+                ),
+            )
+        except Exception:
+            receipt_meta = None
+
         links = list(snap.get("links") or [])[:40]
         links_seeded = 0 if is_prior_or_restored else len(links)
         extra_attrs = (
@@ -1400,7 +1453,7 @@ class BrowserSessionManager:
             report=merged_report,
             extra_attrs=extra_attrs,
         )
-        return {
+        out_payload: dict[str, Any] = {
             "ok": True,
             "tab_id": tab_id,
             "url": url,
@@ -1421,6 +1474,12 @@ class BrowserSessionManager:
             "content": fenced,
             "links": links,
         }
+        if receipt_meta is not None:
+            out_payload["receipt_id"] = str(receipt_meta.get("receipt_id") or "")
+            out_payload["content_sha256"] = str(receipt_meta.get("sha256") or "")
+            out_payload["stored_chars"] = int(receipt_meta.get("stored_chars") or 0)
+            out_payload["read_ranges"] = list(receipt_meta.get("read_ranges") or [])
+        return out_payload
 
     # --- 14 Compact Browser Operations ---
 
