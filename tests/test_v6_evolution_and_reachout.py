@@ -652,6 +652,9 @@ class TestReverseShelfProposals:
         # Primary turn gets notice + review_shelf_proposal tool; guest turn does NOT!
         con = open_turns_db(ws["turns_db"])
         try:
+            ps_prev = create_session(con, title="Previous Chat", owner_username="sofia")
+            create_turn(con, session_id=ps_prev["session_id"], role="user", content="Earlier check")
+            create_turn(con, session_id=ps_prev["session_id"], role="assistant", status="done", content="Earlier reply.")
             ps = create_session(con, title="Primary", owner_username="sofia")
             create_turn(con, session_id=ps["session_id"], role="user", content="Check proposal")
             pt = create_turn(con, session_id=ps["session_id"], role="assistant", status="pending")
@@ -686,8 +689,10 @@ class TestReverseShelfProposals:
         assert "=== PENDING SHELF PROPOSAL FROM SOFIA ===" in prim_ctx
         assert "Sofia (drafted together with Neon)" in prim_ctx
         assert "recent_sessions:" in prim_ctx
-        assert "last_turns_summary(" in prim_ctx
-        assert '0:"Sofia: Check proposal"' in prim_ctx
+        assert f"{ps['session_id']}[current]:Primary (0 prior exchanges / 1 msg," in prim_ctx
+        assert "Sofia: Check proposal" not in prim_ctx.split("recent_sessions:")[1].split("\n")[0]
+        assert f"{ps_prev['session_id']}:Previous Chat (1 exchange / 2 msgs," in prim_ctx
+        assert 'last_turns_summary(prev:"Sofia: Earlier check";latest:"Companion: Earlier reply.")' in prim_ctx
 
         guest_speaker = SpeakerIdentity(username="lucas", display_name="Lucas", is_primary=False)
         llm_g = ScriptedLLM(
@@ -1487,3 +1492,71 @@ def test_recent_sessions_inventory_includes_both_local_offset_and_utc_unit(tmp_p
         assert "2026-11-30 18:15 -0300 / 2026-11-30T21:15Z" in inv
     finally:
         con.close()
+
+
+def test_recent_sessions_exchange_counts_and_current_session_suppression(tmp_path: Path) -> None:
+    """`sug_ffe617d996ba`: label exchange vs message counts and suppress `[current]` self-summary."""
+    from companion.engine.turn_loop import _build_runtime_inventory
+    from companion.memory.library import materialize_starter_library
+    from companion.memory.shelf import load_shelf, materialize_starter_shelf
+
+    tdb = tmp_path / "db" / "turns.sqlite"
+    con = open_turns_db(tdb)
+    t_base = dt.datetime(2026, 12, 6, 15, 0, 0, tzinfo=dt.timezone.utc).timestamp()
+    try:
+        s_one = create_session(con, title="One-Shot", owner_username="sofia", now=t_base - 7200)
+        create_turn(con, session_id=s_one["session_id"], role="user", status="done", content="Quick ping", started_at=t_base - 7200)
+        con.execute("UPDATE sessions SET updated_at = ? WHERE session_id = ?", (t_base - 7200, s_one["session_id"]))
+
+        s_prev = create_session(con, title="Multi Exchange", owner_username="sofia", now=t_base - 3600)
+        create_turn(con, session_id=s_prev["session_id"], role="user", status="done", content="First question", started_at=t_base - 3600)
+        create_turn(con, session_id=s_prev["session_id"], role="assistant", status="done", content="First answer.", started_at=t_base - 3590)
+        create_turn(con, session_id=s_prev["session_id"], role="user", status="done", content="Follow-up note", started_at=t_base - 3500)
+        con.execute("UPDATE sessions SET updated_at = ? WHERE session_id = ?", (t_base - 3500, s_prev["session_id"]))
+
+        s_cur = create_session(con, title="Live Chat", owner_username="sofia", now=t_base - 100)
+        create_turn(con, session_id=s_cur["session_id"], role="user", status="done", content="Earlier msg", started_at=t_base - 100)
+        create_turn(con, session_id=s_cur["session_id"], role="assistant", status="done", content="Earlier reply.", started_at=t_base - 90)
+        create_turn(con, session_id=s_cur["session_id"], role="user", status="done", content="Brand new prompt", started_at=t_base - 10)
+        create_turn(con, session_id=s_cur["session_id"], role="assistant", status="pending", content="", started_at=t_base - 5)
+        con.execute("UPDATE sessions SET updated_at = ? WHERE session_id = ?", (t_base - 10, s_cur["session_id"]))
+        con.commit()
+
+        shelf_dir = tmp_path / "shelf"
+        lib_dir = tmp_path / "library"
+        materialize_starter_shelf(shelf_dir)
+        materialize_starter_library(lib_dir)
+
+        inv = _build_runtime_inventory(
+            now_utc=dt.datetime(2026, 12, 6, 15, 0, 0, tzinfo=dt.timezone.utc),
+            active_tools=None,
+            shelf=load_shelf(shelf_dir=shelf_dir),
+            chip_id="cheap",
+            model="fake",
+            speaker=SpeakerIdentity(username="sofia", display_name="Sofia", is_primary=True),
+            block_filter=lambda _: True,
+            timezone_name="America/Sao_Paulo",
+            library_dir=lib_dir,
+            turns_con=con,
+            session_id=s_cur["session_id"],
+            current_turn_id="pending_cur",
+            current_turn_ordinal=2,
+            prev_assistant_turn_id="prev_a1",
+        )
+    finally:
+        con.close()
+
+    recent_line = [ln for ln in inv.splitlines() if ln.startswith("recent_sessions:")][0]
+    assert f"{s_cur['session_id']}[current]:Live Chat (1 prior exchange / 3 msgs," in recent_line
+    assert "Brand new prompt" not in recent_line
+    assert "Earlier msg" not in recent_line
+    assert f"{s_prev['session_id']}:Multi Exchange (1 exchange / 3 msgs," in recent_line
+    assert 'last_turns_summary(prev:"Companion: First answer.";latest:"Sofia: Follow-up note")' in recent_line
+    assert f"{s_one['session_id']}:One-Shot (0 exchanges / 1 msg," in recent_line
+    assert 'last_turns_summary(latest:"Sofia: Quick ping")' in recent_line
+
+    tool_sessions = list_sessions_for_tool(turns_db_path=tdb, owner_username="sofia")
+    by_sid = {row["session_id"]: row for row in tool_sessions["sessions"]}
+    assert by_sid[s_cur["session_id"]]["exchange_count"] == 1
+    assert by_sid[s_cur["session_id"]]["message_count"] == 3
+    assert by_sid[s_cur["session_id"]]["turn_count"] == 3

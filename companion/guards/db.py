@@ -1158,6 +1158,7 @@ def list_sessions_with_counts(
     rows = con.execute(
         "SELECT s.session_id, s.title, s.owner_username, s.created_at, s.updated_at, "
         "       COUNT(CASE WHEN t.status IN ('done', 'read_no_reply') THEN 1 END) AS turn_count, "
+        "       COUNT(CASE WHEN t.role = 'assistant' AND t.status IN ('done', 'read_no_reply') THEN 1 END) AS exchange_count, "
         "       MAX(CASE WHEN t.status IN ('done', 'read_no_reply') THEN COALESCE(t.finished_at, t.started_at) END) AS last_turn_at "
         "FROM sessions s "
         "LEFT JOIN turns t ON s.session_id = t.session_id "

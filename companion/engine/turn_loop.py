@@ -1383,22 +1383,37 @@ def _build_runtime_inventory(
                 for s in recent_s:
                     ts_raw = s.get("updated_at") if s.get("updated_at") is not None else s.get("updated_at_utc")
                     ts_label = format_dual_timestamp(ts_raw, timezone_name=timezone_name) or str(s.get("updated_at_utc") or "")
-                    base_s = f"{s['session_id']}:{s['title'][:28]} ({s['turn_count']}t, {ts_label})"
-                    last_two = get_session_turns_window(turns_con, s["session_id"], limit=2)
-                    if last_two:
-                        snips: list[str] = []
-                        for idx, trow in enumerate(last_two):
-                            who = speaker.display_name if trow.get("role") == "user" else shelf.companion_name
-                            raw_turn_text = _sanitize_leaked_tool_markup(
-                                str(trow.get("content") or "")
-                            )
-                            trow_atts = parse_attachments_json(trow.get("attachments_json"))
-                            if trow_atts:
-                                att_tag = f"[Image(s): {format_attachments_label(trow_atts)}]"
-                                raw_turn_text = f"{raw_turn_text} {att_tag}".strip()
-                            snip = _format_turn_edge_snippet(raw_turn_text)
-                            snips.append(f'{idx}:"{who}: {snip}"')
-                        base_s += f" last_turns_summary({';'.join(snips)})"
+                    ex_cnt = int(s.get("exchange_count") or 0)
+                    msg_cnt = int(s.get("turn_count") or 0)
+                    ex_word = "exchange" if ex_cnt == 1 else "exchanges"
+                    msg_word = "msg" if msg_cnt == 1 else "msgs"
+                    is_current = bool(session_id) and str(s.get("session_id") or "") == str(session_id)
+                    if is_current:
+                        base_s = (
+                            f"{s['session_id']}[current]:{s['title'][:28]} "
+                            f"({ex_cnt} prior {ex_word} / {msg_cnt} {msg_word}, {ts_label})"
+                        )
+                    else:
+                        base_s = (
+                            f"{s['session_id']}:{s['title'][:28]} "
+                            f"({ex_cnt} {ex_word} / {msg_cnt} {msg_word}, {ts_label})"
+                        )
+                        last_two = get_session_turns_window(turns_con, s["session_id"], limit=2)
+                        if last_two:
+                            labels = ["latest"] if len(last_two) == 1 else ["prev", "latest"]
+                            snips: list[str] = []
+                            for label, trow in zip(labels, last_two):
+                                who = speaker.display_name if trow.get("role") == "user" else shelf.companion_name
+                                raw_turn_text = _sanitize_leaked_tool_markup(
+                                    str(trow.get("content") or "")
+                                )
+                                trow_atts = parse_attachments_json(trow.get("attachments_json"))
+                                if trow_atts:
+                                    att_tag = f"[Image(s): {format_attachments_label(trow_atts)}]"
+                                    raw_turn_text = f"{raw_turn_text} {att_tag}".strip()
+                                snip = _format_turn_edge_snippet(raw_turn_text)
+                                snips.append(f'{label}:"{who}: {snip}"')
+                            base_s += f" last_turns_summary({';'.join(snips)})"
                     s_parts.append(base_s)
                 lines.append("recent_sessions: " + " | ".join(s_parts))
         except Exception:

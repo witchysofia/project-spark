@@ -739,11 +739,15 @@ def list_sessions_for_tool(
     sessions: list[dict[str, Any]] = []
     for r in rows:
         updated_iso = r.get("updated_at_utc") or ""
+        ex_cnt = int(r.get("exchange_count") or 0)
+        msg_cnt = int(r.get("turn_count") or 0)
         s_item: dict[str, Any] = {
             "session_id": r["session_id"],
             "title": r["title"],
             "owner_username": r["owner_username"],
-            "turn_count": int(r.get("turn_count") or 0),
+            "turn_count": msg_cnt,
+            "message_count": msg_cnt,
+            "exchange_count": ex_cnt,
             "created_at_utc": r.get("created_at_utc") or "",
             "updated_at_utc": updated_iso,
         }
