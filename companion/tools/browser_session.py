@@ -56,6 +56,47 @@ from companion.tools.web_search import validate_public_http_url
 
 BLOCKED_MUTATING_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 BLOCKED_MUTATING_RESOURCE_TYPES: frozenset[str] = frozenset({"document", "xhr", "fetch"})
+MAX_FIND_EXCERPTS: int = 10
+MAX_FIND_MATCH_OFFSETS: int = 200
+
+
+def _find_text_matches(
+    text: str,
+    query: str,
+    *,
+    max_excerpts: int = MAX_FIND_EXCERPTS,
+    max_offsets: int = MAX_FIND_MATCH_OFFSETS,
+) -> dict[str, Any]:
+    """Find case-insensitive literal matches returning exact `start`/`end` indices in `text`."""
+    q = (query or "").strip()
+    if not q:
+        return {
+            "query": "",
+            "total_matches": 0,
+            "match_offsets": [],
+            "offsets_truncated": False,
+            "raw_hits": [],
+        }
+    total_matches = 0
+    match_offsets: list[int] = []
+    raw_hits: list[dict[str, Any]] = []
+    pattern = re.compile(re.escape(q), re.IGNORECASE)
+    for m in pattern.finditer(text):
+        start = m.start()
+        end = m.end()
+        total_matches += 1
+        if len(match_offsets) < max_offsets:
+            match_offsets.append(start)
+        if len(raw_hits) < max_excerpts:
+            snip = text[max(0, start - 60) : min(len(text), end + 60)].strip()
+            raw_hits.append({"start": start, "end": end, "excerpt": snip})
+    return {
+        "query": q,
+        "total_matches": total_matches,
+        "match_offsets": match_offsets,
+        "offsets_truncated": total_matches > len(match_offsets),
+        "raw_hits": raw_hits,
+    }
 
 _CHALLENGE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -458,22 +499,16 @@ class FakeBrowserBackend:
 
     def find_in_page(self, query: str) -> dict[str, Any]:
         tab = self._active_tab()
-        q = (query or "").strip()
-        if not q:
-            return {"query": "", "matches": 0, "excerpts": []}
-        excerpts: list[str] = []
-        lower_text = tab.text.lower()
-        lower_q = q.lower()
-        pos = 0
-        while len(excerpts) < 10:
-            idx = lower_text.find(lower_q, pos)
-            if idx < 0:
-                break
-            start = max(0, idx - 60)
-            end = min(len(tab.text), idx + len(q) + 60)
-            excerpts.append(tab.text[start:end].strip())
-            pos = idx + len(q)
-        return {"query": q, "matches": len(excerpts), "excerpts": excerpts}
+        found = _find_text_matches(tab.text, query)
+        return {
+            "query": found["query"],
+            "matches": len(found["raw_hits"]),
+            "total_matches": found["total_matches"],
+            "match_offsets": found["match_offsets"],
+            "offsets_truncated": found["offsets_truncated"],
+            "hits": found["raw_hits"],
+            "excerpts": [h["excerpt"] for h in found["raw_hits"]],
+        }
 
     def screenshot_png(self) -> bytes:
         # Minimal valid 1x1 transparent PNG bytes for CI tests
@@ -678,21 +713,16 @@ class PlaywrightBrowserBackend:
 
     def find_in_page(self, query: str) -> dict[str, Any]:
         page_data = self.read_page()
-        q = (query or "").strip()
-        if not q:
-            return {"query": "", "matches": 0, "excerpts": []}
-        text = page_data["text"]
-        lower_t = text.lower()
-        lower_q = q.lower()
-        excerpts: list[str] = []
-        pos = 0
-        while len(excerpts) < 10:
-            idx = lower_t.find(lower_q, pos)
-            if idx < 0:
-                break
-            excerpts.append(text[max(0, idx - 60) : min(len(text), idx + len(q) + 60)].strip())
-            pos = idx + len(q)
-        return {"query": q, "matches": len(excerpts), "excerpts": excerpts}
+        found = _find_text_matches(str(page_data.get("text") or ""), query)
+        return {
+            "query": found["query"],
+            "matches": len(found["raw_hits"]),
+            "total_matches": found["total_matches"],
+            "match_offsets": found["match_offsets"],
+            "offsets_truncated": found["offsets_truncated"],
+            "hits": found["raw_hits"],
+            "excerpts": [h["excerpt"] for h in found["raw_hits"]],
+        }
 
     def screenshot_png(self) -> bytes:
         page = self._active_page()
@@ -1280,7 +1310,31 @@ class BrowserSessionManager:
         snap: dict[str, Any],
         *,
         tab_provenance: str | None = None,
+        offset: int = 0,
+        limit: int | None = None,
     ) -> dict[str, Any]:
+        if isinstance(offset, bool):
+            raise ValueError("offset must be a non-negative integer")
+        try:
+            offset_int = int(offset)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("offset must be a non-negative integer") from exc
+        if offset_int < 0:
+            raise ValueError("offset must be >= 0")
+
+        if limit is not None:
+            if isinstance(limit, bool):
+                raise ValueError("limit must be a positive integer")
+            try:
+                req_limit = int(limit)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("limit must be a positive integer") from exc
+            if req_limit <= 0:
+                raise ValueError("limit must be a positive integer")
+            eff_limit = min(req_limit, self.cfg.max_page_chars)
+        else:
+            eff_limit = self.cfg.max_page_chars
+
         tab_id = str(snap.get("tab_id") or "")
         url = str(snap.get("url") or "")
         prov = tab_provenance or self._classify_tab_provenance(tab_id, url)
@@ -1322,10 +1376,15 @@ class BrowserSessionManager:
             hidden_stripped_nodes=san.hidden_stripped_nodes + int(snap.get("hidden_stripped_nodes") or 0),
             hidden_stripped_chars=san.hidden_stripped_chars + int(snap.get("hidden_stripped_chars") or 0),
         )
-        truncated = len(merged_report.text) > self.cfg.max_page_chars
-        excerpt = merged_report.text[: self.cfg.max_page_chars] + (
-            "\n...[truncated]" if truncated else ""
-        )
+        # Window over sanitized text BEFORE fence_external_data so fences are never clipped and
+        # total_chars / next_offset stay in the exact same coordinate space as find_in_page.
+        san_text = merged_report.text
+        total_chars = len(san_text)
+        end_offset = min(total_chars, offset_int + eff_limit)
+        has_more = end_offset < total_chars
+        body_slice = san_text[offset_int:end_offset] if offset_int < total_chars else ""
+        truncated = has_more
+        excerpt = body_slice + ("\n...[truncated]" if has_more else "")
         links = list(snap.get("links") or [])[:40]
         links_seeded = 0 if is_prior_or_restored else len(links)
         extra_attrs = (
@@ -1351,6 +1410,12 @@ class BrowserSessionManager:
             "tab_provenance": prov,
             "links_seeded": links_seeded,
             "truncated": truncated,
+            "total_chars": total_chars,
+            "offset_used": offset_int,
+            "limit_used": eff_limit,
+            "returned_chars": len(body_slice),
+            "has_more": has_more,
+            "next_offset": end_offset if has_more else None,
             "hidden_stripped_nodes": merged_report.hidden_stripped_nodes,
             "hidden_stripped_chars": merged_report.hidden_stripped_chars,
             "content": fenced,
@@ -1592,12 +1657,17 @@ class BrowserSessionManager:
         items = self._worker.submit(lambda b: b.history(limit=limit))
         return {"ok": True, "history": items, "count": len(items)}
 
-    def read_page(self) -> dict[str, Any]:
+    def read_page(
+        self,
+        *,
+        offset: int = 0,
+        limit: int | None = None,
+    ) -> dict[str, Any]:
         busy = self._ensure_started_with_lease(restore_tabs=True)
         if busy is not None:
             return busy
         snap = self._worker.submit(lambda b: b.read_page())
-        return self._fence_page_snapshot(snap)
+        return self._fence_page_snapshot(snap, offset=offset, limit=limit)
 
     def scroll(self, direction: str = "down", amount: int = 800) -> dict[str, Any]:
         busy = self._ensure_started_with_lease(restore_tabs=True)
@@ -1610,20 +1680,34 @@ class BrowserSessionManager:
         busy = self._ensure_started_with_lease(restore_tabs=True)
         if busy is not None:
             return busy
-        raw = self._worker.submit(lambda b: b.find_in_page(query))
-        fenced_excerpts = [
-            fence_external_data(
-                sanitize_untrusted_text(ex).text,
+        snap = self._worker.submit(lambda b: b.read_page())
+        # Single full-text sanitize BEFORE searching so start/end/match_offsets match read_page().
+        san_text = sanitize_untrusted_text(str(snap.get("text") or "")).text
+        found = _find_text_matches(san_text, query)
+        fenced_hits: list[dict[str, Any]] = []
+        for h in found["raw_hits"]:
+            fenced_ex = fence_external_data(
+                h["excerpt"],
                 source="browser_find",
                 provenance="READ",
             )
-            for ex in raw.get("excerpts", [])
-        ]
+            fenced_hits.append(
+                {
+                    "start": int(h["start"]),
+                    "end": int(h["end"]),
+                    "excerpt": fenced_ex,
+                }
+            )
         return {
             "ok": True,
-            "query": raw.get("query", ""),
-            "matches": int(raw.get("matches", 0)),
-            "excerpts": fenced_excerpts,
+            "query": found["query"],
+            "matches": len(fenced_hits),
+            "total_matches": found["total_matches"],
+            "total_chars": len(san_text),
+            "match_offsets": found["match_offsets"],
+            "offsets_truncated": found["offsets_truncated"],
+            "hits": fenced_hits,
+            "excerpts": [h["excerpt"] for h in fenced_hits],
         }
 
     def screenshot(self) -> dict[str, Any]:
@@ -1913,9 +1997,37 @@ BROWSER_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {"name": "browser_search", "description": "Search the web in the active read-only browser tab.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
     {"name": "browser_open_link", "description": "Open a link from the current page by numeric index or public URL.", "parameters": {"type": "object", "properties": {"index": {"type": "integer"}, "url": {"type": "string"}}}},
     {"name": "browser_history", "description": "List recent visited URLs in this browser session.", "parameters": {"type": "object", "properties": {"limit": {"type": "integer"}}}},
-    {"name": "browser_read_page", "description": "Read visible fenced text and links from the active tab (hidden DOM stripped, READ provenance).", "parameters": {"type": "object", "properties": {}}},
+    {
+        "name": "browser_read_page",
+        "description": (
+            "Read visible fenced text and links from the active tab (hidden DOM stripped, READ provenance). "
+            "Supports optional `offset` and `limit` windowing over the sanitized page text (`total_chars`, "
+            "`offset_used`, `has_more`, `next_offset`) to read long documents past the per-call cap."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "offset": {
+                    "type": "integer",
+                    "description": "0-based starting character offset in sanitized page text (default 0).",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum characters to return (clamped to max_page_chars).",
+                },
+            },
+        },
+    },
     {"name": "browser_scroll", "description": "Scroll the active tab up or down.", "parameters": {"type": "object", "properties": {"direction": {"type": "string", "enum": ["down", "up"]}, "amount": {"type": "integer"}}}},
-    {"name": "browser_find_in_page", "description": "Find text matches in the active browser tab.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+    {
+        "name": "browser_find_in_page",
+        "description": (
+            "Find text matches across the full sanitized page text in the active browser tab. "
+            "Returns up to 10 fenced `excerpts` / `hits` (`start`, `end`, `excerpt`), plus `total_matches`, "
+            "`total_chars`, and up to 200 integer `match_offsets` directly usable with `browser_read_page(offset=...)`."
+        ),
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]},
+    },
     {"name": "browser_screenshot", "description": "Capture a PNG screenshot of the active browser viewport.", "parameters": {"type": "object", "properties": {}}},
     {
         "name": "browser_bookmark",
@@ -1998,6 +2110,16 @@ def make_browser_tool_handlers(
 
         return _wrapped
 
+    def _parse_opt_int(raw_val: Any, *, default: int | None, name: str) -> Any:
+        if raw_val is None:
+            return default
+        if isinstance(raw_val, bool):
+            raise ValueError(f"{name} must be an integer")
+        try:
+            return int(raw_val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{name} must be an integer") from exc
+
     return {
         "browser_list_tabs": _safe(lambda _a: manager.list_tabs()),
         "browser_new_tab": _safe(lambda a: manager.new_tab(str(a.get("url") or ""))),
@@ -2013,7 +2135,12 @@ def make_browser_tool_handlers(
             )
         ),
         "browser_history": _safe(lambda a: manager.history(limit=int(a.get("limit", 20)))),
-        "browser_read_page": _safe(lambda _a: manager.read_page()),
+        "browser_read_page": _safe(
+            lambda a: manager.read_page(
+                offset=_parse_opt_int(a.get("offset"), default=0, name="offset"),
+                limit=_parse_opt_int(a.get("limit"), default=None, name="limit"),
+            )
+        ),
         "browser_scroll": _safe(
             lambda a: manager.scroll(
                 direction=str(a.get("direction") or "down"),

@@ -274,3 +274,117 @@ def test_browser_session_14_tools_ssrf_challenge_lease_fencing_and_guest_block(t
         assert summary["tab_count"] >= 1
     finally:
         mgr.close()
+
+
+def test_read_page_offset_window_and_find_in_page_sanitized_offsets(tmp_path: Path) -> None:
+    """`sug_91945310a595`: sanitized-space offsets compose cleanly between find_in_page and read_page(offset, limit)."""
+    from companion.engine.tool_ergonomics import annotate_tool_result
+    from companion.security.untrusted import sanitize_untrusted_text
+
+    # Build a long page (>1200 chars; cfg.max_page_chars=500) with invisible Unicode BEFORE the target section
+    # so raw coordinates differ from sanitized coordinates!
+    smuggled_pad = ("\u200b" * 3) + "\U000E0041" + ("x" * 600)
+    target_marker = "SECTION_IV_KEY_PROOF"
+    many_tokens = " ".join(f"needle_tok_{i}" for i in range(215))
+    raw_page_text = (
+        "Abstract intro.\n"
+        + smuggled_pad
+        + "\nMiddle body "
+        + ("m" * 400)
+        + f"\n{target_marker}: exact theorem statement follows here.\n"
+        + many_tokens
+        + "\nEnd of long document."
+    )
+    expected_sanitized = sanitize_untrusted_text(raw_page_text).text
+    assert len(raw_page_text) != len(expected_sanitized)  # invisible chars stripped!
+
+    fake = FakeBrowserBackend(
+        pages={
+            "https://example.org/long": {
+                "title": "Long Paper",
+                "text": raw_page_text,
+                "status_code": 200,
+                "links": [],
+            }
+        }
+    )
+    mgr = BrowserSessionManager(
+        cfg=BrowserConfig(enabled=True, max_page_chars=500, max_open_tabs=12),
+        backend=fake,
+        locks_db_path=tmp_path / "locks.sqlite",
+        state_path=tmp_path / "browser_state.json",
+        bookmarks_path=tmp_path / "browser_bookmarks.json",
+        resolve_dns=False,
+    )
+    try:
+        handlers = make_browser_tool_handlers(mgr, is_primary=True)
+        assert handlers["browser_session_control"]({"action": "start"})["ok"] is True
+        assert handlers["browser_navigate"]({"url": "https://example.org/long"})["ok"] is True
+
+        # 1. Default read_page slices at offset=0..500 and reports sanitized total_chars + has_more + next_offset
+        p1 = handlers["browser_read_page"]({})
+        assert p1["ok"] is True
+        assert p1["total_chars"] == len(expected_sanitized)
+        assert p1["offset_used"] == 0
+        assert p1["limit_used"] == 500
+        assert p1["returned_chars"] == 500
+        assert p1["has_more"] is True
+        assert p1["truncated"] is True
+        assert p1["next_offset"] == 500
+        assert p1["content"].startswith('<external_data source="browser"')
+        assert p1["content"].endswith("</external_data>")
+
+        # 2. Clamps oversized limit at max_page_chars and refuses negative offset
+        clamped = handlers["browser_read_page"]({"offset": 500, "limit": 99_999})
+        assert clamped["ok"] is True
+        assert clamped["offset_used"] == 500
+        assert clamped["limit_used"] == 500
+        assert clamped["returned_chars"] == 500
+        assert clamped["next_offset"] == 1000
+        neg_err = handlers["browser_read_page"]({"offset": -5})
+        assert neg_err["ok"] is False
+
+        # 3. find_in_page searches ONCE over sanitized text so start/end/match_offsets match read_page!
+        found = handlers["browser_find_in_page"]({"query": target_marker})
+        assert found["ok"] is True
+        assert found["total_chars"] == len(expected_sanitized)
+        assert found["total_matches"] == 1
+        assert found["matches"] == 1
+        hit0 = found["hits"][0]
+        assert hit0["start"] == expected_sanitized.index(target_marker)
+        assert hit0["start"] != raw_page_text.index(target_marker)
+        assert found["match_offsets"] == [hit0["start"]]
+
+        # Composing find_in_page -> read_page(offset=hit0['start']) lands squarely on target_marker with intact fences!
+        jumped = handlers["browser_read_page"]({"offset": hit0["start"], "limit": 200})
+        assert jumped["ok"] is True
+        assert jumped["content"].startswith('<external_data source="browser"')
+        assert jumped["content"].endswith("</external_data>")
+        inner = jumped["content"].split("\n", 1)[1].rsplit("\n</external_data>", 1)[0]
+        assert inner.startswith(f"{target_marker}: exact theorem statement")
+
+        # 4. >200 matches returns 10 fenced excerpts, 200 plain integer match_offsets, and accurate total_matches
+        many = handlers["browser_find_in_page"]({"query": "needle_tok_"})
+        assert many["matches"] == 10
+        assert len(many["excerpts"]) == 10
+        assert len(many["hits"]) == 10
+        assert len(many["match_offsets"]) == 200
+        assert many["offsets_truncated"] is True
+        assert many["total_matches"] == 215
+        assert all(isinstance(o, int) for o in many["match_offsets"])
+
+        # Reading to EOF clears has_more/next_offset
+        tail = handlers["browser_read_page"]({"offset": len(expected_sanitized) - 25, "limit": 100})
+        assert tail["has_more"] is False
+        assert tail["next_offset"] is None
+        assert "End of long document." in tail["content"]
+
+        # Tool ergonomics formatting
+        ann_page = annotate_tool_result("browser_read_page", {"offset": 500}, clamped)
+        assert ann_page["outcome_state"] == "SUCCEEDED (READ-ONLY)"
+        assert "500..1000/" in ann_page["result_line"]
+        ann_find = annotate_tool_result("browser_find_in_page", {"query": "needle_tok_"}, many)
+        assert "215 total match(es)" in ann_find["result_line"]
+        assert "200 offset(s)" in ann_find["result_line"]
+    finally:
+        mgr.close()

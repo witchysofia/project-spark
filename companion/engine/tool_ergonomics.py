@@ -748,15 +748,23 @@ def annotate_tool_result(
         return out
 
     if tool_name == "browser_find_in_page":
-        matches = int(out.get("matches") or len(out.get("excerpts") or []))
-        if matches == 0:
+        excerpts_n = int(out.get("matches") or len(out.get("excerpts") or []))
+        total_m = int(out.get("total_matches") if out.get("total_matches") is not None else excerpts_n)
+        if total_m == 0:
             out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
             out["result_line"] = (
                 f"RAN BUT FOUND NOTHING / NO-OP: browser_find_in_page matched 0 excerpts for {out.get('query', '')!r}"
             )
         else:
             out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
-            out["result_line"] = f"SUCCEEDED (READ-ONLY): browser_find_in_page matched {matches} excerpt(s)"
+            off_cnt = len(out.get("match_offsets") or [])
+            if off_cnt > excerpts_n or total_m > excerpts_n:
+                out["result_line"] = (
+                    f"SUCCEEDED (READ-ONLY): browser_find_in_page found {total_m} total match(es) "
+                    f"(showing {excerpts_n} excerpt(s), {off_cnt} offset(s))"
+                )
+            else:
+                out["result_line"] = f"SUCCEEDED (READ-ONLY): browser_find_in_page matched {excerpts_n} excerpt(s)"
         return out
 
     if tool_name in ("browser_read_page", "browser_search"):
@@ -774,6 +782,15 @@ def annotate_tool_result(
         if not raw_t:
             out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
             out["result_line"] = f"RAN BUT FOUND NOTHING / NO-OP: {tool_name} returned empty page text"
+        elif tool_name == "browser_read_page" and out.get("total_chars") is not None:
+            tot = int(out.get("total_chars") or 0)
+            off = int(out.get("offset_used") or 0)
+            ret = int(out.get("returned_chars") or 0)
+            more_tag = f"; has_more=True next_offset={out.get('next_offset')}" if out.get("has_more") else "; end"
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): browser_read_page read offset {off}..{off + ret}/{tot} ({ret} chars{more_tag})"
+            )
         else:
             out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
             out["result_line"] = f"SUCCEEDED (READ-ONLY): {tool_name} read page ({len(raw_t)} chars)"
