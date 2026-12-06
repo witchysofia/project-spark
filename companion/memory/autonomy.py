@@ -57,6 +57,7 @@ from companion.memory.promotion import (
     resolve_backups_dir,
     resolve_target_entry_schema,
     validate_reading_entry_payload,
+    validate_watching_entry_payload,
 )
 
 # Sofia-authored reference Tier 2 blocks: ALWAYS pre-approved in Pending Drafts.
@@ -76,6 +77,7 @@ AZOTH_AUTONOMOUS_CORE_BLOCKS: frozenset[str] = frozenset(
         "regrets",
         "changes",
         "reading_log",
+        "watching_log",
     }
 )
 COMPANION_AUTONOMOUS_CORE_BLOCKS: frozenset[str] = AZOTH_AUTONOMOUS_CORE_BLOCKS
@@ -421,6 +423,14 @@ def _prepare_autonomous_library_change(
             if not new_claim.get("date"):
                 new_claim["date"] = today_iso
             validate_reading_entry_payload(new_claim, block_id=norm_block)
+        elif entry_schema == "watching":
+            new_claim = dict(claim)
+            new_claim["id"] = claim_id
+            new_claim["text"] = text
+            new_claim.setdefault("status", "active")
+            if not new_claim.get("date"):
+                new_claim["date"] = today_iso
+            validate_watching_entry_payload(new_claim, block_id=norm_block)
         else:
             if evidence not in VALID_EVIDENCE:
                 raise ValueError(f"claim 'evidence' must be one of {sorted(VALID_EVIDENCE)}")

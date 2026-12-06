@@ -21,7 +21,7 @@ VALID_EVIDENCE: frozenset[str] = frozenset({"TOLD", "READ", "MEASURED"})
 VALID_STATUSES: frozenset[str] = frozenset({"active", "corrected"})
 VALID_MISTAKE_TRIGGER_TYPES: frozenset[str] = frozenset({"topical", "behavioral"})
 DEFAULT_ENTRY_SCHEMA = "claim"
-VALID_ENTRY_SCHEMAS: frozenset[str] = frozenset({DEFAULT_ENTRY_SCHEMA, "belief", "reading"})
+VALID_ENTRY_SCHEMAS: frozenset[str] = frozenset({DEFAULT_ENTRY_SCHEMA, "belief", "reading", "watching"})
 VALID_READING_ACTIVITY_KINDS: frozenset[str] = frozenset(
     {
         "article",
@@ -151,6 +151,62 @@ class Claim:
                 "origin": self.origin or "waking_chat",
                 "human_reviewed": bool(self.human_reviewed),
             }
+            if self.web_tainted is True:
+                data["web_tainted"] = True
+                data["taint_sources"] = list(self.taint_sources)
+            elif self.web_tainted is False:
+                data["web_tainted"] = False
+                data["taint_sources"] = []
+            if self.receipt_id is not None:
+                data["receipt_id"] = self.receipt_id
+            if self.receipt_kind is not None:
+                data["receipt_kind"] = self.receipt_kind
+            if self.content_sha256 is not None:
+                data["content_sha256"] = self.content_sha256
+            if self.retrieved_chars is not None:
+                data["retrieved_chars"] = int(self.retrieved_chars)
+            if self.stored_chars is not None:
+                data["stored_chars"] = int(self.stored_chars)
+            if self.read_ranges:
+                data["read_ranges"] = [[int(lo), int(hi)] for lo, hi in self.read_ranges]
+            if self.receipt_truncated:
+                data["receipt_truncated"] = True
+            if self.receipt_evicted:
+                data["receipt_evicted"] = True
+                if self.receipt_evicted_at_utc:
+                    data["receipt_evicted_at_utc"] = self.receipt_evicted_at_utc
+            if self.date is not None:
+                data["date"] = self.date
+            if self.topic is not None:
+                data["topic"] = self.topic
+            if self.source_refs:
+                data["source_refs"] = list(self.source_refs)
+            if self.correction is not None:
+                data["correction"] = self.correction.to_dict()
+            return data
+
+        if self.entry_schema == "watching":
+            data = {
+                "id": self.id,
+                "text": self.text,
+                "evidence": "READ",
+                "status": self.status,
+                "source_url": self.source_url or "",
+                "video_id": self.video_id or "",
+                "title": self.title or "",
+                "companion_take": self.companion_take or "",
+                "share_worthy": bool(self.share_worthy),
+                "timestamp_utc": self.timestamp_utc or "",
+                "shared_in_reachout_at": self.shared_in_reachout_at,
+                "origin": self.origin or "waking_chat",
+                "human_reviewed": bool(self.human_reviewed),
+            }
+            if self.processing_mode is not None:
+                data["processing_mode"] = self.processing_mode
+            if self.clip_window is not None:
+                data["clip_window"] = dict(self.clip_window)
+            if self.question_asked is not None:
+                data["question_asked"] = self.question_asked
             if self.web_tainted is True:
                 data["web_tainted"] = True
                 data["taint_sources"] = list(self.taint_sources)
@@ -640,6 +696,163 @@ def parse_library_block(
             )
             continue
 
+        if entry_schema == "watching":
+            evidence = item.get("evidence")
+            if evidence != "READ":
+                raise LibraryValidationError(
+                    f"block {block_id!r} watching entry {cid!r} MUST have evidence='READ', got {evidence!r}"
+                )
+            status = item.get("status", "active")
+            if status not in VALID_STATUSES:
+                raise LibraryValidationError(
+                    f"block {block_id!r} watching entry {cid!r} invalid status {status!r}"
+                )
+            source_url = str(item.get("source_url") or "").strip()
+            if not (source_url.startswith("http://") or source_url.startswith("https://")):
+                raise LibraryValidationError(
+                    f"block {block_id!r} watching entry {cid!r} requires an http(s) 'source_url'"
+                )
+            video_id = str(item.get("video_id") or "").strip()
+            if not video_id:
+                raise LibraryValidationError(
+                    f"block {block_id!r} watching entry {cid!r} requires a non-empty 'video_id'"
+                )
+            title = str(item.get("title") or "").strip()
+            if not title:
+                raise LibraryValidationError(
+                    f"block {block_id!r} watching entry {cid!r} requires a non-empty 'title'"
+                )
+            companion_take = item.get("companion_take", "")
+            if not isinstance(companion_take, str):
+                raise LibraryValidationError(
+                    f"block {block_id!r} watching entry {cid!r} 'companion_take' must be a string"
+                )
+            share_worthy = item.get("share_worthy", False)
+            if not isinstance(share_worthy, bool):
+                raise LibraryValidationError(
+                    f"block {block_id!r} watching entry {cid!r} 'share_worthy' must be a boolean"
+                )
+            timestamp_utc = str(item.get("timestamp_utc") or "").strip()
+            if not timestamp_utc:
+                raise LibraryValidationError(
+                    f"block {block_id!r} watching entry {cid!r} requires non-empty 'timestamp_utc'"
+                )
+            raw_shared_at = item.get("shared_in_reachout_at")
+            shared_at_val_w: str | None = None
+            if raw_shared_at is not None and str(raw_shared_at).strip():
+                shared_at_val_w = str(raw_shared_at).strip()
+            origin_w = str(item.get("origin") or "waking_chat").strip().lower()
+            if origin_w not in VALID_READING_ORIGINS:
+                raise LibraryValidationError(
+                    f"block {block_id!r} watching entry {cid!r} invalid origin {origin_w!r}; "
+                    f"expected one of {sorted(VALID_READING_ORIGINS)}"
+                )
+            human_reviewed_w = item.get("human_reviewed", False)
+            if not isinstance(human_reviewed_w, bool):
+                raise LibraryValidationError(
+                    f"block {block_id!r} watching entry {cid!r} 'human_reviewed' must be a boolean"
+                )
+            raw_date_w = item.get("date")
+            date_val_w: str | None = (
+                _parse_iso_date(raw_date_w, label=f"block {block_id!r} watching {cid!r} 'date'")
+                if raw_date_w is not None
+                else timestamp_utc[:10]
+            )
+            raw_wt_w = item.get("web_tainted")
+            wt_val_w: bool | None = raw_wt_w if isinstance(raw_wt_w, bool) else None
+            raw_tsrc_w = item.get("taint_sources")
+            tsrc_val_w: tuple[str, ...] = (
+                tuple(str(s).strip() for s in raw_tsrc_w if str(s).strip())
+                if isinstance(raw_tsrc_w, list)
+                else ()
+            )
+            raw_rid_w = item.get("receipt_id")
+            rid_val_w = str(raw_rid_w).strip() if raw_rid_w is not None and str(raw_rid_w).strip() else None
+            raw_rkind_w = item.get("receipt_kind")
+            rkind_val_w = (
+                str(raw_rkind_w).strip()
+                if raw_rkind_w is not None and str(raw_rkind_w).strip()
+                else None
+            )
+            raw_sha_w = item.get("content_sha256")
+            sha_val_w = str(raw_sha_w).strip() if raw_sha_w is not None and str(raw_sha_w).strip() else None
+            raw_ret_w = item.get("retrieved_chars")
+            ret_val_w = (
+                max(0, int(raw_ret_w))
+                if raw_ret_w is not None and not isinstance(raw_ret_w, bool)
+                else None
+            )
+            raw_sto_w = item.get("stored_chars")
+            sto_val_w = (
+                max(0, int(raw_sto_w))
+                if raw_sto_w is not None and not isinstance(raw_sto_w, bool)
+                else None
+            )
+            raw_ranges_w = item.get("read_ranges")
+            ranges_val_w: tuple[tuple[int, int], ...] = ()
+            if isinstance(raw_ranges_w, list):
+                parsed_rw: list[tuple[int, int]] = []
+                for pair in raw_ranges_w:
+                    if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                        try:
+                            lo, hi = max(0, int(pair[0])), max(0, int(pair[1]))
+                            if hi > lo:
+                                parsed_rw.append((lo, hi))
+                        except (TypeError, ValueError):
+                            pass
+                ranges_val_w = tuple(parsed_rw)
+            r_trunc_w = bool(item.get("receipt_truncated", False))
+            r_evict_w = bool(item.get("receipt_evicted", False))
+            raw_ev_at_w = item.get("receipt_evicted_at_utc")
+            r_ev_at_w = (
+                str(raw_ev_at_w).strip()
+                if raw_ev_at_w is not None and str(raw_ev_at_w).strip()
+                else None
+            )
+            raw_pmode = item.get("processing_mode")
+            pmode_val = str(raw_pmode).strip().lower() if raw_pmode is not None and str(raw_pmode).strip() else None
+            raw_clip = item.get("clip_window")
+            clip_val = dict(raw_clip) if isinstance(raw_clip, dict) and raw_clip else None
+            raw_q = item.get("question_asked")
+            q_val = str(raw_q).strip() if raw_q is not None and str(raw_q).strip() else None
+            claims.append(
+                Claim(
+                    id=cid,
+                    text=text.strip(),
+                    evidence="READ",
+                    status=status,
+                    correction=None,
+                    date=date_val_w,
+                    topic=topic_val,
+                    source_refs=refs_val,
+                    entry_schema="watching",
+                    source_url=source_url,
+                    video_id=video_id,
+                    title=title,
+                    companion_take=companion_take.strip(),
+                    share_worthy=share_worthy,
+                    timestamp_utc=timestamp_utc,
+                    shared_in_reachout_at=shared_at_val_w,
+                    origin=origin_w,
+                    human_reviewed=human_reviewed_w,
+                    web_tainted=wt_val_w,
+                    taint_sources=tsrc_val_w,
+                    receipt_id=rid_val_w,
+                    receipt_kind=rkind_val_w,
+                    content_sha256=sha_val_w,
+                    retrieved_chars=ret_val_w,
+                    stored_chars=sto_val_w,
+                    read_ranges=ranges_val_w,
+                    receipt_truncated=r_trunc_w,
+                    receipt_evicted=r_evict_w,
+                    receipt_evicted_at_utc=r_ev_at_w,
+                    processing_mode=pmode_val,
+                    clip_window=clip_val,
+                    question_asked=q_val,
+                )
+            )
+            continue
+
         evidence = item.get("evidence")
         if evidence not in VALID_EVIDENCE:
             raise LibraryValidationError(
@@ -921,6 +1134,33 @@ def _format_claim_meta(claim: Claim) -> str:
                 parts.append(f"receipt:{claim.receipt_id}")
         return " | ".join(p for p in parts if p)
 
+    if claim.entry_schema == "watching":
+        parts = [
+            claim.id,
+            "READ",
+            f"video:{claim.video_id or ''}",
+            f"mode:{claim.processing_mode or 'static'}",
+            claim.timestamp_utc or (claim.date or ""),
+            f"origin:{claim.origin}",
+        ]
+        if claim.clip_window:
+            st = claim.clip_window.get("start_offset", "0s")
+            en = claim.clip_window.get("end_offset", "end")
+            parts.append(f"clip:{st}..{en}")
+        if claim.share_worthy:
+            parts.append("share_worthy")
+        if claim.web_tainted is True:
+            parts.append("external_input_turn")
+        if claim.receipt_id:
+            if claim.receipt_evicted:
+                parts.append(f"receipt:{claim.receipt_id}(evicted:{claim.receipt_evicted_at_utc or 'yes'})")
+            elif claim.retrieved_chars is not None:
+                trunc_flag = ",truncated" if claim.receipt_truncated else ""
+                parts.append(f"receipt:{claim.receipt_id},{claim.retrieved_chars}ch{trunc_flag}")
+            else:
+                parts.append(f"receipt:{claim.receipt_id}")
+        return " | ".join(p for p in parts if p)
+
     parts = [claim.id, str(claim.evidence or ""), claim.status]
     if claim.date:
         parts.append(claim.date)
@@ -985,7 +1225,7 @@ def render_block_for_context(block: LibraryBlock) -> str:
             key=lambda c: (c.chosen_on is not None, c.chosen_on or ""),
             reverse=True,
         )
-    elif block.entry_schema == "reading":
+    elif block.entry_schema in ("reading", "watching"):
         active_claims = sorted(
             active_claims,
             key=lambda c: (c.timestamp_utc is not None, c.timestamp_utc or c.date or ""),
@@ -1003,6 +1243,8 @@ def render_block_for_context(block: LibraryBlock) -> str:
             header = "Current Beliefs:"
         elif block.entry_schema == "reading":
             header = "Recent Readings:"
+        elif block.entry_schema == "watching":
+            header = "Recent Watchings (Gemini video analysis receipts):"
         else:
             header = "Current Claims:"
         lines.append(header)
@@ -1011,6 +1253,15 @@ def render_block_for_context(block: LibraryBlock) -> str:
                 lines.append(
                     f"- [{_format_claim_meta(claim)}] {claim.title} ({claim.source_url})"
                 )
+                lines.append(f"  Summary: {claim.text}")
+                if claim.companion_take:
+                    lines.append(f"  Take: {claim.companion_take}")
+            elif claim.entry_schema == "watching":
+                lines.append(
+                    f"- [{_format_claim_meta(claim)}] {claim.title} ({claim.source_url})"
+                )
+                if claim.question_asked:
+                    lines.append(f"  Question asked: {claim.question_asked}")
                 lines.append(f"  Summary: {claim.text}")
                 if claim.companion_take:
                     lines.append(f"  Take: {claim.companion_take}")

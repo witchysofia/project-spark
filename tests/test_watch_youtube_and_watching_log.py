@@ -481,3 +481,327 @@ def test_watch_youtube_in_cheap_deepseek_turn_routes_to_gemini_and_taints_turn(
     )
     assert "watch_youtube" not in guest_handlers
     assert all(s["name"] != "watch_youtube" for s in guest_schemas)
+    assert "record_watching" not in guest_handlers
+    assert "read_watching_source" not in guest_handlers
+    assert all(s["name"] not in ("record_watching", "read_watching_source") for s in guest_schemas)
+
+
+def test_watching_log_receipt_anchoring_truncation_eviction_integrity_and_taint_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify watching_log metadata-only anchoring, read_watching_source 0-token lookup, truncation vs eviction, SHA-256 tamper refusal, honest wording, and turn taint parity."""
+    from companion.memory.library import load_library_block, render_block_for_context
+    from companion.memory.source_receipts import STORE_WATCH, capture_receipt
+    from companion.memory.watching_log import (
+        READ_WATCHING_SOURCE_TOOL_SCHEMA,
+        mark_watching_receipts_evicted,
+        read_watching_source,
+        record_watching_entry,
+    )
+
+    # Honest tool description invariant: NEVER call it "rewatch", explicitly warn it's derived analysis.
+    desc_lower = READ_WATCHING_SOURCE_TOOL_SCHEMA["description"].lower()
+    assert "rewatch" not in desc_lower
+    assert "derived" in desc_lower
+    assert "not raw video frames" in desc_lower
+
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaTestFakeGeminiKey0000000000000000")
+    cfg = load_models_config()
+    shelf_dir = materialize_starter_shelf(tmp_path / "shelf")
+    lib_dir = materialize_starter_library(tmp_path / "library")
+    cache_dir = tmp_path / "cache"
+    archive_dir = tmp_path / "archive"
+    backups_dir = tmp_path / "backups"
+    changes_dir = tmp_path / "changes"
+    stats_dir = tmp_path / "stats"
+    switches_dir = tmp_path / "switches"
+    logs_dir = tmp_path / "logs"
+    turns_db = tmp_path / "db" / "turns.sqlite"
+    locks_db = tmp_path / "db" / "locks.sqlite"
+    t0 = dt.datetime(2026, 12, 6, 21, 0, 0, tzinfo=dt.timezone.utc)
+
+    # 1. Watch a video in agentic mode via mocked Gemini REST -> captures watch receipt in `cache/watch_receipts`
+    long_analysis = "UNIQUE_AGENTIC_WHITEBOARD_TOKEN: E=mc^2 written at 04:12. " + ("detail " * 80)
+    mock_client = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={
+                    "id": "int_w1",
+                    "status": "completed",
+                    "steps": [
+                        {"type": "model_output", "content": [{"type": "text", "text": long_analysis}]},
+                    ],
+                    "usage": {
+                        "total_input_tokens": 20_000,
+                        "total_output_tokens": 500,
+                        "total_thought_tokens": 1_500,
+                    },
+                },
+            )
+        )
+    )
+    try:
+        wt = watch_youtube(
+            url="https://youtu.be/dQw4w9WgXcQ",
+            question="What equation is on the whiteboard?",
+            processing_mode="agentic",
+            models_cfg=cfg,
+            http_client=mock_client,
+            stats_dir=stats_dir,
+            switches_dir=switches_dir,
+            logs_dir=logs_dir,
+            cache_dir=cache_dir,
+            library_dir=lib_dir,
+            session_id="sess_w1",
+            turn_id="turn_w1",
+            now_utc=t0,
+        )
+    finally:
+        mock_client.close()
+    assert wt["ok"] is True
+    rid = wt["receipt_id"]
+    assert rid.startswith("wr_")
+
+    # 2. Record watching entry — auto-resolves watch receipt, metadata-only in watching_log.json, stamps taint!
+    rec = record_watching_entry(
+        source_url="https://youtu.be/dQw4w9WgXcQ",
+        title="Physics Whiteboard Demo",
+        summary="Gemini agentic pass reported E=mc^2 on the whiteboard at 04:12.",
+        companion_take="Good visual check; remember agentic mode skips frames it didn't zoom into.",
+        web_tainted=True,
+        taint_sources=["https://www.youtube.com/watch?v=dQw4w9WgXcQ"],
+        cache_dir=cache_dir,
+        session_id="sess_w1",
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        backups_dir=backups_dir,
+        changes_dir=changes_dir,
+        now_utc=t0,
+    )
+    assert rec["status"] == "recorded"
+    assert rec["receipt_id"] == rid
+    assert rec["receipt_kind"] == "gemini_video_analysis"
+    assert rec["processing_mode"] == "agentic"
+    assert rec["question_asked"] == "What equation is on the whiteboard?"
+    assert rec["web_tainted"] is True
+    entry_id = rec["entry_id"]
+
+    # Confirm ZERO raw receipt prose leaked into `watching_log.json`, and block parses & renders cleanly
+    raw_wl_text = (lib_dir / "watching_log.json").read_text(encoding="utf-8")
+    assert "UNIQUE_AGENTIC_WHITEBOARD_TOKEN" not in raw_wl_text
+    assert rid in raw_wl_text
+    blk = load_library_block("watching_log", library_dir=lib_dir)
+    assert blk is not None and blk.entry_schema == "watching"
+    rendered = render_block_for_context(blk)
+    assert "Recent Watchings" in rendered
+    assert "Question asked: What equation is on the whiteboard?" in rendered
+    assert "external_input_turn" in rendered
+    assert "mode:agentic" in rendered
+
+    # Confirm ZERO vector store was created/indexed (constraint b: strictly lookup-by-id)
+    assert not (tmp_path / "db" / "memory_vectors.sqlite").exists()
+
+    # Duplicate recording of the SAME receipt within 7 days is skipped
+    dup = record_watching_entry(
+        source_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        title="Physics Whiteboard Demo",
+        summary="Duplicate attempt.",
+        cache_dir=cache_dir,
+        session_id="sess_w1",
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        backups_dir=backups_dir,
+        changes_dir=changes_dir,
+        now_utc=t0 + dt.timedelta(hours=1),
+    )
+    assert dup["status"] == "duplicate_skipped"
+    assert dup["existing_id"] == entry_id
+
+    # 3. Lookup by entry_id via `read_watching_source` at 0 API cost surfaces question_asked & agentic coverage_note
+    looked = read_watching_source(
+        entry_id=entry_id,
+        offset=0,
+        limit=120,
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        cache_dir=cache_dir,
+        now_utc=t0 + dt.timedelta(minutes=5),
+    )
+    assert looked["ok"] is True
+    assert looked["entry_id"] == entry_id
+    assert looked["receipt_id"] == rid
+    assert looked["question_asked"] == "What equation is on the whiteboard?"
+    assert looked["processing_mode"] == "agentic"
+    assert "coverage-limited" in looked["coverage_note"]
+    assert "<external_data " in looked["content"]
+    assert "UNIQUE_AGENTIC_WHITEBOARD_TOKEN" in looked["content"]
+
+    # 4. Full taint parity inside a fresh `run_turn`: `read_watching_source` taints the turn
+    #    (blocking `update_person_notes`) and spends ZERO Gemini tokens!
+    con = open_turns_db(turns_db)
+    try:
+        sess2 = create_session(con, title="Read Watch Source Taint Parity", owner_username="host")
+        create_turn(con, session_id=sess2["session_id"], role="user", content="Check that video receipt.")
+        pt2 = create_turn(con, session_id=sess2["session_id"], role="assistant", status="pending")
+    finally:
+        con.close()
+
+    class _ReadWatchTurnLLM(LLMClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.round_idx = 0
+            self.tool_results: list[dict[str, Any]] = []
+
+        def stream_chat(self, tier: Any, *, system_prompt: str, messages: list[dict[str, Any]], tools: Any = None, **kw: Any) -> Iterator[StreamChunk]:
+            self.round_idx += 1
+            if self.round_idx == 1:
+                yield StreamChunk(
+                    "done",
+                    tool_calls=(
+                        ToolCall(
+                            id="rw1",
+                            name="read_watching_source",
+                            arguments={"entry_id": entry_id, "offset": 0, "limit": 200},
+                        ),
+                        ToolCall(
+                            id="pn_after_rw",
+                            name="update_person_notes",
+                            arguments={"username": "host", "operation": "add_claim", "payload": {}},
+                        ),
+                    ),
+                    model="deepseek-flash",
+                    endpoint="https://api.deepseek.com/chat/completions",
+                    prompt_tokens=80,
+                    completion_tokens=20,
+                    finish_reason="tool_calls",
+                )
+            else:
+                for m in messages:
+                    if m.get("role") == "tool":
+                        self.tool_results.append(json.loads(m["content"]))
+                yield StreamChunk(
+                    "text",
+                    "<shadow>Checked watch receipt.</shadow>\nopened: neutral\nThe cached analysis cited E=mc^2.\n<emotion>neutral | clear</emotion>",
+                )
+                yield StreamChunk(
+                    "done",
+                    model="deepseek-flash",
+                    endpoint="https://api.deepseek.com/chat/completions",
+                    prompt_tokens=150,
+                    completion_tokens=30,
+                    finish_reason="stop",
+                )
+
+    before_yt_events = len(
+        [e for e in load_cache_telemetry_events(stats_dir=stats_dir) if e.get("operation") == "watch_youtube"]
+    )
+    rw_llm = _ReadWatchTurnLLM()
+    evs2 = list(
+        run_turn(
+            session_id=sess2["session_id"],
+            turn_id=pt2["turn_id"],
+            tier_id="cheap",
+            client=rw_llm,
+            models_cfg=cfg,
+            turns_db_path=turns_db,
+            locks_db_path=locks_db,
+            shelf_dir=shelf_dir,
+            library_dir=lib_dir,
+            archive_dir=archive_dir,
+            backups_dir=backups_dir,
+            changes_dir=changes_dir,
+            drafts_dir=tmp_path / "drafts",
+            diary_dir=tmp_path / "diary",
+            stats_dir=stats_dir,
+            switches_dir=switches_dir,
+            logs_dir=logs_dir,
+        )
+    )
+    assert next(e.data for e in evs2 if e.event == "done")["status"] == "done"
+    assert rw_llm.tool_results[0]["ok"] is True
+    assert rw_llm.tool_results[0]["question_asked"] == "What equation is on the whiteboard?"
+    assert rw_llm.tool_results[1]["status"] == "refused"
+    assert rw_llm.tool_results[1]["tainted_turn"] is True
+    # Zero additional `watch_youtube` API calls/tokens were spent!
+    after_yt_events = len(
+        [e for e in load_cache_telemetry_events(stats_dir=stats_dir) if e.get("operation") == "watch_youtube"]
+    )
+    assert after_yt_events == before_yt_events
+
+    # 5. Distinct `receipt_truncated` vs `receipt_evicted` refusal states & SHA-256 tamper refusal
+    trunc_meta = capture_receipt(
+        store_kind=STORE_WATCH,
+        url="https://www.youtube.com/watch?v=truncvid123",
+        full_text="A" * 600,
+        title="Truncated Watch Receipt",
+        tool="watch_youtube",
+        receipt_kind="gemini_video_analysis",
+        extra_meta={"video_id": "truncvid123", "processing_mode": "static", "question_asked": "Summarize all"},
+        cache_dir=cache_dir,
+        max_receipt_bytes=200,
+        max_store_bytes=10_000_000,
+        now_utc=t0 + dt.timedelta(minutes=10),
+    )
+    assert trunc_meta["receipt_truncated"] is True
+    assert trunc_meta["stored_chars"] == 200
+    assert trunc_meta["total_chars"] == 600
+    r_trunc = read_watching_source(
+        receipt_id=trunc_meta["receipt_id"],
+        offset=250,
+        limit=100,
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        cache_dir=cache_dir,
+        now_utc=t0 + dt.timedelta(minutes=11),
+    )
+    assert r_trunc["ok"] is False
+    assert r_trunc["status"] == "receipt_truncated"
+    assert r_trunc["stored_chars"] == 200
+    assert r_trunc["total_chars"] == 600
+
+    # Tamper with stored receipt file -> SHA-256 mismatch MUST refuse (`integrity_error`)
+    tamper_file = cache_dir / "watch_receipts" / f"{trunc_meta['sha256']}.txt"
+    tamper_file.write_text("CORRUPTED_BYTES", encoding="utf-8")
+    r_tamper = read_watching_source(
+        receipt_id=trunc_meta["receipt_id"],
+        offset=0,
+        limit=50,
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        cache_dir=cache_dir,
+        now_utc=t0 + dt.timedelta(minutes=12),
+    )
+    assert r_tamper["ok"] is False
+    assert r_tamper["status"] == "integrity_error"
+
+    # LRU eviction with tiny store cap evicts older receipt `rid` and stamps `receipt_evicted=True` on `watching_log.json`
+    capture_receipt(
+        store_kind=STORE_WATCH,
+        url="https://www.youtube.com/watch?v=evicttrig11",
+        full_text="B" * 400,
+        title="Eviction Trigger",
+        tool="watch_youtube",
+        receipt_kind="gemini_video_analysis",
+        extra_meta={"video_id": "evicttrig11", "processing_mode": "static", "question_asked": "Trigger"},
+        cache_dir=cache_dir,
+        max_receipt_bytes=1000,
+        max_store_bytes=450,
+        on_evict=lambda evs: mark_watching_receipts_evicted(evs, library_dir=lib_dir),
+        now_utc=t0 + dt.timedelta(minutes=15),
+    )
+    r_evicted = read_watching_source(
+        entry_id=entry_id,
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        cache_dir=cache_dir,
+        now_utc=t0 + dt.timedelta(minutes=16),
+    )
+    assert r_evicted["ok"] is False
+    assert r_evicted["status"] == "receipt_evicted"
+    blk_after = load_library_block("watching_log", library_dir=lib_dir)
+    assert blk_after is not None
+    ev_claim = next(c for c in blk_after.claims if c.id == entry_id)
+    assert ev_claim.receipt_evicted is True
+    assert ev_claim.receipt_evicted_at_utc is not None
+    assert "E=mc^2" in ev_claim.text  # ledger summary remains intact!

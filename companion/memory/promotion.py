@@ -77,6 +77,7 @@ MAX_ACTIVE_QUESTIONS = 20
 MAX_ACTIVE_REGRETS = 20
 MAX_ACTIVE_CHANGES = 25
 MAX_ACTIVE_READING_ENTRIES = 30
+MAX_ACTIVE_WATCHING_ENTRIES = 30
 MAX_ACTIVE_CUSTOM_CLAIMS = 30
 
 BLOCK_ACTIVE_CAPS: dict[str, int] = {
@@ -89,6 +90,7 @@ BLOCK_ACTIVE_CAPS: dict[str, int] = {
     "regrets": MAX_ACTIVE_REGRETS,
     "changes": MAX_ACTIVE_CHANGES,
     "reading_log": MAX_ACTIVE_READING_ENTRIES,
+    "watching_log": MAX_ACTIVE_WATCHING_ENTRIES,
 }
 
 # Hard privacy wall (`sug_d6436f555d7f` clause 5): fears stay strictly inside the
@@ -151,6 +153,8 @@ def resolve_target_entry_schema(
         return "belief"
     if block_id == "reading_log":
         return "reading"
+    if block_id == "watching_log":
+        return "watching"
     return DEFAULT_ENTRY_SCHEMA
 
 
@@ -249,6 +253,47 @@ def validate_reading_entry_payload(
     if raw_topic is not None:
         if not isinstance(raw_topic, str) or not TOPIC_SLUG_RE.fullmatch(raw_topic.strip()):
             raise ValueError(f"reading entry has invalid 'topic' slug {raw_topic!r}")
+
+
+def validate_watching_entry_payload(
+    entry: dict[str, Any],
+    *,
+    block_id: str,
+) -> None:
+    """Validate a watching ledger entry (`entry_schema='watching'`, enforcing `evidence='READ'`)."""
+    if not isinstance(entry, dict):
+        raise ValueError("watching entry payload requires a 'claim' object")
+    if entry.get("evidence") != "READ":
+        raise ValueError(
+            f"watching entry in {block_id!r} MUST have evidence='READ', got {entry.get('evidence')!r}"
+        )
+    if not isinstance(entry.get("id"), str) or not entry["id"].strip():
+        raise ValueError("watching entry requires a non-empty 'id'")
+    if not isinstance(entry.get("text"), str) or not entry["text"].strip():
+        raise ValueError("watching entry requires non-empty 'text' summary")
+    url = str(entry.get("source_url") or "").strip()
+    if not (url.startswith("http://") or url.startswith("https://")):
+        raise ValueError("watching entry requires an http:// or https:// 'source_url'")
+    if not isinstance(entry.get("video_id"), str) or not entry["video_id"].strip():
+        raise ValueError("watching entry requires non-empty 'video_id'")
+    if not isinstance(entry.get("title"), str) or not entry["title"].strip():
+        raise ValueError("watching entry requires non-empty 'title'")
+    if not isinstance(entry.get("timestamp_utc"), str) or not entry["timestamp_utc"].strip():
+        raise ValueError("watching entry requires non-empty 'timestamp_utc'")
+    origin = str(entry.get("origin") or "waking_chat").strip().lower()
+    if origin not in VALID_READING_ORIGINS:
+        raise ValueError(
+            f"watching entry has invalid 'origin' {origin!r}; "
+            f"expected one of {sorted(VALID_READING_ORIGINS)}"
+        )
+    if not isinstance(entry.get("human_reviewed", False), bool):
+        raise ValueError("watching entry 'human_reviewed' must be a boolean")
+    if not isinstance(entry.get("share_worthy", False), bool):
+        raise ValueError("watching entry 'share_worthy' must be a boolean")
+    raw_topic = entry.get("topic")
+    if raw_topic is not None:
+        if not isinstance(raw_topic, str) or not TOPIC_SLUG_RE.fullmatch(raw_topic.strip()):
+            raise ValueError(f"watching entry has invalid 'topic' slug {raw_topic!r}")
 
 
 def resolve_drafts_dir(drafts_dir: str | Path | None = None) -> Path:
@@ -598,6 +643,22 @@ def _validate_payload(
             return
         raise ValueError(
             f"unsupported reading library operation {operation!r}; "
+            "expected 'upsert_claim' or 'archive_claim'"
+        )
+
+    if entry_schema == "watching":
+        if operation == "upsert_claim":
+            claim = payload.get("claim")
+            if not isinstance(claim, dict):
+                raise ValueError("watching upsert_claim payload requires a 'claim' object")
+            validate_watching_entry_payload(claim, block_id=block_id)
+            return
+        if operation == "archive_claim":
+            if not isinstance(payload.get("claim_id"), str) or not payload["claim_id"].strip():
+                raise ValueError("archive_claim payload requires 'claim_id'")
+            return
+        raise ValueError(
+            f"unsupported watching library operation {operation!r}; "
             "expected 'upsert_claim' or 'archive_claim'"
         )
 

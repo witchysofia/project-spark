@@ -65,6 +65,11 @@ COMPLEX_TOOL_HELP: dict[str, str] = {
         "- `record_reading`: pass `source_url`, `title`, `summary` (2-3 factual sentences), "
         "optional `activity_kind`, `companion_take`, `share_worthy` (bool), and `topic`."
     ),
+    "record_watching": (
+        "- `record_watching`: pass `source_url` (public YouTube URL), `title`, `summary` "
+        "(2-3 factual sentences), optional `companion_take`, `share_worthy` (bool), `topic`, "
+        "and `receipt_id` (auto-resolves to newest watch_youtube receipt if omitted)."
+    ),
     "mailbox_queue_letter": (
         "- `mailbox_queue_letter`: pass `body` (plain text), optional `subject` (empty string "
         "`''` is valid), and optional `recipient` (default `'peer'`). Delivers directly to "
@@ -205,6 +210,10 @@ def _write_summary(tool_name: str, result: dict[str, Any]) -> str:
     if tool_name == "record_reading":
         rid = result.get("entry_id") or result.get("claim_id") or result.get("id") or ""
         return f"recorded reading {rid} ({result.get('source_url', '')})".strip()
+    if tool_name == "record_watching":
+        rid = result.get("entry_id") or result.get("claim_id") or result.get("id") or ""
+        vid = result.get("video_id") or ""
+        return f"recorded watching {rid} ({vid or result.get('source_url', '')})".strip()
     if tool_name == "browser_bookmark":
         bm = result.get("bookmark") if isinstance(result.get("bookmark"), dict) else {}
         if bm or result.get("status") == "bookmarked":
@@ -775,6 +784,42 @@ def annotate_tool_result(
         else:
             out["outcome_state"] = "FAILED"
             out["result_line"] = f"FAILED: {out.get('error') or 'watch_youtube failed'}"
+        return out
+
+    if tool_name == "record_watching":
+        if status in ("duplicate_skipped", "duplicate", "no_op", "unchanged"):
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: watching entry already recorded"
+        else:
+            rid = str(out.get("receipt_id") or "").strip()
+            rc_note = f" (anchored receipt={rid})" if rid else ""
+            out["outcome_state"] = "SUCCEEDED AND WROTE"
+            out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}{rc_note}"
+        return out
+
+    if tool_name == "read_watching_source":
+        if status == "integrity_error":
+            out["outcome_state"] = "FAILED"
+            out["result_line"] = f"FAILED: {out.get('error') or 'watch receipt SHA-256 mismatch'}"
+        elif status in ("receipt_evicted", "receipt_truncated", "not_found", "no_receipt", "refused"):
+            out["outcome_state"] = "REFUSED"
+            out["result_line"] = f"REFUSED: {out.get('error') or status}"
+        elif out.get("ok") is True:
+            off = int(out.get("offset_used") or 0)
+            ret = int(out.get("returned_chars") or 0)
+            tot = int(out.get("total_chars") or 0)
+            sto = int(out.get("stored_chars") or tot)
+            mode = str(out.get("processing_mode") or "static")
+            trunc_tag = f" [truncated at {sto}/{tot}]" if out.get("receipt_truncated") else ""
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): read_watching_source (mode={mode}) read offset "
+                f"{off}..{off + ret}/{tot} ({ret} chars{trunc_tag}, "
+                f"sha256={str(out.get('sha256') or '')[:12]})"
+            )
+        else:
+            out["outcome_state"] = "FAILED"
+            out["result_line"] = f"FAILED: {out.get('error') or 'read_watching_source failed'}"
         return out
 
     if tool_name == "browser_bookmark":

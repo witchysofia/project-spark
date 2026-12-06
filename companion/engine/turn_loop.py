@@ -197,6 +197,12 @@ from companion.memory.reading_log import (
     make_read_reading_source_tool_handler,
     make_record_reading_tool_handler,
 )
+from companion.memory.watching_log import (
+    READ_WATCHING_SOURCE_TOOL_SCHEMA,
+    RECORD_WATCHING_TOOL_SCHEMA,
+    make_read_watching_source_tool_handler,
+    make_record_watching_tool_handler,
+)
 from companion.memory.router import (
     LIST_SESSIONS_TOOL_SCHEMA,
     READ_SESSION_TURNS_TOOL_SCHEMA,
@@ -2031,6 +2037,28 @@ def _make_default_tool_handlers(
                 now_fn=now_fn,
             )
 
+        # Watching ledger & lookup-by-id cached video analysis receipt reader — PRIMARY WAKING CHAT ONLY.
+        # Kept available even when `watch_youtube.OFF` is active so previously captured analyses stay readable at 0 API cost.
+        schemas.append(RECORD_WATCHING_TOOL_SCHEMA)
+        handlers["record_watching"] = make_record_watching_tool_handler(
+            origin="waking_chat",
+            library_dir=library_dir,
+            archive_dir=archive_dir,
+            backups_dir=backups_dir,
+            changes_dir=changes_dir,
+            cache_dir=cache_dir,
+            session_id=session_id,
+            turn_taint=turn_taint,
+            now_fn=now_fn,
+        )
+        schemas.append(READ_WATCHING_SOURCE_TOOL_SCHEMA)
+        handlers["read_watching_source"] = make_read_watching_source_tool_handler(
+            library_dir=library_dir,
+            archive_dir=archive_dir,
+            cache_dir=cache_dir,
+            now_fn=now_fn,
+        )
+
         # Waking headed browser (14 tools) + `record_reading` — PRIMARY ONLY (HARD-BLOCKED on guests)!
         try:
             browser_cfg = load_browser_config(browser_cfg_path)
@@ -2600,6 +2628,15 @@ def _execute_tool_call(
                 src_u = str(
                     result.get("url")
                     or f"read_reading_source:{result.get('receipt_id', '')}"
+                ).strip()
+                taint_state.mark_tainted(src_u)
+        elif tc.name == "read_watching_source" and result.get("ok") is True:
+            # Taint parity: reading a cached Gemini video analysis receipt re-introduces derived
+            # untrusted external content and taints the turn just like `watch_youtube`.
+            if taint_state is not None:
+                src_u = str(
+                    result.get("url")
+                    or f"read_watching_source:{result.get('receipt_id', '')}"
                 ).strip()
                 taint_state.mark_tainted(src_u)
         elif tc.name == "mailbox_open_letter":
