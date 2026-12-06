@@ -353,49 +353,121 @@
 </section>
 {% endif %}
 
-<section class="card usage-section" aria-label="Read-only workload token ceilings">
-  <h2 class="usage-section-title">Background Workload Token Ceilings (Read-Only)</h2>
+<section class="card usage-section" aria-label="Background workload token ceilings">
+  <h2 class="usage-section-title">Background Workload Token Ceilings</h2>
   <p class="usage-hint">
-    Immutable daily (24h UTC) and monthly ceilings from <code>WORKLOAD_BUDGETS</code> plus filesystem <code>.OFF</code> kill-switch states.
+    Editable daily (current UTC day) and monthly (current UTC month) token ceilings per resident, alongside UTC day/month spend from priced telemetry and filesystem <code>.OFF</code> kill-switch states.
   </p>
   {% for ent in report.ceilings_by_entity %}
   <h3 class="usage-sub-heading">{{ ent.entity_name }} <code>({{ ent.entity_slug }})</code></h3>
-  <div class="usage-table-wrap" style="margin-bottom: 14px;">
-    <table class="usage-table">
-      <thead>
-        <tr>
-          <th>Workload</th>
-          <th>Status</th>
-          <th>Daily Input</th>
-          <th>Daily Output</th>
-          <th>Monthly Input</th>
-          <th>Monthly Output</th>
-          <th>Retries Today</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for wl in ent.workloads %}
-        <tr>
-          <td><code>{{ wl.workload_id }}</code></td>
-          <td>
-            {% if wl.switched_off %}
-              <span class="badge is-warn">.OFF switch</span>
-            {% elif not wl.allowed %}
-              <span class="badge is-warn">soft-halted</span>
-            {% else %}
-              <span class="badge" style="color: var(--ok-green);">active ({{ wl.mode }})</span>
-            {% endif %}
-          </td>
-          <td>{{ wl.daily_input_used }} / {{ wl.daily_input_cap }} <span class="usage-pct">({{ wl.daily_input_pct }}%)</span></td>
-          <td>{{ wl.daily_output_used }} / {{ wl.daily_output_cap }} <span class="usage-pct">({{ wl.daily_output_pct }}%)</span></td>
-          <td>{{ wl.monthly_input_used }} / {{ wl.monthly_input_cap }} <span class="usage-pct">({{ wl.monthly_input_pct }}%)</span></td>
-          <td>{{ wl.monthly_output_used }} / {{ wl.monthly_output_cap }} <span class="usage-pct">({{ wl.monthly_output_pct }}%)</span></td>
-          <td>{{ wl.retry_calls_today }}</td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
+  <form
+    method="post"
+    action="{{ save_budgets_url }}"
+    hx-post="{{ save_budgets_url }}"
+    hx-target="#usage-dashboard-body"
+    hx-swap="innerHTML"
+    style="margin-bottom: 16px;"
+  >
+    {% csrf_token %}
+    <input type="hidden" name="target_entity" value="{{ ent.entity_slug }}">
+    <input type="hidden" name="window" value="{{ report.filters.window }}">
+    <input type="hidden" name="start_date" value="{{ report.filters.start_date }}">
+    <input type="hidden" name="end_date" value="{{ report.filters.end_date }}">
+    <input type="hidden" name="entity" value="{{ report.filters.entity }}">
+    <input type="hidden" name="operation" value="{{ report.filters.operation }}">
+    <input type="hidden" name="chip" value="{{ report.filters.chip }}">
+    <input type="hidden" name="model" value="{{ report.filters.model }}">
+    <input type="hidden" name="peak_window" value="{{ report.filters.peak_window }}">
+
+    <div class="usage-table-wrap" style="margin-bottom: 8px;">
+      <table class="usage-table">
+        <thead>
+          <tr>
+            <th>Workload</th>
+            <th>Status / Mode</th>
+            <th>Daily Input</th>
+            <th>Daily Output</th>
+            <th>Daily Spend</th>
+            <th>Monthly Input</th>
+            <th>Monthly Output</th>
+            <th>Monthly Spend</th>
+            <th>Retries Today</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for wl in ent.workloads %}
+          <tr>
+            <td>
+              <code>{{ wl.workload_id }}</code>
+              {% if wl.is_custom %}
+              <span class="badge" style="margin-left: 4px;" title="Custom override active">custom</span>
+              {% endif %}
+            </td>
+            <td>
+              <div class="usage-status-cell">
+                {% if wl.switched_off %}
+                  <span class="badge is-warn">.OFF switch</span>
+                {% elif not wl.allowed %}
+                  <span class="badge is-warn">soft-halted</span>
+                {% else %}
+                  <span class="badge" style="color: var(--ok-green);">active</span>
+                {% endif %}
+                <select name="cap__{{ wl.workload_id }}__mode" class="usage-mode-select" aria-label="{{ wl.workload_id }} enforcement mode">
+                  <option value="enforce" {% if wl.mode == "enforce" %}selected{% endif %}>enforce</option>
+                  <option value="observe" {% if wl.mode == "observe" %}selected{% endif %}>observe</option>
+                </select>
+              </div>
+            </td>
+            <td>
+              <div class="usage-cap-cell">
+                <span>{{ wl.daily_input_used }} /</span>
+                <input type="number" class="usage-cap-input" name="cap__{{ wl.workload_id }}__daily_input" min="0" max="1000000000" step="1000" value="{{ wl.daily_input_cap }}" aria-label="{{ wl.workload_id }} daily input cap">
+                <span class="usage-pct">({{ wl.daily_input_pct }}%)</span>
+              </div>
+            </td>
+            <td>
+              <div class="usage-cap-cell">
+                <span>{{ wl.daily_output_used }} /</span>
+                <input type="number" class="usage-cap-input" name="cap__{{ wl.workload_id }}__daily_output" min="0" max="1000000000" step="1000" value="{{ wl.daily_output_cap }}" aria-label="{{ wl.workload_id }} daily output cap">
+                <span class="usage-pct">({{ wl.daily_output_pct }}%)</span>
+              </div>
+            </td>
+            <td>
+              {{ wl.daily_spend_display }}
+              {% if wl.daily_unpriced_calls > 0 %}
+              <span class="usage-unpriced-tag" title="{{ wl.daily_unpriced_calls }} unpriced call(s) today">({{ wl.daily_unpriced_calls }} unpriced)</span>
+              {% endif %}
+            </td>
+            <td>
+              <div class="usage-cap-cell">
+                <span>{{ wl.monthly_input_used }} /</span>
+                <input type="number" class="usage-cap-input" name="cap__{{ wl.workload_id }}__monthly_input" min="0" max="1000000000" step="10000" value="{{ wl.monthly_input_cap }}" aria-label="{{ wl.workload_id }} monthly input cap">
+                <span class="usage-pct">({{ wl.monthly_input_pct }}%)</span>
+              </div>
+            </td>
+            <td>
+              <div class="usage-cap-cell">
+                <span>{{ wl.monthly_output_used }} /</span>
+                <input type="number" class="usage-cap-input" name="cap__{{ wl.workload_id }}__monthly_output" min="0" max="1000000000" step="10000" value="{{ wl.monthly_output_cap }}" aria-label="{{ wl.workload_id }} monthly output cap">
+                <span class="usage-pct">({{ wl.monthly_output_pct }}%)</span>
+              </div>
+            </td>
+            <td>
+              {{ wl.monthly_spend_display }}
+              {% if wl.monthly_unpriced_calls > 0 %}
+              <span class="usage-unpriced-tag" title="{{ wl.monthly_unpriced_calls }} unpriced call(s) this month">({{ wl.monthly_unpriced_calls }} unpriced)</span>
+              {% endif %}
+            </td>
+            <td>{{ wl.retry_calls_today }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div style="display: flex; justify-content: flex-end;">
+      <button type="submit" class="btn btn-small btn-primary">Save {{ ent.entity_name }} Ceilings</button>
+    </div>
+  </form>
   {% endfor %}
 </section>
 

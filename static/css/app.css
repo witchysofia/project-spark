@@ -2459,6 +2459,34 @@ body.is-light-theme .md-code-block {
   color: var(--text-muted);
 }
 
+.usage-status-cell,
+.usage-cap-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.usage-cap-input {
+  width: 96px;
+  padding: 2px 5px;
+  font-size: 0.78rem;
+  font-family: var(--font-mono);
+  background: var(--bg-input, var(--bg-panel));
+  color: var(--text-main);
+  border: 1px solid var(--border-dim);
+  border-radius: 4px;
+}
+
+.usage-mode-select {
+  padding: 2px 4px;
+  font-size: 0.74rem;
+  background: var(--bg-input, var(--bg-panel));
+  color: var(--text-main);
+  border: 1px solid var(--border-dim);
+  border-radius: 4px;
+}
+
 .usage-quick-pairs {
   display: flex;
   flex-wrap: wrap;

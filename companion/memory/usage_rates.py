@@ -665,6 +665,11 @@ def build_usage_dashboard_report(
     by_entity: dict[str, dict[str, Any]] = {}
     by_session: dict[tuple[str, str], dict[str, Any]] = {}
 
+    day_key_utc = now.strftime("%Y-%m-%d")
+    month_key_utc = now.strftime("%Y-%m")
+    wl_daily_buckets: dict[tuple[str, str], dict[str, Any]] = {}
+    wl_monthly_buckets: dict[tuple[str, str], dict[str, Any]] = {}
+
     for ev in raw_annotated:
         ts_raw = str(ev.get("timestamp_utc") or "").strip()
         try:
@@ -672,17 +677,43 @@ def build_usage_dashboard_report(
         except ValueError:
             continue
 
+        e_slug = ev["_entity_slug"]
+        op = ev["_operation"]
+        provider = str(ev.get("provider") or "").strip()
+        model = str(ev.get("model") or "").strip()
+        eff_rate = resolve_effective_rate(
+            rate_entries,
+            provider=provider,
+            model=model,
+            at_utc=ev_dt,
+        )
+        cost = compute_event_cost(ev, eff_rate)
+
+        # Accumulate exact UTC day & UTC month spend per workload (unfiltered by dashboard window).
+        ev_day = ev_dt.strftime("%Y-%m-%d")
+        ev_month = ev_dt.strftime("%Y-%m")
+        wl_key_op = "tune" if op == "dreamcycle" else op
+        if wl_key_op in WORKLOAD_BUDGETS:
+            if ev_month == month_key_utc:
+                _accumulate_bucket(
+                    wl_monthly_buckets.setdefault((e_slug, wl_key_op), _new_bucket()),
+                    ev,
+                    cost,
+                )
+            if ev_day == day_key_utc:
+                _accumulate_bucket(
+                    wl_daily_buckets.setdefault((e_slug, wl_key_op), _new_bucket()),
+                    ev,
+                    cost,
+                )
+
         if window_start is not None and ev_dt < window_start:
             continue
         if window_end is not None and ev_dt > window_end:
             continue
 
-        e_slug = ev["_entity_slug"]
         e_name = ev["_entity_name"]
-        op = ev["_operation"]
         chip = str(ev.get("chip_id") or "").strip()
-        model = str(ev.get("model") or "").strip()
-        provider = str(ev.get("provider") or "").strip()
         peak_win = (
             "peak"
             if str(ev.get("deepseek_peak_window") or "").strip().lower() == "peak"
@@ -699,14 +730,6 @@ def build_usage_dashboard_report(
             continue
         if clean_peak and peak_win != clean_peak:
             continue
-
-        eff_rate = resolve_effective_rate(
-            rate_entries,
-            provider=provider,
-            model=model,
-            at_utc=ev_dt,
-        )
-        cost = compute_event_cost(ev, eff_rate)
 
         _accumulate_bucket(totals, ev, cost)
         _accumulate_bucket(by_operation.setdefault(op, _new_bucket()), ev, cost)
@@ -789,7 +812,7 @@ def build_usage_dashboard_report(
     )
     session_rows = session_rows[:25]
 
-    # Read-only immutable WORKLOAD_BUDGETS ceilings + .OFF kill switch status per resident.
+    # Workload token ceilings (defaults + per-entity overrides) + daily/monthly spend + .OFF switches.
     ceilings_by_entity: list[dict[str, Any]] = []
     for src in sources:
         slug = str(src.get("slug") or "default").strip().lower() or "default"
@@ -800,16 +823,27 @@ def build_usage_dashboard_report(
         switches_dir = src.get("switches_dir")
         items: list[dict[str, Any]] = []
         for wid in sorted(WORKLOAD_BUDGETS.keys()):
+            base_def = WORKLOAD_BUDGETS[wid]
             chk = check_workload_budget(
                 wid,
                 stats_dir=stats_dir,
                 switches_dir=switches_dir,
                 now_utc=now,
             )
+            d_fin = _finalize_bucket(wl_daily_buckets.get((slug, wid), _new_bucket()))
+            m_fin = _finalize_bucket(wl_monthly_buckets.get((slug, wid), _new_bucket()))
+            is_custom = (
+                chk.daily_input_cap != base_def.daily_input_cap
+                or chk.daily_output_cap != base_def.daily_output_cap
+                or chk.monthly_input_cap != base_def.monthly_input_cap
+                or chk.monthly_output_cap != base_def.monthly_output_cap
+                or chk.mode != base_def.mode
+            )
             items.append(
                 {
                     "workload_id": wid,
                     "mode": chk.mode,
+                    "is_custom": is_custom,
                     "allowed": chk.allowed,
                     "switched_off": chk.switched_off,
                     "reason": chk.reason,
@@ -825,6 +859,12 @@ def build_usage_dashboard_report(
                     "monthly_output_used": chk.monthly_output_used,
                     "monthly_output_cap": chk.monthly_output_cap,
                     "monthly_output_pct": chk.monthly_output_pct,
+                    "daily_spend_display": d_fin["spend_display"],
+                    "daily_unpriced_calls": d_fin["unpriced_calls"],
+                    "daily_calls": d_fin["calls"],
+                    "monthly_spend_display": m_fin["spend_display"],
+                    "monthly_unpriced_calls": m_fin["unpriced_calls"],
+                    "monthly_calls": m_fin["calls"],
                     "retry_calls_today": chk.retry_calls_today,
                 }
             )

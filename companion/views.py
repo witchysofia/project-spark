@@ -148,7 +148,11 @@ from companion.guards.db import (
 )
 from companion.guards.host_idle import get_host_idle_seconds, record_primary_web_activity
 from companion.guards.killswitch import outbound_enabled
-from companion.guards.workload_budgets import is_workload_switched_off
+from companion.guards.workload_budgets import (
+    WORKLOAD_BUDGETS,
+    is_workload_switched_off,
+    save_workload_budget_overrides,
+)
 from companion.llm.client import LLMClient
 from companion.logging_store import log_companion_event
 from companion.memory.dream_endorsement import list_dream_candidates
@@ -4163,6 +4167,7 @@ def _usage_dashboard_sources(
                     "stats_dir": ent.data_dir / "stats",
                     "switches_dir": ent.data_dir / "switches",
                     "turns_db_path": ent.data_dir / "db" / "turns.sqlite",
+                    "changelog_path": ent.data_dir / "changelog.json",
                 }
             )
             try:
@@ -4197,6 +4202,7 @@ def _usage_dashboard_sources(
                     "stats_dir": ent.data_dir / "stats",
                     "switches_dir": ent.data_dir / "switches",
                     "turns_db_path": ent.data_dir / "db" / "turns.sqlite",
+                    "changelog_path": ent.data_dir / "changelog.json",
                 }
             ],
             f"{get_entity_display_name(ent)} — Usage & Spend",
@@ -4221,6 +4227,7 @@ def _usage_dashboard_sources(
                 "stats_dir": data_dir / "stats",
                 "switches_dir": data_dir / "switches",
                 "turns_db_path": data_dir / "db" / "turns.sqlite",
+                "changelog_path": data_dir / "changelog.json",
             }
         ],
         f"{comp_cfg.name} — Usage & Spend",
@@ -4262,11 +4269,13 @@ def _build_usage_view_context(
     if scope == "house":
         usage_url = reverse("companion:house_usage")
         add_rate_url = reverse("companion:house_usage_add_rate")
+        save_budgets_url = reverse("companion:house_usage_save_budgets")
         back_url = reverse("companion:index")
         back_label = "← House Map" if multi else "← Back to Chat"
     else:
         usage_url = _room_url_reverse("usage_dashboard")
         add_rate_url = _room_url_reverse("usage_add_rate")
+        save_budgets_url = _room_url_reverse("usage_save_budgets")
         back_url = _room_url_reverse("index")
         back_label = "← Back to Room" if multi else "← Back to Chat"
 
@@ -4279,6 +4288,7 @@ def _build_usage_view_context(
         "is_primary_user": True,
         "usage_url": usage_url,
         "add_rate_url": add_rate_url,
+        "save_budgets_url": save_budgets_url,
         "back_url": back_url,
         "back_label": back_label,
         "report": report,
@@ -4364,3 +4374,80 @@ def room_usage_dashboard_view(request: HttpRequest) -> HttpResponse:
 def room_usage_add_rate_view(request: HttpRequest) -> HttpResponse:
     """Primary-only append-only rate history submission from `/e/<slug>/usage/` or `/usage/`."""
     return _handle_usage_add_rate_post(request, scope="room")
+
+
+def _handle_usage_save_budgets_post(request: HttpRequest, *, scope: str) -> HttpResponse:
+    speaker = resolve_speaker_from_user(request.user)
+    sources, _, _, _ = _usage_dashboard_sources(scope)
+    target_slug = str(request.POST.get("target_entity") or "").strip().lower()
+    target_src = next(
+        (s for s in sources if str(s.get("slug") or "").strip().lower() == target_slug),
+        sources[0] if len(sources) == 1 else None,
+    )
+    rate_notice = ""
+    rate_error = ""
+    if target_src is None:
+        rate_error = f"Unknown target resident {target_slug!r} for budget update."
+    else:
+        updates: dict[str, dict[str, Any]] = {}
+        for wid in sorted(WORKLOAD_BUDGETS.keys()):
+            d_in_key = f"cap__{wid}__daily_input"
+            d_out_key = f"cap__{wid}__daily_output"
+            m_in_key = f"cap__{wid}__monthly_input"
+            m_out_key = f"cap__{wid}__monthly_output"
+            mode_key = f"cap__{wid}__mode"
+            if any(k in request.POST for k in (d_in_key, d_out_key, m_in_key, m_out_key, mode_key)):
+                row_upd: dict[str, Any] = {}
+                if d_in_key in request.POST:
+                    row_upd["daily_input_cap"] = request.POST.get(d_in_key)
+                if d_out_key in request.POST:
+                    row_upd["daily_output_cap"] = request.POST.get(d_out_key)
+                if m_in_key in request.POST:
+                    row_upd["monthly_input_cap"] = request.POST.get(m_in_key)
+                if m_out_key in request.POST:
+                    row_upd["monthly_output_cap"] = request.POST.get(m_out_key)
+                if mode_key in request.POST:
+                    row_upd["mode"] = request.POST.get(mode_key)
+                updates[wid] = row_upd
+        try:
+            saved = save_workload_budget_overrides(
+                updates,
+                stats_dir=target_src.get("stats_dir"),
+                changelog_path=target_src.get("changelog_path"),
+                recorded_by=speaker.username,
+            )
+            ent_label = str(target_src.get("display_name") or target_src.get("slug") or "Room")
+            cnt = int(saved.get("changed_count") or 0)
+            rate_notice = (
+                f"Saved {ent_label} workload ceilings ({cnt} workload(s) updated)."
+                if cnt > 0
+                else f"Saved {ent_label} workload ceilings (no changes)."
+            )
+        except (ValueError, KeyError) as exc:
+            rate_error = str(exc)
+
+    ctx = _build_usage_view_context(
+        request,
+        scope=scope,
+        rate_notice=rate_notice,
+        rate_error=rate_error,
+    )
+    if request.headers.get("HX-Request") == "true":
+        return render(request, "companion/partials/_usage_dashboard_body.html", ctx)
+    return render(request, "companion/usage_dashboard.html", ctx)
+
+
+@login_required
+@require_primary_user
+@require_POST
+def house_usage_save_budgets_view(request: HttpRequest) -> HttpResponse:
+    """Save editable per-entity workload token ceilings from `/house/usage/`."""
+    return _handle_usage_save_budgets_post(request, scope="house")
+
+
+@login_required
+@require_primary_user
+@require_POST
+def room_usage_save_budgets_view(request: HttpRequest) -> HttpResponse:
+    """Save editable per-entity workload token ceilings from `/e/<slug>/usage/` or `/usage/`."""
+    return _handle_usage_save_budgets_post(request, scope="room")

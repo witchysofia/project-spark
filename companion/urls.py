@@ -136,6 +136,7 @@ _ROOM_ROUTE_SPECS: tuple[tuple[str, Callable[..., Any], str], ...] = (
     ),
     ("usage/", views.room_usage_dashboard_view, "usage_dashboard"),
     ("usage/rates/add/", views.room_usage_add_rate_view, "usage_add_rate"),
+    ("usage/budgets/save/", views.room_usage_save_budgets_view, "usage_save_budgets"),
     ("api/menu-status/", views.menu_status_view, "menu_status"),
     ("api/menu-status/stream/", views.menu_status_stream_view, "menu_status_stream"),
 )
@@ -167,6 +168,11 @@ urlpatterns = [
         "house/usage/rates/add/",
         views.house_usage_add_rate_view,
         name="house_usage_add_rate",
+    ),
+    path(
+        "house/usage/budgets/save/",
+        views.house_usage_save_budgets_view,
+        name="house_usage_save_budgets",
     ),
     path("e/<slug:entity_slug>/", include((room_urlpatterns, "room"))),
     # Single-entity backward-compatible root routes:
