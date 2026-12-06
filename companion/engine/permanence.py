@@ -235,6 +235,7 @@ def run_permanence_cycle(
     feeds_cfg_path: str | Path | None = None,
     browser_cfg_path: str | Path | None = None,
     browser_backend: Any = None,
+    browser_state_path: str | Path | None = None,
     web_search_cfg_path: str | Path | None = None,
     http_client: Any = None,
     stats_dir: str | Path | None = None,
@@ -298,7 +299,9 @@ def run_permanence_cycle(
         else (base_data_dir / "db" / "memory_vectors.sqlite" if base_data_dir is not None else None)
     )
     effective_browser_state = (
-        base_data_dir / "browser_state.json" if base_data_dir is not None else None
+        Path(browser_state_path)
+        if browser_state_path is not None
+        else (base_data_dir / "browser_state.json" if base_data_dir is not None else None)
     )
     effective_browser_bookmarks = (
         base_data_dir / "browser_bookmarks.json" if base_data_dir is not None else None

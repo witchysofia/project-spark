@@ -395,3 +395,87 @@ def test_pulse_config_has_dream_premium_capable_and_permanence_cheap_only() -> N
         "tech_study",
         "world_window",
     }
+
+
+def test_permanence_cycle_with_browser_enabled_and_default_backend_does_not_raise_name_error(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """Regression: `browser_backend=None, browser_state_path=None` must not raise `NameError`."""
+    from companion.tools.browser_session import BrowserSessionManager
+
+    shelf_dir, library_dir, comp_cfg = _write_shelf_and_cfg(tmp_path)
+    b_cfg = tmp_path / "browser.json"
+    b_cfg.write_text(json.dumps({"enabled": True, "allow_guests": False}), encoding="utf-8")
+    fake_browser = FakeBrowserBackend()
+    calls: dict[str, int] = {"get": 0, "close": 0}
+    holder: dict[str, BrowserSessionManager | None] = {"mgr": None}
+
+    def _fake_peek() -> BrowserSessionManager | None:
+        return holder["mgr"]
+
+    def _fake_get(**kwargs: Any) -> BrowserSessionManager:
+        calls["get"] += 1
+        mgr = BrowserSessionManager(
+            cfg=kwargs["cfg"],
+            backend=fake_browser,
+            locks_db_path=kwargs["locks_db_path"],
+            state_path=kwargs["state_path"],
+            bookmarks_path=kwargs["bookmarks_path"],
+            resolve_dns=False,
+            source=kwargs.get("source", "permanence"),
+        )
+        holder["mgr"] = mgr
+        return mgr
+
+    def _fake_close() -> dict[str, Any]:
+        calls["close"] += 1
+        mgr = holder["mgr"]
+        holder["mgr"] = None
+        if mgr is not None:
+            mgr.session_control("stop")
+            mgr.close()
+        return {"ok": True}
+
+    monkeypatch.setattr("companion.engine.permanence.peek_live_browser_manager", _fake_peek)
+    monkeypatch.setattr("companion.engine.permanence.get_live_browser_manager", _fake_get)
+    monkeypatch.setattr("companion.engine.permanence.close_live_browser_manager", _fake_close)
+
+    class _SilentLLM:
+        def complete(
+            self, tier: Any, *, system_prompt: str, messages: list[dict[str, Any]], tools: Any = None
+        ) -> CompletionResult:
+            return CompletionResult(
+                content='{"decision": "silence", "activity": "world_window", "note": "Quiet."}',
+                tool_calls=(),
+                chip_id="cheap",
+                model="test-cheap",
+                endpoint="http://localhost:1",
+                prompt_tokens=20,
+                completion_tokens=10,
+                finish_reason="stop",
+            )
+
+    res = run_permanence_cycle(
+        trigger="pulse",
+        client=_SilentLLM(),
+        models_cfg=_models_cfg(),
+        turns_db_path=tmp_path / "db" / "turns.sqlite",
+        locks_db_path=tmp_path / "db" / "locks.sqlite",
+        vectors_db_path=tmp_path / "db" / "memory_vectors.sqlite",
+        shelf_dir=shelf_dir,
+        library_dir=library_dir,
+        archive_dir=tmp_path / "archive",
+        backups_dir=tmp_path / "backups",
+        changes_dir=tmp_path / "changes",
+        browser_cfg_path=b_cfg,
+        browser_backend=None,
+        stats_dir=tmp_path / "stats",
+        switches_dir=tmp_path / "switches",
+        logs_dir=tmp_path / "logs",
+        companion_cfg_path=comp_cfg,
+        now_fn=lambda: dt.datetime(2026, 12, 12, 14, 0, tzinfo=dt.timezone.utc),
+    )
+    assert res.ran is True
+    assert calls["get"] == 1
+    assert calls["close"] == 1
+    assert fake_browser.is_running is False
