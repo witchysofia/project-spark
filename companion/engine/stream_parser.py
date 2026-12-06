@@ -122,6 +122,12 @@ class ShadowStreamParser:
         self.opened_emotion_raw: str = ""
         self.emotion_tags_raw: list[str] = []
         self.malformed_emotion_tag: bool = False
+        self.opened_line_reclassified: bool = False
+        self.opened_line_reclassified_chars: int = 0
+        self.opened_line_reclassified_branch: str = ""
+        self.displaced_opened_in_body: bool = False
+        self._body_line_buf: str = ""
+        self._body_line_has_code: bool = False
         self._body_parts: list[str] = []
 
     @property
@@ -209,9 +215,9 @@ class ShadowStreamParser:
                     self._opened_buf = ""
                     self._opened_leading_ws = ""
                 else:
-                    self._flush_opened_as_body(events)
+                    self._flush_opened_as_body(events, branch="eof_invalid_slug")
             else:
-                self._flush_opened_as_body(events)
+                self._flush_opened_as_body(events, branch="eof_non_opened")
 
         # Flush any buffered tail in body/emotion scan buffers.
         if self._in_emotion:
@@ -251,19 +257,49 @@ class ShadowStreamParser:
                 self._emit_visible(self._body_scan_buf, events)
                 self._body_scan_buf = ""
 
+        if self._body_line_buf:
+            self._inspect_completed_body_line(
+                self._body_line_buf,
+                had_code=self._body_line_has_code,
+            )
+            self._body_line_buf = ""
+            self._body_line_has_code = False
+
         self._state = "DONE"
         return events
+
+    def _inspect_completed_body_line(self, line: str, *, had_code: bool) -> None:
+        """Detect a standalone displaced `opened: <slug>` body line when start-tag capture failed."""
+        if had_code or self.opened_emotion_raw:
+            return
+        stripped = line.strip(" \t\r\n")
+        if not stripped.lower().startswith(OPENED_PREFIX):
+            return
+        slug = stripped[len(OPENED_PREFIX) :].strip(" \t").lower()
+        if slug and _VALID_EMOTION_SLUG_RE.fullmatch(slug):
+            self.displaced_opened_in_body = True
 
     def _emit_visible(self, text: str, events: list[ParsedStreamEvent]) -> None:
         if not text:
             return
-        if self._inline_code_ticks > 0 and (
-            "\n\n" in text
-            or "\r\n\r\n" in text
-            or (self._last_visible_char == "\n" and text.startswith("\n"))
-        ):
-            self._inline_code_ticks = 0
-        self._last_visible_char = text[-1]
+        for seg in text.splitlines(keepends=True):
+            if self._inline_code_ticks > 0 and self._last_visible_char == "\n" and seg in ("\n", "\r\n"):
+                self._inline_code_ticks = 0
+            if not self._body_line_buf:
+                self._body_line_has_code = bool(self._in_code_fence or self._inline_code_ticks > 0)
+            elif self._in_code_fence or self._inline_code_ticks > 0:
+                self._body_line_has_code = True
+            if "`" in seg:
+                self._body_line_has_code = True
+            self._body_line_buf += seg
+            self._last_visible_char = seg[-1]
+            if seg.endswith("\n"):
+                self._inspect_completed_body_line(
+                    self._body_line_buf,
+                    had_code=self._body_line_has_code,
+                )
+                self._body_line_buf = ""
+                self._body_line_has_code = False
         self._body_parts.append(text)
         events.append(ParsedStreamEvent("token", text))
 
@@ -283,11 +319,21 @@ class ShadowStreamParser:
         self._state = "START_TAG"
         self._process_start_tag(events)
 
-    def _flush_opened_as_body(self, events: list[ParsedStreamEvent]) -> None:
+    def _flush_opened_as_body(
+        self,
+        events: list[ParsedStreamEvent],
+        *,
+        branch: str = "other",
+    ) -> None:
+        had_opened_prefix = self._opened_buf.lstrip(" \t\r\n").lower().startswith(OPENED_PREFIX)
         flushed = self._opened_leading_ws + self._opened_buf
         self._opened_leading_ws = ""
         self._opened_buf = ""
         self._state = "BODY"
+        if had_opened_prefix and flushed:
+            self.opened_line_reclassified = True
+            self.opened_line_reclassified_chars += len(flushed)
+            self.opened_line_reclassified_branch = branch
         if flushed:
             self._feed_body(flushed, events)
 
@@ -296,11 +342,11 @@ class ShadowStreamParser:
         if len(lower) < len(OPENED_PREFIX):
             if OPENED_PREFIX.startswith(lower):
                 return
-            self._flush_opened_as_body(events)
+            self._flush_opened_as_body(events, branch="short_prefix_mismatch")
             return
 
         if not lower.startswith(OPENED_PREFIX):
-            self._flush_opened_as_body(events)
+            self._flush_opened_as_body(events, branch="non_opened_prefix")
             return
 
         nl_idx = self._opened_buf.find("\n")
@@ -318,16 +364,16 @@ class ShadowStreamParser:
                 else:
                     self._state = "BODY_LEADING_WS"
                 return
-            self._flush_opened_as_body(events)
+            self._flush_opened_as_body(events, branch="nl_invalid_slug")
             return
 
         if len(self._opened_buf) > self._max_opened_chars:
-            self._flush_opened_as_body(events)
+            self._flush_opened_as_body(events, branch="max_opened_chars")
             return
 
         after = self._opened_buf[len(OPENED_PREFIX) :].lstrip(" \t")
         if after and not _OPENED_PARTIAL_TAIL_RE.fullmatch(after):
-            self._flush_opened_as_body(events)
+            self._flush_opened_as_body(events, branch="partial_tail_mismatch")
             return
 
     def _consume_backticks(self, run_len: int, events: list[ParsedStreamEvent]) -> None:

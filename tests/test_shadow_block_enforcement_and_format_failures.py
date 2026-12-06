@@ -237,7 +237,10 @@ class TestPreSendSelfCheckReemitAndErrorFallback:
             )
         )
         inv_msg = llm2.stream_calls[0]["messages"][-1]["content"]
-        assert f"format_failures_recent: 1 (last {pt1['turn_id'][:8]}, missing_shadow_close; fallbacks=0; nonzero=defect)" in inv_msg
+        assert (
+            f"format_failures_recent: 1 (last {pt1['turn_id'][:8]}, missing_shadow_close (+3); fallbacks=0; nonzero=defect)"
+            in inv_msg
+        )
 
     def test_persistent_empty_visible_after_reemit_stores_error_fences_raw_and_logs_structured_fallback(
         self, tmp_path: Path
@@ -348,3 +351,142 @@ class TestPreSendSelfCheckReemitAndErrorFallback:
         assert recs[0]["rescued_by_parser"] is True
         assert "shadow_auto_closed:opened_line" in recs[0]["failed_assertions"]
         assert "misplaced_shadow_close" in recs[0]["failed_assertions"]
+
+
+class TestStartTagReclassifiedAndEmDashMeasurement:
+    def test_stream_parser_reclassified_and_displaced_opened_with_narrowed_exclusions(self) -> None:
+        # 1. Non-slug `opened:` in start-tag slot is reclassified to body
+        p1 = ShadowStreamParser()
+        p1.feed("<shadow>Note.</shadow>\nopened: yes, I opened the drawer\nRest of reply.<emotion>neutral | ok</emotion>")
+        p1.finish()
+        assert p1.opened_line_reclassified is True
+        assert p1.opened_line_reclassified_chars > 0
+        assert p1.opened_line_reclassified_branch == "nl_invalid_slug"
+
+        p1_stream = ShadowStreamParser()
+        p1_stream.feed("<shadow>Note.</shadow>\nopened: yes, ")
+        p1_stream.feed("not a slug.\n<emotion>neutral | ok</emotion>")
+        p1_stream.finish()
+        assert p1_stream.opened_line_reclassified is True
+        assert p1_stream.opened_line_reclassified_branch == "partial_tail_mismatch"
+
+        # 2. Displaced `opened: neutral` in plain body prose when start-tag capture failed
+        p2 = ShadowStreamParser()
+        p2.feed("<shadow>Note.</shadow>\nFirst sentence.\nopened: neutral\nSecond sentence.<emotion>neutral | ok</emotion>")
+        p2.finish()
+        assert p2.opened_emotion_raw == ""
+        assert p2.displaced_opened_in_body is True
+
+        # 3. Quoted `opened: neutral` in body prose AFTER a valid start tag does NOT fire
+        p3 = ShadowStreamParser()
+        p3.feed(
+            "<shadow>Explaining format.</shadow>\n"
+            "opened: happy\n"
+            "A valid start tag looks like:\n"
+            "opened: neutral\n"
+            "That is the syntax.\n"
+            "<emotion>happy | explaining</emotion>"
+        )
+        p3.finish()
+        assert p3.opened_emotion_raw == "happy"
+        assert p3.opened_line_reclassified is False
+        assert p3.displaced_opened_in_body is False
+
+        # 4. `opened: neutral` inside fenced code block or inline backticks NEVER fires
+        p4 = ShadowStreamParser()
+        p4.feed(
+            "<shadow>Forgot opener.</shadow>\n"
+            "No opener above.\n"
+            "```text\n"
+            "opened: neutral\n"
+            "```\n"
+            "`opened: calm`\n"
+            "<emotion>neutral | ok</emotion>"
+        )
+        p4.finish()
+        assert p4.opened_emotion_raw == ""
+        assert p4.displaced_opened_in_body is False
+
+    def test_start_tag_reclassified_ranks_above_auto_closed_and_surfaces_in_telemetry(
+        self, tmp_path: Path
+    ) -> None:
+        from companion.tools.scaffold_read import read_telemetry_summary
+
+        ws = _setup_workspace(tmp_path)
+        cfg = load_models_config()
+        con = open_turns_db(ws["turns_db"])
+        try:
+            sess = create_session(con, title="Reclassified Rank Test", owner_username="host")
+            create_turn(con, session_id=sess["session_id"], role="user", content="Hi.")
+            pt1 = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+            create_turn(con, session_id=sess["session_id"], role="user", content="Quote format?")
+            pt2 = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+        finally:
+            con.close()
+
+        # Blank line auto-closes <shadow>; then `opened: happy (quiet)` fails slug validation -> reclassified
+        text1 = (
+            "<shadow>Brief note.\n\n"
+            "opened: happy (quiet)\n"
+            "Visible prose here.</shadow>"
+            "<emotion>happy | steady</emotion>"
+        )
+        llm1 = _ScriptedFormatLLM(stream_rounds=[[StreamChunk("text", text1), StreamChunk("done")]])
+        evs1 = list(
+            run_turn(
+                session_id=sess["session_id"],
+                turn_id=pt1["turn_id"],
+                tier_id="cheap",
+                client=llm1,
+                models_cfg=cfg,
+                **{k: v for k, v in ws.items() if k != "turns_db" and k != "locks_db"},
+                turns_db_path=ws["turns_db"],
+                locks_db_path=ws["locks_db"],
+            )
+        )
+        done1 = next(e.data for e in evs1 if e.event == "done")
+        assert done1["status"] == "done"
+
+        recs = load_format_failure_events(stats_dir=ws["stats_dir"])
+        assert len(recs) == 1
+        assert "start_tag_reclassified_as_body" in recs[0]["failed_assertions"]
+        assert "shadow_auto_closed:blank_line" in recs[0]["failed_assertions"]
+        assert recs[0]["primary_reason"] == "start_tag_reclassified_as_body"
+        assert recs[0]["opened_line_reclassified_chars"] > 0
+
+        telem = read_telemetry_summary(stream="format", stats_dir=ws["stats_dir"])
+        assert telem["summary"]["by_assertion"]["start_tag_reclassified_as_body"] == 1
+        assert telem["summary"]["by_primary_reason"]["start_tag_reclassified_as_body"] == 1
+        assert telem["recent"][0]["opened_line_reclassified_chars"] > 0
+        assert "shadow_auto_closed:blank_line" in telem["recent"][0]["failed_assertions"]
+
+        # Turn 2: valid opened + quoted `opened: neutral` in body must NOT fail or add telemetry,
+        # and Block 3 keeps `format_failures_recent` concise with `(+N)` for Turn 1!
+        text2 = (
+            "<shadow>Note.</shadow>\n"
+            "opened: happy\n"
+            "We discussed this tag:\n"
+            "opened: neutral\n"
+            "And everything stayed valid.\n"
+            "<emotion>happy | clean</emotion>"
+        )
+        llm2 = _ScriptedFormatLLM(stream_rounds=[[StreamChunk("text", text2), StreamChunk("done")]])
+        list(
+            run_turn(
+                session_id=sess["session_id"],
+                turn_id=pt2["turn_id"],
+                tier_id="cheap",
+                client=llm2,
+                models_cfg=cfg,
+                **{k: v for k, v in ws.items() if k != "turns_db" and k != "locks_db"},
+                turns_db_path=ws["turns_db"],
+                locks_db_path=ws["locks_db"],
+            )
+        )
+        inv_msg = llm2.stream_calls[0]["messages"][-1]["content"]
+        extra_cnt = len(recs[0]["failed_assertions"]) - 1
+        assert (
+            f"format_failures_recent: 1 (last {pt1['turn_id'][:8]}, "
+            f"start_tag_reclassified_as_body (+{extra_cnt}); fallbacks=0; nonzero=defect)"
+        ) in inv_msg
+        assert len(load_format_failure_events(stats_dir=ws["stats_dir"])) == 1

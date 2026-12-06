@@ -45,6 +45,7 @@ def record_format_failure_event(
     rescued_by_parser: bool = False,
     discarded_draft_chars: int = 0,
     raw_output_chars: int = 0,
+    opened_line_reclassified_chars: int = 0,
     status_after: str = "done",
     stats_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
@@ -73,6 +74,7 @@ def record_format_failure_event(
         "rescued_by_parser": bool(rescued_by_parser),
         "discarded_draft_chars": max(0, int(discarded_draft_chars or 0)),
         "raw_output_chars": max(0, int(raw_output_chars or 0)),
+        "opened_line_reclassified_chars": max(0, int(opened_line_reclassified_chars or 0)),
         "status_after": str(status_after or "done"),
         "diagnostic_note": (
             "nonzero fallback/failure count signals incomplete tag discipline or parser defect, "
@@ -166,10 +168,15 @@ def summarize_recent_format_failures(
     last = recent[-1]
     last_turn = str(last.get("turn_id") or "")
     last_reason = str(last.get("primary_reason") or "format_error")
+    last_assertions = [
+        str(a).strip() for a in (last.get("failed_assertions") or []) if str(a).strip()
+    ]
+    extra_assertions = [a for a in last_assertions if a != last_reason]
+    extra_marker = f" (+{len(extra_assertions)})" if extra_assertions else ""
     short_turn = last_turn[:8] if last_turn else "unknown"
     line = (
         f"format_failures_recent: {len(recent)} "
-        f"(last {short_turn}, {last_reason}; fallbacks={fallback_count}; nonzero=defect)"
+        f"(last {short_turn}, {last_reason}{extra_marker}; fallbacks={fallback_count}; nonzero=defect)"
     )
     return {
         "recent_count": len(recent),
@@ -246,6 +253,7 @@ def summarize_format_failures_for_tool(
     cutoff = ref_now - dt.timedelta(hours=max(1, int(max_age_hours)))
 
     by_reason: dict[str, int] = {}
+    by_assertion: dict[str, int] = {}
     recent_72h = 0
     fallback_total = 0
     rescued_total = 0
@@ -253,6 +261,12 @@ def summarize_format_failures_for_tool(
     for ev in all_events:
         reason = str(ev.get("primary_reason") or "unknown")
         by_reason[reason] = by_reason.get(reason, 0) + 1
+        seen_in_ev: set[str] = set()
+        for a in ev.get("failed_assertions") or []:
+            clean_a = str(a).strip()
+            if clean_a and clean_a not in seen_in_ev:
+                seen_in_ev.add(clean_a)
+                by_assertion[clean_a] = by_assertion.get(clean_a, 0) + 1
         if ev.get("fallback_used"):
             fallback_total += 1
         if ev.get("rescued_by_parser"):
@@ -277,6 +291,7 @@ def summarize_format_failures_for_tool(
             "fallback_used": bool(ev.get("fallback_used", False)),
             "reemit_attempted": bool(ev.get("reemit_attempted", False)),
             "reemit_succeeded": bool(ev.get("reemit_succeeded", False)),
+            "opened_line_reclassified_chars": max(0, int(ev.get("opened_line_reclassified_chars") or 0)),
             "status_after": str(ev.get("status_after") or "done"),
         }
         for ev in all_events[-limit:]
@@ -293,6 +308,7 @@ def summarize_format_failures_for_tool(
             "rescued_by_parser_count": rescued_total,
             "reemit_attempted_count": reemit_attempted_total,
             "by_primary_reason": by_reason,
+            "by_assertion": by_assertion,
         },
         "recent": recent_rows,
         "recent_returned": len(recent_rows),

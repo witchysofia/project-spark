@@ -446,6 +446,27 @@ def _fence_raw_format_fallback(raw_output: str, failed_assertions: list[str]) ->
     )
 
 
+def _select_primary_format_reason(
+    assertions: Sequence[str],
+    *,
+    fallback_reason: str = "empty_visible_reply",
+) -> str:
+    """Rank failed format assertions consistently (putting `start_tag_reclassified_as_body` above `shadow_auto_closed:*`)."""
+    clean = [str(a).strip() for a in assertions if str(a).strip()]
+    if "missing_shadow_close" in clean:
+        return "missing_shadow_close"
+    if "start_tag_reclassified_as_body" in clean:
+        return "start_tag_reclassified_as_body"
+    auto_closed = next((a for a in clean if a.startswith("shadow_auto_closed:")), "")
+    if auto_closed:
+        return auto_closed
+    if "misplaced_shadow_close" in clean:
+        return "misplaced_shadow_close"
+    if clean:
+        return clean[0]
+    return str(fallback_reason or "empty_visible_reply")
+
+
 def _evaluate_turn_format_assertions(
     round_parser: ShadowStreamParser,
     *,
@@ -461,6 +482,11 @@ def _evaluate_turn_format_assertions(
             assertions.append(f"shadow_auto_closed:{round_parser.shadow_auto_closed_reason}")
         if round_parser.orphaned_shadow_close_stripped:
             assertions.append("misplaced_shadow_close")
+
+    if round_parser.opened_line_reclassified or (
+        round_parser.displaced_opened_in_body and not round_parser.opened_emotion_raw
+    ):
+        assertions.append("start_tag_reclassified_as_body")
 
     if not round_parser.visible_text.strip():
         assertions.append("empty_visible_reply")
@@ -3464,6 +3490,7 @@ def run_turn(
         format_retry_active = False
         needs_stream_replay = False
         format_discarded_chars = 0
+        reclassified_chars_total = 0
         initial_failed_assertions: list[str] = []
         current_round_assertions: list[str] = []
 
@@ -3903,6 +3930,9 @@ def run_turn(
                 allowed_emotions=allowed_emotions,
                 effective_opened_raw=turn_opened_raw,
             )
+            reclassified_chars_total += int(
+                getattr(round_parser, "opened_line_reclassified_chars", 0) or 0
+            )
             current_round_assertions = list(assertions)
             has_unclosed_or_empty = (
                 "missing_shadow_close" in assertions
@@ -4079,10 +4109,9 @@ def run_turn(
                     combined_assertions.append(a)
             if "empty_visible_reply" not in combined_assertions:
                 combined_assertions.append("empty_visible_reply")
-            primary_fmt_reason = (
-                "missing_shadow_close"
-                if "missing_shadow_close" in combined_assertions
-                else "empty_visible_reply"
+            primary_fmt_reason = _select_primary_format_reason(
+                combined_assertions,
+                fallback_reason="empty_visible_reply",
             )
             fenced_display = _fence_raw_format_fallback(raw_final_output, combined_assertions)
             raw_discarded_len = format_discarded_chars or len(raw_final_output)
@@ -4146,6 +4175,7 @@ def run_turn(
                     rescued_by_parser=False,
                     discarded_draft_chars=raw_discarded_len,
                     raw_output_chars=len(raw_final_output),
+                    opened_line_reclassified_chars=reclassified_chars_total,
                     status_after="error",
                     stats_dir=effective_stats_dir,
                     now_utc=clock_fn(),
@@ -4471,17 +4501,18 @@ def run_turn(
         for a in current_round_assertions:
             if a not in merged_assertions:
                 merged_assertions.append(a)
-        if format_reemit_attempted or rescued_by_parser or fallback_was_used or emotion_outcome == "start_only":
-            if "missing_shadow_close" in merged_assertions:
-                primary_reason = "missing_shadow_close"
-            elif any(a.startswith("shadow_auto_closed:") for a in merged_assertions):
-                primary_reason = next(a for a in merged_assertions if a.startswith("shadow_auto_closed:"))
-            elif "misplaced_shadow_close" in merged_assertions:
-                primary_reason = "misplaced_shadow_close"
-            elif merged_assertions:
-                primary_reason = merged_assertions[0]
-            else:
-                primary_reason = f"emotion_{settled_emotion_source}"
+        has_start_tag_reclassified = "start_tag_reclassified_as_body" in merged_assertions
+        if (
+            format_reemit_attempted
+            or rescued_by_parser
+            or fallback_was_used
+            or has_start_tag_reclassified
+            or emotion_outcome == "start_only"
+        ):
+            primary_reason = _select_primary_format_reason(
+                merged_assertions,
+                fallback_reason=f"emotion_{settled_emotion_source}",
+            )
 
             try:
                 fmt_rec = record_format_failure_event(
@@ -4497,11 +4528,12 @@ def run_turn(
                     rescued_by_parser=rescued_by_parser,
                     discarded_draft_chars=format_discarded_chars,
                     raw_output_chars=len(raw_final_output),
+                    opened_line_reclassified_chars=reclassified_chars_total,
                     status_after="done",
                     stats_dir=effective_stats_dir,
                     now_utc=last_round_now_utc,
                 )
-                if rescued_by_parser or format_reemit_attempted:
+                if rescued_by_parser or format_reemit_attempted or has_start_tag_reclassified:
                     log_companion_event(
                         category="format",
                         level="warning",
