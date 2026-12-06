@@ -51,7 +51,9 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 
-_FORBIDDEN_DETAIL_KEYS: frozenset[str] = frozenset({"body_b64", "diary_prose", "diary_body"})
+_FORBIDDEN_DETAIL_KEYS: frozenset[str] = frozenset(
+    {"body_b64", "diary_prose", "diary_body", "scratchpad_text", "scratchpad_note", "scratchpad_notes"}
+)
 _SEALED_LOG_CATEGORIES: frozenset[str] = frozenset({"nightmare_sealed"})
 
 

@@ -52,6 +52,7 @@ INTERACTIVE_HOUSE_WRITE_TOOLS: frozenset[str] = frozenset(
         "schedule_knock",
         "consider_diary",
         "self_reflect",
+        "manage_scratchpad",
     }
 )
 

@@ -64,6 +64,11 @@ class SpeakerIdentity:
         return bool(self.is_primary or self.is_family or self.is_trusted)
 
     @property
+    def is_scratchpad_eligible(self) -> bool:
+        """Primary human, family, and trusted accounts (never guests)."""
+        return bool(self.is_primary or self.is_family or self.is_trusted)
+
+    @property
     def role_label(self) -> str:
         if self.is_primary:
             return "primary_human"

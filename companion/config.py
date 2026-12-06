@@ -167,6 +167,8 @@ class CompanionSettings:
     typing_dispatch_delay_seconds: float = 2.5
     typing_reassess_delay_seconds: float = 8.0
     typing_reassess_max_checks: int = 6
+    scratchpad_max_notes: int = 10
+    scratchpad_max_chars_per_note: int = 600
     manual_reflection_tier: str = ""
     slug: str = ""
     theme: dict[str, str] = field(default_factory=dict)
@@ -460,6 +462,22 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     if not (1 <= typing_reassess_max_checks <= 20):
         raise ConfigError("companion.json 'typing_reassess_max_checks' must be between 1 and 20")
 
+    raw_sp_notes = raw.get("scratchpad_max_notes", 10)
+    if isinstance(raw_sp_notes, bool) or not isinstance(raw_sp_notes, int):
+        raise ConfigError("companion.json 'scratchpad_max_notes' must be an integer")
+    scratchpad_max_notes = int(raw_sp_notes)
+    if not (1 <= scratchpad_max_notes <= 100):
+        raise ConfigError("companion.json 'scratchpad_max_notes' must be between 1 and 100")
+
+    raw_sp_chars = raw.get("scratchpad_max_chars_per_note", 600)
+    if isinstance(raw_sp_chars, bool) or not isinstance(raw_sp_chars, int):
+        raise ConfigError("companion.json 'scratchpad_max_chars_per_note' must be an integer")
+    scratchpad_max_chars_per_note = int(raw_sp_chars)
+    if not (50 <= scratchpad_max_chars_per_note <= 10_000):
+        raise ConfigError(
+            "companion.json 'scratchpad_max_chars_per_note' must be between 50 and 10000"
+        )
+
     raw_manual_refl_tier = raw.get("manual_reflection_tier", "")
     if raw_manual_refl_tier is None:
         raw_manual_refl_tier = ""
@@ -537,6 +555,8 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         typing_dispatch_delay_seconds=typing_dispatch_delay_seconds,
         typing_reassess_delay_seconds=typing_reassess_delay_seconds,
         typing_reassess_max_checks=typing_reassess_max_checks,
+        scratchpad_max_notes=scratchpad_max_notes,
+        scratchpad_max_chars_per_note=scratchpad_max_chars_per_note,
         manual_reflection_tier=manual_reflection_tier,
         slug=slug,
         theme=theme,
