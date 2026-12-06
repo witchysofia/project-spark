@@ -32,6 +32,9 @@ from companion.logging_store import log_companion_event
 from companion.memory.stats import resolve_stats_dir
 
 WORKLOAD_LEDGER_FILENAME = "workload_budgets.json"
+WORKLOAD_OVERRIDES_FILENAME = "workload_budget_overrides.json"
+MAX_WORKLOAD_TOKEN_CAP = 1_000_000_000
+VALID_WORKLOAD_MODES: frozenset[str] = frozenset({"enforce", "observe"})
 _WORKLOAD_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,47}$")
 _LEDGER_LOCK = threading.Lock()
 
@@ -219,6 +222,197 @@ def resolve_workload_ledger_path(stats_dir: str | Path | None = None) -> Path:
     return resolve_stats_dir(stats_dir) / WORKLOAD_LEDGER_FILENAME
 
 
+def resolve_workload_overrides_path(stats_dir: str | Path | None = None) -> Path:
+    return resolve_stats_dir(stats_dir) / WORKLOAD_OVERRIDES_FILENAME
+
+
+def _load_overrides(path: Path) -> dict[str, dict[str, Any]]:
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    entries = raw.get("overrides") if isinstance(raw.get("overrides"), dict) else raw
+    if not isinstance(entries, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for wid, cfg in entries.items():
+        if isinstance(cfg, dict):
+            out[str(wid).strip().lower()] = dict(cfg)
+    return out
+
+
+def _coerce_cap(raw: Any, *, field_name: str, workload_id: str) -> int:
+    if isinstance(raw, bool):
+        raise ValueError(f"{workload_id}.{field_name} must be an integer, got boolean")
+    if isinstance(raw, int):
+        val = raw
+    else:
+        raw_s = str(raw if raw is not None else "").strip().replace(",", "").replace("_", "")
+        if not raw_s:
+            raise ValueError(f"{workload_id}.{field_name} cannot be empty")
+        try:
+            val = int(raw_s)
+        except ValueError as exc:
+            raise ValueError(f"{workload_id}.{field_name} must be a non-negative integer: {raw!r}") from exc
+    if val < 0 or val > MAX_WORKLOAD_TOKEN_CAP:
+        raise ValueError(
+            f"{workload_id}.{field_name} must be between 0 and {MAX_WORKLOAD_TOKEN_CAP}"
+        )
+    return val
+
+
+def get_effective_workload_budget(
+    workload_id: str,
+    *,
+    stats_dir: str | Path | None = None,
+) -> WorkloadBudget:
+    """Return effective `WorkloadBudget` combining immutable defaults with per-entity overrides."""
+    clean = _normalize_workload_id(workload_id)
+    base = WORKLOAD_BUDGETS[clean]
+    ovr_path = resolve_workload_overrides_path(stats_dir)
+    if not ovr_path.is_file():
+        return base
+    with _LEDGER_LOCK:
+        ovr = _load_overrides(ovr_path).get(clean)
+    if not ovr:
+        return base
+
+    def _pick_int(key: str, fallback: int) -> int:
+        val = ovr.get(key)
+        if val is None or isinstance(val, bool):
+            return fallback
+        try:
+            n = int(val)
+            return n if 0 <= n <= MAX_WORKLOAD_TOKEN_CAP else fallback
+        except (TypeError, ValueError):
+            return fallback
+
+    raw_mode = str(ovr.get("mode") or base.mode).strip().lower()
+    eff_mode = raw_mode if raw_mode in VALID_WORKLOAD_MODES else base.mode
+    return WorkloadBudget(
+        workload_id=clean,
+        daily_input_cap=_pick_int("daily_input_cap", base.daily_input_cap),
+        daily_output_cap=_pick_int("daily_output_cap", base.daily_output_cap),
+        monthly_input_cap=_pick_int("monthly_input_cap", base.monthly_input_cap),
+        monthly_output_cap=_pick_int("monthly_output_cap", base.monthly_output_cap),
+        mode=eff_mode,
+    )
+
+
+def save_workload_budget_overrides(
+    updates: Mapping[str, Mapping[str, Any]],
+    *,
+    stats_dir: str | Path | None = None,
+    changelog_path: str | Path | None = None,
+    recorded_by: str = "",
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Validate and atomically persist per-entity workload ceiling overrides."""
+    if not isinstance(updates, Mapping) or not updates:
+        raise ValueError("no workload budget updates supplied")
+
+    ts_dt = _normalize_utc(now_utc)
+    ts_iso = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    eff_stats = resolve_stats_dir(stats_dir)
+    ovr_path = resolve_workload_overrides_path(eff_stats)
+
+    normalized: dict[str, dict[str, Any]] = {}
+    for raw_wid, raw_fields in updates.items():
+        wid = _normalize_workload_id(raw_wid)
+        base = WORKLOAD_BUDGETS[wid]
+        if not isinstance(raw_fields, Mapping):
+            raise ValueError(f"invalid payload for {wid}")
+        d_in = _coerce_cap(raw_fields.get("daily_input_cap", base.daily_input_cap), field_name="daily_input_cap", workload_id=wid)
+        d_out = _coerce_cap(raw_fields.get("daily_output_cap", base.daily_output_cap), field_name="daily_output_cap", workload_id=wid)
+        m_in = _coerce_cap(raw_fields.get("monthly_input_cap", base.monthly_input_cap), field_name="monthly_input_cap", workload_id=wid)
+        m_out = _coerce_cap(raw_fields.get("monthly_output_cap", base.monthly_output_cap), field_name="monthly_output_cap", workload_id=wid)
+        raw_mode = str(raw_fields.get("mode") or base.mode).strip().lower()
+        if raw_mode not in VALID_WORKLOAD_MODES:
+            raise ValueError(f"{wid}.mode must be 'enforce' or 'observe', got {raw_mode!r}")
+        normalized[wid] = {
+            "daily_input_cap": d_in,
+            "daily_output_cap": d_out,
+            "monthly_input_cap": m_in,
+            "monthly_output_cap": m_out,
+            "mode": raw_mode,
+        }
+
+    changed_summary: list[str] = []
+    with _LEDGER_LOCK:
+        existing_ovr = _load_overrides(ovr_path)
+        for wid, new_vals in normalized.items():
+            base = WORKLOAD_BUDGETS[wid]
+            prev = existing_ovr.get(wid) or {
+                "daily_input_cap": base.daily_input_cap,
+                "daily_output_cap": base.daily_output_cap,
+                "monthly_input_cap": base.monthly_input_cap,
+                "monthly_output_cap": base.monthly_output_cap,
+                "mode": base.mode,
+            }
+            if (
+                int(prev.get("daily_input_cap", base.daily_input_cap)) != new_vals["daily_input_cap"]
+                or int(prev.get("daily_output_cap", base.daily_output_cap)) != new_vals["daily_output_cap"]
+                or int(prev.get("monthly_input_cap", base.monthly_input_cap)) != new_vals["monthly_input_cap"]
+                or int(prev.get("monthly_output_cap", base.monthly_output_cap)) != new_vals["monthly_output_cap"]
+                or str(prev.get("mode", base.mode)) != new_vals["mode"]
+            ):
+                changed_summary.append(
+                    f"{wid}: d_in={new_vals['daily_input_cap']} d_out={new_vals['daily_output_cap']} "
+                    f"m_in={new_vals['monthly_input_cap']} m_out={new_vals['monthly_output_cap']} ({new_vals['mode']})"
+                )
+            matches_default = (
+                new_vals["daily_input_cap"] == base.daily_input_cap
+                and new_vals["daily_output_cap"] == base.daily_output_cap
+                and new_vals["monthly_input_cap"] == base.monthly_input_cap
+                and new_vals["monthly_output_cap"] == base.monthly_output_cap
+                and new_vals["mode"] == base.mode
+            )
+            if matches_default:
+                existing_ovr.pop(wid, None)
+            else:
+                existing_ovr[wid] = new_vals
+
+        _atomic_write_json(
+            ovr_path,
+            {
+                "updated_at_utc": ts_iso,
+                "updated_by": str(recorded_by or "").strip(),
+                "overrides": existing_ovr,
+            },
+        )
+
+    if changed_summary:
+        try:
+            from companion.memory.changelog import record_changelog_event
+
+            eff_cl = (
+                Path(changelog_path)
+                if changelog_path is not None
+                else (eff_stats.parent / "changelog.json" if eff_stats.name == "stats" else None)
+            )
+            record_changelog_event(
+                event_id=f"workload_budget:{uuid.uuid4().hex[:10]}",
+                source="config_change",
+                title=f"Workload token ceilings updated ({len(changed_summary)} workload(s))",
+                details=changed_summary[:10],
+                changelog_path=eff_cl,
+                now_utc=ts_dt,
+            )
+        except Exception:
+            pass
+
+    return {
+        "updated_at_utc": ts_iso,
+        "changed_count": len(changed_summary),
+        "changed_workloads": changed_summary,
+        "overrides_path": str(ovr_path),
+    }
+
+
 def _normalize_workload_id(workload_id: str) -> str:
     clean = str(workload_id or "").strip().lower()
     if clean == "dreamcycle":
@@ -397,7 +591,7 @@ def check_workload_budget(
 ) -> BudgetCheckResult:
     """Pre-flight soft-halt check combining independent `.OFF` kill switch + token ceilings."""
     clean = _normalize_workload_id(workload_id)
-    budget = WORKLOAD_BUDGETS[clean]
+    budget = get_effective_workload_budget(clean, stats_dir=stats_dir)
     ts_dt = _normalize_utc(now_utc)
     day_key = ts_dt.strftime("%Y-%m-%d")
     month_key = ts_dt.strftime("%Y-%m")
@@ -432,7 +626,7 @@ def record_workload_usage(
 ) -> BudgetCheckResult:
     """Debit actual token usage (including retries) and emit daily diagnostics to `companion.jsonl`."""
     clean = _normalize_workload_id(workload_id)
-    budget = WORKLOAD_BUDGETS[clean]
+    budget = get_effective_workload_budget(clean, stats_dir=stats_dir)
     ts_dt = _normalize_utc(now_utc)
     day_key = ts_dt.strftime("%Y-%m-%d")
     month_key = ts_dt.strftime("%Y-%m")
