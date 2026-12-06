@@ -519,7 +519,7 @@ READ_LOGS_TOOL_SCHEMA: dict[str, Any] = {
                 "type": "string",
                 "description": (
                     "Optional substring filter (e.g. 'reflection', 'mistakes', "
-                    "'turn', 'tool', 'pulse', 'security')."
+                    "'turn', 'tool', 'thinking_audit', 'pulse', 'security')."
                 ),
             },
             "limit": {

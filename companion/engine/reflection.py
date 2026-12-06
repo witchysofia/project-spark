@@ -1855,7 +1855,7 @@ def _execute_library_draft_action(
             "If `trigger_type` is `'topical'`, set `behavioral_triggers` to `[]` (topical mistakes "
             "are retrieved semantically by LTM pointers; manual `context_words` is RETIRED and MUST "
             "NOT be emitted). "
-            "Optional: if you want to pin any recent turn's raw native thinking trace (within the 7-day "
+            "Optional: if you want to pin any recent turn's raw native thinking trace (within the 30-day "
             "retention window) permanently onto this mistake record, include "
             '`"attach_thinking_turn_ids": ["<turn_id>", ...]` at the top level of your JSON response. '
         )
