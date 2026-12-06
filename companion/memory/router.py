@@ -896,6 +896,16 @@ def read_session_turns_for_tool(
         if r.get("typing_char_count") is not None:
             turn_entry["typing_char_count"] = int(r["typing_char_count"])
             turn_entry["typing_checked_at_utc"] = str(r.get("typing_checked_at_utc") or "")
+        from companion.guards.db import parse_turn_taint_sources
+
+        parsed_taint = parse_turn_taint_sources(r.get("taint_sources_json"))
+        if parsed_taint is None:
+            if str(r.get("role") or "") == "assistant":
+                turn_entry["taint_recorded"] = False
+                turn_entry["taint_sources"] = None
+        else:
+            turn_entry["taint_recorded"] = True
+            turn_entry["taint_sources"] = parsed_taint
         t_age = compute_record_age(ts_iso, now_utc=ref_now)
         if t_age is not None:
             turn_entry["age"], turn_entry["age_hours"] = t_age

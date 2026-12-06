@@ -85,6 +85,7 @@ _TURNS_SCHEMA_STATEMENTS: tuple[str, ...] = (
         silence_reason           TEXT NOT NULL DEFAULT '',
         typing_char_count        INTEGER,
         typing_checked_at_utc    TEXT NOT NULL DEFAULT '',
+        taint_sources_json       TEXT,
         FOREIGN KEY (session_id) REFERENCES sessions(session_id)
     )
     """,
@@ -326,6 +327,11 @@ def _migrate_turns_schema(con: sqlite3.Connection) -> None:
             con.execute(
                 "ALTER TABLE turns ADD COLUMN typing_checked_at_utc TEXT NOT NULL DEFAULT ''"
             )
+        if "taint_sources_json" not in turn_cols:
+            # Nullable with NO default so pre-migration historical rows stay NULL ("not recorded"),
+            # distinct from recorded clean turns ("[]") and tainted turns ('["url", ...]').
+            # Auditability only — never treated as cross-turn enforcement.
+            con.execute("ALTER TABLE turns ADD COLUMN taint_sources_json TEXT")
 
         # Backfill missing speaker & created_at_utc on existing rows cleanly.
         missing_rows = con.execute(
@@ -818,6 +824,30 @@ def cancel_pending_session_assistant_turns(
         raise
 
 
+def parse_turn_taint_sources(raw: Any) -> list[str] | None:
+    """Decode `turns.taint_sources_json`, preserving `None` for unrecorded/pre-migration rows.
+
+    Returns:
+    - `None` when `raw` is SQL `NULL` / empty (pre-migration or unrecorded; NEVER fabricated as clean).
+    - `[]` when explicitly recorded as clean (`"[]"`).
+    - Non-empty `list[str]` when external taint sources entered the turn.
+    """
+    if raw is None:
+        return None
+    if isinstance(raw, (list, tuple)):
+        return [str(x).strip() for x in raw if str(x).strip()]
+    cleaned = str(raw).strip()
+    if not cleaned:
+        return None
+    try:
+        parsed = json.loads(cleaned)
+    except ValueError:
+        return None
+    if not isinstance(parsed, list):
+        return None
+    return [str(x).strip() for x in parsed if str(x).strip()]
+
+
 def complete_turn(
     con: sqlite3.Connection,
     turn_id: str,
@@ -833,6 +863,7 @@ def complete_turn(
     silence_reason: str = "",
     typing_char_count: int | None = None,
     typing_checked_at_utc: str = "",
+    taint_sources: Sequence[str] | None = None,
     chip_id: str,
     model: str,
     endpoint: str,
@@ -842,6 +873,14 @@ def complete_turn(
 ) -> dict[str, Any]:
     finished = time.time() if finished_at is None else float(finished_at)
     tc_val = None if typing_char_count is None else max(0, int(typing_char_count))
+    taint_json: str | None = (
+        None
+        if taint_sources is None
+        else json.dumps(
+            [str(s).strip() for s in taint_sources if str(s).strip()],
+            ensure_ascii=False,
+        )
+    )
     con.execute("BEGIN IMMEDIATE")
     try:
         row = con.execute(
@@ -854,7 +893,7 @@ def complete_turn(
             "status = ?, content = ?, shadow_note = ?, emotion = ?, "
             "emotion_reasoning = ?, emotion_source = ?, opened_emotion = ?, "
             "silence_kind = ?, silence_reason = ?, "
-            "typing_char_count = ?, typing_checked_at_utc = ?, "
+            "typing_char_count = ?, typing_checked_at_utc = ?, taint_sources_json = ?, "
             "chip_id = ?, model = ?, endpoint = ?, "
             "prompt_tokens = ?, completion_tokens = ?, finished_at = ? "
             "WHERE turn_id = ?",
@@ -870,6 +909,7 @@ def complete_turn(
                 " ".join(str(silence_reason or "").split()).strip()[:280],
                 tc_val,
                 str(typing_checked_at_utc or "").strip(),
+                taint_json,
                 chip_id,
                 model,
                 endpoint,
@@ -1231,7 +1271,8 @@ def get_turns_by_ids(
     rows = con.execute(
         "SELECT t.turn_id, t.session_id, t.role, t.status, t.speaker, t.created_at_utc, t.initiative_meta, "
         "       t.content, t.shadow_note, t.silence_kind, t.silence_reason, "
-        "       t.typing_char_count, t.typing_checked_at_utc, t.started_at, t.finished_at, "
+        "       t.typing_char_count, t.typing_checked_at_utc, t.taint_sources_json, "
+        "       t.started_at, t.finished_at, "
         "       s.title AS session_title, s.owner_username AS owner_username "
         "FROM turns t "
         "JOIN sessions s ON t.session_id = s.session_id "

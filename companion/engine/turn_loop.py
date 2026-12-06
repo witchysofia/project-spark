@@ -2722,6 +2722,7 @@ def run_turn(
         elif base_data_dir is not None:
             effective_browser_bookmarks_path = base_data_dir / "browser_bookmarks.json"
 
+    taint_state: TurnTaintState | None = None
     try:
         if not arm_once(locks_con, lock_key, stale_after_s=lock_stale_after_s):
             raise SessionLockedError(f"session {session_id!r} already has an active turn")
@@ -4054,6 +4055,7 @@ def run_turn(
                 silence_reason=s_reason,
                 typing_char_count=measured_typing_count,
                 typing_checked_at_utc=measured_typing_ts,
+                taint_sources=list(taint_state.taint_sources) if taint_state is not None else None,
                 chip_id=tier.chip_id,
                 model=actual_model,
                 endpoint=actual_endpoint,
@@ -4205,6 +4207,7 @@ def run_turn(
                 emotion_reasoning=f"Format error fallback ({primary_fmt_reason}).",
                 emotion_source="fallback",
                 opened_emotion="",
+                taint_sources=list(taint_state.taint_sources) if taint_state is not None else None,
                 chip_id=tier.chip_id,
                 model=actual_model,
                 endpoint=actual_endpoint,
@@ -4576,6 +4579,7 @@ def run_turn(
             opened_emotion=opened_label or "",
             typing_char_count=measured_typing_count,
             typing_checked_at_utc=measured_typing_ts,
+            taint_sources=list(taint_state.taint_sources) if taint_state is not None else None,
             chip_id=tier.chip_id,
             model=actual_model,
             endpoint=actual_endpoint,
@@ -4781,6 +4785,9 @@ def run_turn(
                     content="[Turn aborted before completion]",
                     shadow_note="Turn exited while pending.",
                     emotion="neutral",
+                    taint_sources=(
+                        list(taint_state.taint_sources) if taint_state is not None else None
+                    ),
                     finished_at=time.time(),
                 )
         except Exception:
