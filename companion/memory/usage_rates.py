@@ -397,6 +397,7 @@ def compute_event_cost(
             "cached_input_cost": None,
             "cache_write_cost": None,
             "output_cost": None,
+            "thinking_cost": None,
             "total_cost": None,
             "rate_id": None,
         }
@@ -409,6 +410,7 @@ def compute_event_cost(
     else:
         uncached_input = max(0, prompt_tokens - cache_read - cache_write)
     completion = max(0, int(ev.get("completion_tokens") or 0))
+    thinking = max(0, int(ev.get("thinking_tokens") or 0))
 
     mult = (
         float(rate.get("peak_multiplier", 1.0))
@@ -428,7 +430,8 @@ def compute_event_cost(
     cached_cost = (cache_read / 1_000_000.0) * cached_rate * mult
     cache_write_cost = (cache_write / 1_000_000.0) * write_rate * mult
     output_cost = (completion / 1_000_000.0) * output_rate * mult
-    total_cost = uncached_cost + cached_cost + cache_write_cost + output_cost
+    thinking_cost = (thinking / 1_000_000.0) * output_rate * mult
+    total_cost = uncached_cost + cached_cost + cache_write_cost + output_cost + thinking_cost
 
     return {
         "priced": True,
@@ -439,6 +442,7 @@ def compute_event_cost(
         "cached_input_cost": cached_cost,
         "cache_write_cost": cache_write_cost,
         "output_cost": output_cost,
+        "thinking_cost": thinking_cost,
         "total_cost": total_cost,
         "rate_id": str(rate.get("rate_id") or ""),
     }
@@ -474,6 +478,7 @@ def _new_bucket() -> dict[str, Any]:
         "cache_read_tokens": 0,
         "cache_creation_tokens": 0,
         "completion_tokens": 0,
+        "thinking_tokens": 0,
         "total_tokens": 0,
         "reported_cache_prompt_tokens": 0,
         "reported_cache_read_tokens": 0,
@@ -495,6 +500,7 @@ def _accumulate_bucket(
         else max(0, pt - cr - cc)
     )
     ct = max(0, int(ev.get("completion_tokens") or 0))
+    th = max(0, int(ev.get("thinking_tokens") or 0))
 
     bucket["calls"] += 1
     bucket["prompt_tokens"] += pt
@@ -502,7 +508,8 @@ def _accumulate_bucket(
     bucket["cache_read_tokens"] += cr
     bucket["cache_creation_tokens"] += cc
     bucket["completion_tokens"] += ct
-    bucket["total_tokens"] += pt + ct
+    bucket["thinking_tokens"] += th
+    bucket["total_tokens"] += pt + ct + th
     if ev.get("cache_read_tokens") is not None:
         bucket["reported_cache_prompt_tokens"] += pt
         bucket["reported_cache_read_tokens"] += cr

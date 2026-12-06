@@ -117,7 +117,7 @@
     <div class="usage-kpi-label">Total Tokens</div>
     <div class="usage-kpi-value">{{ report.totals.total_tokens }}</div>
     <div class="usage-kpi-sub">
-      uncached {{ report.totals.uncached_input_tokens }} &middot; cached {{ report.totals.cache_read_tokens }} &middot; out {{ report.totals.completion_tokens }}
+      uncached {{ report.totals.uncached_input_tokens }} &middot; cached {{ report.totals.cache_read_tokens }} &middot; out {{ report.totals.completion_tokens }}{% if report.totals.thinking_tokens %} (+{{ report.totals.thinking_tokens }} think){% endif %}
     </div>
   </article>
 
@@ -162,7 +162,7 @@
           <td>{{ row.calls }}{% if row.unpriced_calls %} <span class="usage-unpriced-tag">({{ row.unpriced_calls }} unpriced)</span>{% endif %}</td>
           <td>{{ row.uncached_input_tokens }}</td>
           <td>{{ row.cache_read_tokens }}</td>
-          <td>{{ row.completion_tokens }}</td>
+          <td>{{ row.completion_tokens }}{% if row.thinking_tokens %} <span class="usage-pct">(+{{ row.thinking_tokens }} think)</span>{% endif %}</td>
           <td>{% if row.cache_hit_pct is not None %}{{ row.cache_hit_pct }}%{% else %}&mdash;{% endif %}</td>
           <td><strong>{{ row.spend_display }}</strong></td>
         </tr>
@@ -196,7 +196,7 @@
           <td>{{ row.calls }}{% if row.unpriced_calls %} <span class="usage-unpriced-tag">({{ row.unpriced_calls }} unpriced)</span>{% endif %}</td>
           <td>{{ row.uncached_input_tokens }}</td>
           <td>{{ row.cache_read_tokens }}</td>
-          <td>{{ row.completion_tokens }}</td>
+          <td>{{ row.completion_tokens }}{% if row.thinking_tokens %} <span class="usage-pct">(+{{ row.thinking_tokens }} think)</span>{% endif %}</td>
           <td>{% if row.cache_hit_pct is not None %}{{ row.cache_hit_pct }}%{% else %}&mdash;{% endif %}</td>
           <td><strong>{{ row.spend_display }}</strong></td>
         </tr>
@@ -232,7 +232,7 @@
           <td>{{ row.calls }}{% if row.unpriced_calls %} <span class="usage-unpriced-tag">({{ row.unpriced_calls }} unpriced)</span>{% endif %}</td>
           <td>{{ row.uncached_input_tokens }}</td>
           <td>{{ row.cache_read_tokens }}</td>
-          <td>{{ row.completion_tokens }}</td>
+          <td>{{ row.completion_tokens }}{% if row.thinking_tokens %} <span class="usage-pct">(+{{ row.thinking_tokens }} think)</span>{% endif %}</td>
           <td><strong>{{ row.spend_display }}</strong></td>
           <td class="usage-rate-cell">
             {% if row.active_rate %}
@@ -343,7 +343,7 @@
           <td>{{ row.calls }}</td>
           <td>{{ row.uncached_input_tokens }}</td>
           <td>{{ row.cache_read_tokens }}</td>
-          <td>{{ row.completion_tokens }}</td>
+          <td>{{ row.completion_tokens }}{% if row.thinking_tokens %} <span class="usage-pct">(+{{ row.thinking_tokens }} think)</span>{% endif %}</td>
           <td><strong>{{ row.spend_display }}</strong></td>
         </tr>
         {% endfor %}

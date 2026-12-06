@@ -141,6 +141,7 @@ def record_cache_telemetry_event(
     endpoint: str,
     prompt_tokens: int,
     completion_tokens: int,
+    thinking_tokens: int = 0,
     cache_read_tokens: int | None = None,
     cache_creation_tokens: int | None = None,
     uncached_input_tokens: int | None = None,
@@ -164,6 +165,7 @@ def record_cache_telemetry_event(
 
     pt = max(0, int(prompt_tokens or 0))
     ct = max(0, int(completion_tokens or 0))
+    th = max(0, int(thinking_tokens or 0))
     cr = None if cache_read_tokens is None else max(0, int(cache_read_tokens))
     cc = None if cache_creation_tokens is None else max(0, int(cache_creation_tokens))
     ui = None if uncached_input_tokens is None else max(0, int(uncached_input_tokens))
@@ -198,6 +200,7 @@ def record_cache_telemetry_event(
         "cache_creation_tokens": cc,
         "uncached_input_tokens": ui,
         "completion_tokens": ct,
+        "thinking_tokens": th,
         "cache_hit_ratio": hit_ratio,
         "cache_reporting_status": status,
         "total_segment_bytes": total_bytes,
@@ -241,6 +244,7 @@ def record_completion_cache_telemetry(
             endpoint=str(getattr(res, "endpoint", "") or getattr(tier, "endpoint", "")),
             prompt_tokens=int(getattr(res, "prompt_tokens", 0) or 0),
             completion_tokens=int(getattr(res, "completion_tokens", 0) or 0),
+            thinking_tokens=int(getattr(res, "thinking_tokens", 0) or 0),
             cache_read_tokens=getattr(res, "cache_read_tokens", None),
             cache_creation_tokens=getattr(res, "cache_creation_tokens", None),
             uncached_input_tokens=getattr(res, "uncached_input_tokens", None),
@@ -308,6 +312,7 @@ def summarize_cache_telemetry(
                 "cache_read_tokens": 0,
                 "uncached_input_tokens": 0,
                 "completion_tokens": 0,
+                "thinking_tokens": 0,
             },
         )
         op_pt = int(ev.get("prompt_tokens") or 0)
@@ -322,6 +327,7 @@ def summarize_cache_telemetry(
         op_bucket["cache_read_tokens"] += op_cr
         op_bucket["uncached_input_tokens"] += op_ui
         op_bucket["completion_tokens"] += int(ev.get("completion_tokens") or 0)
+        op_bucket["thinking_tokens"] += int(ev.get("thinking_tokens") or 0)
 
         lv = str(ev.get("layout_version") or "v1_legacy")
         bucket = by_layout.setdefault(

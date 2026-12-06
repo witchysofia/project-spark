@@ -92,6 +92,7 @@ class StreamChunk:
     endpoint: str = ""
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    thinking_tokens: int = 0
     finish_reason: str | None = None
     cache_read_tokens: int | None = None
     cache_creation_tokens: int | None = None
@@ -111,6 +112,7 @@ class CompletionResult:
     endpoint: str
     prompt_tokens: int
     completion_tokens: int
+    thinking_tokens: int = 0
     finish_reason: str | None = None
     reasoning_content: str = ""
     tool_rounds: int = 0
@@ -721,6 +723,7 @@ class LLMClient:
             endpoint=done_chunk.endpoint or tier.endpoint,
             prompt_tokens=done_chunk.prompt_tokens,
             completion_tokens=done_chunk.completion_tokens,
+            thinking_tokens=done_chunk.thinking_tokens,
             finish_reason=done_chunk.finish_reason,
             reasoning_content=reasoning,
             cache_read_tokens=done_chunk.cache_read_tokens,
@@ -791,6 +794,7 @@ class LLMClient:
         actual_model = tier.model
         prompt_tokens = 0
         completion_tokens = 0
+        thinking_tokens = 0
         cache_read_tokens: int | None = None
         cache_creation_tokens: int | None = None
         uncached_input_tokens: int | None = None
@@ -904,6 +908,7 @@ class LLMClient:
             endpoint=tier.endpoint,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            thinking_tokens=thinking_tokens,
             finish_reason=actual_finish_reason or "incomplete_stream",
             cache_read_tokens=cache_read_tokens,
             cache_creation_tokens=cache_creation_tokens,
@@ -979,6 +984,7 @@ class LLMClient:
         actual_model = tier.model
         prompt_tokens = 0
         completion_tokens = 0
+        thinking_tokens = 0
         cache_read_tokens: int | None = None
         cache_creation_tokens: int | None = None
         uncached_input_tokens: int | None = None
@@ -1178,6 +1184,7 @@ class LLMClient:
             endpoint=tier.endpoint,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            thinking_tokens=thinking_tokens,
             finish_reason=actual_finish_reason or "incomplete_stream",
             cache_read_tokens=cache_read_tokens,
             cache_creation_tokens=cache_creation_tokens,
@@ -1239,6 +1246,7 @@ class LLMClient:
         actual_model = tier.model
         prompt_tokens = 0
         completion_tokens = 0
+        thinking_tokens = 0
         cache_read_tokens: int | None = None
         uncached_input_tokens: int | None = None
         actual_finish_reason = ""
@@ -1277,6 +1285,8 @@ class LLMClient:
                             prompt_tokens = int(usage["promptTokenCount"])
                         if usage.get("candidatesTokenCount") is not None:
                             completion_tokens = int(usage["candidatesTokenCount"])
+                        if usage.get("thoughtsTokenCount") is not None:
+                            thinking_tokens = int(usage["thoughtsTokenCount"])
                         if usage.get("cachedContentTokenCount") is not None:
                             cache_read_tokens = int(usage["cachedContentTokenCount"])
 
@@ -1344,6 +1354,7 @@ class LLMClient:
             endpoint=url,
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            thinking_tokens=thinking_tokens,
             finish_reason=actual_finish_reason or "incomplete_stream",
             cache_read_tokens=cache_read_tokens,
             cache_creation_tokens=None,

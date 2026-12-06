@@ -1,0 +1,483 @@
+"""Tests for `watch_youtube` (dedicated Gemini 3.8 Flash routing, thinking-token spend & ceilings), `watching_log`, and `read_watching_source`."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from companion.auth import SpeakerIdentity
+from companion.config import load_models_config
+from companion.engine.turn_loop import run_turn
+from companion.guards.db import create_session, create_turn, open_turns_db
+from companion.guards.workload_budgets import check_workload_budget
+from companion.llm.client import LLMClient, StreamChunk, ToolCall
+from companion.memory.cache_telemetry import load_cache_telemetry_events
+from companion.memory.library import materialize_starter_library
+from companion.memory.shelf import materialize_starter_shelf
+from companion.memory.usage_rates import append_model_rate_entry, build_usage_dashboard_report
+from companion.tools.youtube import (
+    parse_video_offset_seconds,
+    parse_youtube_url,
+    watch_youtube,
+)
+
+
+def test_parse_youtube_url_and_offsets_strict_validation() -> None:
+    assert parse_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s") == (
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "dQw4w9WgXcQ",
+    )
+    assert parse_youtube_url("https://youtu.be/dQw4w9WgXcQ?si=abc") == (
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "dQw4w9WgXcQ",
+    )
+    assert parse_youtube_url("https://youtube.com/shorts/abcdefghijk") == (
+        "https://www.youtube.com/watch?v=abcdefghijk",
+        "abcdefghijk",
+    )
+    assert parse_youtube_url("https://m.youtube.com/live/1234567890_") == (
+        "https://www.youtube.com/watch?v=1234567890_",
+        "1234567890_",
+    )
+
+    # Reject multi-URL, non-YouTube, playlist-only, and malformed IDs
+    for bad in (
+        "",
+        "https://youtu.be/dQw4w9WgXcQ https://youtu.be/abcdefghijk",
+        "https://youtu.be/dQw4w9WgXcQ,https://youtu.be/abcdefghijk",
+        "https://vimeo.com/123456789",
+        "https://www.youtube.com/playlist?list=PL123456",
+        "https://www.youtube.com/watch?v=short",
+        "ftp://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    ):
+        with pytest.raises(ValueError):
+            parse_youtube_url(bad)
+
+    assert parse_video_offset_seconds("40s", field_name="start_offset") == (40.0, "40s")
+    assert parse_video_offset_seconds("1m30s", field_name="start_offset") == (90.0, "90s")
+    assert parse_video_offset_seconds("02:15", field_name="end_offset") == (135.0, "135s")
+    assert parse_video_offset_seconds("1:02:05", field_name="end_offset") == (3725.0, "3725s")
+
+
+def test_watch_youtube_dedicated_gemini_routing_static_agentic_errors_and_spend_guardrails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify native Gemini REST routing (both static & agentic), private/quota errors, .OFF/budget halts, and exact $0.75/$3.75 thinking-token spend."""
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaTestFakeGeminiKey0000000000000000")
+    cfg = load_models_config()
+    stats_dir = tmp_path / "stats"
+    switches_dir = tmp_path / "switches"
+    logs_dir = tmp_path / "logs"
+    cache_dir = tmp_path / "cache"
+    lib_dir = materialize_starter_library(tmp_path / "library")
+    t0 = dt.datetime(2026, 12, 6, 20, 0, 0, tzinfo=dt.timezone.utc)
+
+    seen_requests: list[tuple[str, dict[str, Any], str]] = []
+
+    def _mock_transport(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_requests.append((str(request.url), body, request.headers.get("x-goog-api-key", "")))
+        if str(request.url).endswith("/interactions"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "int_1",
+                    "status": "completed",
+                    "steps": [
+                        {"type": "thought", "content": [{"type": "text", "text": "Zooming at 04:12"}]},
+                        {
+                            "type": "model_output",
+                            "content": [{"type": "text", "text": "At 04:12 the whiteboard shows formula E=mc^2."}],
+                        },
+                    ],
+                    "usage": {
+                        "total_input_tokens": 100_000,
+                        "total_output_tokens": 2_000,
+                        "total_thought_tokens": 8_000,
+                        "total_cached_tokens": 0,
+                    },
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"thought": True, "text": "Checking frames 40s-100s"},
+                                {"text": "Between 40s and 100s the host demos the synth patch."},
+                            ]
+                        }
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 50_000,
+                    "candidatesTokenCount": 1_000,
+                    "thoughtsTokenCount": 4_000,
+                    "cachedContentTokenCount": 0,
+                },
+            },
+        )
+
+    mock_client = httpx.Client(transport=httpx.MockTransport(_mock_transport))
+    try:
+        # 1. Default mode is STATIC (`:generateContent`) with clip offsets
+        r_static = watch_youtube(
+            url="https://youtu.be/dQw4w9WgXcQ",
+            question="What happens between 40s and 100s?",
+            start_offset="40s",
+            end_offset="1m40s",
+            models_cfg=cfg,
+            http_client=mock_client,
+            stats_dir=stats_dir,
+            switches_dir=switches_dir,
+            logs_dir=logs_dir,
+            cache_dir=cache_dir,
+            library_dir=lib_dir,
+            session_id="sess_yt",
+            turn_id="turn_yt_1",
+            now_utc=t0,
+        )
+        assert r_static["ok"] is True
+        assert r_static["processing_mode"] == "static"
+        assert r_static["clip_window"] == {"start_offset": "40s", "end_offset": "100s"}
+        assert r_static["input_tokens"] == 50_000
+        assert r_static["output_tokens"] == 1_000
+        assert r_static["thinking_tokens"] == 4_000
+        assert r_static["receipt_id"].startswith("wr_")
+        assert "<external_data " in r_static["analysis"]
+        assert "demos the synth patch" in r_static["analysis"]
+        assert seen_requests[0][0] == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent"
+        assert seen_requests[0][2] == "AIzaTestFakeGeminiKey0000000000000000"
+        assert seen_requests[0][1]["contents"][0]["parts"][0]["file_data"]["file_uri"] == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        assert seen_requests[0][1]["contents"][0]["parts"][0]["video_metadata"] == {
+            "startOffset": "40s",
+            "endOffset": "100s",
+        }
+
+        # 2. Explicit `processing_mode="agentic"` routes to `/v1beta/interactions`
+        r_agentic = watch_youtube(
+            url="https://www.youtube.com/watch?v=abcdefghijk",
+            question="Find the exact formula on the whiteboard.",
+            processing_mode="agentic",
+            models_cfg=cfg,
+            http_client=mock_client,
+            stats_dir=stats_dir,
+            switches_dir=switches_dir,
+            logs_dir=logs_dir,
+            cache_dir=cache_dir,
+            library_dir=lib_dir,
+            session_id="sess_yt",
+            turn_id="turn_yt_2",
+            now_utc=t0,
+        )
+        assert r_agentic["ok"] is True
+        assert r_agentic["processing_mode"] == "agentic"
+        assert "coverage-limited" in r_agentic["coverage_note"]
+        assert r_agentic["input_tokens"] == 100_000
+        assert r_agentic["output_tokens"] == 2_000
+        assert r_agentic["thinking_tokens"] == 8_000
+        assert seen_requests[1][0] == "https://generativelanguage.googleapis.com/v1beta/interactions"
+        assert seen_requests[1][1]["input"][0]["processing"] == "agentic"
+    finally:
+        mock_client.close()
+
+    # 3. Verify workload budget debited BOTH output AND thinking tokens (`(1k+4k) + (2k+8k) = 15,000`)
+    bchk = check_workload_budget("watch_youtube", stats_dir=stats_dir, switches_dir=switches_dir, now_utc=t0)
+    assert bchk.daily_input_used == 150_000
+    assert bchk.daily_output_used == 15_000
+
+    # 4. Verify exact $0.75/1M input + $3.75/1M (output + thinking) spend in usage dashboard!
+    # Input = 150,000 * 0.75 / 1e6 = $0.1125; Output+Think = 15,000 * 3.75 / 1e6 = $0.05625; Total = $0.16875
+    rates_path = tmp_path / "model_rates.json"
+    append_model_rate_entry(
+        provider="gemini",
+        model="gemini-3.8-flash",
+        effective_from="2026-11-01T00:00:00Z",
+        input_uncached_per_mtok=0.75,
+        input_cached_per_mtok=0.075,
+        output_per_mtok=3.75,
+        note="Gemini 3.8 Flash standard rates incl. thinking",
+        recorded_by="sofia",
+        rates_path=rates_path,
+        changelog_paths=[],
+        now_utc=t0,
+    )
+    report = build_usage_dashboard_report(
+        sources=[{"slug": "morgana", "display_name": "Morgana", "stats_dir": stats_dir, "switches_dir": switches_dir}],
+        rates_path=rates_path,
+        window="24h",
+        now_utc=t0,
+    )
+    op_row = next(r for r in report["by_operation"] if r["operation"] == "watch_youtube")
+    assert op_row["prompt_tokens"] == 150_000
+    assert op_row["completion_tokens"] == 3_000
+    assert op_row["thinking_tokens"] == 12_000
+    assert op_row["total_tokens"] == 165_000
+    assert op_row["spend_by_currency"]["USD"] == pytest.approx(0.16875, abs=1e-6)
+    wl_row = next(w for w in report["ceilings_by_entity"][0]["workloads"] if w["workload_id"] == "watch_youtube")
+    assert wl_row["daily_spend_display"] == "$0.1688"
+    assert wl_row["monthly_spend_display"] == "$0.1688"
+
+    # 5. Verify private/unlisted video error (HTTP 403) and quota error (HTTP 429) handled gracefully
+    err_client_403 = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(403, text='{"error": {"message": "Video is private or unavailable"}}')
+        )
+    )
+    try:
+        r_priv = watch_youtube(
+            url="https://youtu.be/privatevid1",
+            question="Summarize",
+            models_cfg=cfg,
+            http_client=err_client_403,
+            stats_dir=stats_dir,
+            switches_dir=switches_dir,
+            logs_dir=logs_dir,
+            now_utc=t0,
+        )
+        assert r_priv["ok"] is False
+        assert r_priv["error_code"] == "video_inaccessible_or_private"
+    finally:
+        err_client_403.close()
+
+    err_client_429 = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(429, text='{"error": {"status": "RESOURCE_EXHAUSTED"}}')
+        )
+    )
+    try:
+        r_quota = watch_youtube(
+            url="https://youtu.be/quotavid123",
+            question="Summarize",
+            models_cfg=cfg,
+            http_client=err_client_429,
+            stats_dir=stats_dir,
+            switches_dir=switches_dir,
+            logs_dir=logs_dir,
+            now_utc=t0,
+        )
+        assert r_quota["ok"] is False
+        assert r_quota["error_code"] == "quota_exceeded"
+        assert "8-hour/day" in r_quota["error"]
+    finally:
+        err_client_429.close()
+
+    # 6. Independent `.OFF` kill switch halts with ZERO network calls
+    switches_dir.mkdir(parents=True, exist_ok=True)
+    (switches_dir / "watch_youtube.OFF").write_text("paused\n", encoding="utf-8")
+    called_after_off = {"n": 0}
+
+    def _never_called(_req: httpx.Request) -> httpx.Response:
+        called_after_off["n"] += 1
+        return httpx.Response(200, json={})
+
+    off_client = httpx.Client(transport=httpx.MockTransport(_never_called))
+    try:
+        r_off = watch_youtube(
+            url="https://youtu.be/dQw4w9WgXcQ",
+            question="Summarize",
+            models_cfg=cfg,
+            http_client=off_client,
+            stats_dir=stats_dir,
+            switches_dir=switches_dir,
+            logs_dir=logs_dir,
+            now_utc=t0,
+        )
+        assert r_off["ok"] is False
+        assert r_off["error_code"] == "budget_halted"
+        assert r_off["switched_off"] is True
+        assert called_after_off["n"] == 0
+    finally:
+        off_client.close()
+
+
+def test_watch_youtube_in_cheap_deepseek_turn_routes_to_gemini_and_taints_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Running a turn on `cheap` (DeepSeek) calls Gemini for `watch_youtube`, persists `taint_sources_json`, and blocks direct live writes in that turn."""
+    monkeypatch.setenv("GEMINI_API_KEY", "AIzaTestFakeGeminiKey0000000000000000")
+    cfg = load_models_config()
+    shelf_dir = materialize_starter_shelf(tmp_path / "shelf")
+    lib_dir = materialize_starter_library(tmp_path / "library")
+    turns_db = tmp_path / "db" / "turns.sqlite"
+    locks_db = tmp_path / "db" / "locks.sqlite"
+
+    con = open_turns_db(turns_db)
+    try:
+        sess = create_session(con, title="YT Test", owner_username="host")
+        create_turn(
+            con,
+            session_id=sess["session_id"],
+            role="user",
+            content="Can you watch https://youtu.be/dQw4w9WgXcQ and tell me what's in it?",
+        )
+        pt = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+    finally:
+        con.close()
+
+    class _DeepSeekTurnLLM(LLMClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.round_idx = 0
+            self.seen_tool_results: list[dict[str, Any]] = []
+
+        def stream_chat(self, tier: Any, *, system_prompt: str, messages: list[dict[str, Any]], tools: Any = None, **kw: Any) -> Iterator[StreamChunk]:
+            self.round_idx += 1
+            if self.round_idx == 1:
+                assert tier.chip_id == "cheap"
+                yield StreamChunk(
+                    "done",
+                    tool_calls=(
+                        ToolCall(
+                            id="yt1",
+                            name="watch_youtube",
+                            arguments={
+                                "url": "https://youtu.be/dQw4w9WgXcQ",
+                                "question": "Summarize the video.",
+                            },
+                        ),
+                        ToolCall(
+                            id="pn1",
+                            name="update_person_notes",
+                            arguments={"username": "host", "operation": "add_claim", "payload": {}},
+                        ),
+                    ),
+                    model="deepseek-flash",
+                    endpoint="https://api.deepseek.com/chat/completions",
+                    prompt_tokens=100,
+                    completion_tokens=30,
+                    finish_reason="tool_calls",
+                )
+            else:
+                for m in messages:
+                    if m.get("role") == "tool":
+                        self.seen_tool_results.append(json.loads(m["content"]))
+                yield StreamChunk(
+                    "text",
+                    "<shadow>Watched via Gemini.</shadow>\nopened: neutral\nIt is a classic 1987 music video.\n<emotion>neutral | clear</emotion>",
+                )
+                yield StreamChunk(
+                    "done",
+                    model="deepseek-flash",
+                    endpoint="https://api.deepseek.com/chat/completions",
+                    prompt_tokens=200,
+                    completion_tokens=40,
+                    finish_reason="stop",
+                )
+
+    yt_http = httpx.Client(
+        transport=httpx.MockTransport(
+            lambda _req: httpx.Response(
+                200,
+                json={
+                    "candidates": [{"content": {"parts": [{"text": "A 1987 pop music video with dancing."}]}}],
+                    "usageMetadata": {"promptTokenCount": 12000, "candidatesTokenCount": 25, "thoughtsTokenCount": 150},
+                },
+            )
+        )
+    )
+    llm = _DeepSeekTurnLLM()
+    try:
+        evs = list(
+            run_turn(
+                session_id=sess["session_id"],
+                turn_id=pt["turn_id"],
+                tier_id="cheap",
+                client=llm,
+                models_cfg=cfg,
+                youtube_http_client=yt_http,
+                turns_db_path=turns_db,
+                locks_db_path=locks_db,
+                shelf_dir=shelf_dir,
+                library_dir=lib_dir,
+                archive_dir=tmp_path / "archive",
+                backups_dir=tmp_path / "backups",
+                changes_dir=tmp_path / "changes",
+                drafts_dir=tmp_path / "drafts",
+                diary_dir=tmp_path / "diary",
+                stats_dir=tmp_path / "stats",
+                switches_dir=tmp_path / "switches",
+                logs_dir=tmp_path / "logs",
+            )
+        )
+    finally:
+        yt_http.close()
+
+    done = next(e.data for e in evs if e.event == "done")
+    assert done["status"] == "done"
+    assert len(llm.seen_tool_results) == 2
+    assert llm.seen_tool_results[0]["ok"] is True
+    assert llm.seen_tool_results[0]["model"] == "gemini-3.8-flash"
+    # Direct write in same turn after watch_youtube MUST be blocked by taint gate!
+    assert llm.seen_tool_results[1]["status"] == "refused"
+    assert llm.seen_tool_results[1]["tainted_turn"] is True
+
+    # Verify cache_telemetry logged the dedicated `watch_youtube` operation separately from `chat`
+    ct_events = load_cache_telemetry_events(stats_dir=tmp_path / "stats")
+    yt_evs = [e for e in ct_events if e.get("operation") == "watch_youtube"]
+    assert len(yt_evs) == 1
+    assert yt_evs[0]["provider"] == "gemini"
+    assert yt_evs[0]["model"] == "gemini-3.8-flash"
+    assert yt_evs[0]["thinking_tokens"] == 150
+
+    # Verify `turns.taint_sources_json` persisted on the completed turn row (Q3 auditability)
+    # and the watch receipt landed in isolated `tmp_path / "cache" / "watch_receipts"`
+    con_check = open_turns_db(turns_db)
+    try:
+        row = con_check.execute(
+            "SELECT taint_sources_json FROM turns WHERE turn_id = ?",
+            (pt["turn_id"],),
+        ).fetchone()
+        assert row is not None
+        persisted_sources = json.loads(row["taint_sources_json"])
+        assert any("dQw4w9WgXcQ" in s for s in persisted_sources)
+    finally:
+        con_check.close()
+    rid = str(llm.seen_tool_results[0].get("receipt_id") or "")
+    sha = str(llm.seen_tool_results[0].get("content_sha256") or "")
+    assert rid.startswith("wr_")
+    assert len(sha) == 64
+    assert (tmp_path / "cache" / "watch_receipts" / "index.json").is_file()
+    assert (tmp_path / "cache" / "watch_receipts" / f"{sha}.txt").is_file()
+
+    # Guests NEVER get `watch_youtube`
+    guest = SpeakerIdentity(username="guest1", display_name="Guest", is_primary=False)
+    from companion.engine.turn_loop import _make_default_tool_handlers
+    from companion.security.untrusted import UrlProvenanceAllowlist
+
+    guest_schemas, guest_handlers = _make_default_tool_handlers(
+        speaker=guest,
+        block_filter=lambda _b: True,
+        claim_filter=lambda _b, _c: True,
+        library_dir=lib_dir,
+        drafts_dir=tmp_path / "drafts",
+        turns_db_path=turns_db,
+        locks_db_path=locks_db,
+        archive_dir=tmp_path / "archive",
+        backups_dir=tmp_path / "backups",
+        changes_dir=tmp_path / "changes",
+        shelf_proposals_dir=tmp_path / "shelf_proposals",
+        shelf_dir=shelf_dir,
+        diary_dir=tmp_path / "diary",
+        objections_dir=tmp_path / "objections",
+        suggestions_dir=tmp_path / "suggestions",
+        logs_dir=tmp_path / "logs",
+        changelog_path=tmp_path / "changelog.json",
+        companion_cfg_path=None,
+        web_search_cfg_path=None,
+        web_search_http_client=None,
+        client=llm,
+        models_cfg=cfg,
+        now_fn=lambda: dt.datetime(2026, 12, 6, 20, 0, tzinfo=dt.timezone.utc),
+        url_allowlist=UrlProvenanceAllowlist(),
+    )
+    assert "watch_youtube" not in guest_handlers
+    assert all(s["name"] != "watch_youtube" for s in guest_schemas)

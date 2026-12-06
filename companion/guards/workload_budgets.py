@@ -206,6 +206,14 @@ _RAW_WORKLOAD_BUDGETS: dict[str, WorkloadBudget] = {
         monthly_output_cap=300_000,
         mode="enforce",
     ),
+    "watch_youtube": WorkloadBudget(
+        workload_id="watch_youtube",
+        daily_input_cap=1_000_000,
+        daily_output_cap=100_000,
+        monthly_input_cap=10_000_000,
+        monthly_output_cap=1_000_000,
+        mode="enforce",
+    ),
 }
 
 # Immutable runtime budget map: prevents dynamic in-process cap inflation.
@@ -465,6 +473,7 @@ def _empty_bucket() -> dict[str, int]:
     return {
         "input_tokens": 0,
         "output_tokens": 0,
+        "thinking_tokens": 0,
         "cached_tokens": 0,
         "calls": 0,
         "retry_calls": 0,
@@ -617,6 +626,7 @@ def record_workload_usage(
     *,
     input_tokens: int,
     output_tokens: int,
+    thinking_tokens: int = 0,
     cached_tokens: int = 0,
     is_retry: bool = False,
     stats_dir: str | Path | None = None,
@@ -624,7 +634,7 @@ def record_workload_usage(
     switches_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> BudgetCheckResult:
-    """Debit actual token usage (including retries) and emit daily diagnostics to `companion.jsonl`."""
+    """Debit actual token usage (including retries & thinking tokens) and emit daily diagnostics."""
     clean = _normalize_workload_id(workload_id)
     budget = get_effective_workload_budget(clean, stats_dir=stats_dir)
     ts_dt = _normalize_utc(now_utc)
@@ -633,6 +643,8 @@ def record_workload_usage(
 
     in_tok = max(0, int(input_tokens))
     out_tok = max(0, int(output_tokens))
+    think_tok = max(0, int(thinking_tokens))
+    billed_out_tok = out_tok + think_tok
     cache_tok = max(0, int(cached_tokens))
 
     ledger_path = resolve_workload_ledger_path(stats_dir)
@@ -645,13 +657,14 @@ def record_workload_usage(
 
         for bucket in (day_bucket, month_bucket):
             bucket["input_tokens"] += in_tok
-            bucket["output_tokens"] += out_tok
+            bucket["output_tokens"] += billed_out_tok
+            bucket["thinking_tokens"] += think_tok
             bucket["cached_tokens"] += cache_tok
             bucket["calls"] += 1
             if is_retry:
                 bucket["retry_calls"] += 1
                 bucket["retry_input_tokens"] += in_tok
-                bucket["retry_output_tokens"] += out_tok
+                bucket["retry_output_tokens"] += billed_out_tok
 
         w_entry["daily"][day_key] = day_bucket
         w_entry["monthly"][month_key] = month_bucket

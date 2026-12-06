@@ -309,6 +309,11 @@ from companion.tools.web_search import (
     make_fetch_webpage_tool_handler,
     make_web_search_tool_handler,
 )
+from companion.tools.youtube import (
+    WATCH_YOUTUBE_TOOL_SCHEMA,
+    make_watch_youtube_tool_handler,
+    parse_youtube_url,
+)
 
 MAX_TOOL_ROUNDS = 4
 DEFAULT_VALIDATION_RETRIES_PER_TOOL = 1
@@ -1723,6 +1728,7 @@ def _make_default_tool_handlers(
     client: LLMClient,
     models_cfg: ModelsConfig,
     now_fn: Callable[[], dt.datetime],
+    youtube_http_client: Any = None,
     stats_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
     repo_dir: str | Path | None = None,
@@ -2007,6 +2013,23 @@ def _make_default_tool_handlers(
             cache_dir=cache_dir,
             now_fn=now_fn,
         )
+
+        # Dedicated YouTube video analysis routed directly to Gemini (`gemini-3.8-flash`) — PRIMARY WAKING CHAT ONLY.
+        if not is_workload_switched_off("watch_youtube", switches_dir=switches_dir):
+            schemas.append(WATCH_YOUTUBE_TOOL_SCHEMA)
+            handlers["watch_youtube"] = make_watch_youtube_tool_handler(
+                models_cfg=models_cfg,
+                http_client=youtube_http_client,
+                allowlist=url_allowlist,
+                stats_dir=stats_dir,
+                switches_dir=switches_dir,
+                logs_dir=logs_dir,
+                cache_dir=cache_dir,
+                library_dir=library_dir,
+                session_id=session_id,
+                turn_id=turn_id,
+                now_fn=now_fn,
+            )
 
         # Waking headed browser (14 tools) + `record_reading` — PRIMARY ONLY (HARD-BLOCKED on guests)!
         try:
@@ -2445,11 +2468,17 @@ def _execute_tool_call(
     # replaced `fetch_webpage` or browser navigation tools).
     _browser_url_tools = frozenset({"browser_navigate", "browser_new_tab", "browser_open_link"})
     if url_allowlist is not None and (
-        tc.name == "fetch_webpage" or tc.name in _browser_url_tools
+        tc.name in ("fetch_webpage", "watch_youtube") or tc.name in _browser_url_tools
     ):
         req_url = str(tc.arguments.get("url") or "").strip()
-        if tc.name == "fetch_webpage" or req_url:
+        if tc.name in ("fetch_webpage", "watch_youtube") or req_url:
             ok_url, url_reason = url_allowlist.check_url(req_url)
+            if not ok_url and tc.name == "watch_youtube":
+                try:
+                    canon_yt, _vid = parse_youtube_url(req_url)
+                    ok_url, url_reason = url_allowlist.check_url(canon_yt)
+                except ValueError:
+                    pass
             if not ok_url:
                 return {
                     "status": "refused",
@@ -2556,6 +2585,14 @@ def _execute_tool_call(
                     or "fetch_webpage"
                 ).strip()
                 taint_state.mark_tainted(src_u)
+        elif tc.name == "watch_youtube" and result.get("ok") is True:
+            if taint_state is not None:
+                src_u = str(
+                    result.get("url")
+                    or tc.arguments.get("url")
+                    or "watch_youtube"
+                ).strip()
+                taint_state.mark_tainted(src_u)
         elif tc.name == "read_reading_source" and result.get("ok") is True:
             # Taint parity (`sug_91f6ee979e53` constraint a): reading a cached external page
             # receipt brings external content into context and taints the turn just like browser reads.
@@ -2633,6 +2670,7 @@ def run_turn(
     outbound_cfg_path: str | Path | None = None,
     web_search_cfg_path: str | Path | None = None,
     web_search_http_client: Any = None,
+    youtube_http_client: Any = None,
     browser_cfg_path: str | Path | None = None,
     browser_backend: Any = None,
     browser_state_path: str | Path | None = None,
@@ -3085,6 +3123,7 @@ def run_turn(
             companion_cfg_path=companion_cfg_path,
             web_search_cfg_path=web_search_cfg_path,
             web_search_http_client=web_search_http_client,
+            youtube_http_client=youtube_http_client,
             browser_cfg_path=browser_cfg_path,
             browser_backend=browser_backend,
             browser_state_path=effective_browser_state_path,
@@ -3597,6 +3636,7 @@ def run_turn(
             round_raw_assistant_blocks: tuple[dict[str, Any], ...] = ()
             round_prompt_tokens = 0
             round_completion_tokens = 0
+            round_thinking_tokens = 0
             round_cache_read_tokens: int | None = None
             round_cache_creation_tokens: int | None = None
             round_uncached_input_tokens: int | None = None
@@ -3673,6 +3713,7 @@ def run_turn(
                             actual_endpoint = chunk.endpoint
                         round_prompt_tokens = chunk.prompt_tokens
                         round_completion_tokens = chunk.completion_tokens
+                        round_thinking_tokens = int(getattr(chunk, "thinking_tokens", 0) or 0)
                         round_cache_read_tokens = chunk.cache_read_tokens
                         round_cache_creation_tokens = chunk.cache_creation_tokens
                         round_uncached_input_tokens = chunk.uncached_input_tokens
@@ -3755,6 +3796,7 @@ def run_turn(
                     endpoint=actual_endpoint,
                     prompt_tokens=round_prompt_tokens,
                     completion_tokens=round_completion_tokens,
+                    thinking_tokens=round_thinking_tokens,
                     cache_read_tokens=round_cache_read_tokens,
                     cache_creation_tokens=round_cache_creation_tokens,
                     uncached_input_tokens=round_uncached_input_tokens,

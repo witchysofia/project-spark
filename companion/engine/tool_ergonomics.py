@@ -754,6 +754,29 @@ def annotate_tool_result(
             out["result_line"] = f"FAILED: {out.get('error') or 'read_reading_source failed'}"
         return out
 
+    if tool_name == "watch_youtube":
+        if status == "refused":
+            out["outcome_state"] = "REFUSED"
+            out["result_line"] = f"REFUSED: {out.get('error') or 'watch_youtube refused'}"
+        elif out.get("ok") is True:
+            vid = str(out.get("video_id") or "")
+            mode = str(out.get("processing_mode") or "static")
+            mod = str(out.get("model") or "gemini")
+            in_t = int(out.get("input_tokens") or 0)
+            out_t = int(out.get("output_tokens") or 0)
+            th_t = int(out.get("thinking_tokens") or 0)
+            rid = str(out.get("receipt_id") or "")
+            rc_part = f", receipt={rid}" if rid else ""
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): watch_youtube({vid}, mode={mode}, model={mod}, "
+                f"in={in_t}, out={out_t}, think={th_t}{rc_part})"
+            )
+        else:
+            out["outcome_state"] = "FAILED"
+            out["result_line"] = f"FAILED: {out.get('error') or 'watch_youtube failed'}"
+        return out
+
     if tool_name == "browser_bookmark":
         action = str((args or {}).get("action") or "").strip().lower()
         if action == "add" or status == "bookmarked" or "bookmark" in out:
