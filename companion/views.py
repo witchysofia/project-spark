@@ -116,6 +116,11 @@ from companion.engine.thinking_buffer import (
     start_thinking_turn,
     thinking_status_summary,
 )
+from companion.engine.scratchpad_store import (
+    is_scratchpad_debug_enabled,
+    list_entity_scratchpads,
+    scratchpad_status_summary,
+)
 from companion.engine.turn_loop import (
     MAX_TOOL_ROUNDS,
     SessionLockedError,
@@ -494,6 +499,12 @@ def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
         if thinking_debug
         else {"count": 0, "streaming": False, "sig": ""}
     )
+    sp_debug = is_scratchpad_debug_enabled()
+    sp_meta = (
+        scratchpad_status_summary()
+        if sp_debug
+        else {"session_count": 0, "note_count": 0, "sig": ""}
+    )
 
     changes_sig = "|".join(
         sorted(
@@ -575,6 +586,9 @@ def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
             "thinking_count": thinking_meta["count"],
             "thinking_streaming": thinking_meta["streaming"],
             "thinking_sig": thinking_meta["sig"],
+            "scratchpad_debug": sp_debug,
+            "scratchpad_note_count": sp_meta["note_count"] if sp_debug else 0,
+            "scratchpad_sig": sp_meta["sig"] if sp_debug else "",
             "pulse_modules": pulse_by_mod,
             "pulse": {
                 "enabled": bool(pulse_info.get("enabled")) if pulse_info else False,
@@ -736,6 +750,8 @@ def _base_sidebar_context(
         "native_thinking_debug": False,
         "thinking_count": 0,
         "thinking_streaming": False,
+        "scratchpad_debug": False,
+        "scratchpad_note_count": 0,
         "pulse_info": None,
         "server_now_ts": time.time(),
         **_theme_context(companion_cfg),
@@ -757,6 +773,12 @@ def _base_sidebar_context(
             if thinking_debug
             else {"count": 0, "streaming": False, "sig": ""}
         )
+        sp_debug = is_scratchpad_debug_enabled()
+        sp_meta = (
+            scratchpad_status_summary()
+            if sp_debug
+            else {"session_count": 0, "note_count": 0, "sig": ""}
+        )
         context["pending_draft_count"] = len(pending_drafts)
         context["unreviewed_change_count"] = len(unreviewed_changes)
         context["open_objection_count"] = len(open_objections)
@@ -769,6 +791,8 @@ def _base_sidebar_context(
         context["native_thinking_debug"] = thinking_debug
         context["thinking_count"] = thinking_meta["count"]
         context["thinking_streaming"] = thinking_meta["streaming"]
+        context["scratchpad_debug"] = sp_debug
+        context["scratchpad_note_count"] = sp_meta["note_count"] if sp_debug else 0
         context["pulse_info"] = _get_self_reflection_pulse_info()
     return context
 
@@ -2628,6 +2652,12 @@ def save_companion_config_view(request: HttpRequest) -> HttpResponse:
             "typing_reassess_max_checks": int(
                 request.POST.get("typing_reassess_max_checks", 6)
             ),
+            "scratchpad_max_notes": int(
+                request.POST.get("scratchpad_max_notes", 10)
+            ),
+            "scratchpad_max_chars_per_note": int(
+                request.POST.get("scratchpad_max_chars_per_note", 600)
+            ),
             "manual_reflection_tier": (
                 request.POST.get("manual_reflection_tier") or ""
             ).strip(),
@@ -3307,6 +3337,17 @@ def drawer_hub_view(request: HttpRequest, hub_slug: str) -> HttpResponse:
                     "render": lambda: drawer_thinking_view(request).content.decode("utf-8"),
                 }
             )
+        if is_scratchpad_debug_enabled():
+            sub_tabs.append(
+                {
+                    "id": "scratchpad",
+                    "label": "Scratchpad",
+                    "url": reverse(f"{prefix}drawer_scratchpad", kwargs=kw),
+                    "badge": "",
+                    "attention": False,
+                    "render": lambda: drawer_scratchpad_view(request).content.decode("utf-8"),
+                }
+            )
         title = f"Room Settings · {cfg.effective_name}"
     else:
         raise Http404(f"Unknown drawer hub: {slug}")
@@ -3593,6 +3634,34 @@ def drawer_thinking_view(request: HttpRequest) -> HttpResponse:
         request,
         "companion/partials/_drawer_thinking.html",
         {"entries": list_thinking_entries()},
+    )
+
+
+@login_required
+@require_primary_user
+@require_GET
+def drawer_scratchpad_view(request: HttpRequest) -> HttpResponse:
+    """Read-only inspector of ephemeral, in-memory session scratchpads (`--scratchpad-debug`)."""
+    if not is_scratchpad_debug_enabled():
+        raise Http404("Scratchpad debug inspector is disabled.")
+    entries = list_entity_scratchpads()
+    if entries:
+        titles_by_sid: dict[str, str] = {}
+        try:
+            con = open_turns_db()
+            try:
+                for row in list_sessions_with_counts(con, limit=200):
+                    titles_by_sid[str(row.get("session_id") or "")] = str(row.get("title") or "")
+            finally:
+                con.close()
+        except Exception:
+            pass
+        for item in entries:
+            item["session_title"] = titles_by_sid.get(item["session_id"], "")
+    return render(
+        request,
+        "companion/partials/_drawer_scratchpad.html",
+        {"entries": entries},
     )
 
 

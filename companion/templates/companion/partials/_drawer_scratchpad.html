@@ -1,0 +1,53 @@
+{% load companion_tags %}
+<div class="drawer-header">
+  <h2>Session Scratchpad</h2>
+  <div style="display: flex; gap: 6px;">
+    <button
+      type="button"
+      class="btn btn-small"
+      hx-get="{% room_url 'drawer_scratchpad' %}"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+    >Refresh</button>
+    <button type="button" class="btn btn-small" onclick="window.closeCompanionDrawer()">Close</button>
+  </div>
+</div>
+
+<p style="margin: 0; font-size: 0.8rem; color: var(--text-muted);">
+  Read-only, ephemeral session scratchpad notes held in server memory only (cleared on restart; never written to disk or history; visible only because <code>--scratchpad-debug</code> is enabled).
+</p>
+
+<div id="scratchpad-live-list" data-drawer-url="{% room_url 'drawer_scratchpad' %}" style="display: flex; flex-direction: column; gap: 10px;">
+{% if entries %}
+  {% for entry in entries %}
+  <div class="card" data-scratchpad-session="{{ entry.session_id }}">
+    <div class="card-title" style="display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
+      <span>
+        {% if entry.session_title %}{{ entry.session_title }} &middot; {% endif %}session {{ entry.session_id|slice:":8" }}
+      </span>
+      <span class="badge">{{ entry.note_count }} note(s) &middot; {{ entry.total_chars }} chars</span>
+    </div>
+    <div style="display: flex; flex-direction: column; gap: 8px; margin-top: 6px;">
+      {% for note in entry.notes %}
+      <div data-scratchpad-note="{{ note.note_id }}">
+        <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-family: var(--font-mono); font-size: 0.72rem; color: var(--text-muted); margin-bottom: 3px;">
+          <span class="badge">{{ note.note_id }}</span>
+          <span class="badge {% if note.kind == 'commitment' %}has-items{% endif %}">{{ note.kind|upper }}</span>
+          {% if note.label %}<span class="badge">{{ note.label }}</span>{% endif %}
+          {% if note.web_tainted %}<span class="badge has-items" title="Written after reading an external web source">web-tainted</span>{% endif %}
+          <span>{{ note.char_count }} ch</span>
+          <span>&middot; <time class="local-time" datetime="{{ note.created_at_utc }}" title="{{ note.created_at_utc }}">{{ note.created_at_utc }}</time></span>
+          {% if note.updated_at_utc %}<span>(updated <time class="local-time" datetime="{{ note.updated_at_utc }}" title="{{ note.updated_at_utc }}">{{ note.updated_at_utc }}</time>)</span>{% endif %}
+        </div>
+        <pre class="pre-block" style="max-height: 240px; overflow-y: auto; white-space: pre-wrap;">{{ note.text }}</pre>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+  {% endfor %}
+{% else %}
+<p style="color: var(--text-muted); font-size: 0.85rem; margin: 0;">
+  No in-memory scratchpad notes exist for this resident in this server run yet.
+</p>
+{% endif %}
+</div>

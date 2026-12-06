@@ -200,6 +200,16 @@
       </label>
 
       <label class="config-field">
+        <span>Scratchpad Max Notes</span>
+        <input type="number" name="scratchpad_max_notes" min="1" max="100" step="1" value="{{ companion_cfg.scratchpad_max_notes }}">
+      </label>
+
+      <label class="config-field">
+        <span>Scratchpad Max Chars/Note</span>
+        <input type="number" name="scratchpad_max_chars_per_note" min="50" max="10000" step="50" value="{{ companion_cfg.scratchpad_max_chars_per_note }}">
+      </label>
+
+      <label class="config-field">
         <span>Manual Self-Reflection Model</span>
         <select name="manual_reflection_tier">
           <option value="" {% if not companion_cfg.manual_reflection_tier %}selected{% endif %}>Default ({{ reflection_bg_default_tier|default:"premium" }})</option>

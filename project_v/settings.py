@@ -95,6 +95,9 @@ COMPANION_PUBLIC_KNOCK_KEY = os.environ.get("COMPANION_PUBLIC_KNOCK_KEY", "").st
 COMPANION_NATIVE_THINKING_DEBUG = os.environ.get(
     "COMPANION_NATIVE_THINKING_DEBUG", "0"
 ).strip().lower() in ("1", "true", "yes")
+COMPANION_SCRATCHPAD_DEBUG = os.environ.get(
+    "COMPANION_SCRATCHPAD_DEBUG", "0"
+).strip().lower() in ("1", "true", "yes")
 
 # Reverse-proxy IPs or CIDRs trusted to forward X-Forwarded-For (rightmost untrusted hop wins).
 _raw_trusted_proxies = os.environ.get("COMPANION_TRUSTED_PROXY_IPS", "127.0.0.1,::1")
