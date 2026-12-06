@@ -73,6 +73,15 @@ from companion.engine.reflection import (
     SELF_REFLECT_TOOL_SCHEMA,
     make_self_reflect_tool_handler,
 )
+from companion.engine.scratchpad_store import (
+    DEFAULT_SCRATCHPAD_MAX_CHARS_PER_NOTE,
+    DEFAULT_SCRATCHPAD_MAX_NOTES,
+    MANAGE_SCRATCHPAD_TOOL_SCHEMA,
+    get_scratchpad_stats,
+    is_scratchpad_debug_enabled,
+    make_manage_scratchpad_tool_handler,
+    render_scratchpad_for_prompt,
+)
 from companion.engine.stream_parser import ShadowStreamParser, validate_opened_emotion
 from companion.engine.thinking_buffer import is_native_thinking_debug_enabled
 from companion.engine.tool_ergonomics import (
@@ -305,6 +314,18 @@ RECENT_HISTORY_LIMIT = BASE_HISTORY_TURN_WINDOW
 STEPPED_EVICTION_CHUNK = DEFAULT_STEPPED_EVICTION_CHUNK
 HISTORY_PROMPT_HEADROOM_TOKENS = 2048
 NATIVE_THINKING_DEBUG_META_KEY = "native_thinking_debug_state"
+SCRATCHPAD_DEBUG_META_KEY = "scratchpad_debug_state"
+
+
+def _scrub_sensitive_tool_args(tool_name: str, args: dict[str, Any] | None) -> dict[str, Any]:
+    """Ensure private ephemeral scratchpad prose never leaks into raw failure logs."""
+    cleaned = dict(args or {})
+    if tool_name == "manage_scratchpad":
+        if "text" in cleaned:
+            cleaned["text"] = "[REDACTED_SCRATCHPAD]"
+        if "label" in cleaned:
+            cleaned["label"] = "[REDACTED_SCRATCHPAD]"
+    return cleaned
 
 _DSML_LEAK_RE = re.compile(
     r"<[|｜]{1,2}DSML[|｜]{1,2}.*(?:</[|｜]{1,2}DSML[|｜]{1,2}[^>]*>|$)",
@@ -1052,6 +1073,8 @@ def _build_runtime_inventory(
     current_turn_id: str = "",
     current_turn_ordinal: int = 0,
     thinking_dir: str | Path | None = None,
+    scratchpad_debug: bool = False,
+    scratchpad_stats: dict[str, Any] | None = None,
 ) -> str:
     """Build a `[RUNTIME INVENTORY]` snapshot (measured once at turn start in Block 3)."""
     utc_dt = (
@@ -1207,10 +1230,16 @@ def _build_runtime_inventory(
                 lines.append(f"pending_scheduled_knocks: 0/{MAX_PENDING_SCHEDULED_KNOCKS}")
         except Exception:
             lines.append("pending_scheduled_knocks: unavailable")
-        lines.append(
-            f"native_thinking_debug: {'on' if native_thinking_debug else 'off'}"
+        host_label = (
+            str(getattr(companion_cfg, "primary_display_name", "") or "").strip()
+            or "Host"
         )
-        if speaker.is_primary:
+        lines.append(
+            f"native_thinking_debug: on ({host_label} can see your internal thoughts)"
+            if native_thinking_debug
+            else f"native_thinking_debug: off ({host_label} cannot see your internal thoughts (private))"
+        )
+        if True:
             if current_turn_id:
                 if prev_assistant_turn_id and current_turn_ordinal > 1:
                     prev_part = f"previous=#{current_turn_ordinal - 1} {prev_assistant_turn_id}"
@@ -1311,6 +1340,33 @@ def _build_runtime_inventory(
             )
         except Exception:
             pass
+    if speaker.is_scratchpad_eligible:
+        sp_host = (
+            str(getattr(companion_cfg, "primary_display_name", "") or "").strip()
+            or "Host"
+        )
+        lines.append(
+            f"scratchpad_debug: on ({sp_host} can see your scratchpad)"
+            if scratchpad_debug
+            else f"scratchpad_debug: off ({sp_host} cannot see your scratchpad (private))"
+        )
+        if isinstance(scratchpad_stats, dict):
+            sp_cnt = int(scratchpad_stats.get("note_count") or 0)
+            sp_max = int(scratchpad_stats.get("max_notes") or DEFAULT_SCRATCHPAD_MAX_NOTES)
+            sp_tok = int(scratchpad_stats.get("token_estimate") or 0)
+            sp_chars = int(
+                getattr(companion_cfg, "scratchpad_max_chars_per_note", DEFAULT_SCRATCHPAD_MAX_CHARS_PER_NOTE)
+                if companion_cfg is not None
+                else DEFAULT_SCRATCHPAD_MAX_CHARS_PER_NOTE
+            )
+            sp_tag = ""
+            if scratchpad_stats.get("full"):
+                sp_tag = " [FULL — remove or update before adding]"
+            elif scratchpad_stats.get("near_full"):
+                sp_tag = f" [near full — {int(scratchpad_stats.get('slots_remaining') or 0)} slot(s) left]"
+            lines.append(
+                f"scratchpad_notes: {sp_cnt}/{sp_max} (~{sp_tok} tok, max {sp_chars} chars/note){sp_tag}"
+            )
     if incoming_burst_line:
         lines.append(incoming_burst_line)
     if turns_con is not None:
@@ -1623,6 +1679,7 @@ def _make_default_tool_handlers(
     nightmares_dir: str | Path | None = None,
     nightmares_cfg_path: str | Path | None = None,
     thinking_dir: str | Path | None = None,
+    companion_cfg: Any | None = None,
     session_id: str = "",
     turn_id: str = "",
     url_allowlist: UrlProvenanceAllowlist | None = None,
@@ -1695,6 +1752,31 @@ def _make_default_tool_handlers(
         changes_dir=changes_dir,
         now_fn=now_fn,
     )
+
+    if speaker.is_scratchpad_eligible:
+        sp_max_notes = int(
+            getattr(companion_cfg, "scratchpad_max_notes", DEFAULT_SCRATCHPAD_MAX_NOTES)
+            if companion_cfg is not None
+            else DEFAULT_SCRATCHPAD_MAX_NOTES
+        )
+        sp_max_chars = int(
+            getattr(
+                companion_cfg,
+                "scratchpad_max_chars_per_note",
+                DEFAULT_SCRATCHPAD_MAX_CHARS_PER_NOTE,
+            )
+            if companion_cfg is not None
+            else DEFAULT_SCRATCHPAD_MAX_CHARS_PER_NOTE
+        )
+        schemas.append(MANAGE_SCRATCHPAD_TOOL_SCHEMA)
+        handlers["manage_scratchpad"] = make_manage_scratchpad_tool_handler(
+            session_id=session_id,
+            is_eligible=speaker.is_scratchpad_eligible,
+            max_notes=sp_max_notes,
+            max_chars_per_note=sp_max_chars,
+            turn_taint=turn_taint,
+            now_fn=now_fn,
+        )
 
     # Primary-user-only private retrieval, feedback, & reflection tools.
     if speaker.is_primary:
@@ -2454,6 +2536,7 @@ def run_turn(
     extra_tool_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
     include_thoughts: bool = False,
     native_thinking_debug: bool | None = None,
+    scratchpad_debug: bool | None = None,
     lock_stale_after_s: float = 900.0,
     typing_snapshot: Any | None = None,
     typing_reassessment: dict[str, Any] | None = None,
@@ -2728,6 +2811,30 @@ def run_turn(
             if active_speaker.is_primary
             else ""
         )
+        sp_max_notes = int(
+            getattr(companion_cfg, "scratchpad_max_notes", DEFAULT_SCRATCHPAD_MAX_NOTES)
+        )
+        sp_max_chars = int(
+            getattr(
+                companion_cfg,
+                "scratchpad_max_chars_per_note",
+                DEFAULT_SCRATCHPAD_MAX_CHARS_PER_NOTE,
+            )
+        )
+        scratchpad_block = (
+            render_scratchpad_for_prompt(
+                session_id,
+                max_notes=sp_max_notes,
+                max_chars_per_note=sp_max_chars,
+            )
+            if active_speaker.is_scratchpad_eligible
+            else ""
+        )
+        scratchpad_stats = (
+            get_scratchpad_stats(session_id, max_notes=sp_max_notes)
+            if active_speaker.is_scratchpad_eligible
+            else None
+        )
 
         shelf_proposals_notice = (
             render_pending_shelf_proposals_notice(
@@ -2885,6 +2992,7 @@ def run_turn(
             vectors_db_path=effective_vectors_db_path,
             nightmares_dir=effective_nightmares_dir,
             nightmares_cfg_path=nightmares_cfg_path,
+            companion_cfg=companion_cfg,
             session_id=session_id,
             turn_id=turn_id,
         )
@@ -2961,6 +3069,12 @@ def run_turn(
             else bool(native_thinking_debug)
         )
         debug_state_str = "on" if effective_thinking_debug else "off"
+        effective_scratchpad_debug = (
+            is_scratchpad_debug_enabled()
+            if scratchpad_debug is None
+            else bool(scratchpad_debug)
+        )
+        sp_debug_state_str = "on" if effective_scratchpad_debug else "off"
 
         effective_typing_snapshot = (
             typing_snapshot
@@ -3028,6 +3142,8 @@ def run_turn(
             current_turn_id=turn_id,
             current_turn_ordinal=len(completed_assistant_before) + 1,
             thinking_dir=effective_thinking_dir,
+            scratchpad_debug=effective_scratchpad_debug,
+            scratchpad_stats=scratchpad_stats,
         )
 
         # Log native_thinking_debug state initialization / transitions with turn_id (`sug_8de7196616dd`).
@@ -3073,6 +3189,56 @@ def run_turn(
                         "state": debug_state_str,
                         "prev_state": prev_debug_state,
                         "transition": transition_label,
+                        "chip_id": tier.chip_id,
+                        "model": actual_model,
+                    },
+                    logs_dir=effective_logs_dir,
+                    now_utc=turn_now_utc,
+                )
+
+        # Log scratchpad_debug state initialization / transitions (never logging note prose).
+        if active_speaker.is_scratchpad_eligible:
+            prev_sp_state: str | None = None
+            raw_sp_meta = get_meta(turns_con, SCRATCHPAD_DEBUG_META_KEY)
+            if raw_sp_meta:
+                try:
+                    parsed_sp = json.loads(raw_sp_meta)
+                    if isinstance(parsed_sp, dict) and parsed_sp.get("state") in ("on", "off"):
+                        prev_sp_state = str(parsed_sp["state"])
+                except ValueError:
+                    if raw_sp_meta in ("on", "off"):
+                        prev_sp_state = raw_sp_meta
+            if prev_sp_state != sp_debug_state_str:
+                sp_transition = (
+                    f"initialized ({sp_debug_state_str})"
+                    if prev_sp_state is None
+                    else f"{prev_sp_state} -> {sp_debug_state_str}"
+                )
+                set_meta(
+                    turns_con,
+                    SCRATCHPAD_DEBUG_META_KEY,
+                    json.dumps(
+                        {
+                            "state": sp_debug_state_str,
+                            "prev_state": prev_sp_state,
+                            "transition": sp_transition,
+                            "turn_id": turn_id,
+                            "session_id": session_id,
+                            "updated_at_utc": turn_now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
+                log_companion_event(
+                    category="turn",
+                    level="info",
+                    message=f"[{turn_id}] scratchpad_debug {sp_transition}",
+                    detail={
+                        "turn_id": turn_id,
+                        "session_id": session_id,
+                        "state": sp_debug_state_str,
+                        "prev_state": prev_sp_state,
+                        "transition": sp_transition,
                         "chip_id": tier.chip_id,
                         "model": actual_model,
                     },
@@ -3178,6 +3344,7 @@ def run_turn(
             person_notes_exists=person_notes_exist,
             clock_block=clock_block,
             carryover_block=carryover_block,
+            scratchpad_block=scratchpad_block,
             shelf_proposals_notice=shelf_proposals_notice,
             anchor_notice=anchor_notice,
             changelog_block=changelog_block,
@@ -3587,9 +3754,10 @@ def run_turn(
                         elif err_kind == "validation":
                             tool_result["retry_allowed"] = False
                             tool_tick = f"{turn_id}_tool_{tc.name}"
+                            safe_args = _scrub_sensitive_tool_args(tc.name, tc.arguments)
                             staged_tool = stage_raw_model_output(
                                 tool_tick,
-                                raw_output=json.dumps({"tool": tc.name, "arguments": tc.arguments}, ensure_ascii=False),
+                                raw_output=json.dumps({"tool": tc.name, "arguments": safe_args}, ensure_ascii=False),
                                 source=f"tool:{tc.name}",
                                 chip_id=tier.chip_id,
                                 model=actual_model,
@@ -3605,7 +3773,7 @@ def run_turn(
                                     f"({max_validation_retries}/{max_validation_retries}): {raw_err}"
                                 ),
                                 error=raw_err,
-                                raw_output=json.dumps({"tool": tc.name, "arguments": tc.arguments}, ensure_ascii=False),
+                                raw_output=json.dumps({"tool": tc.name, "arguments": safe_args}, ensure_ascii=False),
                                 source=f"tool:{tc.name}",
                                 chip_id=tier.chip_id,
                                 model=actual_model,
@@ -4497,6 +4665,7 @@ def run_turn(
                 "turn_mode": effective_mode,
                 "max_tokens": effective_max_tokens,
                 "native_thinking_debug": debug_state_str,
+                "scratchpad_debug": sp_debug_state_str,
             },
         )
     finally:

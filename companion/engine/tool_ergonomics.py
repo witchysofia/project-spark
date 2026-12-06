@@ -237,6 +237,16 @@ def _write_summary(tool_name: str, result: dict[str, Any]) -> str:
         att = result.get("attached") or []
         alr = result.get("already_attached") or []
         return f"attached {len(att)} thinking trace(s) ({len(alr)} already attached) to {result.get('mistake_id', '')}".strip()
+    if tool_name == "manage_scratchpad":
+        st = str(result.get("status") or "updated")
+        nid = str(result.get("note_id") or "")
+        kind = str(result.get("kind") or "")
+        cnt = int(result.get("note_count") or 0)
+        mx = int(result.get("max_notes") or 10)
+        tok = int(result.get("token_estimate") or 0)
+        kind_part = f" [{kind}]" if kind else ""
+        nid_part = f" {nid}" if nid else ""
+        return f"{st}{nid_part}{kind_part} ({cnt}/{mx} notes, ~{tok} tok)".strip()
     return f"{tool_name} wrote changes"
 
 
@@ -849,6 +859,23 @@ def annotate_tool_result(
             else:
                 out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
                 out["result_line"] = f"SUCCEEDED (READ-ONLY): listed {cnt} pending dream candidate(s)"
+        return out
+
+    if tool_name == "manage_scratchpad":
+        action = str((args or {}).get("action") or "").strip().lower()
+        if action == "list":
+            cnt = int(out.get("note_count") or len(out.get("notes") or []))
+            mx = int(out.get("max_notes") or 10)
+            tok = int(out.get("token_estimate") or 0)
+            if cnt == 0:
+                out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+                out["result_line"] = f"RAN BUT FOUND NOTHING / NO-OP: 0/{mx} scratchpad notes"
+            else:
+                out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+                out["result_line"] = f"SUCCEEDED (READ-ONLY): listed {cnt}/{mx} scratchpad note(s) (~{tok} tok)"
+            return out
+        out["outcome_state"] = "SUCCEEDED AND WROTE"
+        out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
         return out
 
     out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
