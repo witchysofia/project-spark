@@ -63,8 +63,22 @@ def test_peer_mailbox_all_eleven_agreed_clauses(tmp_path: Path) -> None:
     assert secret_prose not in json.dumps(summary)
     assert len(summary["inbound"]) == 1
     entry = summary["inbound"][0]
-    assert set(entry.keys()) == {"letter_id", "sender", "subject", "arrival_at_utc", "opened_by_me"}
+    assert set(entry.keys()) == {
+        "letter_id",
+        "sender",
+        "subject",
+        "arrival_at_utc",
+        "opened_by_me",
+        "opened_via",
+        "opened_at_utc",
+        "opened_turn_id",
+        "opened_tick_id",
+    }
     assert entry["opened_by_me"] is False
+    assert entry["opened_via"] is None
+    assert entry["opened_at_utc"] is None
+    assert entry["opened_turn_id"] is None
+    assert entry["opened_tick_id"] is None
 
     # Clause 2: empty subject "" is a valid first-class state
     assert entry["subject"] == ""
@@ -342,3 +356,81 @@ def test_mailbox_drawer_guest_403_and_menu_status_zero_unread_counter(
     finally:
         Session.objects.all().delete()
         User.objects.all().delete()
+
+
+def test_mailbox_reflection_legacy_provenance_and_clause8_host_stripping(tmp_path: Path) -> None:
+    """`sug_74a6f8d05c59`: reflection opens record `reflection` + tick_id; legacy rows keep honest None; host views strip all opened* fields."""
+    from companion.engine.reflection import _build_reflection_readonly_tools
+    from companion.memory.mailbox import (
+        list_host_mailbox_view,
+        list_mailbox_summary,
+        receive_inbound_letter,
+    )
+
+    data_dir = tmp_path / "data"
+    _init_isolated_data_dir(data_dir)
+    mdir = data_dir / "mailbox"
+    t0 = dt.datetime(2026, 12, 5, 4, 0, 0, tzinfo=dt.timezone.utc)
+
+    # 1. In-house letter opened during self_reflection -> opened_via="reflection" + refl tick_id
+    inhouse = receive_inbound_letter(
+        sender="azoth",
+        subject="House note",
+        body="Reflections for sister.",
+        delivery_mode="in_house_direct",
+        mailbox_dir=mdir,
+        now_utc=t0,
+    )
+    refl_tick = "self_reflection_20261205T040100Z_abc123"
+    _, handlers = _build_reflection_readonly_tools(
+        turns_db_path=data_dir / "db" / "turns.sqlite",
+        library_dir=data_dir / "library",
+        archive_dir=data_dir / "archive",
+        diary_dir=data_dir / "diary",
+        objections_dir=data_dir / "objections",
+        suggestions_dir=data_dir / "suggestions",
+        logs_dir=data_dir / "logs",
+        reflection_tick_id=refl_tick,
+        now_fn=lambda: t0 + dt.timedelta(minutes=1),
+    )
+    opened = handlers["mailbox_open_letter"]({"letter_id": inhouse["letter_id"]})
+    assert opened["ok"] is True
+    assert opened["opened_via"] == "reflection"
+    assert opened["opened_tick_id"] == refl_tick
+    assert opened["opened_turn_id"] is None
+
+    # 2. Legacy already-opened inbound letter on disk lacking `opened_via` -> honest None (never fabricated)
+    legacy = receive_inbound_letter(
+        sender="peer",
+        subject="Legacy",
+        body="Opened prior to provenance tracking.",
+        mailbox_dir=mdir,
+        now_utc=t0 - dt.timedelta(days=5),
+    )
+    legacy_path = mdir / "inbox" / f"{legacy['letter_id']}.json"
+    legacy_raw = json.loads(legacy_path.read_text(encoding="utf-8"))
+    legacy_raw["opened"] = True
+    legacy_raw["opened_at_utc"] = "2026-12-01T12:00:00Z"
+    legacy_raw.pop("opened_via", None)
+    legacy_raw.pop("opened_turn_id", None)
+    legacy_raw.pop("opened_tick_id", None)
+    legacy_path.write_text(json.dumps(legacy_raw, indent=2), encoding="utf-8")
+
+    summary = list_mailbox_summary(mailbox_dir=mdir)
+    by_id = {row["letter_id"]: row for row in summary["inbound"]}
+    assert by_id[inhouse["letter_id"]]["opened_by_me"] is True
+    assert by_id[inhouse["letter_id"]]["opened_via"] == "reflection"
+    assert by_id[inhouse["letter_id"]]["opened_tick_id"] == refl_tick
+    assert by_id[inhouse["letter_id"]]["opened_turn_id"] is None
+
+    assert by_id[legacy["letter_id"]]["opened_by_me"] is True
+    assert by_id[legacy["letter_id"]]["opened_via"] is None
+    assert by_id[legacy["letter_id"]]["opened_at_utc"] == "2026-12-01T12:00:00Z"
+    assert by_id[legacy["letter_id"]]["opened_turn_id"] is None
+    assert by_id[legacy["letter_id"]]["opened_tick_id"] is None
+
+    # 3. Clause 8 privacy invariant: host views MUST strip every opened* key!
+    host_view = list_host_mailbox_view(mailbox_dir=mdir, logs_dir=data_dir / "logs")
+    host_dump = json.dumps(host_view)
+    for forbidden in ("opened_via", "opened_at_utc", "opened_turn_id", "opened_tick_id", "opened_by_me"):
+        assert forbidden not in host_dump

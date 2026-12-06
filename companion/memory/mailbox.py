@@ -175,6 +175,9 @@ def receive_inbound_letter(
         "body_b64": encode_shrug_body(body) if body else "",
         "opened": False,
         "opened_at_utc": None,
+        "opened_via": None,
+        "opened_turn_id": None,
+        "opened_tick_id": None,
         "carried_by_host": (carried_by_host or "").strip(),
         "delivery_status": clean_status,
         "refusal_statement": refusal_note,
@@ -258,6 +261,32 @@ def set_surfaced_external_fingerprint(
     os.replace(tmp, path)
 
 
+_VALID_OPENED_VIA: frozenset[str] = frozenset({"turn", "pulse", "reflection"})
+
+
+def _extract_opened_provenance(rec: dict[str, Any]) -> dict[str, Any]:
+    """Return honest companion-private open provenance without fabricating missing fields."""
+    if not bool(rec.get("opened", False)):
+        return {
+            "opened_via": None,
+            "opened_at_utc": None,
+            "opened_turn_id": None,
+            "opened_tick_id": None,
+        }
+    raw_via = str(rec.get("opened_via") or "").strip().lower() or None
+    if raw_via not in _VALID_OPENED_VIA:
+        raw_via = None
+    opened_at = str(rec.get("opened_at_utc") or "").strip() or None
+    turn_id = str(rec.get("opened_turn_id") or "").strip() or None
+    tick_id = str(rec.get("opened_tick_id") or "").strip() or None
+    return {
+        "opened_via": raw_via,
+        "opened_at_utc": opened_at,
+        "opened_turn_id": turn_id,
+        "opened_tick_id": tick_id,
+    }
+
+
 def list_mailbox_summary(
     *,
     mailbox_dir: str | Path | None = None,
@@ -266,9 +295,11 @@ def list_mailbox_summary(
 ) -> dict[str, Any]:
     """Read-only mailbox listing for the companion obeying Clauses 1, 2, 3, 4, 5, 8, and 9.
 
-    - Inbound entries contain `letter_id`, `sender`, `subject`, `arrival_at_utc`, and the
-      resident's own read-only `opened_by_me: bool` bit (plus `unopened: bool` when
-      `include_unopened_flag=True`, and `delivery_status`/`refusal_statement` if applicable).
+    - Inbound entries contain `letter_id`, `sender`, `subject`, `arrival_at_utc`,
+      `opened_by_me: bool`, `opened_via` (`"turn" | "pulse" | "reflection" | None`),
+      stored `opened_at_utc`, and `opened_turn_id` / `opened_tick_id` actor refs
+      (plus `unopened: bool` when `include_unopened_flag=True`, and
+      `delivery_status`/`refusal_statement` if applicable).
       Outbox stays strictly untouched (zero recipient read receipts).
     - When `inhouse_only=True`, filters both `inbound` and `outbox` strictly via
       `filter_mailbox_records(..., inhouse_only=True)` so external subject lines never leak
@@ -284,12 +315,14 @@ def list_mailbox_summary(
     inbound_list: list[dict[str, Any]] = []
     for rec in inbound_records:
         opened_flag = bool(rec.get("opened", False))
+        prov = _extract_opened_provenance(rec)
         item: dict[str, Any] = {
             "letter_id": str(rec["letter_id"]),
             "sender": str(rec.get("sender") or DEFAULT_CORRESPONDENT),
             "subject": str(rec.get("subject", "")),  # Clause 2: "" is valid first-class state
             "arrival_at_utc": str(rec.get("arrival_at_utc") or ""),  # Clause 3: arrival, never sent_at
             "opened_by_me": opened_flag,
+            **prov,
         }
         if include_unopened_flag:
             item["unopened"] = not opened_flag
@@ -439,14 +472,25 @@ def open_mailbox_letter(
     mailbox_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
+    opened_via: str | None = None,
+    opened_actor_ref: str | None = None,
 ) -> dict[str, Any]:
     """Deliberate full-letter open by the companion ONLY (Clauses 4 & 10 + untrusted fencing).
 
-    - Flips single-bit `opened` (`False -> True`) at this exact moment and writes it to disk.
+    - Flips single-bit `opened` (`False -> True`) at this exact moment and writes it to disk
+      alongside `opened_at_utc`, `opened_via`, and the actor ref (`opened_turn_id` / `opened_tick_id`).
     - Decodes `body_b64` and wraps it in `<external_data source="mailbox:peer" provenance="TOLD" ...>`.
     - NEVER auto-trusts URLs inside the letter for `fetch_webpage`.
     - Logs corrupt JSON / Base64 decode errors under `category="mailbox_error"` (zero prose, zero `opened`).
     """
+    clean_via: str | None = None
+    if opened_via is not None and str(opened_via).strip():
+        clean_via = str(opened_via).strip().lower()
+        if clean_via not in _VALID_OPENED_VIA:
+            raise ValueError(
+                f"opened_via must be one of {sorted(_VALID_OPENED_VIA)}, got {opened_via!r}"
+            )
+    clean_ref = str(opened_actor_ref or "").strip() or None
     folder = "inbox"
     try:
         path, rec = _load_letter_file(_inbox_dir(mailbox_dir), letter_id)
@@ -525,9 +569,13 @@ def open_mailbox_letter(
         raise ValueError(f"failed to decode letter {letter_id!r} body: {exc}") from exc
 
     # Clause 4: single-bit `opened` flips ONLY here on deliberate read (after decode succeeds).
+    # First-open provenance is immutable so later re-opens never overwrite pulse/reflection history.
     if not bool(rec.get("opened", False)):
         rec["opened"] = True
         rec["opened_at_utc"] = _now_iso(now_utc)
+        rec["opened_via"] = clean_via
+        rec["opened_turn_id"] = clean_ref if clean_via == "turn" else None
+        rec["opened_tick_id"] = clean_ref if clean_via in ("pulse", "reflection") else None
         _atomic_write_json(path, rec)
 
     sanitized = sanitize_untrusted_text(raw_body)
@@ -538,6 +586,7 @@ def open_mailbox_letter(
         provenance="TOLD",
         report=sanitized,
     )
+    prov = _extract_opened_provenance(rec)
     return {
         "ok": True,
         "folder": "inbox",
@@ -548,6 +597,7 @@ def open_mailbox_letter(
         "encoding": str(rec.get("encoding") or MAILBOX_ENCODING),
         "delivery_mode": str(rec.get("delivery_mode") or DELIVERY_MODE_EXTERNAL),
         "opened": True,
+        **prov,
         "body": fenced_body,
         "url_auto_trust": False,
     }

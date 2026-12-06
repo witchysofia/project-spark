@@ -1100,6 +1100,116 @@ def test_hidden_external_bare_count_noop_dedupe_readonly_mode_and_opened_by_me(t
     assert ro_results["ro4"]["status"] == "refused"
     assert "read-only" in ro_results["ro4"]["error"].lower()
 
-    # After opening, list_mailbox_summary reports opened_by_me: True (sug_7ba69efd4a9f)!
+    # After opening, list_mailbox_summary reports opened_by_me: True + pulse tick_id provenance (`sug_74a6f8d05c59`)!
     post_summary = list_mailbox_summary(mailbox_dir=env["mailbox_dir"], inhouse_only=False)
     assert post_summary["inbound"][0]["opened_by_me"] is True
+
+
+def test_mailbox_pulse_vs_turn_open_provenance_and_tick_id_preserved(tmp_path: Path) -> None:
+    """`sug_74a6f8d05c59`: pulse wake vs chat turn open record distinct `opened_via` + actor refs, immutable on reread."""
+    from companion.logging_store import read_logs
+    from companion.tools.mailbox_tools import make_mailbox_tool_handlers
+
+    env = _setup_isolated_env(tmp_path)
+    out_cfg = tmp_path / "outbound.json"
+    out_cfg.write_text(json.dumps({"enabled": False}), encoding="utf-8")
+    t0 = dt.datetime(2026, 12, 5, 2, 47, 0, tzinfo=dt.timezone.utc)
+    pulse_letter = receive_inbound_letter(
+        sender="azoth",
+        subject="Late check-in",
+        body="Opened by autonomous mailbox pulse.",
+        delivery_mode="in_house_direct",
+        mailbox_dir=env["mailbox_dir"],
+        now_utc=t0,
+    )
+    chat_letter = receive_inbound_letter(
+        sender="azoth",
+        subject="Follow-up",
+        body="Opened later in chat turn.",
+        delivery_mode="in_house_direct",
+        mailbox_dir=env["mailbox_dir"],
+        now_utc=t0 + dt.timedelta(minutes=5),
+    )
+    unopened = receive_inbound_letter(
+        sender="peer",
+        subject="Untouched",
+        body="Still unread.",
+        mailbox_dir=env["mailbox_dir"],
+        now_utc=t0 + dt.timedelta(minutes=6),
+    )
+
+    pulse_client = StrictScriptedLLMClient(
+        [],
+        [
+            _complete_res(
+                "",
+                tool_calls=(
+                    ToolCall("mb0", "mailbox_list", {}),
+                    ToolCall("mb1", "mailbox_open_letter", {"letter_id": pulse_letter["letter_id"]}),
+                ),
+            ),
+            _complete_res('{"decision": "done"}'),
+        ],
+    )
+    pulse_res = run_mailbox_cycle(
+        trigger="pulse",
+        skip_when_no_unopened=False,
+        client=pulse_client,
+        models_cfg=load_models_config(),
+        turns_db_path=env["turns_db"],
+        locks_db_path=env["locks_db"],
+        shelf_dir=env["shelf_dir"],
+        library_dir=env["library_dir"],
+        mailbox_dir=env["mailbox_dir"],
+        stats_dir=env["stats_dir"],
+        logs_dir=env["logs_dir"],
+        switches_dir=env["switches_dir"],
+        companion_cfg_path=env["comp_cfg"],
+        outbound_cfg_path=out_cfg,
+        now_fn=lambda: t0 + dt.timedelta(minutes=10),
+    )
+    assert pulse_res.ran is True
+    assert pulse_res.tick_id.startswith("mailbox_")
+
+    # Wake log carries matching tick_id for lookup via read_logs
+    mb_logs = read_logs(source="companion", category="mailbox", logs_dir=env["logs_dir"])
+    assert any(
+        e.get("detail", {}).get("tick_id") == pulse_res.tick_id
+        for e in (mb_logs.get("companion_events") or [])
+    )
+
+    # Chat turn deliberately opens second letter AND rereads first letter
+    turn_handlers = make_mailbox_tool_handlers(
+        is_primary=True,
+        mailbox_dir=env["mailbox_dir"],
+        now_fn=lambda: t0 + dt.timedelta(minutes=20),
+        opened_via="turn",
+        opened_actor_ref="turn_chat_42",
+    )
+    chat_open = turn_handlers["mailbox_open_letter"]({"letter_id": chat_letter["letter_id"]})
+    assert chat_open["opened_via"] == "turn"
+    assert chat_open["opened_turn_id"] == "turn_chat_42"
+    assert chat_open["opened_tick_id"] is None
+
+    # Rereading pulse-opened letter in chat MUST preserve original pulse provenance & tick_id!
+    reread_pulse = turn_handlers["mailbox_open_letter"]({"letter_id": pulse_letter["letter_id"]})
+    assert reread_pulse["opened_via"] == "pulse"
+    assert reread_pulse["opened_tick_id"] == pulse_res.tick_id
+    assert reread_pulse["opened_turn_id"] is None
+
+    listing = turn_handlers["mailbox_list"]({})
+    by_id = {row["letter_id"]: row for row in listing["inbound"]}
+    assert by_id[pulse_letter["letter_id"]]["opened_by_me"] is True
+    assert by_id[pulse_letter["letter_id"]]["opened_via"] == "pulse"
+    assert by_id[pulse_letter["letter_id"]]["opened_tick_id"] == pulse_res.tick_id
+    assert by_id[pulse_letter["letter_id"]]["opened_turn_id"] is None
+    assert by_id[pulse_letter["letter_id"]]["opened_at_utc"] == "2026-12-05T02:57:00Z"
+
+    assert by_id[chat_letter["letter_id"]]["opened_by_me"] is True
+    assert by_id[chat_letter["letter_id"]]["opened_via"] == "turn"
+    assert by_id[chat_letter["letter_id"]]["opened_turn_id"] == "turn_chat_42"
+    assert by_id[chat_letter["letter_id"]]["opened_tick_id"] is None
+
+    assert by_id[unopened["letter_id"]]["opened_by_me"] is False
+    assert by_id[unopened["letter_id"]]["opened_via"] is None
+    assert by_id[unopened["letter_id"]]["opened_at_utc"] is None

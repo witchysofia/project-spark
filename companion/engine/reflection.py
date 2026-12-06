@@ -409,6 +409,7 @@ def _build_reflection_readonly_tools(
     objections_dir: str | Path | None,
     suggestions_dir: str | Path | None,
     logs_dir: str | Path | None,
+    reflection_tick_id: str | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Callable[[dict[str, Any]], dict[str, Any]]]]:
     """Build strictly read-only tools available during reflection triage & execution."""
@@ -505,6 +506,8 @@ def _build_reflection_readonly_tools(
                 mailbox_dir=eff_mailbox_dir,
                 logs_dir=logs_dir,
                 now_utc=now_fn() if now_fn is not None else None,
+                opened_via="reflection",
+                opened_actor_ref=reflection_tick_id,
             )
         except (FileNotFoundError, ValueError) as exc:
             return {"ok": False, "status": "refused", "error": str(exc)}
@@ -3472,6 +3475,7 @@ def run_self_reflection(
             else ""
         )
 
+        refl_tick_id = make_tick_id("self_reflection", now_utc=now_utc)
         ro_schemas, ro_handlers = _build_reflection_readonly_tools(
             turns_db_path=turns_db_path,
             library_dir=library_dir,
@@ -3480,6 +3484,7 @@ def run_self_reflection(
             objections_dir=objections_dir,
             suggestions_dir=suggestions_dir,
             logs_dir=effective_logs_dir,
+            reflection_tick_id=refl_tick_id,
             now_fn=clock_fn,
         )
 
@@ -4237,6 +4242,7 @@ def run_self_reflection(
             turns_considered=len(reviewed_ids),
             stats_dir=effective_stats_dir,
             now_utc=now_utc,
+            extra={"tick_id": refl_tick_id},
         )
 
         failed_outcomes = [
@@ -4248,10 +4254,11 @@ def run_self_reflection(
             category="reflection",
             level="warning" if failed_outcomes else "info",
             message=(
-                f"Self-reflection ({trigger}) completed with {len(chosen)} action(s)"
+                f"Self-reflection ({trigger}, tick_id={refl_tick_id}) completed with {len(chosen)} action(s)"
                 + (f" ({len(failed_outcomes)} failed)" if failed_outcomes else "")
             ),
             detail={
+                "tick_id": refl_tick_id,
                 "trigger": trigger,
                 "chip_id": triage_res.chip_id,
                 "model": triage_res.model,

@@ -2088,6 +2088,8 @@ def _make_default_tool_handlers(
                 is_primary=True,
                 mailbox_dir=mailbox_dir,
                 now_fn=now_fn,
+                opened_via="turn",
+                opened_actor_ref=turn_id,
             )
             for m_schema in build_mailbox_tool_schemas():
                 m_name = str(m_schema["name"])

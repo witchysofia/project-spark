@@ -29,9 +29,11 @@ MAILBOX_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "mailbox_list",
         "description": (
-            "Read-only listing of the peer mailbox. Shows letter_id, sender, optional "
-            "subject, and measured arrival_at_utc (plus outbox queue status). Never shows "
-            "previews, snippets, badges, or unread counts, and never flips opened status."
+            "Read-only listing of the peer mailbox. On inbound letters, shows letter_id, sender, "
+            "optional subject, measured arrival_at_utc, opened_by_me, opened_via ('turn' | 'pulse' | "
+            "'reflection' | null), stored opened_at_utc, and opened_turn_id / opened_tick_id "
+            "(plus outbox queue status). Never shows previews, snippets, badges, or unread counts, "
+            "and never flips opened status."
         ),
         "parameters": {"type": "object", "properties": {}},
     },
@@ -164,6 +166,8 @@ def make_mailbox_tool_handlers(
     base_dir: str | Path | None = None,
     include_unopened_flag: bool = False,
     inhouse_only_fn: Callable[[], bool] | None = None,
+    opened_via: str | None = None,
+    opened_actor_ref: str | None = None,
 ) -> dict[str, Callable[[dict[str, Any]], dict[str, Any]]]:
     """Build primary-only mailbox tool handlers (hard-refusing guest sessions)."""
     if not is_primary:
@@ -185,6 +189,8 @@ def make_mailbox_tool_handlers(
                 str(args.get("letter_id") or ""),
                 mailbox_dir=mailbox_dir,
                 now_utc=_now(),
+                opened_via=opened_via,
+                opened_actor_ref=opened_actor_ref,
             )
         except (FileNotFoundError, ValueError) as exc:
             return {"ok": False, "status": "refused", "error": str(exc)}

@@ -47,6 +47,7 @@ from zoneinfo import ZoneInfo
 from companion.auth import default_primary_speaker, normalize_username
 from companion.config import ModelsConfig, load_companion_config, load_models_config
 from companion.engine.clock import build_clock_block
+from companion.engine.raw_model_logs import make_tick_id
 from companion.guards.chip_policy import resolve_background_chip
 from companion.guards.db import arm_once, finish, open_locks_db
 from companion.guards.dedupe import action_key, claim_once
@@ -100,6 +101,7 @@ class MailboxCycleResult:
     endpoint: str
     prompt_tokens: int
     completion_tokens: int
+    tick_id: str = ""
 
 
 def _utc_now(now_utc: dt.datetime | None = None) -> dt.datetime:
@@ -374,6 +376,7 @@ def run_mailbox_cycle(
     clock_fn = now_fn if now_fn is not None else (lambda: dt.datetime.now(dt.timezone.utc))
     now_utc = _utc_now(clock_fn())
     now_epoch = now_utc.timestamp()
+    tick_id = make_tick_id("mailbox", now_utc=now_utc)
 
     cfg = models_cfg if models_cfg is not None else load_models_config()
     companion_cfg = load_companion_config(companion_cfg_path)
@@ -432,6 +435,7 @@ def run_mailbox_cycle(
                 endpoint=tier.endpoint,
                 prompt_tokens=0,
                 completion_tokens=0,
+                tick_id=tick_id,
             )
 
     # 2. Kill switch & workload budget check BEFORE any disk/LLM work (0 calls).
@@ -453,6 +457,7 @@ def run_mailbox_cycle(
             endpoint=tier.endpoint,
             prompt_tokens=0,
             completion_tokens=0,
+            tick_id=tick_id,
         )
 
     # 3. Near-free preflight: pure disk stat/count, 0 LLM calls when nothing is pending
@@ -493,6 +498,7 @@ def run_mailbox_cycle(
             stats_dir=effective_stats,
             now_utc=now_utc,
             extra={
+                "tick_id": tick_id,
                 "had_pending": True,
                 "inhouse_unopened": inhouse_unopened,
                 "external_unopened_hidden": ext_hidden,
@@ -502,8 +508,9 @@ def run_mailbox_cycle(
         log_companion_event(
             category="mailbox",
             level="info",
-            message=f"Mailbox wake ({trigger}) -> deferred_pending_reply (pending=True, calls=0)",
+            message=f"Mailbox wake ({trigger}, tick_id={tick_id}) -> deferred_pending_reply (pending=True, calls=0)",
             detail={
+                "tick_id": tick_id,
                 "trigger": trigger,
                 "had_pending": True,
                 "inhouse_unopened": inhouse_unopened,
@@ -525,6 +532,7 @@ def run_mailbox_cycle(
             endpoint=tier.endpoint,
             prompt_tokens=0,
             completion_tokens=0,
+            tick_id=tick_id,
         )
     if skip_when_no_unopened and not had_pending and trigger != "manual":
         record_decision_event(
@@ -541,6 +549,7 @@ def run_mailbox_cycle(
             stats_dir=effective_stats,
             now_utc=now_utc,
             extra={
+                "tick_id": tick_id,
                 "had_pending": False,
                 "inhouse_unopened": inhouse_unopened,
                 "external_unopened_hidden": ext_hidden,
@@ -550,8 +559,9 @@ def run_mailbox_cycle(
         log_companion_event(
             category="mailbox",
             level="info",
-            message=f"Mailbox wake ({trigger}) -> skipped_empty (pending=False, calls=0)",
+            message=f"Mailbox wake ({trigger}, tick_id={tick_id}) -> skipped_empty (pending=False, calls=0)",
             detail={
+                "tick_id": tick_id,
                 "trigger": trigger,
                 "had_pending": False,
                 "inhouse_unopened": inhouse_unopened,
@@ -573,6 +583,7 @@ def run_mailbox_cycle(
             endpoint=tier.endpoint,
             prompt_tokens=0,
             completion_tokens=0,
+            tick_id=tick_id,
         )
 
     locks_con = open_locks_db(locks_db_path)
@@ -590,6 +601,7 @@ def run_mailbox_cycle(
                 endpoint=tier.endpoint,
                 prompt_tokens=0,
                 completion_tokens=0,
+                tick_id=tick_id,
             )
         mb_locked = True
 
@@ -623,6 +635,8 @@ def run_mailbox_cycle(
             base_dir=base_dir,
             include_unopened_flag=show_unopened_count_on_wake,
             inhouse_only_fn=lambda: not outbound_mode_active,
+            opened_via="pulse",
+            opened_actor_ref=tick_id,
         )
         base_diary_handler = make_read_diary_tool_handler(
             diary_dir=effective_diary,
@@ -1083,6 +1097,7 @@ def run_mailbox_cycle(
             stats_dir=effective_stats,
             now_utc=now_utc,
             extra={
+                "tick_id": tick_id,
                 "had_pending": had_pending,
                 "actions_taken": list(actions_final),
             },
@@ -1091,10 +1106,11 @@ def run_mailbox_cycle(
             category="mailbox",
             level="info",
             message=(
-                f"Mailbox wake ({trigger}) -> {final_reason} "
+                f"Mailbox wake ({trigger}, tick_id={tick_id}) -> {final_reason} "
                 f"(pending={had_pending}, actions={','.join(actions_final)}, calls={llm_calls})"
             ),
             detail={
+                "tick_id": tick_id,
                 "trigger": trigger,
                 "had_pending": had_pending,
                 "actions_taken": list(actions_final),
@@ -1114,6 +1130,7 @@ def run_mailbox_cycle(
             endpoint=tier.endpoint,
             prompt_tokens=total_pt,
             completion_tokens=total_ct,
+            tick_id=tick_id,
         )
     finally:
         if mb_locked:
