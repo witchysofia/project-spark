@@ -597,7 +597,7 @@ def test_turn_loop_mounts_scaffold_tools_for_primary_only(tmp_path: Path) -> Non
     )
 
     scaffold_names = {s["name"] for s in SCAFFOLD_TOOL_SCHEMAS}
-    assert len(scaffold_names) == 6
+    assert len(scaffold_names) == 7
 
     g_schemas, g_handlers = _make_default_tool_handlers(
         speaker=guest, block_filter=_make_block_filter(guest), **common
@@ -610,3 +610,107 @@ def test_turn_loop_mounts_scaffold_tools_for_primary_only(tmp_path: Path) -> Non
     )
     assert scaffold_names.issubset({s["name"] for s in p_schemas})
     assert scaffold_names.issubset(set(p_handlers.keys()))
+
+
+def test_search_scaffold_files_literal_chunks_caps_and_security(tmp_path: Path) -> None:
+    """`sug_8a285ce9e8e2`: literal search returns 200-line chunks, skips binaries/>1MB, enforces caps & denylist."""
+    from companion.security import TurnTaintState
+    from companion.tools.scaffold_read import MAX_SPAN_LINES, search_scaffold_files
+
+    repo = _seed_mini_repo(tmp_path)
+    logs_dir = tmp_path / "logs"
+
+    # Multi-chunk file (>200 lines) + long line + binary & >1MB skipped files
+    long_lines = [f"line_{i} = 'ok'" for i in range(1, 265)]
+    long_lines[4] = "TARGET_MARKER_ALPHA = 1"  # L5 (chunk 1: L1-L200)
+    long_lines[189] = "x = '" + ("p" * 240) + "TARGET_MARKER_ALPHA_TAIL'"  # L190 (>200 chars, match near end)
+    long_lines[224] = "second_chunk = TARGET_MARKER_ALPHA"  # L225 (chunk 2: L201-L264)
+    (repo / "companion" / "engine" / "chunked.py").write_text(
+        "\n".join(long_lines) + "\n", encoding="utf-8"
+    )
+    (repo / "companion" / "engine" / "binary.dat").write_bytes(
+        b"\x89PNG\x00TARGET_MARKER_ALPHA\x00\xff\xfe"
+    )
+    (repo / "companion" / "engine" / "huge.txt").write_text(
+        ("TARGET_MARKER_ALPHA\n" * 60_000), encoding="utf-8"  # > 1 MB
+    )
+    # Denied .env also contains marker, MUST NEVER be searched or returned
+    (repo / ".env").write_text("SECRET_TARGET_MARKER_ALPHA=shh\n", encoding="utf-8")
+
+    res = search_scaffold_files(
+        "target_marker_alpha",
+        prefix="companion",
+        repo_dir=repo,
+        logs_dir=logs_dir,
+        turn_id="t-search-1",
+    )
+    assert res["ok"] is True
+    assert res["chunk_size_lines"] == MAX_SPAN_LINES == 200
+    assert res["files_matched"] == 1
+    assert res["files_skipped"] == 2
+    assert res["total_matches"] == 3
+    assert res["returned_matches"] == 3
+    assert res["hidden_matches"] == 0
+    assert res["truncated"] is False
+    assert res["per_file_counts"] == {"companion/engine/chunked.py": 3}
+
+    # Long line preview preserves the matched tail within <=200 chars
+    hit_long = [m for m in res["matches"] if m["line_number"] == 190][0]
+    assert len(hit_long["line"]) <= 200
+    assert "TARGET_MARKER_ALPHA_TAIL" in hit_long["line"]
+
+    # Matching chunks plug straight into read_scaffold_span cleanly
+    assert len(res["matching_chunks"]) == 2
+    c1, c2 = res["matching_chunks"]
+    assert (c1["start_line"], c1["end_line"], c1["match_count"]) == (1, 200, 2)
+    assert (c2["start_line"], c2["end_line"], c2["match_count"]) == (201, 264, 1)
+    span2 = read_scaffold_span(
+        c2["path"],
+        start_line=c2["start_line"],
+        end_line=c2["end_line"],
+        repo_dir=repo,
+        logs_dir=logs_dir,
+    )
+    assert span2["ok"] is True
+    assert span2["truncated"] is False
+    assert "TARGET_MARKER_ALPHA" in span2["content"]
+
+    # Loud truncation on max_matches=1
+    capped = search_scaffold_files(
+        "TARGET_MARKER_ALPHA",
+        case_sensitive=True,
+        max_matches=1,
+        repo_dir=repo,
+        logs_dir=logs_dir,
+    )
+    assert capped["total_matches"] == 3
+    assert capped["returned_matches"] == 1
+    assert capped["hidden_matches"] == 2
+    assert capped["truncated"] is True
+    assert capped["per_file_counts"] == {"companion/engine/chunked.py": 3}
+
+    ann_hit = annotate_tool_result("search_scaffold_files", {"query": "TARGET_MARKER_ALPHA"}, capped)
+    assert ann_hit["outcome_state"] == "SUCCEEDED (READ-ONLY)"
+    assert "2 hidden" in ann_hit["result_line"]
+
+    miss = search_scaffold_files("DOES_NOT_EXIST_XYZ", repo_dir=repo, logs_dir=logs_dir)
+    ann_miss = annotate_tool_result("search_scaffold_files", {"query": "DOES_NOT_EXIST_XYZ"}, miss)
+    assert ann_miss["outcome_state"] == "RAN BUT FOUND NOTHING / NO-OP"
+    assert "0 matches" in ann_miss["result_line"]
+
+    # Denied roots refused cleanly + tainted turn still permits read-only scaffold search
+    for denied in (".env", "data/diary", "data/mailbox", "../outside"):
+        d_res = search_scaffold_files("anything", prefix=denied, repo_dir=repo, logs_dir=logs_dir)
+        assert d_res["ok"] is False
+        assert d_res["status"] == "refused"
+
+    taint = TurnTaintState()
+    taint.mark_tainted("https://untrusted.example")
+    action, _ = taint.check_tool_write("search_scaffold_files")
+    assert action == "allow"
+
+    # Audit log recorded calls under scaffold_read without leaking matched line bodies
+    sec_logs = read_logs(source="companion", category="scaffold_read", logs_dir=logs_dir)
+    events = sec_logs.get("companion_events") or []
+    assert any(e.get("detail", {}).get("tool") == "search_scaffold_files" for e in events)
+    assert "pppppppppp" not in json.dumps(events)

@@ -9,7 +9,8 @@ Hard Security Guarantees:
 - `Path.resolve(strict=True)` is ALWAYS executed BEFORE allowlist prefix checks
   so symlinks / directory junctions escaping allowlisted roots or targeting
   `.env` / `data/diary/` / `data/nightmares/` / `data/db/` are hard-refused.
-- No tree-wide regex/glob text search tool (prevents token-flood scraping).
+- Zero tree-wide regex/glob text search tool (`search_scaffold_files` uses bounded literal
+  substring matching with file-size, binary, and result caps under the same strict gate).
 - Every call (allowed or refused) is audit-logged to `data/logs/companion.jsonl`
   under `category="scaffold_read"` without ever logging secrets or file bodies.
 """
@@ -70,6 +71,11 @@ MAX_LIST_ENTRIES: int = 200
 MAX_SPAN_LINES: int = 200
 MAX_SPAN_CHARS: int = 24_000
 MAX_SYMBOL_MATCHES: int = 30
+DEFAULT_SEARCH_MATCHES: int = 50
+MAX_SEARCH_MATCHES: int = 200
+MAX_SEARCH_CHUNKS: int = 50
+MAX_SEARCH_FILE_BYTES: int = 1_000_000
+MAX_SEARCH_LINE_CHARS: int = 200
 MAX_CITATIONS_PER_CALL: int = 50
 MAX_RECENT_TELEMETRY: int = 50
 
@@ -728,6 +734,204 @@ def lookup_scaffold_symbol(
         "total_matches": total,
         "truncated": truncated,
         "cap_reason": "max_matches_cap" if truncated else "",
+    }
+
+
+def _format_match_preview(line: str, needle: str, *, case_sensitive: bool) -> str:
+    """Return a trimmed <=200-char preview of `line` keeping the matched substring visible."""
+    clean = line.strip()
+    if len(clean) <= MAX_SEARCH_LINE_CHARS:
+        return clean
+    hay = clean if case_sensitive else clean.casefold()
+    pos = hay.find(needle)
+    if pos < 0 or pos + len(needle) <= MAX_SEARCH_LINE_CHARS - 1:
+        return clean[: MAX_SEARCH_LINE_CHARS - 1].rstrip() + "…"
+    half = max(40, (MAX_SEARCH_LINE_CHARS - len(needle)) // 2)
+    start = max(0, pos - half)
+    end = min(len(clean), start + MAX_SEARCH_LINE_CHARS - 2)
+    start = max(0, end - (MAX_SEARCH_LINE_CHARS - 2))
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(clean) else ""
+    return f"{prefix}{clean[start:end]}{suffix}"
+
+
+def search_scaffold_files(
+    query: str,
+    *,
+    prefix: str = "",
+    max_matches: int = DEFAULT_SEARCH_MATCHES,
+    case_sensitive: bool = False,
+    repo_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    turn_id: str = "",
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Literal UTF-8 substring search over allowlisted scaffold files with 200-line chunk addresses.
+
+    Reuses `_iter_allowlisted_files` verbatim so denied roots, secrets, and symlinks remain strictly blocked.
+    Never reads or modifies live runtime data outside allowlisted text roots.
+    """
+    raw_q = str(query or "")
+    if not raw_q.strip() or "\n" in raw_q or "\r" in raw_q:
+        err = "query must be a non-empty single-line search string"
+        _audit_log(
+            tool="search_scaffold_files",
+            status="refused",
+            detail={"query": raw_q[:80], "prefix": str(prefix or ""), "error": err},
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=now_utc,
+        )
+        return {"ok": False, "status": "refused", "error": err}
+
+    try:
+        cap_raw = int(DEFAULT_SEARCH_MATCHES if max_matches is None else max_matches)
+    except (TypeError, ValueError):
+        err = "max_matches must be a positive integer"
+        _audit_log(
+            tool="search_scaffold_files",
+            status="refused",
+            detail={"query": raw_q[:80], "prefix": str(prefix or ""), "error": err},
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=now_utc,
+        )
+        return {"ok": False, "status": "refused", "error": err}
+
+    cap = max(1, min(cap_raw, MAX_SEARCH_MATCHES))
+    cs = bool(case_sensitive)
+    needle = raw_q if cs else raw_q.casefold()
+
+    repo_root = _resolve_repo_root(repo_dir)
+    try:
+        files = _iter_allowlisted_files(repo_root, prefix=prefix)
+    except (ScaffoldAccessError, ValueError) as exc:
+        _audit_log(
+            tool="search_scaffold_files",
+            status="refused",
+            detail={"query": raw_q[:80], "prefix": str(prefix or ""), "error": str(exc)},
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=now_utc,
+        )
+        return {"ok": False, "status": "refused", "error": str(exc)}
+
+    files_searched = 0
+    files_matched = 0
+    files_skipped = 0
+    total_matches = 0
+    matches: list[dict[str, Any]] = []
+    per_file_counts: dict[str, int] = {}
+    matching_chunks: list[dict[str, Any]] = []
+    total_chunks = 0
+
+    for fp, rel in files:
+        try:
+            st_size = fp.stat().st_size
+        except OSError:
+            files_skipped += 1
+            continue
+        if st_size > MAX_SEARCH_FILE_BYTES:
+            files_skipped += 1
+            continue
+        try:
+            raw_bytes = fp.read_bytes()
+        except OSError:
+            files_skipped += 1
+            continue
+        if b"\x00" in raw_bytes[:8192]:
+            files_skipped += 1
+            continue
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            files_skipped += 1
+            continue
+
+        files_searched += 1
+        lines = text.splitlines()
+        total_lines = len(lines)
+        file_hits = 0
+        chunk_counts: dict[int, int] = {}
+
+        for ln_no, line in enumerate(lines, start=1):
+            hay = line if cs else line.casefold()
+            if needle not in hay:
+                continue
+            file_hits += 1
+            chunk_idx = ((ln_no - 1) // MAX_SPAN_LINES) + 1
+            chunk_counts[chunk_idx] = chunk_counts.get(chunk_idx, 0) + 1
+            if len(matches) < cap:
+                c_start = (chunk_idx - 1) * MAX_SPAN_LINES + 1
+                c_end = min(total_lines, chunk_idx * MAX_SPAN_LINES)
+                matches.append(
+                    {
+                        "path": rel,
+                        "line_number": ln_no,
+                        "line": _format_match_preview(line, needle, case_sensitive=cs),
+                        "chunk_start": c_start,
+                        "chunk_end": c_end,
+                    }
+                )
+
+        if file_hits > 0:
+            files_matched += 1
+            total_matches += file_hits
+            per_file_counts[rel] = file_hits
+            for c_idx, c_hits in sorted(chunk_counts.items()):
+                total_chunks += 1
+                if len(matching_chunks) < MAX_SEARCH_CHUNKS:
+                    matching_chunks.append(
+                        {
+                            "path": rel,
+                            "start_line": (c_idx - 1) * MAX_SPAN_LINES + 1,
+                            "end_line": min(total_lines, c_idx * MAX_SPAN_LINES),
+                            "match_count": c_hits,
+                        }
+                    )
+
+    returned_matches = len(matches)
+    hidden_matches = max(0, total_matches - returned_matches)
+    truncated = hidden_matches > 0
+
+    _audit_log(
+        tool="search_scaffold_files",
+        status="ok",
+        detail={
+            "query": raw_q[:120],
+            "prefix": str(prefix or ""),
+            "case_sensitive": cs,
+            "files_searched": files_searched,
+            "files_matched": files_matched,
+            "files_skipped": files_skipped,
+            "total_matches": total_matches,
+            "returned_matches": returned_matches,
+            "truncated": truncated,
+        },
+        logs_dir=logs_dir,
+        turn_id=turn_id,
+        now_utc=now_utc,
+    )
+
+    return {
+        "ok": True,
+        "evidence": "MEASURED",
+        "query": raw_q,
+        "prefix": str(prefix or ""),
+        "case_sensitive": cs,
+        "chunk_size_lines": MAX_SPAN_LINES,
+        "files_searched": files_searched,
+        "files_matched": files_matched,
+        "files_skipped": files_skipped,
+        "total_matches": total_matches,
+        "returned_matches": returned_matches,
+        "hidden_matches": hidden_matches,
+        "truncated": truncated,
+        "cap_reason": "max_matches_cap" if truncated else "",
+        "per_file_counts": per_file_counts,
+        "matching_chunks": matching_chunks,
+        "chunks_truncated": total_chunks > len(matching_chunks),
+        "matches": matches,
     }
 
 
@@ -1608,6 +1812,38 @@ SCAFFOLD_TOOL_SCHEMAS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "search_scaffold_files",
+        "description": (
+            "Read-only primary-only tool: literal UTF-8 substring search across allowlisted scaffold "
+            "source/config/test files under the exact same access gate as `read_scaffold_span`. "
+            "Skips binaries and >1 MB files; returns repo-relative paths, 1-based line numbers, "
+            "~200-char line previews, `per_file_counts`, loud totals, and 200-line `matching_chunks` "
+            "ready for `read_scaffold_span`."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Non-empty literal single-line substring to search for.",
+                },
+                "prefix": {
+                    "type": "string",
+                    "description": "Optional allowlisted subpath filter (e.g. 'companion/engine').",
+                },
+                "max_matches": {
+                    "type": "integer",
+                    "description": "Max match rows to return (1-200, default 50; total counts always accurate).",
+                },
+                "case_sensitive": {
+                    "type": "boolean",
+                    "description": "Optional case sensitivity flag (default false).",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+    {
         "name": "list_env_var_names",
         "description": (
             "Read-only primary-only tool: list environment variable NAMES configured in `.env`, "
@@ -1710,6 +1946,20 @@ def make_scaffold_tool_handlers(
         "lookup_scaffold_symbol": lambda args: lookup_scaffold_symbol(
             symbol_name=str(args.get("symbol_name") or ""),
             path=str(args.get("path") or ""),
+            repo_dir=repo_dir,
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=_now(),
+        ),
+        "search_scaffold_files": lambda args: search_scaffold_files(
+            query=str(args.get("query") or ""),
+            prefix=str(args.get("prefix") or ""),
+            max_matches=(
+                int(args["max_matches"])
+                if args.get("max_matches") is not None
+                else DEFAULT_SEARCH_MATCHES
+            ),
+            case_sensitive=bool(args.get("case_sensitive", False)),
             repo_dir=repo_dir,
             logs_dir=logs_dir,
             turn_id=turn_id,

@@ -652,6 +652,31 @@ def annotate_tool_result(
             )
         return out
 
+    if tool_name == "search_scaffold_files":
+        total_m = int(out.get("total_matches") or 0)
+        ret_m = int(out.get("returned_matches") or len(out.get("matches") or []))
+        files_searched = int(out.get("files_searched") or 0)
+        files_matched = int(out.get("files_matched") or 0)
+        hidden_m = int(out.get("hidden_matches") or 0)
+        if total_m == 0:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = (
+                f"RAN BUT FOUND NOTHING / NO-OP: 0 matches for {out.get('query', '')!r} "
+                f"across {files_searched} scaffold file(s)"
+            )
+        else:
+            trunc_part = (
+                f" (truncated; showing {ret_m}, {hidden_m} hidden)"
+                if out.get("truncated")
+                else ""
+            )
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): found {total_m} match(es) for {out.get('query', '')!r} "
+                f"across {files_matched} file(s){trunc_part}"
+            )
+        return out
+
     if tool_name == "list_env_var_names":
         cnt = int(out.get("count") or len(out.get("variables") or []))
         out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
