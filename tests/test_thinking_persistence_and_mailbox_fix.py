@@ -1,5 +1,5 @@
 """Tests for `sug_b6987830f343` (mailbox_queue_letter result_line) and
-`sug_d754e4361c95` (7-day native thinking persistence gated behind mistake records).
+`sug_d754e4361c95` / `sug_21dd1f7544f8` (30-day native thinking persistence & mistake-gated retrieval).
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from companion.memory.thinking_store import (
     attach_thinking,
     make_thinking_tool_handlers,
     prune_expired_thinking,
-    read_thinking,
+    read_mistake_thinking,
     save_ephemeral_thinking,
 )
 from companion.tools.scaffold_read import read_scaffold_span
@@ -167,22 +167,32 @@ def test_thinking_store_retention_pinning_and_mistake_gate(tmp_path: Path) -> No
     assert not p_old.exists()
     assert p_fresh.exists()
 
+    # Still alive at 10 days (30-day retention window); expires after THINKING_RETENTION_DAYS + 1
+    assert (
+        prune_expired_thinking(
+            thinking_dir=thinking_dir,
+            now_utc=t0 + dt.timedelta(days=10),
+        )
+        == 0
+    )
+    assert p_fresh.exists()
+
     removed_later = prune_expired_thinking(
         thinking_dir=thinking_dir,
-        now_utc=t0 + dt.timedelta(days=10),
+        now_utc=t0 + dt.timedelta(days=THINKING_RETENTION_DAYS + 1),
     )
     assert removed_later >= 1
     assert not p_fresh.exists()
 
-    # read_thinking requires existing mistake_id and reads ONLY pinned traces (never unpinned turn_fresh)
+    # read_mistake_thinking requires existing mistake_id and reads ONLY pinned traces (never unpinned turn_fresh)
     with pytest.raises(KeyError):
-        read_thinking(
+        read_mistake_thinking(
             "mistake-does-not-exist",
             thinking_dir=thinking_dir,
             library_dir=library_dir,
         )
 
-    unpinned_lookup = read_thinking(
+    unpinned_lookup = read_mistake_thinking(
         entry_id,
         "turn_fresh",
         thinking_dir=thinking_dir,
@@ -191,7 +201,7 @@ def test_thinking_store_retention_pinning_and_mistake_gate(tmp_path: Path) -> No
     assert unpinned_lookup["status"] == "not_found"
     assert unpinned_lookup["found"] is False
 
-    pinned_res = read_thinking(
+    pinned_res = read_mistake_thinking(
         entry_id,
         thinking_dir=thinking_dir,
         library_dir=library_dir,
@@ -225,7 +235,8 @@ def test_thinking_security_walls_scaffold_changelog_and_guest(tmp_path: Path) ->
         library_dir=data_dir / "library",
     )
     assert guest_handlers["attach_thinking"]({"mistake_id": "x", "turn_ids": ["t1"]})["status"] == "refused"
-    assert guest_handlers["read_thinking"]({"mistake_id": "x"})["status"] == "refused"
+    assert guest_handlers["read_mistake_thinking"]({"mistake_id": "x"})["status"] == "refused"
+    assert guest_handlers["read_session_thinking"]({})["status"] == "refused"
 
 
 def test_run_turn_persists_ephemeral_thinking_for_primary_only(tmp_path: Path) -> None:
@@ -359,7 +370,7 @@ def test_reflection_mistakes_action_supports_attach_thinking_turn_ids(tmp_path: 
     assert out_item["status"] == "updated"
     assert out_item["thinking_attachment"]["status"] == "ok"
     assert out_item["thinking_attachment"]["attached"] == ["turn_refl_1"]
-    read_back = read_thinking("mistake-reflected-1", thinking_dir=thinking_dir, library_dir=library_dir)
+    read_back = read_mistake_thinking("mistake-reflected-1", thinking_dir=thinking_dir, library_dir=library_dir)
     assert read_back["status"] == "ok"
     assert read_back["artifacts"][0]["turn_id"] == "turn_refl_1"
 

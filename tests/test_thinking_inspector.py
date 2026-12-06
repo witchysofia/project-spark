@@ -463,7 +463,7 @@ class TestThinkingSidebarInspector:
         assert 'data-thinking-summary-badge' in drawer_html
         assert ">summary<" in drawer_html
 
-        # 2. Debug disabled: primary turns still request includeThoughts for 7-day persistence
+        # 2. Debug disabled: primary turns still request includeThoughts for 30-day persistence
         # (`sug_d754e4361c95`), while SSE thought events and the thinking drawer remain hidden.
         with override_settings(COMPANION_NATIVE_THINKING_DEBUG=False):
             client.post(
