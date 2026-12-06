@@ -605,3 +605,127 @@ class TestUsageDashboardViewsAndAuth:
                     changelog_path=entities_dir / slug / "data" / "changelog.json"
                 )
                 assert any(e.source == "rate_table_update" for e in cl_evs)
+
+            # Guest blocked from budget update POST
+            assert guest_client.post("/house/usage/budgets/save/", {}).status_code == 403
+            assert guest_client.post("/e/azoth/usage/budgets/save/", {}).status_code == 403
+
+            # Edit self_reflection cap for 'azoth' only via /house/usage/budgets/save/
+            r_save_cap = primary_client.post(
+                "/house/usage/budgets/save/",
+                {
+                    "target_entity": "azoth",
+                    "cap__self_reflection__daily_input": "900000",
+                    "cap__self_reflection__daily_output": "120000",
+                    "cap__self_reflection__monthly_input": "15000000",
+                    "cap__self_reflection__monthly_output": "2000000",
+                    "cap__self_reflection__mode": "observe",
+                },
+                HTTP_HX_REQUEST="true",
+            )
+            assert r_save_cap.status_code == 200
+            saved_html = r_save_cap.content.decode("utf-8")
+            assert "Saved Azoth workload ceilings" in saved_html
+            assert "Daily Spend" in saved_html
+            assert "Monthly Spend" in saved_html
+
+            from companion.guards.workload_budgets import check_workload_budget, WORKLOAD_BUDGETS
+
+            az_chk = check_workload_budget(
+                "self_reflection",
+                stats_dir=entities_dir / "azoth" / "data" / "stats",
+                switches_dir=entities_dir / "azoth" / "data" / "switches",
+            )
+            sec_chk = check_workload_budget(
+                "self_reflection",
+                stats_dir=entities_dir / "second" / "data" / "stats",
+                switches_dir=entities_dir / "second" / "data" / "switches",
+            )
+            assert az_chk.daily_input_cap == 900_000
+            assert az_chk.daily_output_cap == 120_000
+            assert az_chk.monthly_input_cap == 15_000_000
+            assert az_chk.monthly_output_cap == 2_000_000
+            assert az_chk.mode == "observe"
+            # Second resident & code defaults remain untouched
+            assert sec_chk.daily_input_cap == WORKLOAD_BUDGETS["self_reflection"].daily_input_cap
+            assert WORKLOAD_BUDGETS["self_reflection"].daily_input_cap == 500_000
+
+
+def test_workload_daily_and_monthly_spend_columns_use_utc_day_and_month(tmp_path: Path) -> None:
+    from companion.memory.cache_telemetry import record_cache_telemetry_event
+
+    data_dir = tmp_path / "data"
+    cfg_dir = tmp_path / "config"
+    stats_dir = data_dir / "stats"
+    switches_dir = data_dir / "switches"
+    rates_path = cfg_dir / "model_rates.json"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    append_model_rate_entry(
+        provider="openai_compatible",
+        model="deepseek-flash",
+        effective_from="2026-01-01T00:00:00Z",
+        currency="USD",
+        input_uncached_per_mtok="1.0",
+        input_cached_per_mtok="0.1",
+        output_per_mtok="2.0",
+        note="Simple exact math rate",
+        recorded_by="sofia",
+        rates_path=rates_path,
+    )
+
+    now = dt.datetime(2026, 12, 6, 12, 0, 0, tzinfo=dt.timezone.utc)
+    # Earlier this month (not today): 1M uncached input = $1.00
+    record_cache_telemetry_event(
+        turn_id="sr_1",
+        session_id="",
+        session_turn_index=0,
+        round_index=0,
+        chip_id="cheap",
+        endpoint="https://example.invalid/v1",
+        provider="openai_compatible",
+        model="deepseek-flash",
+        operation="self_reflection",
+        prompt_tokens=1_000_000,
+        completion_tokens=0,
+        cache_read_tokens=0,
+        uncached_input_tokens=1_000_000,
+        stats_dir=stats_dir,
+        now_utc=dt.datetime(2026, 12, 2, 10, 0, 0, tzinfo=dt.timezone.utc),
+    )
+    # Today (UTC): 500k output = $1.00
+    record_cache_telemetry_event(
+        turn_id="sr_2",
+        session_id="",
+        session_turn_index=0,
+        round_index=0,
+        chip_id="cheap",
+        endpoint="https://example.invalid/v1",
+        provider="openai_compatible",
+        model="deepseek-flash",
+        operation="self_reflection",
+        prompt_tokens=0,
+        completion_tokens=500_000,
+        cache_read_tokens=0,
+        uncached_input_tokens=0,
+        stats_dir=stats_dir,
+        now_utc=dt.datetime(2026, 12, 6, 9, 0, 0, tzinfo=dt.timezone.utc),
+    )
+
+    report = build_usage_dashboard_report(
+        sources=[
+            {
+                "slug": "morgana",
+                "display_name": "Morgana",
+                "stats_dir": stats_dir,
+                "switches_dir": switches_dir,
+                "turns_db_path": None,
+            }
+        ],
+        rates_path=rates_path,
+        window="24h",
+        now_utc=now,
+    )
+    wls = {w["workload_id"]: w for w in report["ceilings_by_entity"][0]["workloads"]}
+    sr = wls["self_reflection"]
+    assert sr["daily_spend_display"] == "$1.00"
+    assert sr["monthly_spend_display"] == "$2.00"
