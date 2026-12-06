@@ -20,7 +20,12 @@
 {% if open_objections %}
   {% for obj in open_objections %}
   <div class="card">
-    <div class="card-title">{{ obj.target }} ({{ obj.created_at_utc }})</div>
+    <div class="card-title" style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
+      <span>{{ obj.target }} ({{ obj.created_at_utc }})</span>
+      {% if obj.web_tainted %}
+        <span class="badge" title="Filed during a turn that read external sources{% if obj.taint_sources %}: {{ obj.taint_sources|join:', ' }}{% endif %}">external-input turn</span>
+      {% endif %}
+    </div>
     <div style="font-size: 0.85rem;">{{ obj.objection }}</div>
     {% if obj.proposed_change %}
     <div style="font-size: 0.8rem; color: var(--text-muted);">
@@ -64,7 +69,12 @@
 <h3 class="section-label" style="margin-top: 10px;">Responded</h3>
   {% for obj in responded_objections %}
   <div class="card">
-    <div class="card-title">{{ obj.target }} [{{ obj.status }}]</div>
+    <div class="card-title" style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
+      <span>{{ obj.target }} [{{ obj.status }}]</span>
+      {% if obj.web_tainted %}
+        <span class="badge" title="Filed during a turn that read external sources{% if obj.taint_sources %}: {{ obj.taint_sources|join:', ' }}{% endif %}">external-input turn</span>
+      {% endif %}
+    </div>
     <div style="font-size: 0.82rem; color: var(--text-muted);">{{ obj.objection }}</div>
     <div style="font-size: 0.82rem;"><strong>Your response:</strong> {{ obj.sofia_response }}</div>
   </div>

@@ -1871,7 +1871,8 @@ def _make_default_tool_handlers(
 
         schemas.append(FILE_DESIGN_OBJECTION_TOOL_SCHEMA)
         handlers["file_design_objection"] = make_file_design_objection_tool_handler(
-            objections_dir=objections_dir
+            objections_dir=objections_dir,
+            turn_taint=turn_taint,
         )
 
         schemas.append(READ_DESIGN_OBJECTIONS_TOOL_SCHEMA)
@@ -1881,7 +1882,8 @@ def _make_default_tool_handlers(
 
         schemas.append(FILE_SUGGESTION_TOOL_SCHEMA)
         handlers["file_suggestion"] = make_file_suggestion_tool_handler(
-            suggestions_dir=suggestions_dir
+            suggestions_dir=suggestions_dir,
+            turn_taint=turn_taint,
         )
 
         schemas.append(READ_SUGGESTIONS_TOOL_SCHEMA)
@@ -2122,6 +2124,7 @@ def _make_default_tool_handlers(
                 backups_dir=backups_dir,
                 changes_dir=changes_dir,
                 vectors_db_path=vectors_db_path,
+                turn_taint=turn_taint,
                 now_fn=now_fn,
             )
 
@@ -2438,6 +2441,7 @@ def _execute_tool_call(
     # - Hard-blocks direct live mutation tools on web-tainted turns (zero receipts).
     # - Carves out `propose_memory_update` to stage `tainted_turn: true` Pending Drafts.
     routed_tainted_draft_reason = ""
+    stamped_taint_reason = ""
     if taint_state is not None and taint_state.web_tainted:
         is_readonly_list = (
             tc.name in ("manage_threads", "manage_mistakes")
@@ -2467,8 +2471,20 @@ def _execute_tool_call(
                 }
             if policy_action == "route_to_tainted_draft":
                 routed_tainted_draft_reason = policy_reason
+            elif policy_action == "stamp":
+                stamped_taint_reason = policy_reason
 
     result = handler(tc.arguments)
+
+    if stamped_taint_reason and isinstance(result, dict):
+        if result.get("status") not in ("refused", "error") and result.get("ok") is not False:
+            taint_urls = list(taint_state.taint_sources) if taint_state is not None else []
+            result = {
+                **result,
+                "web_tainted": True,
+                "taint_sources": list(result.get("taint_sources") or taint_urls),
+                "provenance_stamp": stamped_taint_reason,
+            }
 
     if routed_tainted_draft_reason and isinstance(result, dict):
         draft_id = str(result.get("draft_id") or "").strip()

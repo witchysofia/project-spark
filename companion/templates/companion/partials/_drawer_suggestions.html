@@ -93,6 +93,9 @@
       {% if sug.participation_preference %}
         <span class="badge {% if sug.participation_preference == 'wants_review' %}has-items{% endif %}">{{ sug.participation_preference }}</span>
       {% endif %}
+      {% if sug.web_tainted %}
+        <span class="badge" title="Filed during a turn that read external sources{% if sug.taint_sources %}: {{ sug.taint_sources|join:', ' }}{% endif %}">external-input turn</span>
+      {% endif %}
     </div>
     {% if sug.triage_reason %}
     <div style="font-size: 0.8rem; margin-bottom: 4px;">
@@ -172,6 +175,9 @@
         <span class="badge has-items">pref held</span>
       {% elif sug.preference_held is False %}
         <span class="badge is-warn">pref diverged</span>
+      {% endif %}
+      {% if sug.web_tainted %}
+        <span class="badge" title="Filed during a turn that read external sources{% if sug.taint_sources %}: {{ sug.taint_sources|join:', ' }}{% endif %}">external-input turn</span>
       {% endif %}
     </div>
     {% if sug.triage_reason %}

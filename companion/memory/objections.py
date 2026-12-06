@@ -17,7 +17,7 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -45,11 +45,27 @@ def _atomic_write_text(path: Path, content: str) -> None:
         raise
 
 
+def normalize_objection_record(raw: dict[str, Any]) -> dict[str, Any]:
+    """Return a backward-compatible copy of an objection record without fabricating legacy taint."""
+    data = dict(raw)
+    raw_tainted = data.get("web_tainted")
+    data["web_tainted"] = raw_tainted if isinstance(raw_tainted, bool) else None
+    raw_sources = data.get("taint_sources")
+    data["taint_sources"] = (
+        [str(s).strip() for s in raw_sources if str(s).strip()]
+        if isinstance(raw_sources, list)
+        else []
+    )
+    return data
+
+
 def file_design_objection(
     *,
     target: str,
     objection: str,
     proposed_change: str = "",
+    web_tainted: bool | None = None,
+    taint_sources: Sequence[str] = (),
     objections_dir: str | Path | None = None,
     objection_id: str | None = None,
 ) -> dict[str, Any]:
@@ -79,6 +95,13 @@ def file_design_objection(
         "responded_at": None,
         "responded_at_utc": None,
     }
+    clean_sources = [str(s).strip() for s in (taint_sources or ()) if str(s).strip()]
+    if web_tainted is True or clean_sources:
+        record["web_tainted"] = True
+        record["taint_sources"] = clean_sources
+    elif web_tainted is False:
+        record["web_tainted"] = False
+        record["taint_sources"] = []
 
     out_dir = resolve_objections_dir(objections_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -105,6 +128,7 @@ def list_design_objections(
             continue
         if not isinstance(data, dict) or not data.get("objection_id"):
             continue
+        data = normalize_objection_record(data)
         if status is not None and data.get("status") != status:
             continue
         items.append(data)
@@ -194,21 +218,30 @@ READ_DESIGN_OBJECTIONS_TOOL_SCHEMA: dict[str, Any] = {
 def make_file_design_objection_tool_handler(
     *,
     objections_dir: str | Path | None = None,
+    turn_taint: Any = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     def _handler(args: dict[str, Any]) -> dict[str, Any]:
+        is_tainted = bool(getattr(turn_taint, "web_tainted", False)) if turn_taint is not None else None
+        t_sources = list(getattr(turn_taint, "taint_sources", ())) if is_tainted else []
         try:
             rec = file_design_objection(
                 target=str(args.get("target", "")),
                 objection=str(args.get("objection", "")),
                 proposed_change=str(args.get("proposed_change", "")),
+                web_tainted=is_tainted,
+                taint_sources=t_sources,
                 objections_dir=objections_dir,
             )
-            return {
+            out: dict[str, Any] = {
                 "status": "filed",
                 "objection_id": rec["objection_id"],
                 "target": rec["target"],
                 "created_at_utc": rec["created_at_utc"],
             }
+            if rec.get("web_tainted") is True:
+                out["web_tainted"] = True
+                out["taint_sources"] = list(rec.get("taint_sources") or [])
+            return out
         except ValueError as exc:
             return {"status": "refused", "error": str(exc)}
 

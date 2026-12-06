@@ -98,6 +98,8 @@ class Claim:
     shared_in_reachout_at: str | None = None
     origin: str = "waking_chat"
     human_reviewed: bool = False
+    web_tainted: bool | None = None
+    taint_sources: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         if self.entry_schema == "belief":
@@ -135,6 +137,12 @@ class Claim:
                 "origin": self.origin or "waking_chat",
                 "human_reviewed": bool(self.human_reviewed),
             }
+            if self.web_tainted is True:
+                data["web_tainted"] = True
+                data["taint_sources"] = list(self.taint_sources)
+            elif self.web_tainted is False:
+                data["web_tainted"] = False
+                data["taint_sources"] = []
             if self.date is not None:
                 data["date"] = self.date
             if self.topic is not None:
@@ -522,6 +530,14 @@ def parse_library_block(
                 if raw_date is not None
                 else timestamp_utc[:10]
             )
+            raw_wt = item.get("web_tainted")
+            wt_val: bool | None = raw_wt if isinstance(raw_wt, bool) else None
+            raw_tsrc = item.get("taint_sources")
+            tsrc_val: tuple[str, ...] = (
+                tuple(str(s).strip() for s in raw_tsrc if str(s).strip())
+                if isinstance(raw_tsrc, list)
+                else ()
+            )
             claims.append(
                 Claim(
                     id=cid,
@@ -542,6 +558,8 @@ def parse_library_block(
                     shared_in_reachout_at=shared_at_val,
                     origin=origin,
                     human_reviewed=human_reviewed,
+                    web_tainted=wt_val,
+                    taint_sources=tsrc_val,
                 )
             )
             continue
@@ -810,6 +828,8 @@ def _format_claim_meta(claim: Claim) -> str:
             parts.append("share_worthy")
         if claim.shared_in_reachout_at:
             parts.append(f"shared:{claim.shared_in_reachout_at}")
+        if claim.web_tainted is True:
+            parts.append("external_input_turn")
         return " | ".join(p for p in parts if p)
 
     parts = [claim.id, str(claim.evidence or ""), claim.status]

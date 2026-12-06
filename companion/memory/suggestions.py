@@ -15,7 +15,7 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +75,14 @@ def normalize_suggestion_record(raw: dict[str, Any]) -> dict[str, Any]:
     raw_held = data.get("preference_held")
     data["preference_held"] = raw_held if isinstance(raw_held, bool) else None
     data["outcome_note"] = str(data.get("outcome_note") or "").strip()
+    raw_tainted = data.get("web_tainted")
+    data["web_tainted"] = raw_tainted if isinstance(raw_tainted, bool) else None
+    raw_sources = data.get("taint_sources")
+    data["taint_sources"] = (
+        [str(s).strip() for s in raw_sources if str(s).strip()]
+        if isinstance(raw_sources, list)
+        else []
+    )
     return data
 
 
@@ -86,6 +94,8 @@ def file_suggestion(
     suggestion_class: str = "improvement",
     participation_preference: str = "wants_review",
     triage_reason: str = "",
+    web_tainted: bool | None = None,
+    taint_sources: Sequence[str] = (),
     suggestions_dir: str | Path | None = None,
     suggestion_id: str | None = None,
 ) -> dict[str, Any]:
@@ -140,6 +150,13 @@ def file_suggestion(
         "preference_held": None,
         "outcome_note": "",
     }
+    clean_sources = [str(s).strip() for s in (taint_sources or ()) if str(s).strip()]
+    if web_tainted is True or clean_sources:
+        record["web_tainted"] = True
+        record["taint_sources"] = clean_sources
+    elif web_tainted is False:
+        record["web_tainted"] = False
+        record["taint_sources"] = []
 
     out_dir = resolve_suggestions_dir(suggestions_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -403,6 +420,7 @@ READ_SUGGESTIONS_TOOL_SCHEMA: dict[str, Any] = {
 def make_file_suggestion_tool_handler(
     *,
     suggestions_dir: str | Path | None = None,
+    turn_taint: Any = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     def _handler(args: dict[str, Any]) -> dict[str, Any]:
         if any(k in args for k in ("priority", "priority_score", "score")):
@@ -417,6 +435,12 @@ def make_file_suggestion_tool_handler(
         if raw_cls is None:
             raw_cls = args.get("suggestion_class", "improvement")
         raw_pref = args.get("participation_preference", "wants_review")
+        is_tainted = bool(getattr(turn_taint, "web_tainted", False)) if turn_taint is not None else None
+        t_sources = (
+            list(getattr(turn_taint, "taint_sources", ()))
+            if is_tainted
+            else []
+        )
         try:
             rec = file_suggestion(
                 title=str(args.get("title", "")),
@@ -425,9 +449,11 @@ def make_file_suggestion_tool_handler(
                 suggestion_class=str(raw_cls),
                 participation_preference=str(raw_pref),
                 triage_reason=str(args.get("triage_reason", "")),
+                web_tainted=is_tainted,
+                taint_sources=t_sources,
                 suggestions_dir=suggestions_dir,
             )
-            return {
+            out: dict[str, Any] = {
                 "status": "filed",
                 "suggestion_id": rec["suggestion_id"],
                 "title": rec["title"],
@@ -436,6 +462,10 @@ def make_file_suggestion_tool_handler(
                 "triage_reason": rec["triage_reason"],
                 "created_at_utc": rec["created_at_utc"],
             }
+            if rec.get("web_tainted") is True:
+                out["web_tainted"] = True
+                out["taint_sources"] = list(rec.get("taint_sources") or [])
+            return out
         except ValueError as exc:
             return {"status": "refused", "error": str(exc)}
 

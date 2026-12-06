@@ -155,6 +155,8 @@ def record_reading_entry(
     human_reviewed: bool | None = None,
     topic: str | None = None,
     source_refs: Sequence[str] = (),
+    web_tainted: bool | None = None,
+    taint_sources: Sequence[str] = (),
     source: str = "reading_log",
     resolve_dns: bool = False,
     library_dir: str | Path | None = None,
@@ -273,6 +275,13 @@ def record_reading_entry(
         "origin": clean_origin,
         "human_reviewed": effective_reviewed,
     }
+    clean_taint_sources = [str(s).strip() for s in (taint_sources or ()) if str(s).strip()]
+    if web_tainted is True or clean_taint_sources:
+        entry_payload["web_tainted"] = True
+        entry_payload["taint_sources"] = clean_taint_sources
+    elif web_tainted is False:
+        entry_payload["web_tainted"] = False
+        entry_payload["taint_sources"] = []
     if topic:
         entry_payload["topic"] = topic.strip().lower()
     if source_refs:
@@ -307,7 +316,7 @@ def record_reading_entry(
         except Exception:
             pass
 
-    return {
+    out_res: dict[str, Any] = {
         "status": "recorded",
         "entry_id": entry_id,
         "change_id": applied["change_id"],
@@ -317,6 +326,10 @@ def record_reading_entry(
         "human_reviewed": effective_reviewed,
         "archived_fifo_ids": archived_ids,
     }
+    if entry_payload.get("web_tainted") is True:
+        out_res["web_tainted"] = True
+        out_res["taint_sources"] = list(entry_payload.get("taint_sources") or [])
+    return out_res
 
 
 def list_share_worthy_readings(
@@ -470,9 +483,12 @@ def make_record_reading_tool_handler(
     changes_dir: str | Path | None = None,
     vectors_db_path: str | Path | None = None,
     embedding_client: Any = None,
+    turn_taint: Any = None,
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     def _handler(args: dict[str, Any]) -> dict[str, Any]:
+        is_tainted = bool(getattr(turn_taint, "web_tainted", False)) if turn_taint is not None else None
+        t_sources = list(getattr(turn_taint, "taint_sources", ())) if is_tainted else []
         try:
             return record_reading_entry(
                 source_url=str(args.get("source_url") or ""),
@@ -483,6 +499,8 @@ def make_record_reading_tool_handler(
                 share_worthy=bool(args.get("share_worthy", False)),
                 origin=origin,
                 topic=str(args.get("topic") or "") or None,
+                web_tainted=is_tainted,
+                taint_sources=t_sources,
                 source=source,
                 library_dir=library_dir,
                 archive_dir=archive_dir,

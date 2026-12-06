@@ -39,6 +39,21 @@ DEFAULT_DIRECT_BLOCKED_TOOLS: frozenset[str] = frozenset(
     }
 )
 
+# Intake tools whose purpose is recording or reacting to external content:
+# allowed to write on web-tainted turns under the `"stamp"` verdict, atomically
+# attaching neutral provenance (`web_tainted: true`, `taint_sources: [...]`).
+# Note: `manage_scratchpad` stamps its RAM-only notes as informational provenance
+# (never counted alongside blocked controls).
+TAINT_STAMP_TOOLS: frozenset[str] = frozenset(
+    {
+        "record_reading",
+        "record_watching",
+        "file_suggestion",
+        "file_design_objection",
+        "manage_scratchpad",
+    }
+)
+
 _VALID_TAINT_POLICIES: frozenset[str] = frozenset({"block", "allow"})
 
 # Exact narrowed strip set:
@@ -226,6 +241,16 @@ class SecurityConfig:
     injection_scanner: InjectionScannerConfig = field(
         default_factory=InjectionScannerConfig
     )
+
+    def __post_init__(self) -> None:
+        clean_policy = str(self.taint_write_policy or "").strip().lower()
+        if clean_policy not in _VALID_TAINT_POLICIES:
+            raise ConfigError(
+                f"SecurityConfig 'taint_write_policy' must be one of "
+                f"{sorted(_VALID_TAINT_POLICIES)}, got {self.taint_write_policy!r}"
+            )
+        if clean_policy != self.taint_write_policy:
+            object.__setattr__(self, "taint_write_policy", clean_policy)
 
 
 def resolve_security_config_path(cfg_path: str | Path | None = None) -> Path:
@@ -795,25 +820,46 @@ class TurnTaintState:
         if clean and clean not in self.taint_sources:
             self.taint_sources.append(clean)
 
+    def _is_inhouse_mailbox_recipient(self, recipient: str) -> bool:
+        clean_recip = str(recipient or "").strip().lower()
+        if not clean_recip:
+            return False
+        try:
+            from companion.memory.mailbox import _resolve_inhouse_recipient
+
+            target_ent, _reg = _resolve_inhouse_recipient(clean_recip)
+            return target_ent is not None and bool(getattr(target_ent, "enabled", False))
+        except Exception:
+            return False
+
     def check_tool_write(
         self,
         tool_name: str,
         args: Mapping[str, Any] | None = None,
         security_cfg: SecurityConfig | None = None,
     ) -> tuple[str, str]:
-        """Return `("allow" | "block" | "route_to_tainted_draft", reason)`.
+        """Return `("allow" | "block" | "route_to_tainted_draft" | "stamp", reason)`.
 
-        When the turn is web-tainted:
-        - `propose_memory_update` is carved out as `"route_to_tainted_draft"` so the companion can
-          still stage Pending Drafts (`tainted_turn: true`) behind the primary host's UI click.
-        - Direct live mutation tools (`update_person_notes`, `update_emotions`,
-          `manage_threads`, `manage_mistakes`) are `"block"` under `taint_write_policy="block"`.
+        When the turn is web-tainted (`sug_8645560e71e1`):
+        - Policy fails closed: any `taint_write_policy != "allow"` enforces blocks.
+        - `propose_memory_update` routes to a `tainted_turn: true` Pending Draft.
+        - Commitment tools (`manage_nightmare_consent` `grant`/`renew` — NEVER blocking
+          `status` or `revoke_and_halt` under Clause VI — `review_dream_candidates` `endorse`,
+          external `mailbox_queue_letter`, `schedule_knock`, and `DEFAULT_DIRECT_BLOCKED_TOOLS`)
+          return `"block"`.
+        - `attach_thinking` returns `"allow"` strictly conditional on `turns.taint_sources_json`
+          auditability (Commit `151d582`) so every pinned trace has a resolvable origin turn.
+        - Intake tools (`record_reading`, `record_watching`, `file_suggestion`,
+          `file_design_objection`, `manage_scratchpad`) return `"stamp"` so neutral
+          provenance (`web_tainted: true`, `taint_sources`) is recorded atomically.
         """
-        _ = args
         if not self.web_tainted:
             return "allow", ""
 
         clean_tool = str(tool_name or "").strip()
+        call_args = args if isinstance(args, Mapping) else {}
+        sources_preview = ", ".join(self.taint_sources[:3]) or "external_data"
+
         if clean_tool == "propose_memory_update":
             return (
                 "route_to_tainted_draft",
@@ -821,14 +867,68 @@ class TurnTaintState:
                 "(tainted_turn=true) for the primary host's explicit approval",
             )
 
+        if clean_tool == "attach_thinking":
+            # Conditional allow: `turns.taint_sources_json` (Q3) preserves origin-turn auditability.
+            return "allow", ""
+
+        if clean_tool in TAINT_STAMP_TOOLS:
+            return (
+                "stamp",
+                f"web-tainted turn provenance recorded (sources: {sources_preview})",
+            )
+
         cfg = security_cfg if security_cfg is not None else SecurityConfig()
-        if clean_tool in self.direct_blocked_tools:
-            if cfg.taint_write_policy == "block":
-                sources_preview = ", ".join(self.taint_sources[:3]) or "external_data"
+        enforce_block = str(cfg.taint_write_policy or "").strip().lower() != "allow"
+        if not enforce_block:
+            return "allow", ""
+
+        # Clause VI highest priority: block granting or renewing nightmare standing consent
+        # during a web-tainted turn. `status` and `revoke_and_halt` are ALWAYS permitted.
+        if clean_tool == "manage_nightmare_consent":
+            act = str(call_args.get("action") or "").strip().lower()
+            if act in ("grant", "renew"):
                 return (
                     "block",
-                    f"blocked direct live write `{clean_tool}` during web-tainted turn "
-                    f"(sources: {sources_preview}); stage a reviewable Pending Draft via "
-                    "`propose_memory_update` or write in a fresh untainted turn",
+                    f"blocked `manage_nightmare_consent(action={act!r})` during web-tainted turn "
+                    f"(Clause VI protection; sources: {sources_preview}); grant or renew consent "
+                    "only in a fresh untainted turn (`status` and `revoke_and_halt` remain open)",
                 )
+            return "allow", ""
+
+        if clean_tool == "review_dream_candidates":
+            act = str(call_args.get("action") or "").strip().lower()
+            if act == "endorse":
+                return (
+                    "block",
+                    f"blocked `review_dream_candidates(action='endorse')` during web-tainted turn "
+                    f"(sources: {sources_preview}); endorse dream candidates into carryover or "
+                    "Tier 2 blocks in a fresh untainted turn",
+                )
+            return "allow", ""
+
+        if clean_tool == "mailbox_queue_letter":
+            recip = str(call_args.get("recipient") or "").strip()
+            if not self._is_inhouse_mailbox_recipient(recip):
+                return (
+                    "block",
+                    f"blocked external `mailbox_queue_letter` to {recip or 'external correspondent'!r} "
+                    f"during web-tainted turn (sources: {sources_preview}); stage external outbound "
+                    "letters in a fresh untainted turn",
+                )
+            return "allow", ""
+
+        if clean_tool == "schedule_knock":
+            return (
+                "block",
+                f"blocked `schedule_knock` during web-tainted turn (sources: {sources_preview}); "
+                "schedule attention knocks in a fresh untainted turn",
+            )
+
+        if clean_tool in self.direct_blocked_tools:
+            return (
+                "block",
+                f"blocked direct live write `{clean_tool}` during web-tainted turn "
+                f"(sources: {sources_preview}); stage a reviewable Pending Draft via "
+                "`propose_memory_update` or write in a fresh untainted turn",
+            )
         return "allow", ""

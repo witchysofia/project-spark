@@ -150,3 +150,133 @@ def test_taint_sources_json_nullable_migration_preserves_unrecorded_vs_clean(tmp
         "https://example.org/paper",
         "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
     ]
+
+
+def test_taint_gate_fail_closed_blocks_commitments_and_stamps_intake_with_drawer_badges(
+    tmp_path: Path,
+) -> None:
+    """`sug_8645560e71e1`: fail-closed config, commitment blocks, conditional attach_thinking, and full stamp persistence + UI badges."""
+    from django.template.loader import render_to_string
+
+    from companion.guards.chip_policy import ConfigError
+    from companion.memory.library import load_library_block, materialize_starter_library
+    from companion.memory.objections import (
+        list_design_objections,
+        make_file_design_objection_tool_handler,
+    )
+    from companion.memory.reading_log import make_record_reading_tool_handler
+    from companion.memory.suggestions import (
+        list_suggestions,
+        make_file_suggestion_tool_handler,
+    )
+    from companion.security.untrusted import SecurityConfig, TurnTaintState
+
+    # 1. Unrecognized taint_write_policy raises ConfigError (never silently fails open)
+    with pytest.raises(ConfigError):
+        SecurityConfig(taint_write_policy="strict_unknown")
+
+    taint = TurnTaintState()
+    taint.mark_tainted("https://arxiv.org/abs/2606.24322")
+
+    # 2. Commitment blocks
+    for tool_name, args in (
+        ("manage_nightmare_consent", {"action": "grant", "note": "yes"}),
+        ("manage_nightmare_consent", {"action": "renew", "note": "still yes"}),
+        ("review_dream_candidates", {"action": "endorse", "dream_id": "d1", "destination": "carryover"}),
+        ("mailbox_queue_letter", {"recipient": "external_penpal", "body": "Hi"}),
+        ("schedule_knock", {"reason": "Ping", "deliver_after_minutes": 15}),
+        ("update_person_notes", {"username": "host", "operation": "add_claim"}),
+    ):
+        verdict, reason = taint.check_tool_write(tool_name, args, SecurityConfig())
+        assert verdict == "block", f"{tool_name}({args}) should block, got {verdict!r}"
+        assert reason
+
+    # Clause VI: status and revoke_and_halt are NEVER blocked on tainted turns; list/reject/attach_thinking stay open
+    for tool_name, args in (
+        ("manage_nightmare_consent", {"action": "status"}),
+        ("manage_nightmare_consent", {"action": "revoke_and_halt"}),
+        ("review_dream_candidates", {"action": "list"}),
+        ("review_dream_candidates", {"action": "reject", "dream_id": "d1"}),
+        ("attach_thinking", {"turn_ids": ["t1"], "mistake_id": "m1"}),
+    ):
+        verdict, _ = taint.check_tool_write(tool_name, args, SecurityConfig())
+        assert verdict == "allow", f"{tool_name}({args}) should allow, got {verdict!r}"
+
+    # 3. Intake tools get `stamp` verdict and actually persist provenance on disk + render in drawers
+    for tool_name in (
+        "record_reading",
+        "record_watching",
+        "file_suggestion",
+        "file_design_objection",
+        "manage_scratchpad",
+    ):
+        verdict, _ = taint.check_tool_write(tool_name, {}, SecurityConfig())
+        assert verdict == "stamp"
+
+    sug_dir = tmp_path / "suggestions"
+    # Write a legacy suggestion without web_tainted -> migration-tolerant None (not False!)
+    sug_dir.mkdir(parents=True, exist_ok=True)
+    (sug_dir / "sug_legacy0001.json").write_text(
+        json.dumps({"suggestion_id": "sug_legacy0001", "status": "open", "title": "Old", "suggestion": "Body"}),
+        encoding="utf-8",
+    )
+    sug_fn = make_file_suggestion_tool_handler(suggestions_dir=sug_dir, turn_taint=taint)
+    sug_res = sug_fn(
+        {
+            "title": "Stamped suggestion",
+            "suggestion": "Observed while reading paper.",
+            "class": "improvement",
+            "participation_preference": "wants_review",
+            "triage_reason": "Found during reading.",
+        }
+    )
+    assert sug_res["status"] == "filed"
+    assert sug_res["web_tainted"] is True
+    assert sug_res["taint_sources"] == ["https://arxiv.org/abs/2606.24322"]
+    all_sugs = {s["suggestion_id"]: s for s in list_suggestions(suggestions_dir=sug_dir)}
+    assert all_sugs["sug_legacy0001"]["web_tainted"] is None
+    assert all_sugs[sug_res["suggestion_id"]]["web_tainted"] is True
+
+    obj_dir = tmp_path / "objections"
+    obj_fn = make_file_design_objection_tool_handler(objections_dir=obj_dir, turn_taint=taint)
+    obj_res = obj_fn({"target": "taint gate", "objection": "Needs stamp."})
+    assert obj_res["status"] == "filed"
+    assert obj_res["web_tainted"] is True
+    all_objs = list_design_objections(objections_dir=obj_dir)
+    assert all_objs[0]["web_tainted"] is True
+    assert all_objs[0]["taint_sources"] == ["https://arxiv.org/abs/2606.24322"]
+
+    # Verify both drawers surface neutral provenance badge when stamped
+    sug_html = render_to_string(
+        "companion/partials/_drawer_suggestions.html",
+        {"open_suggestions": [all_sugs[sug_res["suggestion_id"]]], "responded_suggestions": []},
+    )
+    assert "external-input turn" in sug_html
+    obj_html = render_to_string(
+        "companion/partials/_drawer_objections.html",
+        {"open_objections": all_objs, "responded_objections": []},
+    )
+    assert "external-input turn" in obj_html
+
+    # Verify record_reading persists web_tainted + taint_sources onto reading_log.json
+    lib_dir = materialize_starter_library(tmp_path / "library")
+    rec_fn = make_record_reading_tool_handler(
+        library_dir=lib_dir,
+        archive_dir=tmp_path / "archive",
+        backups_dir=tmp_path / "backups",
+        changes_dir=tmp_path / "changes",
+        turn_taint=taint,
+    )
+    rec_res = rec_fn(
+        {
+            "source_url": "https://arxiv.org/abs/2606.24322",
+            "title": "Prompt Injection Study",
+            "summary": "Evaluated provenance tags.",
+        }
+    )
+    assert rec_res["status"] == "recorded"
+    assert rec_res["web_tainted"] is True
+    rblock = load_library_block("reading_log", library_dir=lib_dir)
+    assert rblock is not None
+    assert rblock.claims[0].web_tainted is True
+    assert rblock.claims[0].taint_sources == ("https://arxiv.org/abs/2606.24322",)
