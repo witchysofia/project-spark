@@ -437,6 +437,25 @@ def annotate_tool_result(
             else:
                 out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
                 out["result_line"] = f"RAN BUT FOUND NOTHING / NO-OP: block {out.get('block_id', '')!r} not found"
+        elif out.get("kind") == "person_archive":
+            ret = int(out.get("returned") or 0)
+            tot = int(out.get("total_archived") or 0)
+            q_str = str(out.get("query") or "").strip()
+            bid = out.get("block_id", "")
+            if q_str and ret == 0:
+                out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+                out["result_line"] = (
+                    f"RAN BUT FOUND NOTHING / NO-OP: 0 archived claim(s) matched {q_str!r} in {bid} (total={tot})"
+                )
+            elif ret == 0:
+                out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+                out["result_line"] = f"RAN BUT FOUND NOTHING / NO-OP: {bid} has 0 archived claims"
+            else:
+                out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+                out["result_line"] = (
+                    f"SUCCEEDED (READ-ONLY): loaded {ret}/{tot} archived claim(s) from {bid}"
+                    + (f" for query={q_str!r}" if q_str else "")
+                )
         else:
             out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
             out["result_line"] = f"SUCCEEDED (READ-ONLY): loaded block {out.get('block_id', '')!r}"

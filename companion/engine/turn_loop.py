@@ -636,15 +636,19 @@ READ_ONLY_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "description": (
             "Read-only Tier 2 memory tool. Load a JSON library block by ID "
             "(for example 'human', 'people/<username>', 'project', 'mistakes', 'interests', "
-            "or 'positions') when relevant."
+            "'positions', or 'people/<username>/archive' to search archived person-card claims) when relevant."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "block_id": {
                     "type": "string",
-                    "description": "Slug ID of the Tier 2 library block to load.",
-                }
+                    "description": "Slug ID of the Tier 2 library block (or 'people/<username>/archive').",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Optional case-insensitive keyword filter when reading 'people/<username>/archive'.",
+                },
             },
             "required": ["block_id"],
         },
@@ -1705,6 +1709,8 @@ def _make_default_tool_handlers(
         return load_block(
             str(args.get("block_id", "")),
             library_dir=library_dir,
+            archive_dir=archive_dir,
+            query=str(args.get("query") or ""),
             allowed_block_filter=block_filter,
             allowed_claim_filter=claim_filter,
         )

@@ -417,10 +417,37 @@ def load_block(
     block_id: str,
     *,
     library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    query: str = "",
     allowed_block_filter: Callable[[str], bool] | None = None,
     allowed_claim_filter: Callable[[str, Claim], bool] | None = None,
 ) -> dict[str, Any]:
-    """Read-only Tier 2 tool: load a library block by ID or path (`data/library/<id>.json`)."""
+    """Read-only Tier 2 tool: load a library block or `people/<username>/archive` (with optional keyword `query`)."""
+    from companion.memory.people import parse_person_archive_block_id, read_person_archive
+
+    arch_user = parse_person_archive_block_id(block_id)
+    if arch_user is not None:
+        arch_block_id = f"people/{arch_user}/archive"
+        person_scope_id = f"people/{arch_user}"
+        if allowed_block_filter is not None and not allowed_block_filter(person_scope_id):
+            available = [
+                b.id
+                for b in list_library_blocks(library_dir=library_dir)
+                if allowed_block_filter(b.id)
+            ]
+            return {
+                "found": False,
+                "block_id": arch_block_id,
+                "error": f"library block {block_id!r} is not accessible in this session",
+                "available_blocks": available,
+            }
+        return read_person_archive(
+            arch_user,
+            query=query,
+            archive_dir=archive_dir,
+            library_dir=library_dir,
+        )
+
     norm_id = normalize_block_id(block_id)
     check_id = norm_id if norm_id is not None else block_id
     if allowed_block_filter is not None and not allowed_block_filter(check_id):

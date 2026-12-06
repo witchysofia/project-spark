@@ -578,6 +578,235 @@ class TestDraftPromotion:
             backups_dir=tmp_path / "backups",
             ops_db_path=ops_db,
         )
+
+
+def test_person_card_archive_load_block_query_and_non_destructive_restore(tmp_path: Path) -> None:
+    """`sug_8fd13157460e`: reachable person-card archive (`load_block` + `query`), non-destructive `restore_claim`, and cap/collision guards."""
+    from companion.auth import SpeakerIdentity
+    from companion.engine.tool_ergonomics import annotate_tool_result
+    from companion.engine.turn_loop import _make_block_filter
+    from companion.memory.library import list_library_blocks, materialize_starter_library
+    from companion.memory.people import MAX_ACTIVE_PERSON_CLAIMS, update_person_notes
+    from companion.memory.router import CueEntry, match_cue_blocks
+
+    lib_dir = materialize_starter_library(tmp_path / "library")
+    arch_dir = tmp_path / "archive"
+    bk_dir = tmp_path / "backups"
+    chg_dir = tmp_path / "changes"
+
+    update_person_notes(
+        username="sofia",
+        operation="add_claim",
+        payload={
+            "claim": {
+                "id": "sofia-tuesday-key",
+                "text": "She keeps the spare greenhouse key by the Tuesday schedule board.",
+                "evidence": "TOLD",
+                "date": "2026-12-01",
+            }
+        },
+        is_primary_target=True,
+        library_dir=lib_dir,
+        archive_dir=arch_dir,
+        backups_dir=bk_dir,
+        changes_dir=chg_dir,
+    )
+    update_person_notes(
+        username="sofia",
+        operation="add_claim",
+        payload={
+            "claim": {
+                "id": "sofia-tea",
+                "text": "Prefers lapsang souchong in rainy weather.",
+                "evidence": "TOLD",
+                "date": "2026-12-02",
+            }
+        },
+        is_primary_target=True,
+        library_dir=lib_dir,
+        archive_dir=arch_dir,
+        backups_dir=bk_dir,
+        changes_dir=chg_dir,
+    )
+
+    update_person_notes(
+        username="sofia",
+        operation="archive_claim",
+        payload={"claim_id": "sofia-tuesday-key", "reason": "Thought schedule changed."},
+        is_primary_target=True,
+        library_dir=lib_dir,
+        archive_dir=arch_dir,
+        backups_dir=bk_dir,
+        changes_dir=chg_dir,
+    )
+
+    # 1. Read archive via load_block("people/sofia/archive") and filter by keyword `query`
+    full_arch = load_block("people/sofia/archive", library_dir=lib_dir, archive_dir=arch_dir)
+    assert full_arch["found"] is True
+    assert full_arch["total_archived"] == 1
+    e0 = full_arch["entries"][0]
+    assert e0["claim_id"] == "sofia-tuesday-key"
+    assert "greenhouse key" in e0["text"]
+    assert e0["evidence"] == "TOLD"
+    assert e0["date"] == "2026-12-01"
+    assert e0["archived_at_utc"]
+    assert e0["reason"] == "Thought schedule changed."
+
+    filtered = load_block(
+        "people/sofia/archive", query="Tuesday schedule", library_dir=lib_dir, archive_dir=arch_dir
+    )
+    assert filtered["returned"] == 1
+    miss_arch = load_block(
+        "people/sofia/archive", query="nonexistent-phrase", library_dir=lib_dir, archive_dir=arch_dir
+    )
+    assert miss_arch["returned"] == 0
+    ann_miss = annotate_tool_result("load_block", {"block_id": "people/sofia/archive", "query": "nonexistent-phrase"}, miss_arch)
+    assert ann_miss["outcome_state"] == "RAN BUT FOUND NOTHING / NO-OP"
+
+    # Archive NEVER leaks into list_library_blocks or cue matches, and guests cannot read sofia's archive
+    assert all("/archive" not in b.id for b in list_library_blocks(library_dir=lib_dir))
+    cue_hits = match_cue_blocks(
+        "archive",
+        entries=[CueEntry(id="people/sofia/archive", cues=("archive",), summary="s")],
+        library_dir=lib_dir,
+    )
+    assert cue_hits == []
+    guest = SpeakerIdentity(username="lucas", display_name="Lucas", is_primary=False)
+    denied = load_block(
+        "people/sofia/archive",
+        library_dir=lib_dir,
+        archive_dir=arch_dir,
+        allowed_block_filter=_make_block_filter(guest),
+    )
+    assert denied["found"] is False
+    assert "not accessible" in denied["error"].lower()
+
+    # 2. Restoring requires its own non-empty reason and preserves archive history non-destructively
+    with pytest.raises(ValueError, match="reason"):
+        update_person_notes(
+            username="sofia",
+            operation="restore_claim",
+            payload={"claim_id": "sofia-tuesday-key", "reason": "   "},
+            is_primary_target=True,
+            library_dir=lib_dir,
+            archive_dir=arch_dir,
+            backups_dir=bk_dir,
+            changes_dir=chg_dir,
+        )
+
+    restored = update_person_notes(
+        username="sofia",
+        operation="restore_claim",
+        payload={"claim_id": "sofia-tuesday-key", "reason": "Tuesday board still holds spare keys."},
+        is_primary_target=True,
+        library_dir=lib_dir,
+        archive_dir=arch_dir,
+        backups_dir=bk_dir,
+        changes_dir=chg_dir,
+    )
+    assert restored["diff"]["action"] == "restored"
+    assert restored["diff"]["reason"] == "Tuesday board still holds spare keys."
+    active_block = load_block("people/sofia", library_dir=lib_dir)
+    assert any(c["id"] == "sofia-tuesday-key" for c in active_block["claims"])
+
+    arch_after_restore = json.loads((arch_dir / "people_sofia_archive.json").read_text(encoding="utf-8"))
+    assert len(arch_after_restore["entries"]) == 1
+    assert arch_after_restore["entries"][0]["reason"] == "Thought schedule changed."
+    assert arch_after_restore["entries"][0]["restored_at_utc"]
+    assert arch_after_restore["entries"][0]["restore_reason"] == "Tuesday board still holds spare keys."
+
+    # 3. Archiving a claim twice creates TWO distinct archive records rather than overwriting history
+    update_person_notes(
+        username="sofia",
+        operation="archive_claim",
+        payload={"claim_id": "sofia-tuesday-key", "reason": "Replaced smart lock; keys retired."},
+        is_primary_target=True,
+        library_dir=lib_dir,
+        archive_dir=arch_dir,
+        backups_dir=bk_dir,
+        changes_dir=chg_dir,
+    )
+    arch_twice = json.loads((arch_dir / "people_sofia_archive.json").read_text(encoding="utf-8"))
+    assert len(arch_twice["entries"]) == 2
+    assert arch_twice["entries"][0]["reason"] == "Thought schedule changed."
+    assert arch_twice["entries"][1]["reason"] == "Replaced smart lock; keys retired."
+    assert arch_twice["entries"][1]["restored_at_utc"] is None
+
+    # 4. Duplicate active ID collision quotes BOTH the colliding id and existing claim's text!
+    update_person_notes(
+        username="sofia",
+        operation="add_claim",
+        payload={
+            "claim": {
+                "id": "sofia-tuesday-key",
+                "text": "New unrelated note reusing old slug.",
+                "evidence": "MEASURED",
+            }
+        },
+        is_primary_target=True,
+        library_dir=lib_dir,
+        archive_dir=arch_dir,
+        backups_dir=bk_dir,
+        changes_dir=chg_dir,
+    )
+    with pytest.raises(ValueError) as dup_exc:
+        update_person_notes(
+            username="sofia",
+            operation="restore_claim",
+            payload={"claim_id": "sofia-tuesday-key", "reason": "Check collision guard."},
+            is_primary_target=True,
+            library_dir=lib_dir,
+            archive_dir=arch_dir,
+            backups_dir=bk_dir,
+            changes_dir=chg_dir,
+        )
+    assert "sofia-tuesday-key" in str(dup_exc.value)
+    assert "New unrelated note reusing old slug." in str(dup_exc.value)
+
+    # 5. Filling card to 30 active claims refuses restore naming cap (30) without silently evicting anything
+    update_person_notes(
+        username="sofia",
+        operation="add_claim",
+        payload={"claim": {"id": "sofia-other-arch", "text": "Archived non-colliding note.", "evidence": "TOLD"}},
+        is_primary_target=True,
+        library_dir=lib_dir,
+        archive_dir=arch_dir,
+        backups_dir=bk_dir,
+        changes_dir=chg_dir,
+    )
+    update_person_notes(
+        username="sofia",
+        operation="archive_claim",
+        payload={"claim_id": "sofia-other-arch", "reason": "Making room."},
+        is_primary_target=True,
+        library_dir=lib_dir,
+        archive_dir=arch_dir,
+        backups_dir=bk_dir,
+        changes_dir=chg_dir,
+    )
+    cur_count = len(load_block("people/sofia", library_dir=lib_dir)["claims"])
+    for idx in range(cur_count, MAX_ACTIVE_PERSON_CLAIMS):
+        update_person_notes(
+            username="sofia",
+            operation="add_claim",
+            payload={"claim": {"id": f"pad-{idx}", "text": f"Padding note {idx}.", "evidence": "TOLD"}},
+            is_primary_target=True,
+            library_dir=lib_dir,
+            archive_dir=arch_dir,
+            backups_dir=bk_dir,
+            changes_dir=chg_dir,
+        )
+    with pytest.raises(ValueError, match="30"):
+        update_person_notes(
+            username="sofia",
+            operation="restore_claim",
+            payload={"claim_id": "sofia-other-arch", "reason": "Should be cap-refused."},
+            is_primary_target=True,
+            library_dir=lib_dir,
+            archive_dir=arch_dir,
+            backups_dir=bk_dir,
+            changes_dir=chg_dir,
+        )
         block_after = load_library_block("positions", library_dir=lib_dir)
         assert block_after is not None
         rendered = render_block_for_context(block_after)

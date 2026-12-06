@@ -122,33 +122,50 @@ def read_person_card(
     }
 
 
+def _resolve_person_archive_path(
+    username: str,
+    *,
+    archive_dir: str | Path | None = None,
+    library_dir: str | Path | None = None,
+) -> Path:
+    if archive_dir is not None:
+        arch_dir = Path(archive_dir)
+    elif library_dir is not None and Path(library_dir).name == "library":
+        arch_dir = Path(library_dir).parent / "archive"
+    else:
+        arch_dir = get_data_dir() / "archive"
+    return arch_dir / f"people_{username}_archive.json"
+
+
 def _append_person_archive(
     *,
     username: str,
     claim_dict: dict[str, Any],
     reason: str,
     archive_dir: str | Path | None,
+    library_dir: str | Path | None = None,
 ) -> Path:
-    arch_dir = (
-        Path(archive_dir)
-        if archive_dir is not None
-        else get_data_dir() / "archive"
+    arch_path = _resolve_person_archive_path(
+        username, archive_dir=archive_dir, library_dir=library_dir
     )
-    arch_dir.mkdir(parents=True, exist_ok=True)
-    arch_path = arch_dir / f"people_{username}_archive.json"
+    arch_path.parent.mkdir(parents=True, exist_ok=True)
     if arch_path.is_file():
         existing = json.loads(arch_path.read_text(encoding="utf-8"))
         entries = list(existing.get("entries", [])) if isinstance(existing, dict) else []
     else:
         entries = []
 
+    archived_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     entries.append(
         {
-            "archived_at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "archived_at": archived_iso,
+            "archived_at_utc": archived_iso,
             "source_block": f"people/{username}",
             "evicted_id": str(claim_dict.get("id") or ""),
             "evicted_text": str(claim_dict.get("text") or ""),
             "reason": reason,
+            "restored_at_utc": None,
+            "restore_reason": None,
             "claim": claim_dict,
         }
     )
@@ -162,6 +179,146 @@ def _append_person_archive(
         + "\n",
     )
     return arch_path
+
+
+def parse_person_archive_block_id(raw: str) -> str | None:
+    """Parse `people/<username>/archive` (or `people_<username>_archive.json`) into normalized username."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = raw.strip().replace("\\", "/")
+    if not cleaned or ".." in cleaned.split("/"):
+        return None
+    low = cleaned.lower()
+    if low.startswith("library:"):
+        low = low[len("library:") :]
+    if low.startswith("data/library/"):
+        low = low[len("data/library/") :]
+    if low.startswith("people/") and low.endswith("/archive.json"):
+        low = low[: -len(".json")]
+    if low.startswith("people/") and low.endswith("/archive"):
+        user = low[len("people/") : -len("/archive")].strip()
+        if user and "/" not in user and is_valid_person_username(user):
+            return user
+        return None
+    if low.startswith("data/archive/"):
+        low = low[len("data/archive/") :]
+    if low.startswith("people_") and low.endswith("_archive.json"):
+        user = low[len("people_") : -len("_archive.json")].strip()
+        if user and "/" not in user and is_valid_person_username(user):
+            return user
+    return None
+
+
+def read_person_archive(
+    username: str,
+    *,
+    query: str = "",
+    archive_dir: str | Path | None = None,
+    library_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Read-only lookup for `people/<username>/archive` (zero ambient auto-load)."""
+    cleaned = normalize_username(username)
+    if (
+        not cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ".." in cleaned
+        or not is_valid_person_username(cleaned)
+    ):
+        raise ValueError(f"invalid person username for archive read: {username!r}")
+
+    arch_path = _resolve_person_archive_path(
+        cleaned, archive_dir=archive_dir, library_dir=library_dir
+    )
+    raw_entries: list[dict[str, Any]] = []
+    if arch_path.is_file():
+        loaded = json.loads(arch_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict) and isinstance(loaded.get("entries"), list):
+            raw_entries = [e for e in loaded["entries"] if isinstance(e, dict)]
+
+    normalized: list[dict[str, Any]] = []
+    for rec in raw_entries:
+        c_dict = rec.get("claim") if isinstance(rec.get("claim"), dict) else {}
+        cid = str(c_dict.get("id") or rec.get("evicted_id") or "")
+        text = str(c_dict.get("text") or rec.get("evicted_text") or "")
+        evidence = str(c_dict.get("evidence") or "")
+        c_date = str(c_dict.get("date") or "")
+        archived_at_utc = str(rec.get("archived_at_utc") or rec.get("archived_at") or "")
+        reason = str(rec.get("reason") or "")
+        restored_at_utc = str(rec.get("restored_at_utc") or "") or None
+        restore_reason = str(rec.get("restore_reason") or "") or None
+        entry_out: dict[str, Any] = {
+            "claim_id": cid,
+            "id": cid,
+            "text": text,
+            "evidence": evidence,
+            "date": c_date,
+            "archived_at_utc": archived_at_utc,
+            "reason": reason,
+            "restored_at_utc": restored_at_utc,
+            "restore_reason": restore_reason,
+            "currently_in_archive": restored_at_utc is None,
+        }
+        if isinstance(c_dict.get("correction"), dict):
+            entry_out["correction"] = dict(c_dict["correction"])
+        normalized.append(entry_out)
+
+    clean_q = str(query or "").strip()
+    if clean_q:
+        q_low = clean_q.lower()
+        filtered = []
+        for item in normalized:
+            corr = item.get("correction")
+            corr_text = str(corr.get("text") or "") if isinstance(corr, dict) else ""
+            hay = " ".join(
+                [
+                    item["claim_id"],
+                    item["text"],
+                    item["reason"],
+                    corr_text,
+                    str(item.get("restore_reason") or ""),
+                ]
+            ).lower()
+            if q_low in hay:
+                filtered.append(item)
+    else:
+        filtered = list(normalized)
+
+    active_archived_count = sum(1 for item in normalized if item["currently_in_archive"])
+    header = (
+        f"[ARCHIVE: people/{cleaned}/archive] "
+        f"({len(filtered)} returned of {len(normalized)} historical record(s); "
+        f"{active_archived_count} currently archived)"
+    )
+    lines = [header]
+    for item in filtered:
+        tag_parts = [p for p in (item["claim_id"], item["date"], item["evidence"]) if p]
+        tag = " | ".join(tag_parts)
+        line = (
+            f"- [{tag}] {item['text']} "
+            f"(archived_at_utc={item['archived_at_utc'] or 'unknown'}; "
+            f"reason={item['reason']!r}"
+        )
+        if item["restored_at_utc"]:
+            line += (
+                f"; restored_at_utc={item['restored_at_utc']}; "
+                f"restore_reason={item['restore_reason']!r}"
+            )
+        line += ")"
+        lines.append(line)
+
+    return {
+        "found": True,
+        "kind": "person_archive",
+        "block_id": f"people/{cleaned}/archive",
+        "username": cleaned,
+        "query": clean_q,
+        "total_archived": len(normalized),
+        "active_archived_count": active_archived_count,
+        "returned": len(filtered),
+        "entries": filtered,
+        "rendered": "\n".join(lines),
+    }
 
 
 def update_person_notes(
@@ -223,6 +380,7 @@ def update_person_notes(
 
     claims: list[dict[str, Any]] = list(raw_block["claims"])
     archived_to: str | None = None
+    pending_archive_update: tuple[Path, list[Any], int, str, str] | None = None
     diff: dict[str, Any] = {}
 
     if operation in ("add_claim", "upsert_claim"):
@@ -316,6 +474,7 @@ def update_person_notes(
             claim_dict=removed,
             reason=str(payload.get("reason") or "").strip(),
             archive_dir=archive_dir,
+            library_dir=lib_dir,
         )
         archived_to = arch_path.name
         diff = {
@@ -328,10 +487,87 @@ def update_person_notes(
             "archived_to": archived_to,
         }
         claims = remaining
+    elif operation == "restore_claim":
+        claim_id = str(payload.get("claim_id") or "").strip()
+        if not claim_id:
+            raise ValueError("restore_claim requires 'claim_id'")
+        restore_reason = " ".join(str(payload.get("reason") or "").splitlines()).strip()
+        if not restore_reason:
+            raise ValueError("restore_claim requires a non-empty one-line 'reason'")
+
+        active_count = sum(1 for c in claims if c.get("status", "active") == "active")
+        if active_count >= MAX_ACTIVE_PERSON_CLAIMS:
+            raise ValueError(
+                f"{block_id}.json active claim cap ({MAX_ACTIVE_PERSON_CLAIMS}) reached; "
+                f"archive or supersede an existing claim before restoring {claim_id!r}"
+            )
+
+        for existing in claims:
+            if existing["id"] == claim_id:
+                raise ValueError(
+                    f"claim {claim_id!r} already exists in {block_id!r} "
+                    f"(current text: {existing['text']!r}); cannot restore duplicate claim_id"
+                )
+
+        arch_path = _resolve_person_archive_path(
+            cleaned_user, archive_dir=archive_dir, library_dir=lib_dir
+        )
+        if not arch_path.is_file():
+            raise KeyError(f"claim {claim_id!r} not found in archive for {block_id!r}")
+        arch_loaded = json.loads(arch_path.read_text(encoding="utf-8"))
+        arch_entries = (
+            list(arch_loaded.get("entries", []))
+            if isinstance(arch_loaded, dict) and isinstance(arch_loaded.get("entries"), list)
+            else []
+        )
+        matched_idx: int | None = None
+        matched_any = False
+        for idx in range(len(arch_entries) - 1, -1, -1):
+            rec = arch_entries[idx]
+            if not isinstance(rec, dict):
+                continue
+            rec_c = rec.get("claim") if isinstance(rec.get("claim"), dict) else {}
+            rec_id = str(rec_c.get("id") or rec.get("evicted_id") or "")
+            if rec_id == claim_id:
+                matched_any = True
+                if not str(rec.get("restored_at_utc") or "").strip():
+                    matched_idx = idx
+                    break
+        if not matched_any:
+            raise KeyError(f"claim {claim_id!r} not found in archive for {block_id!r}")
+        if matched_idx is None:
+            raise ValueError(
+                f"archived claim {claim_id!r} in {arch_path.name} already has restored_at_utc set"
+            )
+
+        target_rec = dict(arch_entries[matched_idx])
+        src_claim = target_rec.get("claim") if isinstance(target_rec.get("claim"), dict) else {}
+        restored_claim: dict[str, Any] = dict(src_claim)
+        restored_claim["id"] = claim_id
+        restored_claim["text"] = str(src_claim.get("text") or target_rec.get("evicted_text") or "")
+        if not restored_claim.get("evidence"):
+            restored_claim["evidence"] = "TOLD"
+        if not restored_claim.get("status") or restored_claim.get("status") == "archived":
+            restored_claim["status"] = (
+                "corrected" if isinstance(restored_claim.get("correction"), dict) else "active"
+            )
+        claims.append(restored_claim)
+
+        # Preserve archive history non-destructively (append restored_at_utc + restore_reason)
+        restore_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        pending_archive_update = (arch_path, arch_entries, matched_idx, restore_iso, restore_reason)
+        diff = {
+            "action": "restored",
+            "claim_id": claim_id,
+            "before": None,
+            "after": restored_claim["text"],
+            "reason": restore_reason,
+            "restored_from": arch_path.name,
+        }
     else:
         raise ValueError(
             f"unsupported person notes operation {operation!r}; "
-            "expected 'add_claim', 'correct_claim', or 'archive_claim'"
+            "expected 'add_claim', 'correct_claim', 'archive_claim', or 'restore_claim'"
         )
 
     raw_block["claims"] = claims
@@ -378,6 +614,21 @@ def update_person_notes(
         )
 
     _atomic_write_text(target_file, after_json)
+    if pending_archive_update is not None:
+        a_path, a_entries, a_idx, r_iso, r_reason = pending_archive_update
+        updated_entry = dict(a_entries[a_idx])
+        updated_entry["restored_at_utc"] = r_iso
+        updated_entry["restore_reason"] = r_reason
+        a_entries[a_idx] = updated_entry
+        _atomic_write_text(
+            a_path,
+            json.dumps(
+                {"source_block": f"people/{cleaned_user}", "entries": a_entries},
+                indent=2,
+                ensure_ascii=False,
+            )
+            + "\n",
+        )
 
     target_path = f"data/library/{block_id}.json"
     evicted_info = (
@@ -430,14 +681,15 @@ def update_person_notes(
 UPDATE_PERSON_NOTES_TOOL_SCHEMA: dict[str, Any] = {
     "name": "update_person_notes",
     "description": (
-        "Non-destructively append, supersede, or archive your own notes about a person "
+        "Non-destructive append, supersede, archive, or restore your own notes about a person "
         "in `data/library/people/<username>.json` (including the primary host's card, "
         "`people/<guest>.json`, or on primary-host turns, non-user people mentioned "
         "so second-hand context is already organized if an account is created for them "
         "later—mark second-hand facts as TOLD and note who shared them). "
         "Cards are AUDITABLE by that person on request and readable by the primary host—write "
         "only observations you stand behind. Silent overwrites are refused: use `add_claim`, "
-        "`correct_claim`, or `archive_claim`. Never modifies `human.json` or shelf files."
+        "`correct_claim`, `archive_claim`, or `restore_claim` (restoring requires active count < 30 "
+        "and a one-line `reason`). Never modifies `human.json` or shelf files."
     ),
     "parameters": {
         "type": "object",
@@ -453,14 +705,15 @@ UPDATE_PERSON_NOTES_TOOL_SCHEMA: dict[str, Any] = {
             },
             "operation": {
                 "type": "string",
-                "enum": ["add_claim", "correct_claim", "archive_claim"],
+                "enum": ["add_claim", "correct_claim", "archive_claim", "restore_claim"],
             },
             "payload": {
                 "type": "object",
                 "description": (
                     "Operation payload: for add_claim pass {claim: {id, text, evidence, date?}}; "
                     "for correct_claim pass {claim_id, correction_text, authoritative}; "
-                    "for archive_claim pass {claim_id, reason}."
+                    "for archive_claim pass {claim_id, reason}; "
+                    "for restore_claim pass {claim_id, reason} (refused if active set is at 30 or id already exists)."
                 ),
             },
         },
