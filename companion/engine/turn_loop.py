@@ -1915,6 +1915,10 @@ def _make_default_tool_handlers(
                 thinking_dir=thinking_dir,
                 library_dir=library_dir,
                 logs_dir=logs_dir,
+                primary_username=(
+                    str(getattr(companion_cfg, "primary_username", "") or "").strip()
+                    or str(speaker.username or "").strip()
+                ),
                 now_fn=now_fn,
             )
         )

@@ -236,7 +236,12 @@ def _write_summary(tool_name: str, result: dict[str, Any]) -> str:
     if tool_name == "attach_thinking":
         att = result.get("attached") or []
         alr = result.get("already_attached") or []
-        return f"attached {len(att)} thinking trace(s) ({len(alr)} already attached) to {result.get('mistake_id', '')}".strip()
+        miss = result.get("missing_or_expired") or []
+        miss_part = f", {len(miss)} missing/expired" if miss else ""
+        return (
+            f"attached {len(att)} thinking trace(s) "
+            f"({len(alr)} already attached{miss_part}) to {result.get('mistake_id', '')}"
+        ).strip()
     if tool_name == "manage_scratchpad":
         st = str(result.get("status") or "updated")
         nid = str(result.get("note_id") or "")
@@ -802,9 +807,30 @@ def annotate_tool_result(
             ).strip()
         return out
 
-    if tool_name in ("mailbox_queue_letter", "mailbox_withdraw_letter", "attach_thinking"):
+    if tool_name in ("mailbox_queue_letter", "mailbox_withdraw_letter"):
         out["outcome_state"] = "SUCCEEDED AND WROTE"
         out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+        return out
+
+    if tool_name == "attach_thinking":
+        att = out.get("attached") or []
+        alr = out.get("already_attached") or []
+        miss = out.get("missing_or_expired") or []
+        reasons = out.get("missing_reasons") or {}
+        mid = out.get("mistake_id", "")
+        if len(att) > 0:
+            out["outcome_state"] = "SUCCEEDED AND WROTE"
+            out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+        else:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            parts: list[str] = [f"attached 0 thinking trace(s) to {mid}"]
+            if miss:
+                distinct = sorted({str(reasons.get(t) or "") for t in miss if reasons.get(t)})
+                reason_tag = f" ({', '.join(distinct)})" if distinct else ""
+                parts.append(f"{len(miss)} missing/expired{reason_tag}")
+            if alr:
+                parts.append(f"{len(alr)} already attached")
+            out["result_line"] = f"RAN BUT FOUND NOTHING / NO-OP: {'; '.join(parts)}"
         return out
 
     if tool_name == "read_mistake_thinking":

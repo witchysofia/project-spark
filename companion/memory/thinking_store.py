@@ -195,12 +195,74 @@ def save_ephemeral_thinking(
     return target
 
 
+def _classify_missing_turns(
+    missing_ids: Sequence[str],
+    *,
+    turns_db_path: str | Path | None,
+    primary_username: str,
+    now_ts: float,
+) -> dict[str, str]:
+    """Classify why missing turn_ids lack an ephemeral thinking file without reading prose."""
+    clean_ids = [str(t) for t in missing_ids if t]
+    if not clean_ids or turns_db_path is None:
+        return {}
+    db_file = Path(turns_db_path)
+    if not db_file.is_file():
+        return {}
+
+    from companion.guards.db import open_turns_db
+
+    clean_primary = str(primary_username or "").strip().lower()
+    reasons: dict[str, str] = {}
+    con = open_turns_db(db_file)
+    try:
+        placeholders = ",".join("?" for _ in clean_ids)
+        rows = con.execute(
+            "SELECT t.turn_id, t.role, t.status, t.started_at, t.finished_at, s.owner_username "
+            "FROM turns t "
+            "LEFT JOIN sessions s ON t.session_id = s.session_id "
+            f"WHERE t.turn_id IN ({placeholders})",
+            clean_ids,
+        ).fetchall()
+    finally:
+        con.close()
+
+    by_id = {str(r["turn_id"]): dict(r) for r in rows}
+    cutoff = now_ts - THINKING_RETENTION_SECONDS
+    for tid in clean_ids:
+        row = by_id.get(tid)
+        if row is None:
+            reasons[tid] = "unknown_turn_id"
+            continue
+        owner = str(row.get("owner_username") or "").strip().lower()
+        role = str(row.get("role") or "").strip().lower()
+        # Check non-primary session before role/timestamps so guest sessions disclose nothing beyond scope.
+        if clean_primary and owner and owner != clean_primary:
+            reasons[tid] = "non_primary_session"
+            continue
+        if role != "assistant":
+            reasons[tid] = "not_companion_turn"
+            continue
+        ts_val = row.get("finished_at") or row.get("started_at")
+        try:
+            turn_ts = float(ts_val) if ts_val is not None else 0.0
+        except (TypeError, ValueError):
+            turn_ts = 0.0
+        if turn_ts > 0.0 and turn_ts < cutoff:
+            reasons[tid] = "expired_past_retention"
+            continue
+        reasons[tid] = "not_captured_on_turn"
+    return reasons
+
+
 def attach_thinking(
     mistake_id: str,
     turn_ids: Sequence[str] | str,
     *,
     thinking_dir: str | Path | None = None,
     library_dir: str | Path | None = None,
+    turns_db_path: str | Path | None = None,
+    primary_username: str = "",
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Pin one or more turns' native thinking permanently to an existing `mistake_id`."""
@@ -248,12 +310,21 @@ def attach_thinking(
         _atomic_write_json(pinned_path, pinned_rec)
         attached.append(tid)
 
+    now_ts = ts_dt.timestamp() if now_utc is not None else time.time()
+    missing_reasons = _classify_missing_turns(
+        missing_or_expired,
+        turns_db_path=turns_db_path,
+        primary_username=primary_username,
+        now_ts=now_ts,
+    )
+
     return {
         "status": "ok" if (attached or already_attached) else "not_found",
         "mistake_id": mid,
         "attached": attached,
         "already_attached": already_attached,
         "missing_or_expired": missing_or_expired,
+        "missing_reasons": missing_reasons,
     }
 
 
@@ -802,8 +873,9 @@ read_thinking = read_mistake_thinking
 ATTACH_THINKING_TOOL_SCHEMA: dict[str, Any] = {
     "name": "attach_thinking",
     "description": (
-        "Pin one or more recent turns' raw native thinking traces (within the 30-day retention window) "
-        "permanently onto an existing mistake record in mistakes.json so they survive expiration."
+        "Pin one or more recent primary-session companion turns' raw native thinking traces "
+        "(within the 30-day retention window) permanently onto an existing mistake record "
+        "in mistakes.json so they survive expiration."
     ),
     "parameters": {
         "type": "object",
@@ -886,6 +958,7 @@ def make_thinking_tool_handlers(
     thinking_dir: str | Path | None = None,
     library_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
+    primary_username: str = "",
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Callable[[dict[str, Any]], dict[str, Any]]]:
     """Build primary-only `attach_thinking`, `read_mistake_thinking`, and `read_session_thinking` handlers."""
@@ -906,6 +979,8 @@ def make_thinking_tool_handlers(
                 raw_turns or (),
                 thinking_dir=thinking_dir,
                 library_dir=library_dir,
+                turns_db_path=turns_db_path,
+                primary_username=primary_username,
                 now_utc=now_fn() if now_fn is not None else None,
             )
         except (KeyError, ValueError) as exc:

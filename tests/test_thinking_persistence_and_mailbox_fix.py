@@ -419,3 +419,122 @@ def test_mailbox_open_letter_allows_rereading_own_outbox_and_opened_inbox(tmp_pa
     assert first["opened"] is True
     assert second["opened"] is True
     assert "Hello back!" in second["body"]
+
+
+def test_attach_thinking_ergonomics_noop_and_missing_reasons_privacy(tmp_path: Path) -> None:
+    """`sug_74920b65c41a`: zero attached reports NO-OP and `missing_reasons` explains misses without guest leaks."""
+    data_dir = tmp_path / "data"
+    _init_data_dir(data_dir)
+    library_dir = data_dir / "library"
+    thinking_dir = data_dir / "thinking"
+    turns_db = data_dir / "db" / "turns.sqlite"
+    t0 = dt.datetime(2026, 12, 5, 22, 0, 0, tzinfo=dt.timezone.utc)
+
+    mid = "mistake-attach-noop"
+    add_mistake(
+        mistake_id=mid,
+        text="Verify sources before attributing.",
+        trigger_type="behavioral",
+        behavioral_triggers=["unverified_fact_or_memory_claim"],
+        library_dir=library_dir,
+        archive_dir=data_dir / "archive",
+        backups_dir=data_dir / "backups",
+        changes_dir=data_dir / "changes",
+        now_utc=t0,
+    )
+
+    con = open_turns_db(turns_db)
+    try:
+        prim_s = create_session(con, title="Sofia Session", owner_username="sofia", now=t0.timestamp() - 3600)
+        t_user = create_turn(con, session_id=prim_s["session_id"], role="user", status="done", content="Hi")
+        t_nocap = create_turn(con, session_id=prim_s["session_id"], role="assistant", status="done", content="Ok")
+        con.execute("UPDATE turns SET finished_at = ? WHERE turn_id = ?", (t0.timestamp() - 600, t_nocap["turn_id"]))
+        t_exp = create_turn(con, session_id=prim_s["session_id"], role="assistant", status="done", content="Old")
+        old_ts = (t0 - dt.timedelta(days=THINKING_RETENTION_DAYS + 5)).timestamp()
+        con.execute("UPDATE turns SET finished_at = ? WHERE turn_id = ?", (old_ts, t_exp["turn_id"]))
+
+        guest_s = create_session(con, title="Sasha Clock", owner_username="sasha", now=t0.timestamp() - 50000)
+        t_guest = create_turn(
+            con,
+            session_id=guest_s["session_id"],
+            role="assistant",
+            status="done",
+            content="Secret guest reply prose never to leak",
+        )
+        t_live = create_turn(con, session_id=prim_s["session_id"], role="assistant", status="done", content="Saved")
+        con.commit()
+    finally:
+        con.close()
+
+    save_ephemeral_thinking(
+        turn_id=t_live["turn_id"],
+        session_id=prim_s["session_id"],
+        chip_id="deep",
+        model="gemini-pro",
+        rounds=[{"round_index": 0, "text": "Careful trace to pin."}],
+        thinking_dir=thinking_dir,
+        now_utc=t0,
+    )
+
+    handlers = make_thinking_tool_handlers(
+        is_primary=True,
+        session_id=prim_s["session_id"],
+        active_turn_id="cur_turn",
+        turns_db_path=turns_db,
+        thinking_dir=thinking_dir,
+        library_dir=library_dir,
+        primary_username="sofia",
+        now_fn=lambda: t0,
+    )
+
+    # 1. All missing -> NO-OP + classified `missing_reasons` with ZERO guest username/prose leakage.
+    miss_res = handlers["attach_thinking"](
+        {
+            "mistake_id": mid,
+            "turn_ids": [
+                t_guest["turn_id"],
+                t_exp["turn_id"],
+                t_nocap["turn_id"],
+                t_user["turn_id"],
+                "turn_missing_999",
+            ],
+        }
+    )
+    assert miss_res["status"] == "not_found"
+    assert miss_res["attached"] == []
+    assert miss_res["missing_reasons"] == {
+        t_guest["turn_id"]: "non_primary_session",
+        t_exp["turn_id"]: "expired_past_retention",
+        t_nocap["turn_id"]: "not_captured_on_turn",
+        t_user["turn_id"]: "not_companion_turn",
+        "turn_missing_999": "unknown_turn_id",
+    }
+    raw_miss_json = json.dumps(miss_res)
+    assert "assistant" not in raw_miss_json.lower()
+    assert "sasha" not in raw_miss_json.lower()
+    assert "Secret guest reply prose" not in raw_miss_json
+
+    ann_miss = annotate_tool_result("attach_thinking", {"mistake_id": mid}, miss_res)
+    assert ann_miss["outcome_state"] == "RAN BUT FOUND NOTHING / NO-OP"
+    assert "attached 0 thinking trace(s)" in ann_miss["result_line"]
+    assert "5 missing/expired" in ann_miss["result_line"]
+
+    # 2. Partial attach (1 attached + 1 missing) -> SUCCEEDED AND WROTE with missing count mentioned.
+    good_res = handlers["attach_thinking"](
+        {"mistake_id": mid, "turn_ids": [t_live["turn_id"], "turn_missing_999"]}
+    )
+    assert good_res["status"] == "ok"
+    assert good_res["attached"] == [t_live["turn_id"]]
+    ann_good = annotate_tool_result("attach_thinking", {"mistake_id": mid}, good_res)
+    assert ann_good["outcome_state"] == "SUCCEEDED AND WROTE"
+    assert "attached 1 thinking trace(s)" in ann_good["result_line"]
+    assert "1 missing/expired" in ann_good["result_line"]
+
+    # 3. Re-attaching already pinned turn with 0 new attaches -> NO-OP.
+    dup_res = handlers["attach_thinking"]({"mistake_id": mid, "turn_ids": [t_live["turn_id"]]})
+    assert dup_res["attached"] == []
+    assert dup_res["already_attached"] == [t_live["turn_id"]]
+    ann_dup = annotate_tool_result("attach_thinking", {"mistake_id": mid}, dup_res)
+    assert ann_dup["outcome_state"] == "RAN BUT FOUND NOTHING / NO-OP"
+    assert "attached 0 thinking trace(s)" in ann_dup["result_line"]
+    assert "1 already attached" in ann_dup["result_line"]
