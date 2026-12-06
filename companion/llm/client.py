@@ -92,7 +92,6 @@ class StreamChunk:
     endpoint: str = ""
     prompt_tokens: int = 0
     completion_tokens: int = 0
-    thinking_tokens: int = 0
     finish_reason: str | None = None
     cache_read_tokens: int | None = None
     cache_creation_tokens: int | None = None
@@ -101,6 +100,7 @@ class StreamChunk:
     is_summary: bool = False
     raw_assistant_blocks: tuple[dict[str, Any], ...] = ()
     effective_temperature: float | None = None
+    thinking_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -112,7 +112,6 @@ class CompletionResult:
     endpoint: str
     prompt_tokens: int
     completion_tokens: int
-    thinking_tokens: int = 0
     finish_reason: str | None = None
     reasoning_content: str = ""
     tool_rounds: int = 0
@@ -122,6 +121,7 @@ class CompletionResult:
     cache_reporting_status: str = "provider_not_reported"
     raw_assistant_blocks: tuple[dict[str, Any], ...] = ()
     effective_temperature: float | None = None
+    thinking_tokens: int = 0
 
 
 def _classify_cache_reporting_status(
