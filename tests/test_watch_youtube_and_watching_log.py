@@ -333,12 +333,16 @@ def test_watch_youtube_in_cheap_deepseek_turn_routes_to_gemini_and_taints_turn(
             self.round_idx += 1
             if self.round_idx == 1:
                 assert tier.chip_id == "cheap"
+                assert tier.supports_video is False
+                tool_names = {t["name"] for t in (tools or [])}
+                assert "secondhand_youtube_summary" in tool_names
+                assert "watch_youtube" not in tool_names
                 yield StreamChunk(
                     "done",
                     tool_calls=(
                         ToolCall(
                             id="yt1",
-                            name="watch_youtube",
+                            name="secondhand_youtube_summary",
                             arguments={
                                 "url": "https://youtu.be/dQw4w9WgXcQ",
                                 "question": "Summarize the video.",
@@ -481,6 +485,8 @@ def test_watch_youtube_in_cheap_deepseek_turn_routes_to_gemini_and_taints_turn(
     )
     assert "watch_youtube" not in guest_handlers
     assert all(s["name"] != "watch_youtube" for s in guest_schemas)
+    assert "secondhand_youtube_summary" not in guest_handlers
+    assert all(s["name"] != "secondhand_youtube_summary" for s in guest_schemas)
     assert "record_watching" not in guest_handlers
     assert "read_watching_source" not in guest_handlers
     assert all(s["name"] not in ("record_watching", "read_watching_source") for s in guest_schemas)
@@ -1117,3 +1123,243 @@ def test_capture_youtube_frame_inline_vision_delivery_taint_and_chip_gating(tmp_
         assert any("dQw4w9WgXcQ" in s for s in json.loads(row["taint_sources_json"]))
     finally:
         con_check.close()
+
+
+def test_direct_watch_youtube_on_video_chip_ephemeral_single_round_and_both_tools_mounted(
+    tmp_path: Path,
+) -> None:
+    """Verify video-capable chip (`gemini-3.8-flash`) mounts BOTH `watch_youtube` and `secondhand_youtube_summary`, delivers native Gemini `file_data` for 1 round ONLY, drops it before follow-up rounds & future turns, debits `watch_youtube` budget once, and taints the turn."""
+    from companion.llm.client import _to_gemini_contents
+    from companion.memory.watching_log import read_watching_source
+
+    cfg = load_models_config()
+    assert cfg.get_tier("premium").supports_video is True
+    assert cfg.get_tier("cheap").supports_video is False
+
+    shelf_dir = materialize_starter_shelf(tmp_path / "shelf")
+    lib_dir = materialize_starter_library(tmp_path / "library")
+    turns_db = tmp_path / "db" / "turns.sqlite"
+    locks_db = tmp_path / "db" / "locks.sqlite"
+    t0 = dt.datetime(2026, 12, 7, 4, 0, tzinfo=dt.timezone.utc)
+
+    con = open_turns_db(turns_db)
+    try:
+        sess = create_session(con, title="Direct Video Perception", owner_username="host")
+        create_turn(
+            con,
+            session_id=sess["session_id"],
+            role="user",
+            content="Watch https://youtu.be/dQw4w9WgXcQ from 10s to 40s directly and log it.",
+        )
+        pt1 = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+    finally:
+        con.close()
+
+    class _DirectVideoGeminiLLM(LLMClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.round_idx = 0
+            self.round_messages: list[list[dict[str, Any]]] = []
+            self.recorded_entry_id: str = ""
+
+        def stream_chat(
+            self,
+            tier: Any,
+            *,
+            system_prompt: str,
+            messages: list[dict[str, Any]],
+            tools: Any = None,
+            **kw: Any,
+        ) -> Iterator[StreamChunk]:
+            self.round_idx += 1
+            # Deep copy message dicts so post-round video dropping doesn't mutate our snapshot!
+            self.round_messages.append([dict(m) for m in messages])
+
+            if self.round_idx == 1:
+                tool_names = {t["name"] for t in (tools or [])}
+                assert "watch_youtube" in tool_names
+                assert "secondhand_youtube_summary" in tool_names
+                assert "capture_youtube_frame" in tool_names
+                assert "vision+video)" in str(messages[0]["content"])
+                yield StreamChunk(
+                    "done",
+                    tool_calls=(
+                        ToolCall(
+                            id="dw1",
+                            name="watch_youtube",
+                            arguments={
+                                "url": "https://youtu.be/dQw4w9WgXcQ",
+                                "start_offset": "10s",
+                                "end_offset": "40s",
+                            },
+                        ),
+                        ToolCall(
+                            id="pn_blocked",
+                            name="update_person_notes",
+                            arguments={"username": "host", "operation": "add_claim", "payload": {}},
+                        ),
+                    ),
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=150,
+                    completion_tokens=30,
+                    finish_reason="STOP",
+                )
+            elif self.round_idx == 2:
+                # Round 2 sees the attached video stream directly AND calls `record_watching` (triggering Round 3)
+                yield StreamChunk(
+                    "done",
+                    tool_calls=(
+                        ToolCall(
+                            id="rw_direct",
+                            name="record_watching",
+                            arguments={
+                                "source_url": "https://youtu.be/dQw4w9WgXcQ",
+                                "title": "1987 Synth Intro",
+                                "summary": "Watched the opening 10s..40s directly with audio and visuals.",
+                                "processing_mode": "direct",
+                            },
+                        ),
+                    ),
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=25_000,
+                    completion_tokens=45,
+                    thinking_tokens=300,
+                    finish_reason="STOP",
+                )
+            else:
+                # Round 3: capture the recorded entry_id from tool output and finish!
+                for m in messages:
+                    if m.get("role") == "tool" and m.get("name") == "record_watching":
+                        self.recorded_entry_id = str(json.loads(m["content"]).get("entry_id") or "")
+                yield StreamChunk(
+                    "text",
+                    "<shadow>Watched directly and logged.</shadow>\nopened: neutral\nI watched the 10s-40s clip directly and logged it.\n<emotion>neutral | clear</emotion>",
+                )
+                yield StreamChunk(
+                    "done",
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=400,
+                    completion_tokens=35,
+                    finish_reason="STOP",
+                )
+
+    llm = _DirectVideoGeminiLLM()
+    evs1 = list(
+        run_turn(
+            session_id=sess["session_id"],
+            turn_id=pt1["turn_id"],
+            tier_id="premium",
+            client=llm,
+            models_cfg=cfg,
+            turns_db_path=turns_db,
+            locks_db_path=locks_db,
+            shelf_dir=shelf_dir,
+            library_dir=lib_dir,
+            archive_dir=tmp_path / "archive",
+            backups_dir=tmp_path / "backups",
+            changes_dir=tmp_path / "changes",
+            drafts_dir=tmp_path / "drafts",
+            diary_dir=tmp_path / "diary",
+            stats_dir=tmp_path / "stats",
+            switches_dir=tmp_path / "switches",
+            logs_dir=tmp_path / "logs",
+            now_fn=lambda: t0,
+        )
+    )
+    assert next(e.data for e in evs1 if e.event == "done")["status"] == "done"
+    assert len(llm.round_messages) == 3
+
+    # 1. Round 2 received native `videos` attachment and `_to_gemini_contents` serializes `file_data` + `video_metadata`
+    r2_vid_msgs = [m for m in llm.round_messages[1] if m.get("videos")]
+    assert len(r2_vid_msgs) == 1
+    assert r2_vid_msgs[0]["videos"][0] == {
+        "file_uri": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "start_offset": "10s",
+        "end_offset": "40s",
+    }
+    gem_r2 = _to_gemini_contents(llm.round_messages[1])
+    file_parts = [
+        p for m in gem_r2 for p in (m.get("parts") or []) if "file_data" in p
+    ]
+    assert len(file_parts) == 1
+    assert file_parts[0]["file_data"]["file_uri"] == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    assert file_parts[0]["video_metadata"] == {"startOffset": "10s", "endOffset": "40s"}
+
+    # Taint guard blocked `update_person_notes` after direct `watch_youtube`!
+    r2_tools = {m["name"]: json.loads(m["content"]) for m in llm.round_messages[1] if m.get("role") == "tool"}
+    assert r2_tools["watch_youtube"]["ok"] is True
+    assert "_inline_video" not in r2_tools["watch_youtube"]
+    assert r2_tools["update_person_notes"]["status"] == "refused"
+    assert r2_tools["update_person_notes"]["tainted_turn"] is True
+
+    # 2. EPHEMERAL SINGLE-ROUND GUARANTEE: Round 3 has ZERO `videos` attached!
+    assert all(not m.get("videos") for m in llm.round_messages[2])
+    assert any("dropped from context to save tokens" in str(m.get("content") or "") for m in llm.round_messages[2])
+
+    # 3. Spend & ceiling tracking: Round 2 logged under `operation="watch_youtube"` (zero double-counting!)
+    ct_evs = load_cache_telemetry_events(stats_dir=tmp_path / "stats")
+    yt_evs = [e for e in ct_evs if e.get("operation") == "watch_youtube"]
+    chat_evs = [e for e in ct_evs if e.get("operation") == "chat"]
+    assert len(yt_evs) == 1
+    assert yt_evs[0]["prompt_tokens"] == 25_000
+    assert yt_evs[0]["thinking_tokens"] == 300
+    assert len(chat_evs) == 2  # Round 1 + Round 3 only!
+    bchk = check_workload_budget(
+        "watch_youtube",
+        stats_dir=tmp_path / "stats",
+        switches_dir=tmp_path / "switches",
+        now_utc=t0,
+    )
+    assert bchk.daily_input_used == 25_000
+    assert bchk.daily_output_used == 345  # 45 completion + 300 thinking!
+
+    # 4. Direct-watch entry in `watching_log`: `read_watching_source` honestly states no secondhand receipt exists
+    assert llm.recorded_entry_id.startswith("watch-")
+    rw_res = read_watching_source(
+        entry_id=llm.recorded_entry_id,
+        library_dir=lib_dir,
+        archive_dir=tmp_path / "archive",
+        cache_dir=tmp_path / "cache",
+    )
+    assert rw_res["ok"] is False
+    assert rw_res["status"] == "no_receipt"
+    assert "watched directly" in rw_res["error"]
+
+    # 5. Subsequent Turn 2 in the same session has ZERO `videos` in its context!
+    con2 = open_turns_db(turns_db)
+    try:
+        create_turn(con2, session_id=sess["session_id"], role="user", content="What else did you think?")
+        pt2 = create_turn(con2, session_id=sess["session_id"], role="assistant", status="pending")
+    finally:
+        con2.close()
+
+    turn2_msgs_seen: list[dict[str, Any]] = []
+
+    class _Turn2LLM(LLMClient):
+        def stream_chat(self, tier: Any, *, system_prompt: str, messages: list[dict[str, Any]], tools: Any = None, **kw: Any) -> Iterator[StreamChunk]:
+            turn2_msgs_seen.extend(messages)
+            yield StreamChunk("text", "<shadow>Next turn.</shadow>\nopened: neutral\nLoved the synth bassline.\n<emotion>neutral | clear</emotion>")
+            yield StreamChunk("done", model=tier.model, endpoint=tier.endpoint, prompt_tokens=200, completion_tokens=20, finish_reason="STOP")
+
+    evs2 = list(
+        run_turn(
+            session_id=sess["session_id"],
+            turn_id=pt2["turn_id"],
+            tier_id="premium",
+            client=_Turn2LLM(),
+            models_cfg=cfg,
+            turns_db_path=turns_db,
+            locks_db_path=locks_db,
+            shelf_dir=shelf_dir,
+            library_dir=lib_dir,
+            stats_dir=tmp_path / "stats",
+            switches_dir=tmp_path / "switches",
+            logs_dir=tmp_path / "logs",
+            now_fn=lambda: t0 + dt.timedelta(minutes=1),
+        )
+    )
+    assert next(e.data for e in evs2 if e.event == "done")["status"] == "done"
+    assert all(not m.get("videos") for m in turn2_msgs_seen)

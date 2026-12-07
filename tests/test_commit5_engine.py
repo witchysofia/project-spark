@@ -811,8 +811,8 @@ class TestTurnLoopOrchestrator:
             "read_session_turns, read_shared, read_suggestions, read_telemetry_summary, "
             "read_watching_source, record_watching, "
             "review_dream_candidates, review_shelf_proposal, review_suggestion, schedule_knock, search_archive, "
-            "search_scaffold_files, self_reflect, update_emotions, update_person_notes, "
-            "verify_plan_citations, watch_youtube, web_search"
+            "search_scaffold_files, secondhand_youtube_summary, self_reflect, update_emotions, update_person_notes, "
+            "verify_plan_citations, web_search"
             in ctx_r1
         )
         assert "pending_drafts: 0" in ctx_r1
