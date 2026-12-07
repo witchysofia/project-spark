@@ -49,6 +49,7 @@ INTERACTIVE_HOUSE_WRITE_TOOLS: frozenset[str] = frozenset(
         "review_shelf_proposal",
         "file_design_objection",
         "file_suggestion",
+        "review_suggestion",
         "schedule_knock",
         "consider_diary",
         "self_reflect",
@@ -175,6 +176,7 @@ ALLOWED_WRITE_SINKS: dict[str, frozenset[str]] = {
             "diary",
             "objection",
             "suggestion",
+            "review_suggestion",
             "autonomous_library",
             "people_notes",
             "emotions",
@@ -502,6 +504,13 @@ def validate_write_sink_payload(
             return False, "suggestion requires non-empty 'title'"
         if not str(payload.get("suggestion") or "").strip():
             return False, "suggestion requires non-empty 'suggestion'"
+        return True, ""
+
+    if clean_sink == "review_suggestion":
+        if not str(payload.get("suggestion_id") or "").strip():
+            return False, "review_suggestion requires non-empty 'suggestion_id'"
+        if not str(payload.get("note") or "").strip():
+            return False, "review_suggestion requires non-empty 'note'"
         return True, ""
 
     if clean_sink == "diary":

@@ -48,6 +48,13 @@ COMPLEX_TOOL_HELP: dict[str, str] = {
         '  `respond` requires `decision` (`accept|counter_propose|refuse`) + `note` '
         "(and `counter_content` when `decision='counter_propose'`)."
     ),
+    "review_suggestion": (
+        "- `review_suggestion`: pass `action` (`list|inspect|respond|request_review`).\n"
+        "  `inspect` requires `suggestion_id`; `respond` requires `suggestion_id` + `note` "
+        "(append-only; original text is never modified) plus optional `request_review_from` "
+        "(another resident or `'primary_host'`, max 5 resident back-and-forths) and `request_note`; "
+        "`request_review` requires `suggestion_id` + `request_review_from`."
+    ),
     "manage_mistakes": (
         "- `manage_mistakes`: pass `action` (`list|add_mistake|update_triggers|correct_mistake|archive_mistake`).\n"
         '  `add_mistake` requires `mistake_id`, `text`, `trigger_type` (`topical|behavioral`) '
@@ -191,7 +198,20 @@ def _write_summary(tool_name: str, result: dict[str, Any]) -> str:
     if tool_name == "manage_mistakes":
         return f"updated mistakes.json (change_id={result.get('change_id', '')})".strip()
     if tool_name == "file_suggestion":
-        return f"filed suggestion {result.get('suggestion_id', '')}: {result.get('title', '')}".strip()
+        vis = " [shared]" if result.get("shared_visibility") else ""
+        req = result.get("review_request") if isinstance(result.get("review_request"), dict) else None
+        req_part = f" -> review requested from {req.get('target_display_name') or req.get('target_slug')}" if req else ""
+        return f"filed suggestion {result.get('suggestion_id', '')}{vis}: {result.get('title', '')}{req_part}".strip()
+    if tool_name == "review_suggestion":
+        sid = result.get("suggestion_id", "")
+        st = result.get("status", "reviewed")
+        req = result.get("review_request") if isinstance(result.get("review_request"), dict) else None
+        req_part = (
+            f" -> handed to {req.get('target_display_name') or req.get('target_slug')}"
+            if req
+            else ""
+        )
+        return f"{st} suggestion {sid}{req_part}".strip()
     if tool_name == "file_design_objection":
         return f"filed objection {result.get('objection_id', '')} on {result.get('target', '')}".strip()
     if tool_name == "review_shelf_proposal":
@@ -402,6 +422,30 @@ def annotate_tool_result(
         else:
             out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
             out["result_line"] = f"SUCCEEDED (READ-ONLY): inspected shelf proposal {out.get('proposal_id', '')}"
+        return out
+
+    if tool_name == "review_suggestion":
+        action = str((args or {}).get("action") or "").strip().lower()
+        if action in ("respond", "comment", "request_review"):
+            out["outcome_state"] = "SUCCEEDED AND WROTE"
+            out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+        elif action == "list":
+            cnt = int(out.get("count") or 0)
+            aw = int(out.get("awaiting_count") or 0)
+            if cnt == 0:
+                out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+                out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: 0 open suggestions visible"
+            else:
+                out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+                out["result_line"] = (
+                    f"SUCCEEDED (READ-ONLY): listed {cnt} open suggestion(s) ({aw} awaiting your review)"
+                )
+        else:
+            sug_obj = out.get("suggestion") if isinstance(out.get("suggestion"), dict) else {}
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): inspected suggestion {sug_obj.get('suggestion_id', '')}"
+            )
         return out
 
     if tool_name == "manage_nightmare_consent":

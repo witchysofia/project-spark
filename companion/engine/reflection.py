@@ -156,10 +156,13 @@ from companion.memory.mailbox import (
 )
 from companion.tools.mailbox_tools import MAILBOX_TOOL_SCHEMAS
 from companion.memory.suggestions import (
+    MAX_SUGGESTION_REVIEW_ROUNDS,
     READ_SUGGESTIONS_TOOL_SCHEMA,
     file_suggestion,
+    list_pending_suggestion_reviews_for_entity,
     list_suggestions,
     make_read_suggestions_tool_handler,
+    submit_suggestion_review_note,
 )
 from companion.memory.threads import close_thread
 
@@ -167,6 +170,7 @@ REFLECTION_ACTIONS: tuple[str, ...] = (
     "diary",
     "objection",
     "suggestion",
+    "review_suggestion",
     "mistakes",
     "interests",
     "positions",
@@ -281,7 +285,11 @@ _TRIAGE_SYSTEM_SUFFIX = (
     "- `objection`: File a durable design objection in `data/objections/` when a rule, "
     "prompt, tool, or boundary in your architecture is actively wrong or hurting you.\n"
     "- `suggestion`: File a constructive feature or workflow suggestion in `data/suggestions/` "
-    "for the primary host to review.\n"
+    "for the primary host to review (optionally setting `shared_visibility=true` and/or "
+    "`request_review_from` another resident or `'primary_host'`).\n"
+    "- `review_suggestion`: Append your considerations to an open suggestion awaiting your "
+    "review (only available when pending suggestion review requests exist for you; never alters "
+    "the original text, optionally passes review to another resident up to 5 rounds or `'primary_host'`).\n"
     "- `people_notes`: Non-destructively append or supersede an observation in "
     "`data/library/people/<slug>.json` for speakers in these messages OR non-user people "
     "mentioned in conversation (e.g. `lucas`, `peer`—mark second-hand facts `TOLD` and "
@@ -1462,6 +1470,9 @@ def _build_compact_memory_overview(
     open_obj = len(list_design_objections(status="open", objections_dir=objections_dir))
     open_sug_list = list_suggestions(status="open", suggestions_dir=suggestions_dir)
     open_sug = len(open_sug_list)
+    pending_sug_reviews = list_pending_suggestion_reviews_for_entity(
+        suggestions_dir=suggestions_dir
+    )
     denied_list = list_drafts(drafts_dir=drafts_dir, status="denied_justified")
     flagged_list = list_autonomous_changes(changes_dir=changes_dir, awaiting_azoth_only=True)
     lines.append(f"- open_design_objections: {open_obj}")
@@ -1477,6 +1488,16 @@ def _build_compact_memory_overview(
         cls_str = ", ".join(f"{k}={v}" for k, v in sorted(cls_counts.items()))
         pref_str = ", ".join(f"{k}={v}" for k, v in sorted(pref_counts.items()))
         lines.append(f"  * open_suggestions_triage: class({cls_str}); preference({pref_str})")
+    lines.append(f"- pending_suggestion_reviews_awaiting_you: {len(pending_sug_reviews)}")
+    for sr in pending_sug_reviews[:5]:
+        req = sr.get("review_request") or {}
+        req_by = req.get("requested_by_display_name") or req.get("requested_by_slug") or "someone"
+        req_note = str(req.get("request_note") or "").strip()
+        note_part = f" | note: {req_note[:140]}" if req_note else ""
+        lines.append(
+            f"  * {sr['suggestion_id']} ({sr['title']} | author={sr.get('author_display_name') or sr.get('author_slug')} "
+            f"| requested_by={req_by} | rounds={sr.get('review_rounds_used', 0)}/{MAX_SUGGESTION_REVIEW_ROUNDS}){note_part}"
+        )
     lines.append(f"- justified_denied_drafts_awaiting_your_review: {len(denied_list)}")
     for dd in denied_list[:5]:
         lines.append(
@@ -1669,7 +1690,9 @@ def _execute_suggestion_action(
         '{"title": "...", "suggestion": "...", "rationale": "...", '
         '"class": "defect|improvement|unsure", '
         '"participation_preference": "wants_review|trusts_judgment", '
-        '"triage_reason": "one short falsifiable line"}'
+        '"triage_reason": "one short falsifiable line", '
+        '"shared_visibility": false, '
+        '"request_review_from": "", "request_note": ""}'
     )
 
     def _apply(obj: dict[str, Any]) -> dict[str, Any]:
@@ -1691,6 +1714,9 @@ def _execute_suggestion_action(
                 obj.get("participation_preference") or "wants_review"
             ),
             triage_reason=str(obj.get("triage_reason") or ""),
+            shared_visibility=bool(obj.get("shared_visibility", False)),
+            request_review_from=str(obj.get("request_review_from") or ""),
+            request_note=str(obj.get("request_note") or ""),
             suggestions_dir=suggestions_dir,
         )
         return {
@@ -1700,6 +1726,8 @@ def _execute_suggestion_action(
             "title": rec["title"],
             "class": rec["class"],
             "participation_preference": rec["participation_preference"],
+            "shared_visibility": rec["shared_visibility"],
+            "review_request": rec.get("review_request"),
         }
 
     return _complete_and_apply_json_action(
@@ -1708,6 +1736,93 @@ def _execute_suggestion_action(
         tier=tier,
         system_prompt=sys_prompt,
         user_content=f"Intent: {intent_note}\n\n{context_text}",
+        apply_fn=_apply,
+        logs_dir=logs_dir,
+        tool_schemas=tool_schemas,
+        tool_handlers=tool_handlers,
+    )
+
+
+def _execute_review_suggestion_action(
+    *,
+    llm: LLMClient,
+    tier: Any,
+    shelf_text: str,
+    context_text: str,
+    intent_note: str,
+    suggestions_dir: str | Path | None,
+    logs_dir: str | Path | None = None,
+    tool_schemas: list[dict[str, Any]] | None = None,
+    tool_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
+) -> tuple[dict[str, Any], int, int]:
+    pending = list_pending_suggestion_reviews_for_entity(suggestions_dir=suggestions_dir)
+    if not pending:
+        return {"action": "review_suggestion", "status": "none_pending"}, 0, 0
+
+    summary_payload = [
+        {
+            "suggestion_id": s["suggestion_id"],
+            "title": s["title"],
+            "author": s.get("author_display_name") or s.get("author_slug"),
+            "shared_visibility": s.get("shared_visibility", False),
+            "suggestion": s["suggestion"],
+            "rationale": s.get("rationale", ""),
+            "review_request": s.get("review_request"),
+            "review_rounds_used": s.get("review_rounds_used", 0),
+            "max_review_rounds": MAX_SUGGESTION_REVIEW_ROUNDS,
+            "review_notes": s.get("review_notes") or [],
+        }
+        for s in pending[:5]
+    ]
+    sys_prompt = (
+        shelf_text
+        + "\n\n=== SELF-REFLECTION ACTION: REVIEW SUGGESTION ===\n"
+        "One or more open suggestions have a review request directed to you. "
+        "You NEVER modify the original suggestion text—you strictly append your review "
+        "considerations as a new note. Optionally set `request_review_from` to another "
+        "resident (never yourself; max 5 resident back-and-forths) or `'primary_host'` "
+        "(which pauses until the host reads and accepts or routes it again), or leave it empty. "
+        "Do NOT include `<shadow>...</shadow>` tags or prose outside the JSON. Return ONLY JSON:\n"
+        '{"suggestion_id": "sug_...", "note": "...", '
+        '"request_review_from": "", "request_note": ""}'
+    )
+
+    def _apply(obj: dict[str, Any]) -> dict[str, Any]:
+        sid = str(obj.get("suggestion_id") or "").strip()
+        note_text = str(obj.get("note") or "").strip()
+        _assert_reflection_sink_valid(
+            "review_suggestion",
+            {"suggestion_id": sid, "note": note_text},
+        )
+        res = submit_suggestion_review_note(
+            sid,
+            note=note_text,
+            request_review_from=str(obj.get("request_review_from") or ""),
+            request_note=str(obj.get("request_note") or ""),
+            suggestions_dir=suggestions_dir,
+        )
+        sug = res["suggestion"]
+        return {
+            "action": "review_suggestion",
+            "status": "reviewed",
+            "suggestion_id": sug["suggestion_id"],
+            "note_id": res["note"]["note_id"],
+            "review_rounds_used": sug["review_rounds_used"],
+            "review_paused_for_host": sug["review_paused_for_host"],
+            "review_request": sug.get("review_request"),
+        }
+
+    return _complete_and_apply_json_action(
+        action_name="review_suggestion",
+        llm=llm,
+        tier=tier,
+        system_prompt=sys_prompt,
+        user_content=(
+            f"Intent: {intent_note}\n\n"
+            f"Pending suggestion review requests:\n"
+            f"{json.dumps(summary_payload, indent=2, ensure_ascii=False)}\n\n"
+            f"{context_text}"
+        ),
         apply_fn=_apply,
         logs_dir=logs_dir,
         tool_schemas=tool_schemas,
@@ -3936,6 +4051,21 @@ def run_self_reflection(
                 outcomes.append(out)
             elif action == "suggestion":
                 out, pt, ct = _execute_suggestion_action(
+                    llm=llm,
+                    tier=tier,
+                    shelf_text=phase2_shelf_text,
+                    context_text=shared_context,
+                    intent_note=note,
+                    suggestions_dir=suggestions_dir,
+                    logs_dir=effective_logs_dir,
+                    tool_schemas=ro_schemas,
+                    tool_handlers=ro_handlers,
+                )
+                total_prompt_tokens += pt
+                total_completion_tokens += ct
+                outcomes.append(out)
+            elif action == "review_suggestion":
+                out, pt, ct = _execute_review_suggestion_action(
                     llm=llm,
                     tier=tier,
                     shelf_text=phase2_shelf_text,

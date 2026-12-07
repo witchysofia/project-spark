@@ -232,9 +232,12 @@ from companion.memory.shelf_proposals import (
 from companion.memory.suggestions import (
     FILE_SUGGESTION_TOOL_SCHEMA,
     READ_SUGGESTIONS_TOOL_SCHEMA,
+    REVIEW_SUGGESTION_TOOL_SCHEMA,
     list_suggestions,
     make_file_suggestion_tool_handler,
     make_read_suggestions_tool_handler,
+    make_review_suggestion_tool_handler,
+    render_pending_suggestion_reviews_notice,
 )
 from companion.memory.mistakes import (
     MANAGE_MISTAKES_TOOL_SCHEMA,
@@ -1899,11 +1902,21 @@ def _make_default_tool_handlers(
         handlers["file_suggestion"] = make_file_suggestion_tool_handler(
             suggestions_dir=suggestions_dir,
             turn_taint=turn_taint,
+            companion_cfg=companion_cfg,
+            now_fn=now_fn,
         )
 
         schemas.append(READ_SUGGESTIONS_TOOL_SCHEMA)
         handlers["read_suggestions"] = make_read_suggestions_tool_handler(
             suggestions_dir=suggestions_dir
+        )
+
+        schemas.append(REVIEW_SUGGESTION_TOOL_SCHEMA)
+        handlers["review_suggestion"] = make_review_suggestion_tool_handler(
+            suggestions_dir=suggestions_dir,
+            companion_cfg=companion_cfg,
+            turn_taint=turn_taint,
+            now_fn=now_fn,
         )
 
         schemas.append(SELF_REFLECT_TOOL_SCHEMA)
@@ -2524,9 +2537,16 @@ def _execute_tool_call(
     stamped_taint_reason = ""
     if taint_state is not None and taint_state.web_tainted:
         is_readonly_list = (
-            tc.name in ("manage_threads", "manage_mistakes")
-            and str(tc.arguments.get("action") or "").strip().lower() == "list"
-        ) or tc.name in ("read_mistake_thinking", "read_session_thinking", "read_shared")
+            (
+                tc.name in ("manage_threads", "manage_mistakes")
+                and str(tc.arguments.get("action") or "").strip().lower() == "list"
+            )
+            or (
+                tc.name == "review_suggestion"
+                and str(tc.arguments.get("action") or "").strip().lower() in ("list", "inspect")
+            )
+            or tc.name in ("read_mistake_thinking", "read_session_thinking", "read_shared")
+        )
         if not is_readonly_list:
             check_args = dict(tc.arguments)
             if (
@@ -3034,6 +3054,19 @@ def run_turn(
             if active_speaker.is_primary
             else ""
         )
+        suggestion_reviews_notice = (
+            render_pending_suggestion_reviews_notice(
+                suggestions_dir=effective_suggestions_dir,
+            )
+            if active_speaker.is_primary
+            else ""
+        )
+        if suggestion_reviews_notice:
+            shelf_proposals_notice = (
+                f"{shelf_proposals_notice}\n\n{suggestion_reviews_notice}".strip()
+                if shelf_proposals_notice
+                else suggestion_reviews_notice
+            )
         nightmare_reviews_notice = (
             render_open_waking_reviews_notice(nightmares_dir=effective_nightmares_dir)
             if active_speaker.is_primary
