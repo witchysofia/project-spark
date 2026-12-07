@@ -416,7 +416,7 @@ def run_permanence_cycle(
                     outward_topics_path=outward_topics_path,
                     cache_dir=effective_cache,
                     http_client=http_client,
-                    max_total_items=int(args.get("max_total_items", 8)),
+                    max_total_items=int(args.get("max_total_items") or 8),
                     now_utc=clock_fn(),
                 ),
                 url_allowlist=url_allowlist,
