@@ -109,7 +109,10 @@ from companion.guards.db import (
 )
 from companion.guards.dedupe import action_key, claim_once
 from companion.guards.killswitch import outbound_enabled
-from companion.guards.workload_budgets import is_workload_switched_off
+from companion.guards.workload_budgets import (
+    is_workload_switched_off,
+    record_workload_usage,
+)
 from companion.llm.classifier import classify_emotion
 from companion.llm.client import LLMClient, LLMError, ToolCall
 from companion.llm.errors import ERROR_CONTEXT_EXCEEDED, classify_exception
@@ -320,9 +323,11 @@ from companion.tools.web_search import (
 )
 from companion.tools.youtube import (
     CAPTURE_YOUTUBE_FRAME_TOOL_SCHEMA,
+    SECONDHAND_YOUTUBE_SUMMARY_TOOL_SCHEMA,
     WATCH_YOUTUBE_TOOL_SCHEMA,
     make_capture_youtube_frame_tool_handler,
-    make_watch_youtube_tool_handler,
+    make_direct_watch_youtube_tool_handler,
+    make_secondhand_youtube_summary_tool_handler,
     parse_youtube_url,
 )
 
@@ -1091,6 +1096,7 @@ def _build_runtime_inventory(
     speaker: SpeakerIdentity,
     block_filter: Callable[[str], bool],
     supports_vision: bool = False,
+    supports_video: bool = False,
     turn_mode: str = "chat",
     max_tokens: int | None = None,
     max_tool_rounds: int | None = None,
@@ -1493,7 +1499,12 @@ def _build_runtime_inventory(
         except Exception:
             pass
     lines.append(f"outbound_enabled: {out_str}")
-    vision_tag = "vision" if supports_vision else "text-only"
+    if supports_video:
+        vision_tag = "vision+video"
+    elif supports_vision:
+        vision_tag = "vision"
+    else:
+        vision_tag = "text-only"
     lines.append(f"active_chip: {chip_id} ({model}, {vision_tag})")
     if speaker.is_primary and turns_con is not None:
         try:
@@ -1742,6 +1753,7 @@ def _make_default_tool_handlers(
     youtube_http_client: Any = None,
     youtube_frame_fetcher: Any = None,
     supports_vision: bool = False,
+    supports_video: bool = False,
     stats_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
     repo_dir: str | Path | None = None,
@@ -2037,10 +2049,14 @@ def _make_default_tool_handlers(
             now_fn=now_fn,
         )
 
-        # Dedicated YouTube video analysis routed directly to Gemini (`gemini-3.8-flash`) — PRIMARY WAKING CHAT ONLY.
+        # YouTube video tools — PRIMARY WAKING CHAT ONLY, gated by `data/switches/watch_youtube.OFF`:
+        # - `secondhand_youtube_summary`: separate Gemini sub-call returning a text summary + cached receipt
+        #   (always mounted even when the active chip supports direct video).
+        # - `watch_youtube`: direct active-chip video/audio perception (mounted ONLY when `supports_video=True`).
+        # - `capture_youtube_frame`: single-frame JPEG grab (mounted ONLY when `supports_vision=True`).
         if not is_workload_switched_off("watch_youtube", switches_dir=switches_dir):
-            schemas.append(WATCH_YOUTUBE_TOOL_SCHEMA)
-            handlers["watch_youtube"] = make_watch_youtube_tool_handler(
+            schemas.append(SECONDHAND_YOUTUBE_SUMMARY_TOOL_SCHEMA)
+            handlers["secondhand_youtube_summary"] = make_secondhand_youtube_summary_tool_handler(
                 models_cfg=models_cfg,
                 http_client=youtube_http_client,
                 allowlist=url_allowlist,
@@ -2053,7 +2069,18 @@ def _make_default_tool_handlers(
                 turn_id=turn_id,
                 now_fn=now_fn,
             )
-            # Auxiliary single-frame grabber — mounted ONLY when the active chip supports vision!
+            if supports_video:
+                schemas.append(WATCH_YOUTUBE_TOOL_SCHEMA)
+                handlers["watch_youtube"] = make_direct_watch_youtube_tool_handler(
+                    supports_video=True,
+                    allowlist=url_allowlist,
+                    stats_dir=stats_dir,
+                    switches_dir=switches_dir,
+                    logs_dir=logs_dir,
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    now_fn=now_fn,
+                )
             if supports_vision:
                 schemas.append(CAPTURE_YOUTUBE_FRAME_TOOL_SCHEMA)
                 handlers["capture_youtube_frame"] = make_capture_youtube_frame_tool_handler(
@@ -2524,15 +2551,19 @@ def _execute_tool_call(
 
     # Defense-in-depth always-on URL provenance check (runs even if extra_tool_handlers
     # replaced `fetch_webpage` or browser navigation tools).
+    _youtube_url_tools = frozenset(
+        {"watch_youtube", "secondhand_youtube_summary", "capture_youtube_frame"}
+    )
     _browser_url_tools = frozenset({"browser_navigate", "browser_new_tab", "browser_open_link"})
     if url_allowlist is not None and (
-        tc.name in ("fetch_webpage", "watch_youtube", "capture_youtube_frame")
+        tc.name == "fetch_webpage"
+        or tc.name in _youtube_url_tools
         or tc.name in _browser_url_tools
     ):
         req_url = str(tc.arguments.get("url") or "").strip()
-        if tc.name in ("fetch_webpage", "watch_youtube", "capture_youtube_frame") or req_url:
+        if tc.name == "fetch_webpage" or tc.name in _youtube_url_tools or req_url:
             ok_url, url_reason = url_allowlist.check_url(req_url)
-            if not ok_url and tc.name in ("watch_youtube", "capture_youtube_frame"):
+            if not ok_url and tc.name in _youtube_url_tools:
                 try:
                     canon_yt, _vid = parse_youtube_url(req_url)
                     ok_url, url_reason = url_allowlist.check_url(canon_yt)
@@ -2651,7 +2682,10 @@ def _execute_tool_call(
                     or "fetch_webpage"
                 ).strip()
                 taint_state.mark_tainted(src_u)
-        elif tc.name in ("watch_youtube", "capture_youtube_frame") and result.get("ok") is True:
+        elif (
+            tc.name in ("watch_youtube", "secondhand_youtube_summary", "capture_youtube_frame")
+            and result.get("ok") is True
+        ):
             if taint_state is not None:
                 src_u = str(
                     result.get("url")
@@ -3215,6 +3249,7 @@ def run_turn(
             youtube_http_client=youtube_http_client,
             youtube_frame_fetcher=youtube_frame_fetcher,
             supports_vision=tier.supports_vision,
+            supports_video=tier.supports_video,
             browser_cfg_path=browser_cfg_path,
             browser_backend=browser_backend,
             browser_state_path=effective_browser_state_path,
@@ -3353,6 +3388,7 @@ def run_turn(
             speaker=active_speaker,
             block_filter=block_filter,
             supports_vision=tier.supports_vision,
+            supports_video=tier.supports_video,
             turn_mode=effective_mode,
             max_tokens=effective_max_tokens,
             max_tool_rounds=base_tool_rounds,
@@ -3689,6 +3725,7 @@ def run_turn(
 
         # Allow up to `base_tool_rounds` of tool calls (+up to `max_validation_retries` bonus rounds on schema validation retries).
         round_index = 0
+        pending_direct_video_round = False
         while True:
             max_tool_cap = base_tool_rounds + validation_bonus_rounds
             if round_index > max_tool_cap and not format_retry_active:
@@ -3876,6 +3913,7 @@ def run_turn(
                         ("block4_intra_turn_rounds", block4_serialized),
                     ]
                 )
+                round_had_direct_video = pending_direct_video_round
                 record_cache_telemetry_event(
                     turn_id=turn_id,
                     session_id=session_id,
@@ -3894,12 +3932,43 @@ def run_turn(
                     cache_reporting_status=round_cache_reporting_status,
                     prompt_segments=round_segments,
                     layout_version=PROMPT_LAYOUT_VERSION,
-                    operation="chat",
+                    operation="watch_youtube" if round_had_direct_video else "chat",
                     stats_dir=effective_stats_dir,
                     now_utc=round_now_utc,
                 )
+                if round_had_direct_video:
+                    record_workload_usage(
+                        "watch_youtube",
+                        input_tokens=round_prompt_tokens,
+                        output_tokens=round_completion_tokens,
+                        thinking_tokens=round_thinking_tokens,
+                        cached_tokens=int(round_cache_read_tokens or 0),
+                        stats_dir=effective_stats_dir,
+                        logs_dir=effective_logs_dir,
+                        switches_dir=effective_switches_dir,
+                        now_utc=round_now_utc,
+                    )
             except Exception:
                 pass
+
+            if pending_direct_video_round:
+                # Ephemeral single-round video guarantee: drop all attached `videos` immediately
+                # after the model has viewed them so follow-up tool rounds never re-bill video tokens!
+                for _m in messages:
+                    if isinstance(_m, dict) and _m.get("videos"):
+                        _v_uris = [
+                            str(v.get("file_uri") or "")
+                            for v in _m.get("videos") or []
+                            if isinstance(v, dict)
+                        ]
+                        _m.pop("videos", None)
+                        _prev_txt = str(_m.get("content") or "").strip()
+                        _drop_note = (
+                            f"[Direct video stream ({', '.join(u for u in _v_uris if u)}) "
+                            "was viewed in the previous round and dropped from context to save tokens.]"
+                        )
+                        _m["content"] = f"{_prev_txt}\n{_drop_note}".strip()
+                pending_direct_video_round = False
 
             if round_thought_parts:
                 joined_thought = "".join(round_thought_parts)
@@ -3949,6 +4018,7 @@ def run_turn(
                 messages.append(assistant_tool_msg)
                 round_annotated_results: list[dict[str, Any]] = []
                 round_inline_images: list[dict[str, Any]] = []
+                round_inline_videos: list[dict[str, Any]] = []
                 emotions_updated_mid_turn = False
                 for tc in round_tool_calls:
                     raw_tool_result = _execute_tool_call(
@@ -3962,8 +4032,8 @@ def run_turn(
                         security_cfg=security_cfg,
                         drafts_dir=effective_drafts_dir,
                     )
-                    # Pop any multimodal inline image attachment BEFORE annotation/JSON serialization
-                    # so base64 never bloats `role: "tool"` text; delivered via trailing `role: "user"` below.
+                    # Pop any multimodal inline image/video attachments BEFORE annotation/JSON
+                    # serialization so raw media never bloats `role: "tool"` text; delivered via trailing `role: "user"` below.
                     inline_img = (
                         raw_tool_result.pop("_inline_image", None)
                         if isinstance(raw_tool_result, dict)
@@ -3971,6 +4041,13 @@ def run_turn(
                     )
                     if isinstance(inline_img, dict) and inline_img.get("data_b64"):
                         round_inline_images.append(inline_img)
+                    inline_vid = (
+                        raw_tool_result.pop("_inline_video", None)
+                        if isinstance(raw_tool_result, dict)
+                        else None
+                    )
+                    if isinstance(inline_vid, dict) and inline_vid.get("file_uri"):
+                        round_inline_videos.append(inline_vid)
                     if tc.name == "read_logs" and isinstance(raw_tool_result, dict):
                         serialized_logs = json.dumps(raw_tool_result, ensure_ascii=False)
                         if (
@@ -4089,6 +4166,39 @@ def run_turn(
                             ],
                         }
                     )
+                if round_inline_videos and tier.supports_video:
+                    vid_captions = [
+                        str(v.get("caption") or "").strip()
+                        for v in round_inline_videos
+                        if str(v.get("caption") or "").strip()
+                    ]
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "\n\n".join(vid_captions)
+                                if vid_captions
+                                else "Attached YouTube video stream for single-round direct perception."
+                            ),
+                            "videos": [
+                                {
+                                    "file_uri": str(v["file_uri"]),
+                                    **(
+                                        {"start_offset": str(v["start_offset"])}
+                                        if v.get("start_offset")
+                                        else {}
+                                    ),
+                                    **(
+                                        {"end_offset": str(v["end_offset"])}
+                                        if v.get("end_offset")
+                                        else {}
+                                    ),
+                                }
+                                for v in round_inline_videos
+                            ],
+                        }
+                    )
+                    pending_direct_video_round = True
                 if emotions_updated_mid_turn:
                     # Append AFTER every `role: "tool"` message so `tool_calls` -> `tool` stays contiguous.
                     updated_labels = ", ".join(allowed_emotions.keys()) if allowed_emotions else "neutral"

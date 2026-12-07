@@ -813,6 +813,24 @@ def annotate_tool_result(
             out["result_line"] = f"REFUSED: {out.get('error') or 'watch_youtube refused'}"
         elif out.get("ok") is True:
             vid = str(out.get("video_id") or "")
+            clip = out.get("clip_window")
+            clip_part = f", clip={clip}" if clip else ""
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): watch_youtube({vid}{clip_part}, "
+                "direct video/audio attached for next round only)"
+            )
+        else:
+            out["outcome_state"] = "FAILED"
+            out["result_line"] = f"FAILED: {out.get('error') or 'watch_youtube failed'}"
+        return out
+
+    if tool_name == "secondhand_youtube_summary":
+        if status == "refused":
+            out["outcome_state"] = "REFUSED"
+            out["result_line"] = f"REFUSED: {out.get('error') or 'secondhand_youtube_summary refused'}"
+        elif out.get("ok") is True:
+            vid = str(out.get("video_id") or "")
             mode = str(out.get("processing_mode") or "static")
             mod = str(out.get("model") or "gemini")
             in_t = int(out.get("input_tokens") or 0)
@@ -822,12 +840,12 @@ def annotate_tool_result(
             rc_part = f", receipt={rid}" if rid else ""
             out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
             out["result_line"] = (
-                f"SUCCEEDED (READ-ONLY): watch_youtube({vid}, mode={mode}, model={mod}, "
+                f"SUCCEEDED (READ-ONLY): secondhand_youtube_summary({vid}, mode={mode}, model={mod}, "
                 f"in={in_t}, out={out_t}, think={th_t}{rc_part})"
             )
         else:
             out["outcome_state"] = "FAILED"
-            out["result_line"] = f"FAILED: {out.get('error') or 'watch_youtube failed'}"
+            out["result_line"] = f"FAILED: {out.get('error') or 'secondhand_youtube_summary failed'}"
         return out
 
     if tool_name == "capture_youtube_frame":
