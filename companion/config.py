@@ -208,6 +208,7 @@ class ModelTierConfig:
     send_prompt_cache_key: bool = False
     strip_empty_required: bool = False
     instruction_style: str = "standard"
+    supports_video: bool = False
 
     def resolve_api_key(self) -> str:
         if not self.api_key_env:
@@ -649,6 +650,15 @@ def load_models_config(cfg_path: str | Path | None = None) -> ModelsConfig:
             raise ConfigError(
                 f"tier {tier_name!r} 'supports_vision' must be a boolean"
             )
+        raw_supports_video = entry.get("supports_video")
+        if raw_supports_video is None:
+            supports_video = bool(provider == "gemini" and supports_vision)
+        elif not isinstance(raw_supports_video, bool):
+            raise ConfigError(
+                f"tier {tier_name!r} 'supports_video' must be a boolean"
+            )
+        else:
+            supports_video = raw_supports_video
         context_window_tokens = entry.get("context_window_tokens", 128000)
         if (
             not isinstance(context_window_tokens, int)
@@ -693,6 +703,7 @@ def load_models_config(cfg_path: str | Path | None = None) -> ModelsConfig:
             send_prompt_cache_key=send_prompt_cache_key,
             strip_empty_required=strip_empty_required,
             instruction_style=instruction_style,
+            supports_video=supports_video,
         )
 
     if default_chat_tier not in tiers:

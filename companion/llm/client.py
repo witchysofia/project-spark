@@ -187,6 +187,29 @@ def _normalize_message_images(msg: dict[str, Any]) -> list[dict[str, str]]:
     return out
 
 
+def _normalize_message_videos(msg: dict[str, Any]) -> list[dict[str, str]]:
+    """Extract validated `{file_uri, start_offset, end_offset}` video dicts attached to a message."""
+    raw = msg.get("videos")
+    if not isinstance(raw, list) or not raw:
+        return []
+    out: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        uri = str(item.get("file_uri") or item.get("uri") or "").strip()
+        if not uri:
+            continue
+        entry: dict[str, str] = {"file_uri": uri}
+        st = str(item.get("start_offset") or "").strip()
+        en = str(item.get("end_offset") or "").strip()
+        if st:
+            entry["start_offset"] = st
+        if en:
+            entry["end_offset"] = en
+        out.append(entry)
+    return out
+
+
 def _to_openai_messages(
     system_prompt: str,
     messages: list[dict[str, Any]],
@@ -479,9 +502,10 @@ def _to_gemini_contents(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 out.append({"role": "model", "parts": parts})
         else:
             images = _normalize_message_images(msg)
+            videos = _normalize_message_videos(msg)
             text = str(msg.get("content", ""))
             new_parts: list[dict[str, Any]] = []
-            if images:
+            if images or videos:
                 if text:
                     new_parts.append({"text": text})
                 for img in images:
@@ -493,6 +517,20 @@ def _to_gemini_contents(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                             }
                         }
                     )
+                for vid in videos:
+                    vpart: dict[str, Any] = {
+                        "file_data": {
+                            "file_uri": vid["file_uri"],
+                        }
+                    }
+                    vm: dict[str, str] = {}
+                    if vid.get("start_offset"):
+                        vm["startOffset"] = vid["start_offset"]
+                    if vid.get("end_offset"):
+                        vm["endOffset"] = vid["end_offset"]
+                    if vm:
+                        vpart["video_metadata"] = vm
+                    new_parts.append(vpart)
             else:
                 new_parts.append({"text": text})
 
