@@ -128,6 +128,8 @@ def is_within_active_hours(
     except Exception:
         local_dt = utc_dt
     h = local_dt.hour
+    if start_hour is None or end_hour is None:
+        return True, h
     s = int(start_hour) % 24
     e = int(end_hour) % 24
     if s < e:
