@@ -34,6 +34,7 @@ import random
 import re
 import sys
 import threading
+import traceback
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -1615,10 +1616,12 @@ def run_pulse_tick(
             "now_fn": clock_fn,
         }
         caught_exc: BaseException | None = None
+        caught_tb: str = ""
         try:
             status, detail, llm_called = handler(**handler_kwargs)
         except Exception as exc:
             caught_exc = exc
+            caught_tb = traceback.format_exc()[-2000:]
             status = "error"
             detail = _format_pulse_exception_detail(exc)
             llm_called = True
@@ -1702,11 +1705,18 @@ def run_pulse_tick(
                 llm_called=llm_called,
             )
         )
+        log_detail: dict[str, Any] = {
+            "module": name,
+            "status": status,
+            "llm_called": llm_called,
+        }
+        if caught_tb:
+            log_detail["traceback"] = caught_tb
         log_companion_event(
             category="pulse",
             level="error" if status == "error" else "info",
             message=f"Pulse module {name!r} -> {status}: {detail}",
-            detail={"module": name, "status": status, "llm_called": llm_called},
+            detail=log_detail,
             logs_dir=pulse_logs_dir,
             now_utc=now_dt,
         )
