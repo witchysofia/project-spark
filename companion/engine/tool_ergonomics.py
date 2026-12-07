@@ -830,6 +830,25 @@ def annotate_tool_result(
             out["result_line"] = f"FAILED: {out.get('error') or 'watch_youtube failed'}"
         return out
 
+    if tool_name == "capture_youtube_frame":
+        if status == "refused":
+            out["outcome_state"] = "REFUSED"
+            out["result_line"] = f"REFUSED: {out.get('error') or 'capture_youtube_frame refused'}"
+        elif out.get("ok") is True:
+            vid = str(out.get("video_id") or "")
+            ts_lbl = str(out.get("timestamp") or "")
+            w = int(out.get("width") or 0)
+            h = int(out.get("height") or 0)
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): capture_youtube_frame({vid} @ {ts_lbl}, "
+                f"{w}x{h} JPEG passed inline to active vision chip)"
+            )
+        else:
+            out["outcome_state"] = "FAILED"
+            out["result_line"] = f"FAILED: {out.get('error') or 'capture_youtube_frame failed'}"
+        return out
+
     if tool_name == "record_watching":
         if status in ("duplicate_skipped", "duplicate", "no_op", "unchanged"):
             out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"

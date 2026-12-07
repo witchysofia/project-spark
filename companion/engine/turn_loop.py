@@ -319,7 +319,9 @@ from companion.tools.web_search import (
     make_web_search_tool_handler,
 )
 from companion.tools.youtube import (
+    CAPTURE_YOUTUBE_FRAME_TOOL_SCHEMA,
     WATCH_YOUTUBE_TOOL_SCHEMA,
+    make_capture_youtube_frame_tool_handler,
     make_watch_youtube_tool_handler,
     parse_youtube_url,
 )
@@ -1738,6 +1740,8 @@ def _make_default_tool_handlers(
     models_cfg: ModelsConfig,
     now_fn: Callable[[], dt.datetime],
     youtube_http_client: Any = None,
+    youtube_frame_fetcher: Any = None,
+    supports_vision: bool = False,
     stats_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
     repo_dir: str | Path | None = None,
@@ -2049,6 +2053,19 @@ def _make_default_tool_handlers(
                 turn_id=turn_id,
                 now_fn=now_fn,
             )
+            # Auxiliary single-frame grabber — mounted ONLY when the active chip supports vision!
+            if supports_vision:
+                schemas.append(CAPTURE_YOUTUBE_FRAME_TOOL_SCHEMA)
+                handlers["capture_youtube_frame"] = make_capture_youtube_frame_tool_handler(
+                    supports_vision=True,
+                    allowlist=url_allowlist,
+                    switches_dir=switches_dir,
+                    logs_dir=logs_dir,
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    frame_fetcher=youtube_frame_fetcher,
+                    now_fn=now_fn,
+                )
 
         # Watching ledger & lookup-by-id cached video analysis receipt reader — PRIMARY WAKING CHAT ONLY.
         # Kept available even when `watch_youtube.OFF` is active so previously captured analyses stay readable at 0 API cost.
@@ -2509,12 +2526,13 @@ def _execute_tool_call(
     # replaced `fetch_webpage` or browser navigation tools).
     _browser_url_tools = frozenset({"browser_navigate", "browser_new_tab", "browser_open_link"})
     if url_allowlist is not None and (
-        tc.name in ("fetch_webpage", "watch_youtube") or tc.name in _browser_url_tools
+        tc.name in ("fetch_webpage", "watch_youtube", "capture_youtube_frame")
+        or tc.name in _browser_url_tools
     ):
         req_url = str(tc.arguments.get("url") or "").strip()
-        if tc.name in ("fetch_webpage", "watch_youtube") or req_url:
+        if tc.name in ("fetch_webpage", "watch_youtube", "capture_youtube_frame") or req_url:
             ok_url, url_reason = url_allowlist.check_url(req_url)
-            if not ok_url and tc.name == "watch_youtube":
+            if not ok_url and tc.name in ("watch_youtube", "capture_youtube_frame"):
                 try:
                     canon_yt, _vid = parse_youtube_url(req_url)
                     ok_url, url_reason = url_allowlist.check_url(canon_yt)
@@ -2633,12 +2651,12 @@ def _execute_tool_call(
                     or "fetch_webpage"
                 ).strip()
                 taint_state.mark_tainted(src_u)
-        elif tc.name == "watch_youtube" and result.get("ok") is True:
+        elif tc.name in ("watch_youtube", "capture_youtube_frame") and result.get("ok") is True:
             if taint_state is not None:
                 src_u = str(
                     result.get("url")
                     or tc.arguments.get("url")
-                    or "watch_youtube"
+                    or tc.name
                 ).strip()
                 taint_state.mark_tainted(src_u)
         elif tc.name == "read_reading_source" and result.get("ok") is True:
@@ -2728,6 +2746,7 @@ def run_turn(
     web_search_cfg_path: str | Path | None = None,
     web_search_http_client: Any = None,
     youtube_http_client: Any = None,
+    youtube_frame_fetcher: Any = None,
     browser_cfg_path: str | Path | None = None,
     browser_backend: Any = None,
     browser_state_path: str | Path | None = None,
@@ -3194,6 +3213,8 @@ def run_turn(
             web_search_cfg_path=web_search_cfg_path,
             web_search_http_client=web_search_http_client,
             youtube_http_client=youtube_http_client,
+            youtube_frame_fetcher=youtube_frame_fetcher,
+            supports_vision=tier.supports_vision,
             browser_cfg_path=browser_cfg_path,
             browser_backend=browser_backend,
             browser_state_path=effective_browser_state_path,
@@ -3927,6 +3948,7 @@ def run_turn(
                     assistant_tool_msg["raw_assistant_blocks"] = list(round_raw_assistant_blocks)
                 messages.append(assistant_tool_msg)
                 round_annotated_results: list[dict[str, Any]] = []
+                round_inline_images: list[dict[str, Any]] = []
                 emotions_updated_mid_turn = False
                 for tc in round_tool_calls:
                     raw_tool_result = _execute_tool_call(
@@ -3940,6 +3962,15 @@ def run_turn(
                         security_cfg=security_cfg,
                         drafts_dir=effective_drafts_dir,
                     )
+                    # Pop any multimodal inline image attachment BEFORE annotation/JSON serialization
+                    # so base64 never bloats `role: "tool"` text; delivered via trailing `role: "user"` below.
+                    inline_img = (
+                        raw_tool_result.pop("_inline_image", None)
+                        if isinstance(raw_tool_result, dict)
+                        else None
+                    )
+                    if isinstance(inline_img, dict) and inline_img.get("data_b64"):
+                        round_inline_images.append(inline_img)
                     if tc.name == "read_logs" and isinstance(raw_tool_result, dict):
                         serialized_logs = json.dumps(raw_tool_result, ensure_ascii=False)
                         if (
@@ -4033,6 +4064,31 @@ def run_turn(
                         break
                 if read_no_reply_state["triggered"]:
                     break
+                if round_inline_images and tier.supports_vision:
+                    # Append AFTER every `role: "tool"` message so `tool_calls` -> `tool` stays contiguous
+                    # across OpenAI-compat, Anthropic, and Gemini serializers.
+                    img_captions = [
+                        str(img.get("caption") or "").strip()
+                        for img in round_inline_images
+                        if str(img.get("caption") or "").strip()
+                    ]
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "\n\n".join(img_captions)
+                                if img_captions
+                                else "Attached image frame(s) captured by tool for visual inspection."
+                            ),
+                            "images": [
+                                {
+                                    "mime_type": str(img.get("mime_type") or "image/jpeg"),
+                                    "data_b64": str(img["data_b64"]),
+                                }
+                                for img in round_inline_images
+                            ],
+                        }
+                    )
                 if emotions_updated_mid_turn:
                     # Append AFTER every `role: "tool"` message so `tool_calls` -> `tool` stays contiguous.
                     updated_labels = ", ".join(allowed_emotions.keys()) if allowed_emotions else "neutral"
