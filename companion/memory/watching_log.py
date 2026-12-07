@@ -493,6 +493,19 @@ def read_watching_source(
             }
         clean_rid = str(linked_entry.get("receipt_id") or "").strip()
         if not clean_rid:
+            if (
+                str(linked_entry.get("receipt_kind") or "") == "direct_video_watch"
+                or str(linked_entry.get("processing_mode") or "") == "direct"
+            ):
+                return {
+                    "ok": False,
+                    "status": "no_receipt",
+                    "entry_id": clean_eid,
+                    "error": (
+                        f"watching entry {clean_eid!r} was watched directly by a video-capable chip "
+                        "(no secondhand text summary receipt exists)"
+                    ),
+                }
             return {
                 "ok": False,
                 "status": "no_receipt",
@@ -541,22 +554,24 @@ def read_watching_source(
 RECORD_WATCHING_TOOL_SCHEMA: dict[str, Any] = {
     "name": "record_watching",
     "description": (
-        "Record a YouTube video analyzed via `watch_youtube` into `data/library/watching_log.json` "
-        "(strictly evidence='READ', metadata-only — full Gemini analysis prose remains in "
+        "Record a YouTube video watched directly via `watch_youtube` or summarized via "
+        "`secondhand_youtube_summary` into `data/library/watching_log.json` "
+        "(strictly evidence='READ', metadata-only — secondhand Gemini summary prose remains in "
         "`data/cache/watch_receipts/`, FIFO archived past 30 active entries). Automatically anchors "
-        "the harness watch receipt (`receipt_id`, `question_asked`, `processing_mode`, `clip_window`)."
+        "the harness watch receipt (`receipt_id`, `question_asked`, `processing_mode`, `clip_window`) "
+        "when a secondhand summary receipt exists, or stamps `processing_mode='direct'` for direct watches."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "source_url": {
                 "type": "string",
-                "description": "Public YouTube URL analyzed via watch_youtube.",
+                "description": "Public YouTube URL watched via watch_youtube or secondhand_youtube_summary.",
             },
             "title": {"type": "string", "description": "Video title or short descriptive label."},
             "summary": {
                 "type": "string",
-                "description": "2-3 sentence factual summary of what the Gemini video analysis reported.",
+                "description": "2-3 sentence factual summary of what was seen/heard or reported.",
             },
             "companion_take": {
                 "type": "string",
@@ -564,13 +579,21 @@ RECORD_WATCHING_TOOL_SCHEMA: dict[str, Any] = {
             },
             "share_worthy": {
                 "type": "boolean",
-                "description": "Whether this video analysis is worth bringing up later.",
+                "description": "Whether this video is worth bringing up later.",
             },
             "topic": {"type": "string", "description": "Optional lowercase topic slug."},
+            "processing_mode": {
+                "type": "string",
+                "enum": ["direct", "static", "agentic"],
+                "description": (
+                    "Optional; pass 'direct' if watched directly via `watch_youtube` on a video-capable chip. "
+                    "When anchored to a secondhand summary receipt, auto-populated from the receipt."
+                ),
+            },
             "receipt_id": {
                 "type": "string",
                 "description": (
-                    "Optional harness watch receipt_id (`wr_...`) returned by watch_youtube; "
+                    "Optional harness watch receipt_id (`wr_...`) returned by secondhand_youtube_summary; "
                     "if omitted, auto-resolves to the newest watch receipt captured for this video."
                 ),
             },
@@ -640,6 +663,7 @@ def make_record_watching_tool_handler(
                 topic=str(args.get("topic") or "") or None,
                 web_tainted=is_tainted,
                 taint_sources=t_sources,
+                processing_mode=str(args.get("processing_mode") or "") or None,
                 receipt_id=str(args.get("receipt_id") or "") or None,
                 cache_dir=cache_dir,
                 session_id=session_id,
