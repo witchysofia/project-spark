@@ -805,3 +805,315 @@ def test_watching_log_receipt_anchoring_truncation_eviction_integrity_and_taint_
     assert ev_claim.receipt_evicted is True
     assert ev_claim.receipt_evicted_at_utc is not None
     assert "E=mc^2" in ev_claim.text  # ledger summary remains intact!
+
+
+def _make_test_png_bytes(width: int = 2000, height: int = 1000) -> bytes:
+    import io
+    from PIL import Image
+
+    buf = io.BytesIO()
+    img = Image.new("RGB", (width, height), color=(42, 120, 200))
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_capture_youtube_frame_validation_resize_errors_and_off_switch(tmp_path: Path) -> None:
+    """Verify capture_youtube_frame guards (text-only refusal, .OFF switch, allowlist, out-of-range, resize, ffmpeg binary)."""
+    from companion.security.untrusted import UrlProvenanceAllowlist
+    from companion.tools.youtube import _resolve_ffmpeg_binary, capture_youtube_frame
+
+    # Bundled or system ffmpeg binary is discoverable
+    ffmpeg_path = _resolve_ffmpeg_binary()
+    assert ffmpeg_path is not None and Path(ffmpeg_path).is_file()
+
+    called = {"n": 0}
+
+    def _fake_fetcher(url: str, ts_s: float, *, timeout_seconds: float = 30.0) -> dict[str, Any]:
+        called["n"] += 1
+        return {
+            "image_bytes": _make_test_png_bytes(2000, 1000),
+            "title": "Synth Patch Demo",
+            "duration_seconds": 300.0,
+        }
+
+    # 1. Text-only chip refuses with 0 extractor calls
+    r_novis = capture_youtube_frame(
+        url="https://youtu.be/dQw4w9WgXcQ",
+        timestamp="01:15",
+        supports_vision=False,
+        frame_fetcher=_fake_fetcher,
+    )
+    assert r_novis["ok"] is False
+    assert r_novis["error_code"] == "vision_not_supported"
+    assert called["n"] == 0
+
+    # 2. `.OFF` switch halts with 0 extractor calls
+    sw_dir = tmp_path / "switches"
+    sw_dir.mkdir(parents=True, exist_ok=True)
+    (sw_dir / "watch_youtube.OFF").write_text("paused\n", encoding="utf-8")
+    r_off = capture_youtube_frame(
+        url="https://youtu.be/dQw4w9WgXcQ",
+        timestamp="01:15",
+        supports_vision=True,
+        switches_dir=sw_dir,
+        frame_fetcher=_fake_fetcher,
+    )
+    assert r_off["ok"] is False
+    assert r_off["error_code"] == "switched_off"
+    assert called["n"] == 0
+    (sw_dir / "watch_youtube.OFF").unlink()
+
+    # 3. URL provenance allowlist blocks unknown URLs
+    al = UrlProvenanceAllowlist()
+    r_al = capture_youtube_frame(
+        url="https://youtu.be/dQw4w9WgXcQ",
+        timestamp="01:15",
+        supports_vision=True,
+        allowlist=al,
+        frame_fetcher=_fake_fetcher,
+    )
+    assert r_al["ok"] is False
+    assert r_al["error_code"] == "url_provenance_blocked"
+    assert called["n"] == 0
+
+    # 4. Success resizes 2000x1000 -> 1280x640 JPEG, produces valid base64 + sha256 + fenced caption
+    al.add_urls(["https://youtu.be/dQw4w9WgXcQ"], is_direct_user_prompt=True)
+    r_ok = capture_youtube_frame(
+        url="https://youtu.be/dQw4w9WgXcQ",
+        timestamp="01:15",
+        supports_vision=True,
+        allowlist=al,
+        switches_dir=sw_dir,
+        logs_dir=tmp_path / "logs",
+        frame_fetcher=_fake_fetcher,
+    )
+    assert r_ok["ok"] is True
+    assert called["n"] == 1
+    assert r_ok["width"] == 1280
+    assert r_ok["height"] == 640
+    assert r_ok["timestamp"] == "75s"
+    assert r_ok["mime_type"] == "image/jpeg"
+    assert len(r_ok["sha256"]) == 64
+    assert "<external_data " in r_ok["notice"]
+    assert r_ok["_inline_image"]["mime_type"] == "image/jpeg"
+    assert len(r_ok["_inline_image"]["data_b64"]) > 100
+
+    # 5. Timestamp out-of-range & private video errors handled gracefully
+    r_oor = capture_youtube_frame(
+        url="https://youtu.be/dQw4w9WgXcQ",
+        timestamp="10:00",
+        supports_vision=True,
+        frame_fetcher=lambda _u, _t, **_kw: (_ for _ in ()).throw(IndexError("exceeds duration")),
+    )
+    assert r_oor["ok"] is False
+    assert r_oor["error_code"] == "timestamp_out_of_range"
+
+    r_priv = capture_youtube_frame(
+        url="https://youtu.be/dQw4w9WgXcQ",
+        timestamp="10s",
+        supports_vision=True,
+        frame_fetcher=lambda _u, _t, **_kw: (_ for _ in ()).throw(PermissionError("private video")),
+    )
+    assert r_priv["ok"] is False
+    assert r_priv["error_code"] == "video_inaccessible_or_private"
+
+
+def test_capture_youtube_frame_inline_vision_delivery_taint_and_chip_gating(tmp_path: Path) -> None:
+    """Verify vision chip receives inline JPEG across all 3 LLM serializers, tool JSON stays compact, turn is tainted, and text-only/guest turns never mount the tool."""
+    from companion.engine.turn_loop import _make_default_tool_handlers
+    from companion.llm.client import (
+        _to_anthropic_messages,
+        _to_gemini_contents,
+        _to_openai_messages,
+    )
+    from companion.security.untrusted import UrlProvenanceAllowlist
+
+    cfg = load_models_config()
+    shelf_dir = materialize_starter_shelf(tmp_path / "shelf")
+    lib_dir = materialize_starter_library(tmp_path / "library")
+    turns_db = tmp_path / "db" / "turns.sqlite"
+    locks_db = tmp_path / "db" / "locks.sqlite"
+
+    # 1. Text-only chip (`supports_vision=False`) and guests NEVER mount `capture_youtube_frame`
+    primary = SpeakerIdentity(username="host", display_name="Host", is_primary=True)
+    guest = SpeakerIdentity(username="guest1", display_name="Guest", is_primary=False)
+    for spk, vis, expected_present in (
+        (primary, True, True),
+        (primary, False, False),
+        (guest, True, False),
+    ):
+        sch, hnd = _make_default_tool_handlers(
+            speaker=spk,
+            block_filter=lambda _b: True,
+            claim_filter=lambda _b, _c: True,
+            library_dir=lib_dir,
+            drafts_dir=tmp_path / "drafts",
+            turns_db_path=turns_db,
+            locks_db_path=locks_db,
+            archive_dir=tmp_path / "archive",
+            backups_dir=tmp_path / "backups",
+            changes_dir=tmp_path / "changes",
+            shelf_proposals_dir=tmp_path / "shelf_proposals",
+            shelf_dir=shelf_dir,
+            diary_dir=tmp_path / "diary",
+            objections_dir=tmp_path / "objections",
+            suggestions_dir=tmp_path / "suggestions",
+            logs_dir=tmp_path / "logs",
+            changelog_path=tmp_path / "changelog.json",
+            companion_cfg_path=None,
+            web_search_cfg_path=None,
+            web_search_http_client=None,
+            client=LLMClient(),
+            models_cfg=cfg,
+            supports_vision=vis,
+            switches_dir=tmp_path / "switches",
+            now_fn=lambda: dt.datetime(2026, 12, 7, 3, 20, tzinfo=dt.timezone.utc),
+            url_allowlist=UrlProvenanceAllowlist(),
+        )
+        assert ("capture_youtube_frame" in hnd) is expected_present
+        assert any(s["name"] == "capture_youtube_frame" for s in sch) is expected_present
+
+    # 2. Full `run_turn` on a vision-capable tier (`premium`): inline image delivered + taint enforced!
+    con = open_turns_db(turns_db)
+    try:
+        sess = create_session(con, title="YT Frame Vision", owner_username="host")
+        create_turn(
+            con,
+            session_id=sess["session_id"],
+            role="user",
+            content="Look at 01:15 in https://youtu.be/dQw4w9WgXcQ for me.",
+        )
+        pt = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+    finally:
+        con.close()
+
+    class _VisionTurnLLM(LLMClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.round_idx = 0
+            self.round2_messages: list[dict[str, Any]] = []
+
+        def stream_chat(
+            self,
+            tier: Any,
+            *,
+            system_prompt: str,
+            messages: list[dict[str, Any]],
+            tools: Any = None,
+            **kw: Any,
+        ) -> Iterator[StreamChunk]:
+            self.round_idx += 1
+            if self.round_idx == 1:
+                assert tier.supports_vision is True
+                assert any(t["name"] == "capture_youtube_frame" for t in (tools or []))
+                yield StreamChunk(
+                    "done",
+                    tool_calls=(
+                        ToolCall(
+                            id="cf1",
+                            name="capture_youtube_frame",
+                            arguments={"url": "https://youtu.be/dQw4w9WgXcQ", "timestamp": "01:15"},
+                        ),
+                        ToolCall(
+                            id="pn1",
+                            name="update_person_notes",
+                            arguments={"username": "host", "operation": "add_claim", "payload": {}},
+                        ),
+                    ),
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=100,
+                    completion_tokens=30,
+                    finish_reason="tool_calls",
+                )
+            else:
+                self.round2_messages = list(messages)
+                yield StreamChunk(
+                    "text",
+                    "<shadow>Inspected frame at 01:15.</shadow>\nopened: neutral\nI can see the blue test frame at 01:15.\n<emotion>neutral | clear</emotion>",
+                )
+                yield StreamChunk(
+                    "done",
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=300,
+                    completion_tokens=40,
+                    finish_reason="stop",
+                )
+
+    llm = _VisionTurnLLM()
+    evs = list(
+        run_turn(
+            session_id=sess["session_id"],
+            turn_id=pt["turn_id"],
+            tier_id="premium",
+            client=llm,
+            models_cfg=cfg,
+            youtube_frame_fetcher=lambda _u, _t, **_kw: {
+                "image_bytes": _make_test_png_bytes(640, 360),
+                "title": "Test Video",
+                "duration_seconds": 200.0,
+            },
+            turns_db_path=turns_db,
+            locks_db_path=locks_db,
+            shelf_dir=shelf_dir,
+            library_dir=lib_dir,
+            archive_dir=tmp_path / "archive",
+            backups_dir=tmp_path / "backups",
+            changes_dir=tmp_path / "changes",
+            drafts_dir=tmp_path / "drafts",
+            diary_dir=tmp_path / "diary",
+            stats_dir=tmp_path / "stats",
+            switches_dir=tmp_path / "switches",
+            logs_dir=tmp_path / "logs",
+        )
+    )
+    assert next(e.data for e in evs if e.event == "done")["status"] == "done"
+
+    tool_msgs = [m for m in llm.round2_messages if m.get("role") == "tool"]
+    assert len(tool_msgs) == 2
+    cf_payload = json.loads(tool_msgs[0]["content"])
+    pn_payload = json.loads(tool_msgs[1]["content"])
+    # Tool JSON stays compact (NO `_inline_image` or base64 leaked into tool JSON)
+    assert cf_payload["ok"] is True
+    assert "_inline_image" not in cf_payload
+    assert "data_b64" not in tool_msgs[0]["content"]
+    # Taint parity: `update_person_notes` blocked after frame capture!
+    assert pn_payload["status"] == "refused"
+    assert pn_payload["tainted_turn"] is True
+
+    # Trailing `role: "user"` message carries the inline JPEG image for the active vision chip!
+    last_msg = llm.round2_messages[-1]
+    assert last_msg["role"] == "user"
+    assert "<external_data " in last_msg["content"]
+    assert len(last_msg["images"]) == 1
+    assert last_msg["images"][0]["mime_type"] == "image/jpeg"
+
+    # Verify ALL 3 provider serializers format the trailing image message cleanly!
+    oai = _to_openai_messages("sys", llm.round2_messages)
+    assert any(
+        isinstance(m.get("content"), list) and any(p.get("type") == "image_url" for p in m["content"])
+        for m in oai
+    )
+    anth = _to_anthropic_messages(llm.round2_messages)
+    assert any(
+        isinstance(m.get("content"), list) and any(b.get("type") == "image" for b in m["content"])
+        for m in anth
+    )
+    gem = _to_gemini_contents(llm.round2_messages)
+    assert any(
+        any("inlineData" in p for p in m.get("parts") or [])
+        for m in gem
+    )
+
+    # Verify `turns.taint_sources_json` recorded the YouTube URL!
+    con_check = open_turns_db(turns_db)
+    try:
+        row = con_check.execute(
+            "SELECT taint_sources_json FROM turns WHERE turn_id = ?",
+            (pt["turn_id"],),
+        ).fetchone()
+        assert row is not None
+        assert any("dQw4w9WgXcQ" in s for s in json.loads(row["taint_sources_json"]))
+    finally:
+        con_check.close()
