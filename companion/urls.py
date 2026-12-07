@@ -79,6 +79,16 @@ _ROOM_ROUTE_SPECS: tuple[tuple[str, Callable[..., Any], str], ...] = (
         views.respond_suggestion_view,
         "respond_suggestion",
     ),
+    (
+        "suggestions/<str:suggestion_id>/request-review/",
+        views.request_suggestion_review_view,
+        "request_suggestion_review",
+    ),
+    (
+        "suggestions/<str:suggestion_id>/accept-review/",
+        views.accept_suggestion_review_view,
+        "accept_suggestion_review",
+    ),
     ("drawers/reflection/", views.drawer_reflection_view, "drawer_reflection"),
     ("drawers/hub/<str:hub_slug>/", views.drawer_hub_view, "drawer_hub"),
     ("drawers/guests/", views.drawer_guests_view, "drawer_guests"),

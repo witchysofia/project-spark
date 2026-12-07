@@ -222,7 +222,10 @@ from companion.memory.stats import summarize_decision_stats
 from companion.memory.suggestions import (
     VALID_PARTICIPATION_PREFS,
     VALID_SUGGESTION_CLASSES,
+    accept_paused_suggestion_review,
+    list_house_review_entities,
     list_suggestions,
+    request_suggestion_review,
     respond_to_suggestion,
     summarize_suggestion_triage,
 )
@@ -528,7 +531,12 @@ def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
         sorted(str(o.get("objection_id") or "") for o in open_objections)
     )
     suggestions_sig = "|".join(
-        sorted(str(s.get("suggestion_id") or "") for s in open_suggestions)
+        sorted(
+            f"{s.get('suggestion_id') or ''}:{int(bool(s.get('review_paused_for_host')))}:"
+            f"{len(s.get('review_notes') or [])}:"
+            f"{(s.get('review_request') or {}).get('target_slug', '')}"
+            for s in open_suggestions
+        )
     )
     diary_sig = "|".join(
         f"{row.get('date', '')}:{row.get('entry_count', 0)}" for row in diary_dates
@@ -2845,28 +2853,49 @@ def _suggestions_drawer_context(
     *,
     class_filter: str = "",
     pref_filter: str = "",
+    scope_filter: str = "",
     notice: str = "",
     error: str = "",
 ) -> dict[str, Any]:
     clean_cls = class_filter if class_filter in VALID_SUGGESTION_CLASSES else ""
     clean_pref = pref_filter if pref_filter in VALID_PARTICIPATION_PREFS else ""
+    clean_scope = scope_filter if scope_filter in ("shared", "paused") else ""
+    all_open = list_suggestions(
+        status="open",
+        suggestion_class=clean_cls or None,
+        participation_preference=clean_pref or None,
+        include_house_shared=True,
+    )
+    all_items = list_suggestions(
+        suggestion_class=clean_cls or None,
+        participation_preference=clean_pref or None,
+        include_house_shared=True,
+    )
+    if clean_scope == "shared":
+        filtered_open = [s for s in all_open if s.get("shared_visibility")]
+        filtered_responded = [
+            s for s in all_items if s.get("status") != "open" and s.get("shared_visibility")
+        ][:15]
+    elif clean_scope == "paused":
+        filtered_open = [s for s in all_open if s.get("review_paused_for_host")]
+        filtered_responded = []
+    else:
+        filtered_open = all_open
+        filtered_responded = [s for s in all_items if s.get("status") != "open"][:15]
+
+    all_open_unfiltered = list_suggestions(status="open", include_house_shared=True)
     return {
-        "open_suggestions": list_suggestions(
-            status="open",
-            suggestion_class=clean_cls or None,
-            participation_preference=clean_pref or None,
-        ),
-        "responded_suggestions": [
-            s
-            for s in list_suggestions(
-                suggestion_class=clean_cls or None,
-                participation_preference=clean_pref or None,
-            )
-            if s.get("status") != "open"
-        ][:15],
+        "open_suggestions": filtered_open,
+        "responded_suggestions": filtered_responded,
         "triage_summary": summarize_suggestion_triage(),
+        "house_entities": list_house_review_entities(),
+        "shared_open_count": sum(1 for s in all_open_unfiltered if s.get("shared_visibility")),
+        "paused_for_host_count": sum(
+            1 for s in all_open_unfiltered if s.get("review_paused_for_host")
+        ),
         "active_class_filter": clean_cls,
         "active_pref_filter": clean_pref,
+        "active_scope_filter": clean_scope,
         "notice": notice,
         "error": error,
     }
@@ -2878,13 +2907,66 @@ def _suggestions_drawer_context(
 def drawer_suggestions_view(request: HttpRequest) -> HttpResponse:
     class_filter = (request.GET.get("class") or "").strip().lower()
     pref_filter = (request.GET.get("pref") or "").strip().lower()
+    scope_filter = (request.GET.get("scope") or "").strip().lower()
     return render(
         request,
         "companion/partials/_drawer_suggestions.html",
         _suggestions_drawer_context(
             class_filter=class_filter,
             pref_filter=pref_filter,
+            scope_filter=scope_filter,
         ),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def request_suggestion_review_view(request: HttpRequest, suggestion_id: str) -> HttpResponse:
+    notice = ""
+    error = ""
+    target_entity = (request.POST.get("target_entity") or "").strip()
+    request_note = (request.POST.get("request_note") or "").strip()
+    try:
+        res = request_suggestion_review(
+            suggestion_id,
+            target=target_entity,
+            request_note=request_note,
+            requester_kind="host",
+        )
+        req = res.get("review_request") or {}
+        t_name = req.get("target_display_name") or req.get("target_slug") or target_entity
+        notice = f"Review requested from {t_name} for suggestion {res['suggestion_id']}."
+    except (FileNotFoundError, ValueError, PermissionError) as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_suggestions.html",
+        _suggestions_drawer_context(notice=notice, error=error),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def accept_suggestion_review_view(request: HttpRequest, suggestion_id: str) -> HttpResponse:
+    notice = ""
+    error = ""
+    host_note = (request.POST.get("host_note") or "").strip()
+    try:
+        res = accept_paused_suggestion_review(
+            suggestion_id,
+            host_note=host_note,
+        )
+        notice = f"Accepted review note on {res['suggestion_id']}; pause cleared."
+    except (FileNotFoundError, ValueError, PermissionError) as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_suggestions.html",
+        _suggestions_drawer_context(notice=notice, error=error),
     )
 
 

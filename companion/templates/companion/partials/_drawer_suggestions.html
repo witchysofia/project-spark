@@ -5,10 +5,11 @@
 </div>
 
 <p style="margin: 0; font-size: 0.8rem; color: var(--text-muted);">
-  Constructive ideas crafted by the digital being in <code>data/suggestions/</code>,
+  Constructive ideas crafted by residents in <code>data/suggestions/</code>,
   tagged by class (<code>defect</code> / <code>improvement</code> / <code>unsure</code>),
   participation preference (<code>wants_review</code> / <code>trusts_judgment</code>),
-  and a 1-line triage reason (no 1–10 priority scores).
+  and optional house <code>shared_visibility</code> or targeted review requests
+  (append-only review notes; original text is never modified).
 </p>
 
 {% if triage_summary %}
@@ -29,7 +30,7 @@
   <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px;">
     <button
       type="button"
-      class="btn btn-small {% if not active_class_filter and not active_pref_filter %}btn-primary{% endif %}"
+      class="btn btn-small {% if not active_class_filter and not active_pref_filter and not active_scope_filter %}btn-primary{% endif %}"
       hx-get="{% room_url 'drawer_suggestions' %}"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
@@ -69,6 +70,20 @@
       hx-target="#drawer-content"
       hx-swap="innerHTML"
     >Trusts judgment</button>
+    <button
+      type="button"
+      class="btn btn-small {% if active_scope_filter == 'shared' %}btn-primary{% endif %}"
+      hx-get="{% room_url 'drawer_suggestions' %}?scope=shared"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+    >Shared ({{ shared_open_count|default:0 }})</button>
+    <button
+      type="button"
+      class="btn btn-small {% if active_scope_filter == 'paused' %}btn-primary{% endif %}"
+      hx-get="{% room_url 'drawer_suggestions' %}?scope=paused"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+    >Awaiting you ({{ paused_for_host_count|default:0 }})</button>
   </div>
 </div>
 {% endif %}
@@ -85,6 +100,12 @@
   <div class="card">
     <div class="card-title" style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
       <span>{{ sug.title }} ({{ sug.created_at_utc }})</span>
+      {% if sug.author_display_name %}
+        <span class="badge">by {{ sug.author_display_name }}</span>
+      {% endif %}
+      {% if sug.shared_visibility %}
+        <span class="badge has-items" title="Visible to every resident in the house">shared</span>
+      {% endif %}
       {% if sug.class %}
         <span class="badge {% if sug.class == 'defect' %}is-warn{% elif sug.class == 'improvement' %}has-items{% endif %}">{{ sug.class }}</span>
       {% else %}
@@ -92,6 +113,14 @@
       {% endif %}
       {% if sug.participation_preference %}
         <span class="badge {% if sug.participation_preference == 'wants_review' %}has-items{% endif %}">{{ sug.participation_preference }}</span>
+      {% endif %}
+      {% if sug.review_paused_for_host %}
+        <span class="badge is-warn">paused: awaiting your review</span>
+      {% elif sug.review_request %}
+        <span class="badge has-items">awaiting review: {{ sug.review_request.target_display_name }}</span>
+      {% endif %}
+      {% if sug.review_rounds_used %}
+        <span class="badge">rounds: {{ sug.review_rounds_used }}/{{ sug.max_review_rounds }}</span>
       {% endif %}
       {% if sug.web_tainted %}
         <span class="badge" title="Filed during a turn that read external sources{% if sug.taint_sources %}: {{ sug.taint_sources|join:', ' }}{% endif %}">external-input turn</span>
@@ -108,13 +137,125 @@
       <strong>Rationale:</strong> {{ sug.rationale }}
     </div>
     {% endif %}
+
+    {% if sug.review_request %}
+    <div style="margin-top: 6px; padding: 6px 8px; border-left: 3px solid var(--border-accent); background: var(--bg-surface); font-size: 0.8rem;">
+      {% if sug.review_paused_for_host %}
+        <strong>Paused — review requested from you</strong>
+        by {{ sug.review_request.requested_by_display_name }} ({{ sug.review_request.requested_at_utc }}):
+      {% else %}
+        <strong>Pending review request &rarr; {{ sug.review_request.target_display_name }}</strong>
+        (from {{ sug.review_request.requested_by_display_name }}, {{ sug.review_request.requested_at_utc }}):
+      {% endif %}
+      {% if sug.review_request.request_note %}
+        <div style="margin-top: 2px;">{{ sug.review_request.request_note }}</div>
+      {% else %}
+        <span style="color: var(--text-muted);">(no note)</span>
+      {% endif %}
+    </div>
+    {% endif %}
+
+    {% if sug.review_notes %}
+    <div style="margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--border-dim);">
+      <div style="font-size: 0.78rem; font-weight: 600; color: var(--text-muted); margin-bottom: 4px;">
+        Review notes ({{ sug.review_notes|length }})
+      </div>
+      {% for rnote in sug.review_notes %}
+      <div style="font-size: 0.8rem; padding: 4px 6px; margin-bottom: 4px; background: var(--bg-surface); border-radius: 4px;">
+        <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 0.75rem; color: var(--text-muted);">
+          <strong>{{ rnote.author_display_name }}</strong>
+          <span>({{ rnote.created_at_utc }})</span>
+          {% if rnote.kind == 'review_request' %}
+            <span class="badge">review request</span>
+          {% elif rnote.kind == 'host_accepted' %}
+            <span class="badge has-items">accepted</span>
+          {% endif %}
+          {% if rnote.next_review_target_display %}
+            <span class="badge">&rarr; {{ rnote.next_review_target_display }}</span>
+          {% endif %}
+          {% if rnote.web_tainted %}
+            <span class="badge" title="Written during a turn that read external sources">external-input turn</span>
+          {% endif %}
+        </div>
+        <div style="margin-top: 2px;">{{ rnote.note }}</div>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    {% if sug.review_paused_for_host %}
+    <form
+      method="post"
+      action="{% room_url 'accept_suggestion_review' sug.suggestion_id %}"
+      hx-post="{% room_url 'accept_suggestion_review' sug.suggestion_id %}"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+      style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-top: 6px; padding: 6px 8px; background: var(--bg-elevated); border-radius: 4px;"
+    >
+      {% csrf_token %}
+      <input
+        type="text"
+        name="host_note"
+        class="composer-input"
+        style="flex: 1; min-width: 160px;"
+        placeholder="Optional note when accepting and clearing pause..."
+      />
+      <button type="submit" class="btn btn-primary btn-small">
+        Accept &amp; Clear Pause
+      </button>
+    </form>
+    {% endif %}
+
+    <details style="margin-top: 6px;">
+      <summary class="btn btn-small" style="display: inline-block; cursor: pointer;">
+        Request Review
+      </summary>
+      <form
+        method="post"
+        action="{% room_url 'request_suggestion_review' sug.suggestion_id %}"
+        hx-post="{% room_url 'request_suggestion_review' sug.suggestion_id %}"
+        hx-target="#drawer-content"
+        hx-swap="innerHTML"
+        style="display: flex; flex-direction: column; gap: 6px; margin-top: 6px; padding: 8px; background: var(--bg-surface); border: 1px solid var(--border-dim); border-radius: 4px;"
+      >
+        {% csrf_token %}
+        <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
+          <label style="font-size: 0.78rem; color: var(--text-muted);" for="req-target-{{ sug.suggestion_id }}">
+            Ask resident:
+          </label>
+          <select
+            id="req-target-{{ sug.suggestion_id }}"
+            name="target_entity"
+            class="tier-select"
+            required
+          >
+            {% for ent in house_entities %}
+            <option value="{{ ent.slug }}">{{ ent.display_name }} ({{ ent.slug }})</option>
+            {% endfor %}
+          </select>
+        </div>
+        <textarea
+          name="request_note"
+          class="composer-input"
+          rows="2"
+          maxlength="1000"
+          placeholder="Optional note for them to consider (original suggestion stays untouched)..."
+        ></textarea>
+        <div class="card-actions">
+          <button type="submit" class="btn btn-primary btn-small">
+            Send Review Request
+          </button>
+        </div>
+      </form>
+    </details>
+
     <form
       method="post"
       action="{% room_url 'respond_suggestion' sug.suggestion_id %}"
       hx-post="{% room_url 'respond_suggestion' sug.suggestion_id %}"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
-      style="display: flex; flex-direction: column; gap: 6px; margin-top: 6px;"
+      style="display: flex; flex-direction: column; gap: 6px; margin-top: 8px;"
     >
       {% csrf_token %}
       <textarea
@@ -165,6 +306,12 @@
   <div class="card">
     <div class="card-title" style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
       <span>{{ sug.title }} [{{ sug.status }}]</span>
+      {% if sug.author_display_name %}
+        <span class="badge">by {{ sug.author_display_name }}</span>
+      {% endif %}
+      {% if sug.shared_visibility %}
+        <span class="badge has-items">shared</span>
+      {% endif %}
       {% if sug.class %}
         <span class="badge {% if sug.class == 'defect' %}is-warn{% endif %}">{{ sug.class }}</span>
       {% endif %}
@@ -184,6 +331,14 @@
     <div style="font-size: 0.78rem; color: var(--text-muted);"><strong>Triage:</strong> {{ sug.triage_reason }}</div>
     {% endif %}
     <div style="font-size: 0.82rem; color: var(--text-muted);">{{ sug.suggestion }}</div>
+    {% if sug.review_notes %}
+    <div style="margin-top: 4px; font-size: 0.78rem; color: var(--text-muted);">
+      <strong>Review notes ({{ sug.review_notes|length }}):</strong>
+      {% for rnote in sug.review_notes %}
+        <div>&bull; <strong>{{ rnote.author_display_name }}</strong> ({{ rnote.created_at_utc }}): {{ rnote.note }}</div>
+      {% endfor %}
+    </div>
+    {% endif %}
     <div style="font-size: 0.82rem;"><strong>Your response:</strong> {{ sug.sofia_response }}</div>
     {% if sug.outcome_note %}
     <div style="font-size: 0.78rem; color: var(--text-muted);"><strong>Outcome note:</strong> {{ sug.outcome_note }}</div>
