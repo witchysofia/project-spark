@@ -281,6 +281,15 @@ def _write_summary(tool_name: str, result: dict[str, Any]) -> str:
         kind_part = f" [{kind}]" if kind else ""
         nid_part = f" {nid}" if nid else ""
         return f"{st}{nid_part}{kind_part} ({cnt}/{mx} notes, ~{tok} tok)".strip()
+    if tool_name == "resolve_carryover_thought":
+        tid = str(result.get("thought_id") or "")
+        outcome = str(result.get("outcome") or "resolved")
+        rtype = str(result.get("ref_type") or "")
+        rid = str(result.get("ref_id") or "")
+        ref_part = f", ref={rtype}:{rid}" if (rtype and rid) else ", no ref"
+        cnt = int(result.get("active_count") or 0)
+        cap = int(result.get("cap") or 3)
+        return f"resolved carryover {tid} ({outcome}{ref_part}; {cnt}/{cap} active)".strip()
     return f"{tool_name} wrote changes"
 
 
@@ -361,6 +370,7 @@ def annotate_tool_result(
         "file_suggestion",
         "file_design_objection",
         "update_emotions",
+        "resolve_carryover_thought",
     ):
         out["outcome_state"] = "SUCCEEDED AND WROTE"
         out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"

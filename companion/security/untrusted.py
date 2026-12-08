@@ -36,6 +36,7 @@ DEFAULT_DIRECT_BLOCKED_TOOLS: frozenset[str] = frozenset(
         "update_emotions",
         "manage_threads",
         "manage_mistakes",
+        "resolve_carryover_thought",
     }
 )
 

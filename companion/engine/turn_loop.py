@@ -157,7 +157,10 @@ from companion.memory.format_failures import (
 )
 from companion.memory.carryover import (
     MAX_CARRYOVER_ITEMS,
+    RESOLVE_CARRYOVER_THOUGHT_TOOL_SCHEMA,
     load_carryover_items,
+    load_recent_carryover_resolutions,
+    make_resolve_carryover_thought_tool_handler,
     render_carryover_pad_for_prompt,
 )
 from companion.memory.chip_profile import render_one_shot_chip_profile_notice
@@ -2004,6 +2007,21 @@ def _make_default_tool_handlers(
             now_fn=now_fn,
         )
 
+        # Waking Tier 1 Carryover Pad exit (`sug_2b5c633c6ce2`) — PRIMARY ONLY, taint-blocked.
+        schemas.append(RESOLVE_CARRYOVER_THOUGHT_TOOL_SCHEMA)
+        handlers["resolve_carryover_thought"] = make_resolve_carryover_thought_tool_handler(
+            speaker=speaker,
+            carryover_path=carryover_path,
+            archive_dir=archive_dir,
+            library_dir=library_dir,
+            suggestions_dir=suggestions_dir,
+            scheduled_knocks_path=scheduled_knocks_path,
+            mailbox_dir=mailbox_dir,
+            turns_db_path=turns_db_path,
+            active_turn_id=turn_id,
+            now_fn=now_fn,
+        )
+
         # Native thinking tools (`sug_d754e4361c95`, `sug_21dd1f7544f8`) — PRIMARY ONLY.
         schemas.extend(
             [
@@ -2034,6 +2052,8 @@ def _make_default_tool_handlers(
             repo_dir=repo_dir,
             stats_dir=stats_dir,
             shelf_dir=shelf_dir,
+            carryover_path=carryover_path,
+            archive_dir=archive_dir,
             logs_dir=logs_dir,
             turn_id=turn_id,
             now_fn=now_fn,
@@ -3070,8 +3090,59 @@ def run_turn(
             if active_speaker.is_primary
             else []
         )
+        recent_carryover_resolutions: list[dict[str, Any]] = []
+        if active_speaker.is_primary:
+            try:
+                prev_asst_row = turns_con.execute(
+                    "SELECT t.turn_id, t.started_at, t.created_at_utc "
+                    "FROM turns t "
+                    "JOIN sessions s ON s.session_id = t.session_id "
+                    "WHERE t.role = 'assistant' "
+                    "  AND t.status IN ('done', 'read_no_reply') "
+                    "  AND t.turn_id != ? "
+                    "  AND (s.owner_username = '' OR LOWER(s.owner_username) = ?) "
+                    "ORDER BY t.started_at DESC, t.rowid DESC "
+                    "LIMIT 1",
+                    (
+                        str(turn_id),
+                        (companion_cfg.primary_username or active_speaker.username or "").strip().lower(),
+                    ),
+                ).fetchone()
+                if prev_asst_row is not None:
+                    prev_tid = str(prev_asst_row["turn_id"] or "").strip()
+                    prev_since_dt: dt.datetime | None = None
+                    raw_iso = str(prev_asst_row["created_at_utc"] or "").strip()
+                    if raw_iso:
+                        try:
+                            iso_norm = raw_iso[:-1] + "+00:00" if raw_iso.endswith(("Z", "z")) else raw_iso
+                            parsed_prev = dt.datetime.fromisoformat(iso_norm)
+                            prev_since_dt = (
+                                parsed_prev.replace(tzinfo=dt.timezone.utc)
+                                if parsed_prev.tzinfo is None
+                                else parsed_prev.astimezone(dt.timezone.utc)
+                            )
+                        except ValueError:
+                            prev_since_dt = None
+                    if prev_since_dt is None and prev_asst_row["started_at"] is not None:
+                        try:
+                            prev_since_dt = dt.datetime.fromtimestamp(
+                                float(prev_asst_row["started_at"]),
+                                tz=dt.timezone.utc,
+                            )
+                        except (TypeError, ValueError, OSError):
+                            prev_since_dt = None
+                    recent_carryover_resolutions = load_recent_carryover_resolutions(
+                        since_utc=prev_since_dt,
+                        prev_turn_id=prev_tid,
+                        archive_dir=effective_archive_dir,
+                    )
+            except Exception:
+                recent_carryover_resolutions = []
         carryover_block = (
-            render_carryover_pad_for_prompt(effective_carryover_path)
+            render_carryover_pad_for_prompt(
+                effective_carryover_path,
+                recent_resolutions=recent_carryover_resolutions,
+            )
             if active_speaker.is_primary
             else ""
         )

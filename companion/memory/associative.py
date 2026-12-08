@@ -153,6 +153,7 @@ MEMORY_OR_WRITE_TOOLS: frozenset[str] = frozenset(
         "file_design_objection",
         "file_suggestion",
         "record_reading",
+        "resolve_carryover_thought",
     }
 )
 
