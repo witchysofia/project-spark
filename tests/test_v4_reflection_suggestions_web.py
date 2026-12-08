@@ -1977,6 +1977,7 @@ class TestV5DreamcycleIdleThoughtsCarryoverAndSkipReason:
                             "operation": "add",
                             "thought_id": "idle_pad_1",
                             "text": "M-DISC longevity vs LTO tape accessibility for home archives.",
+                            "evidence": "checked threads.json (thr-01); still open, waking turns unchecked",
                             "source_thread_id": "thr-01",
                         }
                     ),

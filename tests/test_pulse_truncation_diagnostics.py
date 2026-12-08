@@ -551,8 +551,26 @@ class TestCarryoverValidationRetryAndArchiveEviction:
         tight_text = "Compressed complete thought fitting comfortably under the 600-char Tier 1 limit."
         llm_retry_ok = ScriptedCompleteLLM(
             [
-                _mk_res(json.dumps({"decision": "carryover", "operation": "add", "text": over_text})),
-                _mk_res(json.dumps({"decision": "carryover", "operation": "add", "text": tight_text})),
+                _mk_res(
+                    json.dumps(
+                        {
+                            "decision": "carryover",
+                            "operation": "add",
+                            "text": over_text,
+                            "evidence": "checked threads.json; open question still holds",
+                        }
+                    )
+                ),
+                _mk_res(
+                    json.dumps(
+                        {
+                            "decision": "carryover",
+                            "operation": "add",
+                            "text": tight_text,
+                            "evidence": "checked threads.json; open question still holds",
+                        }
+                    )
+                ),
             ]
         )
         res_ok = run_idle_thoughts(
@@ -587,8 +605,26 @@ class TestCarryoverValidationRetryAndArchiveEviction:
         assert len(over_text_2) > 600
         llm_retry_fail = ScriptedCompleteLLM(
             [
-                _mk_res(json.dumps({"decision": "carryover", "operation": "add", "text": over_text})),
-                _mk_res(json.dumps({"decision": "carryover", "operation": "add", "text": over_text_2})),
+                _mk_res(
+                    json.dumps(
+                        {
+                            "decision": "carryover",
+                            "operation": "add",
+                            "text": over_text,
+                            "evidence": "checked threads.json; open question still holds",
+                        }
+                    )
+                ),
+                _mk_res(
+                    json.dumps(
+                        {
+                            "decision": "carryover",
+                            "operation": "add",
+                            "text": over_text_2,
+                            "evidence": "checked threads.json; open question still holds",
+                        }
+                    )
+                ),
             ]
         )
         res_fail = run_idle_thoughts(
@@ -727,6 +763,7 @@ class TestOptionBRetentionPruningWarningsAndDiaryPrivacy:
                                 "decision": "carryover",
                                 "operation": "add",
                                 "text": "Thought cut off without period",
+                                "evidence": "checked threads.json; open question holds",
                             }
                         ),
                         finish_reason="length",
@@ -1025,6 +1062,7 @@ class TestPremiumPulseOptInAndDiaryWindow:
                             "decision": "carryover",
                             "operation": "add",
                             "text": "Premium idle thought completed cleanly.",
+                            "evidence": "checked threads.json; open question holds",
                         }
                     ),
                     tool_calls=(),

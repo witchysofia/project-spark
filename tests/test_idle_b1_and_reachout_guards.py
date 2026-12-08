@@ -544,7 +544,14 @@ def test_idle_sink_validation_retry_and_budget_debit(tmp_path: Path) -> None:
             ),
             # Retry attempt: valid carryover note
             CompletionResult(
-                content=json.dumps({"decision": "carryover", "operation": "add", "text": "Compressed valid note."}),
+                content=json.dumps(
+                    {
+                        "decision": "carryover",
+                        "operation": "add",
+                        "text": "Compressed valid note.",
+                        "evidence": "checked carryover.json; open question still holds (waking turns unchecked)",
+                    }
+                ),
                 tool_calls=(),
                 chip_id="cheap",
                 model="deepseek-flash",
