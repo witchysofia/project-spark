@@ -672,3 +672,66 @@ class TestEvidenceGatedFormatReminderRetirement:
             assert saved_gate_2["retired"] is False
         finally:
             con.close()
+
+
+def test_emotion_telemetry_per_label_distribution_and_unknown_inline_counts(tmp_path: Path) -> None:
+    from companion.tools.scaffold_read import read_telemetry_summary
+
+    stats_dir = tmp_path / "stats"
+    shelf_dir = tmp_path / "shelf"
+    logs_dir = tmp_path / "logs"
+    materialize_starter_shelf(shelf_dir)
+
+    rows = [
+        ("t1", "both_present", "happy", "inline"),
+        ("t2", "both_present", "happy", "inline"),
+        ("t3", "end_only", "wry_curiosity", "inline"),
+        ("t4", "both_present", "neutral", "inline"),
+        ("t5", "start_only", "unlisted_start_only", "start_only"),
+        ("t6", "neither", "neutral", "fallback"),
+    ]
+    for tid, outcome, settled, source in rows:
+        record_emotion_telemetry_event(
+            turn_id=tid,
+            session_id="s_dist",
+            chip_id="cheap",
+            model="deepseek-flash",
+            turn_mode="chat",
+            tool_rounds=0,
+            completion_tokens=80,
+            outcome=outcome,
+            settled_emotion=settled,
+            emotion_source=source,
+            end_emotion=settled if source == "inline" else "",
+            end_error="" if source == "inline" else "missing_emotion_tag",
+            start_emotion=settled if outcome != "neither" else "",
+            revised=False,
+            stats_dir=stats_dir,
+        )
+
+    summary = summarize_emotion_telemetry(stats_dir=stats_dir, shelf_dir=shelf_dir)
+    assert summary["by_settled_label"] == {
+        "happy": 2,
+        "neutral": 2,
+        "unlisted_start_only": 1,
+        "wry_curiosity": 1,
+    }
+    assert summary["by_inline_label"] == {
+        "happy": 2,
+        "neutral": 1,
+        "wry_curiosity": 1,
+    }
+    # Only non-neutral inline labels not present on emotions.md count as unknown_inline_labels.
+    assert summary["unknown_inline_labels"] == {"wry_curiosity": 1}
+    assert summary["unknown_inline_label_count"] == 1
+
+    tool_out = read_telemetry_summary(
+        stream="emotion",
+        stats_dir=stats_dir,
+        shelf_dir=shelf_dir,
+        logs_dir=logs_dir,
+    )
+    assert tool_out["ok"] is True
+    assert tool_out["summary"]["by_inline_label"] == summary["by_inline_label"]
+    assert tool_out["summary"]["unknown_inline_labels"] == {"wry_curiosity": 1}
+    assert tool_out["summary"]["unknown_inline_label_count"] == 1

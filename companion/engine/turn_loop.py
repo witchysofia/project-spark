@@ -2033,6 +2033,7 @@ def _make_default_tool_handlers(
         scaffold_handlers = make_scaffold_tool_handlers(
             repo_dir=repo_dir,
             stats_dir=stats_dir,
+            shelf_dir=shelf_dir,
             logs_dir=logs_dir,
             turn_id=turn_id,
             now_fn=now_fn,

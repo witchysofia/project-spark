@@ -41,6 +41,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from companion.memory.shelf import parse_emotions_shelf
 from companion.memory.stats import resolve_stats_dir
 
 EMOTION_TELEMETRY_FILENAME = "emotion_telemetry.jsonl"
@@ -248,16 +249,40 @@ def evaluate_format_reminder_gate(
     }
 
 
+def _resolve_known_emotion_labels(
+    *,
+    shelf_dir: str | Path | None = None,
+    stats_dir: str | Path | None = None,
+) -> set[str] | None:
+    """Resolve the entity's known `emotions.md` labels without leaking live data in tests."""
+    target_shelf: str | Path | None = shelf_dir
+    if target_shelf is None and stats_dir is not None:
+        candidate = Path(stats_dir).parent / "shelf"
+        if (candidate / "emotions.md").is_file():
+            target_shelf = candidate
+        else:
+            return None
+    try:
+        parsed = parse_emotions_shelf(shelf_dir=target_shelf)
+    except Exception:
+        return None
+    if not parsed:
+        return None
+    return {str(k).strip().lower() for k in parsed.keys() if str(k).strip()}
+
+
 def summarize_emotion_telemetry(
     *,
     stats_dir: str | Path | None = None,
+    shelf_dir: str | Path | None = None,
     window_size: int = FORMAT_REMINDER_WINDOW_TURNS,
 ) -> dict[str, Any]:
-    """Summarize outcome counts, source mix, miss rate, and revision rate separately.
+    """Summarize outcome counts, source mix, miss rate, revision rate, and per-label distributions.
 
     Never collapses a mixed series into one unattributed rate: always returns
-    explicit `source_mix`, `by_outcome`, `end_tag_miss_rate`, trailing window
-    stats, and `revision_rate_among_both_present`.
+    explicit `source_mix`, `by_outcome`, `by_settled_label`, `by_inline_label`,
+    `unknown_inline_labels`, `unknown_inline_label_count`, `end_tag_miss_rate`,
+    trailing window stats, and `revision_rate_among_both_present`.
     """
     events = load_emotion_telemetry_events(stats_dir=stats_dir)
     by_outcome = {
@@ -275,12 +300,19 @@ def summarize_emotion_telemetry(
     start_present_count = 0
     end_present_count = 0
     end_errors: dict[str, int] = {}
+    by_settled_raw: dict[str, int] = {}
+    by_inline_raw: dict[str, int] = {}
 
     for ev in events:
         outcome = _normalize_outcome(ev)
         by_outcome[outcome] += 1
         src = _normalize_source(ev)
         source_mix[src] = source_mix.get(src, 0) + 1
+        settled = str(ev.get("settled_emotion") or "").strip().lower()
+        if settled:
+            by_settled_raw[settled] = by_settled_raw.get(settled, 0) + 1
+            if src == "inline":
+                by_inline_raw[settled] = by_inline_raw.get(settled, 0) + 1
         if ev.get("revised"):
             revised_count += 1
         if str(ev.get("start_emotion") or ev.get("opened_emotion") or "").strip():
@@ -290,6 +322,25 @@ def summarize_emotion_telemetry(
         eerr = str(ev.get("end_error") or ev.get("terminal_error") or "").strip()
         if eerr:
             end_errors[eerr] = end_errors.get(eerr, 0) + 1
+
+    by_settled_label = dict(
+        sorted(by_settled_raw.items(), key=lambda kv: (-kv[1], kv[0]))
+    )
+    by_inline_label = dict(
+        sorted(by_inline_raw.items(), key=lambda kv: (-kv[1], kv[0]))
+    )
+    known_labels = _resolve_known_emotion_labels(
+        shelf_dir=shelf_dir,
+        stats_dir=stats_dir,
+    )
+    unknown_inline_labels: dict[str, int] = {}
+    if known_labels is not None:
+        unknown_inline_labels = {
+            lbl: cnt
+            for lbl, cnt in by_inline_label.items()
+            if lbl != "neutral" and lbl not in known_labels
+        }
+    unknown_inline_label_count = sum(unknown_inline_labels.values())
 
     total = len(events)
     end_misses = by_outcome["start_only"] + by_outcome["neither"]
@@ -303,6 +354,10 @@ def summarize_emotion_telemetry(
         "total_turns": total,
         "by_outcome": by_outcome,
         "source_mix": source_mix,
+        "by_settled_label": by_settled_label,
+        "by_inline_label": by_inline_label,
+        "unknown_inline_labels": unknown_inline_labels,
+        "unknown_inline_label_count": unknown_inline_label_count,
         "start_present_count": start_present_count,
         "end_present_count": end_present_count,
         "revised_count": revised_count,

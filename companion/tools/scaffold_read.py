@@ -1063,6 +1063,7 @@ def read_telemetry_summary(
     recent_limit: int = 10,
     *,
     stats_dir: str | Path | None = None,
+    shelf_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
     turn_id: str = "",
     now_utc: dt.datetime | None = None,
@@ -1175,7 +1176,7 @@ def read_telemetry_summary(
         }
 
     if clean_stream == "emotion":
-        summary = summarize_emotion_telemetry(stats_dir=stats_dir)
+        summary = summarize_emotion_telemetry(stats_dir=stats_dir, shelf_dir=shelf_dir)
         gate = evaluate_format_reminder_gate(stats_dir=stats_dir)
         all_events = load_emotion_telemetry_events(stats_dir=stats_dir)
         recent = [
@@ -1916,6 +1917,7 @@ def make_scaffold_tool_handlers(
     *,
     repo_dir: str | Path | None = None,
     stats_dir: str | Path | None = None,
+    shelf_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
     turn_id: str = "",
     now_fn: Callable[[], dt.datetime] | None = None,
@@ -1975,6 +1977,7 @@ def make_scaffold_tool_handlers(
             stream=str(args.get("stream") or "cache"),
             recent_limit=int(args.get("recent_limit") or 10),
             stats_dir=stats_dir,
+            shelf_dir=shelf_dir,
             logs_dir=logs_dir,
             turn_id=turn_id,
             now_utc=_now(),
