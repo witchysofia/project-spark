@@ -25,7 +25,10 @@ from typing import Any
 
 from companion.config import get_data_dir
 from companion.memory.autonomy import dry_run_autonomous_library_change
-from companion.memory.carryover import MAX_CARRYOVER_TEXT_CHARS
+from companion.memory.carryover import (
+    MAX_CARRYOVER_EVIDENCE_CHARS,
+    MAX_CARRYOVER_TEXT_CHARS,
+)
 from companion.memory.changelog import record_changelog_event
 from companion.memory.promotion import dry_run_memory_draft
 from companion.memory.shelf import (
@@ -54,6 +57,7 @@ INTERACTIVE_HOUSE_WRITE_TOOLS: frozenset[str] = frozenset(
         "consider_diary",
         "self_reflect",
         "manage_scratchpad",
+        "resolve_carryover_thought",
     }
 )
 
@@ -338,7 +342,11 @@ def _dry_run_emotions_sink(
     return True, ""
 
 
-def _dry_run_carryover_sink(payload: dict[str, Any]) -> tuple[bool, str]:
+def _dry_run_carryover_sink(
+    payload: dict[str, Any],
+    *,
+    require_evidence: bool = False,
+) -> tuple[bool, str]:
     op = str(payload.get("operation") or "").strip().lower()
     if op not in ("add", "touch", "drop"):
         return False, f"unsupported carryover operation {op!r}; expected 'add', 'touch', or 'drop'"
@@ -350,6 +358,20 @@ def _dry_run_carryover_sink(payload: dict[str, Any]) -> tuple[bool, str]:
             return (
                 False,
                 f"carryover text is {len(text)} chars, exceeding max {MAX_CARRYOVER_TEXT_CHARS} chars",
+            )
+        evidence = " ".join(str(payload.get("evidence") or "").strip().split())
+        if require_evidence and not evidence:
+            return (
+                False,
+                f"carryover '{op}' requires a non-empty 'evidence' field naming what was checked "
+                "(e.g. block, thread, archive search, web source, or what was not checked) "
+                "and whether the claim still holds",
+            )
+        if len(evidence) > MAX_CARRYOVER_EVIDENCE_CHARS:
+            return (
+                False,
+                f"carryover 'evidence' is {len(evidence)} chars, exceeding max "
+                f"{MAX_CARRYOVER_EVIDENCE_CHARS} chars",
             )
     if op in ("touch", "drop"):
         thought_id = str(payload.get("thought_id") or "").strip()
@@ -475,7 +497,10 @@ def validate_write_sink_payload(
         return _dry_run_emotions_sink(payload, shelf_dir=shelf_dir)
 
     if clean_sink == "carryover":
-        return _dry_run_carryover_sink(payload)
+        return _dry_run_carryover_sink(
+            payload,
+            require_evidence=(clean_engine in ("idle_thoughts_inward", "idle_thoughts_outward")),
+        )
 
     if clean_sink == "close_thread":
         tid = str(payload.get("thread_id") or "").strip()
