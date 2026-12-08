@@ -5053,6 +5053,11 @@ def run_turn(
                 companion_cfg=companion_cfg,
                 vectors_db_path=effective_vectors_db_path,
                 library_dir=library_dir,
+                shelf_dir=(
+                    shelf_dir
+                    if shelf_dir is not None
+                    else (base_data_dir / "shelf" if base_data_dir is not None else resolve_shelf_dir())
+                ),
                 attachments_dir=effective_attachments_dir,
                 stats_dir=effective_stats_dir,
                 switches_dir=effective_switches_dir,

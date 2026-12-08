@@ -34,7 +34,7 @@ from typing import Any
 
 from companion.auth import SpeakerIdentity
 from companion.config import CompanionSettings, load_companion_config
-from companion.logging_store import resolve_logs_dir
+from companion.logging_store import log_companion_event, resolve_logs_dir
 from companion.memory.attachments import load_attachment_base64, parse_attachments_json
 from companion.memory.attribution import build_artifact_header
 from companion.memory.embeddings import EmbedInput, EmbedPart, EmbeddingClient
@@ -46,6 +46,7 @@ from companion.memory.pointer_audit import (
     build_canonical_claim_pointer_text,
     compute_claim_source_sha256,
 )
+from companion.memory.shelf import parse_emotions_shelf
 from companion.memory.stats import resolve_stats_dir
 from companion.memory.vector_store import (
     cosine_similarity_unit,
@@ -86,10 +87,14 @@ LTP_STABILITY_MULTIPLIER: float = 1.45
 LTP_MAX_STABILITY_DAYS: float = 365.0
 LTP_MIN_SPACING_SECONDS: float = 12.0 * 3600.0
 
-HIGH_SALIENCE_EMOTIONS: frozenset[str] = frozenset(
-    {"angry", "sad", "awe", "flustered", "flustered_happy", "guarded"}
-)
-LOW_SALIENCE_EMOTIONS: frozenset[str] = frozenset({"bored"})
+# Interim neutralized emotion-salience bonus (`sug_7a1f8b8dbe9a`):
+# Every non-neutral inline emotion receives the same +0.10 step until Build 2's
+# per-entity `data/shelf/emotions.md` parser + `salience_spec.md` contract lands.
+INLINE_NON_NEUTRAL_EMOTION_BONUS: float = 0.10
+
+# Held intentionally for Build 2 (`sug_7a1f8b8dbe9a`): protective distress gating
+# (`distress_stm`, `distress_floor`) is orthogonal to retention weight and stays
+# unchanged until the durable two-marker `data/shelf/emotions.md` reader exists.
 DISTRESS_EMOTIONS: frozenset[str] = frozenset({"sad", "guarded", "angry"})
 RELATIONAL_FLOOR_BLOCKS: frozenset[str] = frozenset({"human"})
 # Bounded/framed LTM domains that remain behind the off-topic cold cosine wall unless cued warm.
@@ -469,10 +474,11 @@ def compute_turn_salience(
 
     - Base: `0.50` personal (`0.38` external).
     - Emotion adjustment applies ONLY when `emotion_source == 'inline'`
-      (`fallback` / `start_only` / empty get `+0.0`).
-      - High-salience `{angry, sad, awe, flustered, flustered_happy, guarded}`: `+0.18`
-      - `bored`: `-0.05`
-      - Other non-neutral inline emotion: `+0.10`
+      (`neutral` / `fallback` / `start_only` / empty get `+0.0`).
+      - Every non-neutral inline emotion (including unlisted/new labels)
+        receives one uniform adjustment: `+0.10` (`INLINE_NON_NEUTRAL_EMOTION_BONUS`).
+      - Reads the turn's closing/settled emotion label (declared explicitly in
+        Build 2's `salience_spec.md`).
     - Memory/write tool used: `+0.10`
     - `diary_recorded == 1` boolean (never opening diary prose): `+0.20`
     - Claim cited: `+0.15`
@@ -481,12 +487,7 @@ def compute_turn_salience(
     src = (emotion_source or "").strip().lower()
     emo = (emotion or "").strip().lower()
     if src == "inline" and emo and emo != "neutral":
-        if emo in HIGH_SALIENCE_EMOTIONS:
-            score += 0.18
-        elif emo in LOW_SALIENCE_EMOTIONS:
-            score -= 0.05
-        else:
-            score += 0.10
+        score += INLINE_NON_NEUTRAL_EMOTION_BONUS
 
     if used_memory_or_write_tool:
         score += 0.10
@@ -1708,6 +1709,19 @@ def _latest_stm_id_for_session(vectors_con: sqlite3.Connection, session_id: str)
     return str(row["id"]) if row is not None else ""
 
 
+def _load_known_shelf_emotions(shelf_dir: str | Path | None) -> frozenset[str] | None:
+    """Load the entity's known emotion labels from `data/shelf/emotions.md` when `shelf_dir` is bound."""
+    if shelf_dir is None:
+        return None
+    try:
+        parsed = parse_emotions_shelf(shelf_dir=shelf_dir)
+    except Exception:
+        return None
+    if not parsed:
+        return None
+    return frozenset(str(k).strip().lower() for k in parsed.keys() if str(k).strip())
+
+
 def _insert_embedded_stm_turn(
     vectors_con: sqlite3.Connection,
     turn_row: dict[str, Any],
@@ -1717,18 +1731,54 @@ def _insert_embedded_stm_turn(
     embed_res: Any,
     used_memory_or_write_tool: bool = False,
     claim_cited: bool = False,
+    known_emotion_labels: frozenset[str] | None = None,
+    logs_dir: str | Path | None = None,
+    unknown_inline_counts: dict[str, int] | None = None,
     now_utc: dt.datetime | None = None,
 ) -> str:
     turn_id = str(turn_row.get("turn_id") or "")
     session_id = str(turn_row.get("session_id") or "")
+    emo = str(turn_row.get("emotion") or "neutral").strip().lower()
+    emo_src = str(turn_row.get("emotion_source") or "").strip().lower()
     salience = compute_turn_salience(
-        emotion=str(turn_row.get("emotion") or "neutral"),
-        emotion_source=str(turn_row.get("emotion_source") or ""),
+        emotion=emo,
+        emotion_source=emo_src,
         used_memory_or_write_tool=used_memory_or_write_tool,
         diary_recorded=bool(int(turn_row.get("diary_recorded") or 0)),
         claim_cited=claim_cited,
         is_external=False,
     )
+    if (
+        emo_src == "inline"
+        and emo
+        and emo != "neutral"
+        and known_emotion_labels is not None
+        and emo not in known_emotion_labels
+    ):
+        if unknown_inline_counts is not None:
+            unknown_inline_counts[emo] = unknown_inline_counts.get(emo, 0) + 1
+        try:
+            log_companion_event(
+                category="salience",
+                level="info",
+                message=(
+                    f"[{turn_id}] Unknown inline emotion label {emo!r} scored at "
+                    f"ordinary +{INLINE_NON_NEUTRAL_EMOTION_BONUS:.2f} (not listed on emotions.md)"
+                ),
+                detail={
+                    "turn_id": turn_id,
+                    "session_id": session_id,
+                    "label": emo,
+                    "emotion_source": emo_src,
+                    "adjustment": INLINE_NON_NEUTRAL_EMOTION_BONUS,
+                    "salience": salience,
+                    "known_shelf_labels_count": len(known_emotion_labels),
+                },
+                logs_dir=logs_dir,
+                now_utc=now_utc,
+            )
+        except Exception:
+            pass
     created_at = float(turn_row.get("started_at") or time.time())
     prev_stm_id = _latest_stm_id_for_session(vectors_con, session_id)
     producer = build_artifact_header(
@@ -1786,6 +1836,10 @@ def index_turn_to_stm(
     owner_scope: str,
     embedding_client: EmbeddingClient,
     attachments_dir: str | Path | None = None,
+    shelf_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    known_emotion_labels: frozenset[str] | None = None,
+    unknown_inline_counts: dict[str, int] | None = None,
     used_memory_or_write_tool: bool = False,
     claim_cited: bool = False,
     now_utc: dt.datetime | None = None,
@@ -1824,6 +1878,16 @@ def index_turn_to_stm(
     embed_res = embedding_client.embed(
         EmbedInput(parts=tuple(parts), task_type="RETRIEVAL_DOCUMENT")
     )
+    eff_known = (
+        known_emotion_labels
+        if known_emotion_labels is not None
+        else _load_known_shelf_emotions(shelf_dir)
+    )
+    eff_logs_dir = (
+        logs_dir
+        if logs_dir is not None
+        else (Path(shelf_dir).parent / "logs" if shelf_dir is not None else None)
+    )
     return _insert_embedded_stm_turn(
         vectors_con,
         turn_row,
@@ -1832,6 +1896,9 @@ def index_turn_to_stm(
         embed_res=embed_res,
         used_memory_or_write_tool=used_memory_or_write_tool,
         claim_cited=claim_cited,
+        known_emotion_labels=eff_known,
+        logs_dir=eff_logs_dir,
+        unknown_inline_counts=unknown_inline_counts,
         now_utc=now_utc,
     )
 
@@ -1842,9 +1909,11 @@ def index_turns_batch_to_stm(
     *,
     embedding_client: EmbeddingClient,
     attachments_dir: str | Path | None = None,
+    shelf_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
     batch_size: int = 50,
     now_utc: dt.datetime | None = None,
-) -> dict[str, int]:
+) -> dict[str, Any]:
     """Batch-embed text-only completed turns via `embed_batch` while preserving exact `por-` order.
 
     Each item in `candidates` is `(turn_row, owner_scope, cleaned_text, attachments)`.
@@ -1857,6 +1926,13 @@ def index_turns_batch_to_stm(
     skipped = 0
     batch_calls = 0
     single_calls = 0
+    known_labels = _load_known_shelf_emotions(shelf_dir)
+    eff_logs_dir = (
+        logs_dir
+        if logs_dir is not None
+        else (Path(shelf_dir).parent / "logs" if shelf_dir is not None else None)
+    )
+    unknown_inline_counts: dict[str, int] = {}
     pending_text: list[tuple[dict[str, Any], str, str]] = []
 
     def _flush_text_batch() -> None:
@@ -1883,6 +1959,9 @@ def index_turns_batch_to_stm(
                 cleaned_text=cleaned,
                 owner_scope=owner,
                 embed_res=vec,
+                known_emotion_labels=known_labels,
+                logs_dir=eff_logs_dir,
+                unknown_inline_counts=unknown_inline_counts,
                 now_utc=now_utc,
             )
             indexed += 1
@@ -1897,6 +1976,10 @@ def index_turns_batch_to_stm(
                 owner_scope=owner,
                 embedding_client=embedding_client,
                 attachments_dir=attachments_dir,
+                shelf_dir=shelf_dir,
+                logs_dir=eff_logs_dir,
+                known_emotion_labels=known_labels,
+                unknown_inline_counts=unknown_inline_counts,
                 now_utc=now_utc,
             )
             single_calls += 1
@@ -1918,6 +2001,7 @@ def index_turns_batch_to_stm(
         "skipped": skipped,
         "batch_calls": batch_calls,
         "single_calls": single_calls,
+        "unknown_inline_labels": dict(sorted(unknown_inline_counts.items())),
     }
 
 
@@ -2191,6 +2275,7 @@ def post_turn_associative_update(
     companion_cfg: CompanionSettings | None = None,
     vectors_db_path: str | Path | None = None,
     library_dir: str | Path | None = None,
+    shelf_dir: str | Path | None = None,
     attachments_dir: str | Path | None = None,
     stats_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
@@ -2238,6 +2323,7 @@ def post_turn_associative_update(
     ltm_sync_res: dict[str, Any] = {"synced": 0, "changed_rows": []}
 
     vcon = open_vectors_db(vectors_db_path)
+    known_labels = _load_known_shelf_emotions(shelf_dir)
     try:
         for tid in (user_turn_id, assistant_turn_id):
             if not tid:
@@ -2254,6 +2340,9 @@ def post_turn_associative_update(
                 owner_scope=speaker.username,
                 embedding_client=client,
                 attachments_dir=attachments_dir,
+                shelf_dir=shelf_dir,
+                logs_dir=logs_dir,
+                known_emotion_labels=known_labels,
                 used_memory_or_write_tool=used_write,
                 now_utc=now_dt,
             )

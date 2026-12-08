@@ -16,12 +16,16 @@ from companion.engine.turn_loop import run_turn
 from companion.guards.db import create_session, create_turn, open_locks_db, open_turns_db
 from companion.management.commands.backfill_memory_vectors import run_backfill_memory_vectors
 from companion.management.commands.reembed_memories import run_reembed_memories
+from companion.logging_store import read_logs
 from companion.memory.associative import (
+    DISTRESS_EMOTIONS,
+    INLINE_NON_NEUTRAL_EMOTION_BONUS,
     compute_bio_score,
     compute_provenance_multiplier,
     compute_retention,
     compute_turn_salience,
     index_external_memory,
+    index_turn_to_stm,
     post_turn_associative_update,
     recall_associative_memories,
     record_recall_ltp,
@@ -144,7 +148,7 @@ def test_sanitize_turn_for_indexing_strips_markup_and_skips_short() -> None:
 
 
 def test_compute_turn_salience_inline_vs_fallback_and_clamps() -> None:
-    # Inline high salience + tool + diary boolean + claim cited -> clamped to 1.0
+    # Inline non-neutral + tool + diary boolean + claim cited -> 0.50 + 0.10 + 0.10 + 0.20 + 0.15 -> clamped to 1.0
     assert (
         compute_turn_salience(
             emotion="awe",
@@ -156,13 +160,33 @@ def test_compute_turn_salience_inline_vs_fallback_and_clamps() -> None:
         == 1.0
     )
 
-    # Fallback emotion MUST get +0.0
+    # Neutral, fallback, start_only, and empty emotion_source MUST all get +0.0
+    assert compute_turn_salience(emotion="neutral", emotion_source="inline") == 0.50
     assert compute_turn_salience(emotion="angry", emotion_source="fallback") == 0.50
-    assert compute_turn_salience(emotion="angry", emotion_source="inline") == 0.68
-    assert compute_turn_salience(emotion="bored", emotion_source="inline") == 0.45
-    assert compute_turn_salience(emotion="intrigued", emotion_source="inline") == 0.60
+    assert compute_turn_salience(emotion="guarded", emotion_source="start_only") == 0.50
+    assert compute_turn_salience(emotion="sad", emotion_source="") == 0.50
+
+    # Neutralized interim flattening (`sug_7a1f8b8dbe9a`): every non-neutral inline
+    # label — including formerly high/low sets and unlisted labels — gets uniform +0.10.
+    assert INLINE_NON_NEUTRAL_EMOTION_BONUS == 0.10
+    for label in (
+        "angry",
+        "sad",
+        "awe",
+        "guarded",
+        "flustered",
+        "flustered_happy",
+        "bored",
+        "annoyed",
+        "intrigued",
+        "wry_curiosity",
+    ):
+        assert compute_turn_salience(emotion=label, emotion_source="inline") == 0.60
+
     assert compute_turn_salience(is_external=True) == 0.38
     assert compute_turn_salience(diary_recorded=True) == 0.70
+    # Step 2 held intentionally for Build 2: DISTRESS_EMOTIONS remains intact.
+    assert DISTRESS_EMOTIONS == frozenset({"sad", "guarded", "angry"})
 
 
 def test_zero_llm_seam3_provenance_multiplier_and_beliefs_exemption() -> None:
@@ -1051,3 +1075,84 @@ def test_associative_recall_renders_batch_median_and_similarity_bands() -> None:
     assert "  ~ [mistake_watch | mistakes:m-1 | sim=0.64] Loose mistake hint." in loose_section
     assert "<recalled_external_data" in loose_section
     assert "sim=0.63" in loose_section
+
+
+def test_unknown_inline_emotion_label_scored_ordinarily_and_logged(tmp_path: Path) -> None:
+    shelf_dir = tmp_path / "shelf"
+    logs_dir = tmp_path / "logs"
+    materialize_starter_shelf(shelf_dir)
+    vcon = open_vectors_db(tmp_path / "vectors.sqlite")
+    emb = ScriptedEmbeddingClient(default_vector=_unit_vec(1))
+    now_utc = dt.datetime(2026, 12, 8, 5, 0, tzinfo=dt.timezone.utc)
+    unknown_counts: dict[str, int] = {}
+
+    try:
+        # Unlisted inline label: gets ordinary +0.10 (0.60) and logs a salience event.
+        stm_unknown = index_turn_to_stm(
+            vcon,
+            {
+                "turn_id": "t_unknown_emo",
+                "session_id": "sess_1",
+                "role": "assistant",
+                "status": "done",
+                "content": "A long enough assistant reply carrying a brand new inline emotion label.",
+                "emotion": "wry_curiosity",
+                "emotion_source": "inline",
+                "diary_recorded": 0,
+                "started_at": now_utc.timestamp(),
+            },
+            owner_scope="host",
+            embedding_client=emb,
+            shelf_dir=shelf_dir,
+            logs_dir=logs_dir,
+            unknown_inline_counts=unknown_counts,
+            now_utc=now_utc,
+        )
+        assert stm_unknown == "stm_turn_t_unknown_emo"
+        row = vcon.execute(
+            "SELECT salience FROM stm_memories WHERE id = ?",
+            (stm_unknown,),
+        ).fetchone()
+        assert row is not None
+        assert float(row["salience"]) == 0.60
+        assert unknown_counts == {"wry_curiosity": 1}
+
+        # Known shelf label: gets same 0.60 and does NOT emit an unknown-label log entry.
+        stm_known = index_turn_to_stm(
+            vcon,
+            {
+                "turn_id": "t_known_emo",
+                "session_id": "sess_1",
+                "role": "assistant",
+                "status": "done",
+                "content": "A long enough assistant reply carrying a known starter emotion label.",
+                "emotion": "happy",
+                "emotion_source": "inline",
+                "diary_recorded": 0,
+                "started_at": now_utc.timestamp() + 10.0,
+            },
+            owner_scope="host",
+            embedding_client=emb,
+            shelf_dir=shelf_dir,
+            logs_dir=logs_dir,
+            unknown_inline_counts=unknown_counts,
+            now_utc=now_utc,
+        )
+        assert stm_known == "stm_turn_t_known_emo"
+        row_known = vcon.execute(
+            "SELECT salience FROM stm_memories WHERE id = ?",
+            (stm_known,),
+        ).fetchone()
+        assert row_known is not None
+        assert float(row_known["salience"]) == 0.60
+        assert unknown_counts == {"wry_curiosity": 1}
+    finally:
+        vcon.close()
+
+    sal_logs = read_logs(source="companion", category="salience", logs_dir=logs_dir)
+    events = sal_logs["companion_events"]
+    assert len(events) == 1
+    assert events[0]["category"] == "salience"
+    assert events[0]["detail"]["label"] == "wry_curiosity"
+    assert events[0]["detail"]["adjustment"] == 0.10
+    assert events[0]["detail"]["salience"] == 0.60
