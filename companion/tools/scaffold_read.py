@@ -1064,16 +1064,18 @@ def read_telemetry_summary(
     *,
     stats_dir: str | Path | None = None,
     shelf_dir: str | Path | None = None,
+    carryover_path: str | Path | None = None,
+    archive_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
     turn_id: str = "",
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Return measured aggregate statistics + recent numeric/label rows (zero raw prose)."""
     clean_stream = str(stream or "").strip().lower()
-    if clean_stream not in ("cache", "emotion", "associative", "utilization", "format"):
+    if clean_stream not in ("cache", "emotion", "associative", "utilization", "format", "carryover"):
         err = (
             f"unsupported telemetry stream {clean_stream!r}; "
-            "expected 'cache', 'emotion', 'associative', 'utilization', or 'format'"
+            "expected 'cache', 'emotion', 'associative', 'utilization', 'format', or 'carryover'"
         )
         _audit_log(
             tool="read_telemetry_summary",
@@ -1238,6 +1240,49 @@ def read_telemetry_summary(
             now_utc=now_utc,
         )
         return payload
+
+    if clean_stream == "carryover":
+        from companion.memory.carryover import summarize_carryover_metrics
+
+        inferred_data_dir = Path(stats_dir).parent if stats_dir is not None else None
+        eff_carryover = (
+            carryover_path
+            if carryover_path is not None
+            else (inferred_data_dir / "carryover.json" if inferred_data_dir is not None else None)
+        )
+        eff_archive = (
+            archive_dir
+            if archive_dir is not None
+            else (inferred_data_dir / "archive" if inferred_data_dir is not None else None)
+        )
+        metrics = summarize_carryover_metrics(
+            carryover_path=eff_carryover,
+            archive_dir=eff_archive,
+            now_utc=now_utc,
+            recent_limit=limit,
+        )
+        recent_rows = list(metrics.pop("recent", []))
+        _audit_log(
+            tool="read_telemetry_summary",
+            status="ok",
+            detail={
+                "stream": "carryover",
+                "active_count": metrics["active_count"],
+                "untouched_evictions": metrics["all_time"]["untouched_evictions"],
+                "recent_returned": len(recent_rows),
+            },
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=now_utc,
+        )
+        return {
+            "ok": True,
+            "evidence": "MEASURED",
+            "stream": "carryover",
+            "summary": metrics,
+            "recent": recent_rows,
+            "recent_returned": len(recent_rows),
+        }
 
     if clean_stream == "associative":
         import statistics
@@ -1860,18 +1905,20 @@ SCAFFOLD_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "description": (
             "Read-only primary-only tool: read measured aggregate statistics and recent numeric/label "
             "entries from `cache_telemetry.jsonl` (`stream='cache'`), `emotion_telemetry.jsonl` "
-            "(`stream='emotion'`), `associative_shadow.jsonl` (`stream='associative'`), or "
-            "`workspace_utilization.jsonl` (`stream='utilization'`). Never exposes raw prompt, reply, "
-            "or recalled memory prose."
+            "(`stream='emotion'`), `associative_shadow.jsonl` (`stream='associative'`), "
+            "`workspace_utilization.jsonl` (`stream='utilization'`), `format_failures.jsonl` "
+            "(`stream='format'`), or carryover lifecycle metrics including untouched evictions "
+            "(`stream='carryover'`). Never exposes raw prompt, reply, or recalled memory prose."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "stream": {
                     "type": "string",
-                    "enum": ["cache", "emotion", "associative", "utilization", "format"],
+                    "enum": ["cache", "emotion", "associative", "utilization", "format", "carryover"],
                     "description": (
-                        "Telemetry stream to summarize ('cache', 'emotion', 'associative', 'utilization', or 'format')."
+                        "Telemetry stream to summarize ('cache', 'emotion', 'associative', "
+                        "'utilization', 'format', or 'carryover')."
                     ),
                 },
                 "recent_limit": {
@@ -1918,6 +1965,8 @@ def make_scaffold_tool_handlers(
     repo_dir: str | Path | None = None,
     stats_dir: str | Path | None = None,
     shelf_dir: str | Path | None = None,
+    carryover_path: str | Path | None = None,
+    archive_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
     turn_id: str = "",
     now_fn: Callable[[], dt.datetime] | None = None,
@@ -1978,6 +2027,8 @@ def make_scaffold_tool_handlers(
             recent_limit=int(args.get("recent_limit") or 10),
             stats_dir=stats_dir,
             shelf_dir=shelf_dir,
+            carryover_path=carryover_path,
+            archive_dir=archive_dir,
             logs_dir=logs_dir,
             turn_id=turn_id,
             now_utc=_now(),
