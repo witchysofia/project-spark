@@ -196,9 +196,15 @@ def record_watching_entry(
 
     # Resolve harness watch receipt metadata first (so processing_mode / clip_window / question_asked
     # are authority-populated from the actual Gemini call whenever available).
+    # sug_29dcf4fbd573: NEVER auto-resolve a cached secondhand receipt when the caller explicitly
+    # declared `processing_mode="direct"` (or `"direct_rewatch"`) with no explicit `receipt_id` —
+    # otherwise a direct watch of a previously secondhand-summarized video silently inherits the
+    # older secondhand receipt and collides on dedupe!
     resolved_receipt: dict[str, Any] | None = None
     clean_rid = str(receipt_id or "").strip()
-    if clean_rid or cache_dir is not None:
+    requested_mode = str(processing_mode or "").strip().lower()
+    skip_receipt_autoresolve = (not clean_rid) and requested_mode in ("direct", "direct_rewatch")
+    if (clean_rid or cache_dir is not None) and not skip_receipt_autoresolve:
         try:
             from companion.memory.source_receipts import (
                 STORE_WATCH,
@@ -240,7 +246,11 @@ def record_watching_entry(
     block = ensure_watching_log_block(library_dir=library_dir)
     cutoff_dt = now_dt - dt.timedelta(days=DEDUPE_WINDOW_DAYS)
 
-    # 7-day dedupe: same video + same receipt_id (when anchored) OR same (video_id, clip_window, question_asked).
+    # 7-day dedupe (sug_29dcf4fbd573):
+    # - Anchored entries dedupe on exact same (video_id, receipt_id).
+    # - Unanchored entries dedupe ONLY when BOTH sides have no receipt_id, matching non-empty
+    #   `processing_mode`, AND at least one non-empty comparison field (`clip_window` or
+    #   `question_asked`) matches — never treating two empty fields as a match.
     for claim in block.claims:
         if claim.status != "active":
             continue
@@ -249,10 +259,22 @@ def record_watching_entry(
         same_analysis = False
         if eff_rid and claim.receipt_id and claim.receipt_id == eff_rid:
             same_analysis = True
-        elif not eff_rid and _clip_key(claim.clip_window) == _clip_key(eff_clip) and (
-            (claim.question_asked or "").strip().lower() == (eff_question or "").strip().lower()
-        ):
-            same_analysis = True
+        elif not eff_rid and not claim.receipt_id:
+            prev_mode = (claim.processing_mode or "").strip().lower()
+            curr_mode = (eff_mode or "").strip().lower()
+            prev_clip = _clip_key(claim.clip_window)
+            curr_clip = _clip_key(eff_clip)
+            prev_q = (claim.question_asked or "").strip().lower()
+            curr_q = (eff_question or "").strip().lower()
+            has_non_empty_match_key = (curr_clip != ("", "")) or bool(curr_q)
+            if (
+                curr_mode
+                and prev_mode == curr_mode
+                and has_non_empty_match_key
+                and prev_clip == curr_clip
+                and prev_q == curr_q
+            ):
+                same_analysis = True
         if not same_analysis:
             continue
         try:
@@ -364,6 +386,8 @@ def record_watching_entry(
             entry_payload["receipt_evicted"] = True
             if resolved_receipt.get("evicted_at_utc"):
                 entry_payload["receipt_evicted_at_utc"] = str(resolved_receipt["evicted_at_utc"])
+    elif eff_mode in ("direct", "direct_rewatch"):
+        entry_payload["receipt_kind"] = "direct_video_watch"
 
     applied = apply_autonomous_library_change(
         block_id=WATCHING_LOG_BLOCK_ID,
@@ -495,7 +519,7 @@ def read_watching_source(
         if not clean_rid:
             if (
                 str(linked_entry.get("receipt_kind") or "") == "direct_video_watch"
-                or str(linked_entry.get("processing_mode") or "") == "direct"
+                or str(linked_entry.get("processing_mode") or "") in ("direct", "direct_rewatch")
             ):
                 return {
                     "ok": False,

@@ -1363,3 +1363,115 @@ def test_direct_watch_youtube_on_video_chip_ephemeral_single_round_and_both_tool
     )
     assert next(e.data for e in evs2 if e.event == "done")["status"] == "done"
     assert all(not m.get("videos") for m in turn2_msgs_seen)
+
+
+def test_watching_log_dedupe_does_not_collide_direct_with_secondhand_or_empty_fields(
+    tmp_path: Path,
+) -> None:
+    """sug_29dcf4fbd573: direct watch skips stale secondhand receipt auto-resolve and empty fields never match."""
+    from companion.memory.source_receipts import STORE_WATCH, capture_receipt
+    from companion.memory.watching_log import record_watching_entry
+
+    lib_dir = materialize_starter_library(tmp_path / "library")
+    cache_dir = tmp_path / "cache"
+    archive_dir = tmp_path / "archive"
+    backups_dir = tmp_path / "backups"
+    changes_dir = tmp_path / "changes"
+    t0 = dt.datetime(2026, 12, 7, 10, 0, tzinfo=dt.timezone.utc)
+    url = "https://www.youtube.com/watch?v=5HVK55hEtjk"
+
+    # 1. Seed a secondhand watch receipt in cache and record the secondhand entry.
+    cap = capture_receipt(
+        store_kind=STORE_WATCH,
+        url=url,
+        full_text="Secondhand Gemini text description of faceting an amethyst.",
+        session_id="sess_1",
+        extra_meta={
+            "processing_mode": "static",
+            "question_asked": "Describe the faceting steps.",
+        },
+        cache_dir=cache_dir,
+        now_utc=t0,
+    )
+    r_secondhand = record_watching_entry(
+        source_url=url,
+        title="Amethyst D20 (secondhand)",
+        summary="Secondhand text summary of faceting an amethyst.",
+        cache_dir=cache_dir,
+        session_id="sess_1",
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        backups_dir=backups_dir,
+        changes_dir=changes_dir,
+        now_utc=t0,
+    )
+    assert r_secondhand["status"] == "recorded"
+    assert r_secondhand["receipt_id"] == cap["receipt_id"]
+    assert r_secondhand["processing_mode"] == "static"
+
+    # 2. Same video watched DIRECTLY on a video-capable chip -> MUST NOT inherit the cached
+    #    secondhand receipt and MUST NOT be duplicate_skipped!
+    r_direct = record_watching_entry(
+        source_url=url,
+        title="Amethyst D20 (direct)",
+        summary="Watched directly on gemini-3.8-flash; heard the lap wheel and saw the facet polish.",
+        processing_mode="direct",
+        cache_dir=cache_dir,
+        session_id="sess_1",
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        backups_dir=backups_dir,
+        changes_dir=changes_dir,
+        now_utc=t0 + dt.timedelta(hours=2),
+    )
+    assert r_direct["status"] == "recorded"
+    assert r_direct.get("receipt_id") is None
+    assert r_direct["processing_mode"] == "direct"
+    assert r_direct["entry_id"] != r_secondhand["entry_id"]
+
+    # 3. Second unanchored direct watch with empty clip_window & question_asked -> empty fields NEVER match!
+    r_direct_2 = record_watching_entry(
+        source_url=url,
+        title="Amethyst D20 (second direct reflection)",
+        summary="Rewatched directly to check the crown angle.",
+        processing_mode="direct",
+        cache_dir=cache_dir,
+        session_id="sess_1",
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        backups_dir=backups_dir,
+        changes_dir=changes_dir,
+        now_utc=t0 + dt.timedelta(hours=3),
+    )
+    assert r_direct_2["status"] == "recorded"
+    assert r_direct_2["entry_id"] != r_direct["entry_id"]
+
+    # 4. True unanchored duplicate (same mode + identical non-empty clip_window) STILL dedupes with existing_id.
+    r_clip_1 = record_watching_entry(
+        source_url=url,
+        title="Amethyst D20 clip",
+        summary="Clip 10s..40s first pass.",
+        processing_mode="direct",
+        clip_window={"start_offset": "10s", "end_offset": "40s"},
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        backups_dir=backups_dir,
+        changes_dir=changes_dir,
+        now_utc=t0 + dt.timedelta(hours=4),
+    )
+    assert r_clip_1["status"] == "recorded"
+    r_clip_dup = record_watching_entry(
+        source_url=url,
+        title="Amethyst D20 clip dup",
+        summary="Same clip 10s..40s.",
+        processing_mode="direct",
+        clip_window={"start_offset": "10s", "end_offset": "40s"},
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        backups_dir=backups_dir,
+        changes_dir=changes_dir,
+        now_utc=t0 + dt.timedelta(hours=5),
+    )
+    assert r_clip_dup["status"] == "duplicate_skipped"
+    assert r_clip_dup["existing_id"] == r_clip_1["entry_id"]
+
