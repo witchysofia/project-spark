@@ -35,6 +35,7 @@ from companion.memory.cache_telemetry import (
 )
 from companion.memory.emotion_telemetry import (
     evaluate_format_reminder_gate,
+    infer_emotion_salience_adjustment,
     load_emotion_telemetry_events,
     summarize_emotion_telemetry,
 )
@@ -1184,6 +1185,7 @@ def read_telemetry_summary(
         recent = [
             {
                 "timestamp_utc": str(ev.get("timestamp_utc") or ""),
+                "turn_id": str(ev.get("turn_id") or ""),
                 "chip_id": str(ev.get("chip_id") or ""),
                 "model": str(ev.get("model") or ""),
                 "turn_mode": str(ev.get("turn_mode") or ""),
@@ -1197,6 +1199,14 @@ def read_telemetry_summary(
                 "start_error": str(ev.get("start_error") or ""),
                 "end_error": str(ev.get("end_error") or ""),
                 "revised": bool(ev.get("revised", False)),
+                "applied_adjustment": (
+                    float(ev["applied_adjustment"])
+                    if ev.get("applied_adjustment") is not None
+                    else infer_emotion_salience_adjustment(
+                        emotion_source=str(ev.get("emotion_source") or ""),
+                        settled_emotion=str(ev.get("settled_emotion") or ""),
+                    )
+                ),
             }
             for ev in all_events[-limit:]
         ]

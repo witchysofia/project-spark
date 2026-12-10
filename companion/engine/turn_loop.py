@@ -148,6 +148,7 @@ from companion.memory.emotion_telemetry import (
     FORMAT_REMINDER_WINDOW_TURNS,
     evaluate_format_reminder_gate,
     format_emotion_display,
+    infer_emotion_salience_adjustment,
     record_emotion_telemetry_event,
 )
 from companion.memory.format_failures import (
@@ -4788,12 +4789,12 @@ def run_turn(
                 now_utc=last_round_now_utc,
             )
             log_companion_event(
-                category="emotion",
+                category="emotion_format",
                 level="warning",
                 message=(
-                    f"[{turn_id}] Turn emotion settled: start_only "
-                    f"({opened_label}; end {inline_err or 'missing_emotion_tag'}) "
-                    f"| raw_log={start_retained}"
+                    f"[{turn_id}] Turn emotion end-tag miss: start_only "
+                    f"(opened={opened_label}; end={inline_err or 'missing_emotion_tag'}; "
+                    f"applied_adjustment=0.0) | raw_log={start_retained}"
                 ),
                 detail={
                     "turn_id": turn_id,
@@ -4806,6 +4807,8 @@ def run_turn(
                     "end_emotion": "",
                     "end_error": inline_err or "missing_emotion_tag",
                     "start_emotion": opened_label,
+                    "opened_emotion": opened_label,
+                    "applied_adjustment": 0.0,
                     "start_present": True,
                     "revised": False,
                     "raw_log_path": str(start_retained),
@@ -4875,11 +4878,42 @@ def run_turn(
             settled_emotion = classification.emotion
             settled_emotion_reason = f"Fallback classifier used ({inline_err or 'missing_emotion_tag'})."
             settled_emotion_source = "fallback"
+            log_companion_event(
+                category="emotion_format",
+                level="warning",
+                message=(
+                    f"[{turn_id}] Turn emotion end-tag miss: neither "
+                    f"(fallback={settled_emotion}; end={inline_err or 'missing_emotion_tag'}; "
+                    f"applied_adjustment=0.0)"
+                ),
+                detail={
+                    "turn_id": turn_id,
+                    "session_id": session_id,
+                    "chip_id": tier.chip_id,
+                    "model": actual_model,
+                    "outcome": emotion_outcome,
+                    "settled_emotion": settled_emotion,
+                    "emotion_source": settled_emotion_source,
+                    "end_emotion": "",
+                    "end_error": inline_err or "missing_emotion_tag",
+                    "start_emotion": "",
+                    "opened_emotion": "",
+                    "applied_adjustment": 0.0,
+                    "start_present": False,
+                    "revised": False,
+                },
+                logs_dir=effective_logs_dir,
+                now_utc=last_round_now_utc,
+            )
 
         emotion_display = format_emotion_display(
             settled_emotion,
             opened_emotion=opened_label or "",
             emotion_source=settled_emotion_source,
+        )
+        applied_emotion_adjustment = infer_emotion_salience_adjustment(
+            emotion_source=settled_emotion_source,
+            settled_emotion=settled_emotion,
         )
 
         try:
@@ -4900,6 +4934,7 @@ def run_turn(
                 start_raw=turn_opened_raw,
                 start_error="" if opened_label is not None else opened_err,
                 revised=emotion_revised,
+                applied_adjustment=applied_emotion_adjustment,
                 stats_dir=effective_stats_dir,
                 now_utc=last_round_now_utc,
             )

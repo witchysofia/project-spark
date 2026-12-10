@@ -118,6 +118,21 @@ def _is_end_tag_miss(ev: dict[str, Any]) -> bool:
     return _normalize_outcome(ev) in ("start_only", "neither")
 
 
+def infer_emotion_salience_adjustment(
+    *,
+    emotion_source: str,
+    settled_emotion: str,
+) -> float:
+    """Return the uniform interim salience adjustment (+0.10 inline non-neutral, else 0.0)."""
+    from companion.memory.associative import INLINE_NON_NEUTRAL_EMOTION_BONUS
+
+    src = str(emotion_source or "").strip().lower()
+    emo = str(settled_emotion or "").strip().lower()
+    if src == "inline" and emo and emo != "neutral":
+        return float(INLINE_NON_NEUTRAL_EMOTION_BONUS)
+    return 0.0
+
+
 def record_emotion_telemetry_event(
     *,
     turn_id: str,
@@ -136,6 +151,7 @@ def record_emotion_telemetry_event(
     start_raw: str = "",
     start_error: str = "",
     revised: bool = False,
+    applied_adjustment: float | None = None,
     stats_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -149,6 +165,15 @@ def record_emotion_telemetry_event(
     clean_outcome = str(outcome or "neither").strip().lower()
     if clean_outcome not in VALID_EMOTION_OUTCOMES:
         clean_outcome = _normalize_outcome({"outcome": clean_outcome, "start_emotion": start_emotion})
+
+    eff_adj = (
+        round(float(applied_adjustment), 4)
+        if applied_adjustment is not None
+        else infer_emotion_salience_adjustment(
+            emotion_source=emotion_source,
+            settled_emotion=settled_emotion,
+        )
+    )
 
     record: dict[str, Any] = {
         "timestamp_utc": ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -168,6 +193,7 @@ def record_emotion_telemetry_event(
         "start_raw": str(start_raw or ""),
         "start_error": str(start_error or ""),
         "revised": bool(revised),
+        "applied_adjustment": eff_adj,
     }
 
     log_path = resolve_emotion_telemetry_path(stats_dir)
@@ -302,6 +328,8 @@ def summarize_emotion_telemetry(
     end_errors: dict[str, int] = {}
     by_settled_raw: dict[str, int] = {}
     by_inline_raw: dict[str, int] = {}
+    zero_adjustment_end_miss_count = 0
+    forfeited_non_neutral_start_only_count = 0
 
     for ev in events:
         outcome = _normalize_outcome(ev)
@@ -309,13 +337,26 @@ def summarize_emotion_telemetry(
         src = _normalize_source(ev)
         source_mix[src] = source_mix.get(src, 0) + 1
         settled = str(ev.get("settled_emotion") or "").strip().lower()
+        start_emo = str(ev.get("start_emotion") or ev.get("opened_emotion") or "").strip().lower()
+        raw_adj = ev.get("applied_adjustment")
+        if raw_adj is not None:
+            try:
+                eff_adj = float(raw_adj)
+            except (TypeError, ValueError):
+                eff_adj = infer_emotion_salience_adjustment(emotion_source=src, settled_emotion=settled)
+        else:
+            eff_adj = infer_emotion_salience_adjustment(emotion_source=src, settled_emotion=settled)
+        if outcome in ("start_only", "neither") and eff_adj == 0.0:
+            zero_adjustment_end_miss_count += 1
+        if outcome == "start_only" and start_emo and start_emo != "neutral" and eff_adj == 0.0:
+            forfeited_non_neutral_start_only_count += 1
         if settled:
             by_settled_raw[settled] = by_settled_raw.get(settled, 0) + 1
             if src == "inline":
                 by_inline_raw[settled] = by_inline_raw.get(settled, 0) + 1
         if ev.get("revised"):
             revised_count += 1
-        if str(ev.get("start_emotion") or ev.get("opened_emotion") or "").strip():
+        if start_emo:
             start_present_count += 1
         if outcome in ("both_present", "end_only"):
             end_present_count += 1
@@ -375,4 +416,6 @@ def summarize_emotion_telemetry(
         "trailing_end_miss_rate": (
             round(trailing_misses / trailing_n, 4) if trailing_n else None
         ),
+        "zero_adjustment_end_miss_count": zero_adjustment_end_miss_count,
+        "forfeited_non_neutral_start_only_count": forfeited_non_neutral_start_only_count,
     }

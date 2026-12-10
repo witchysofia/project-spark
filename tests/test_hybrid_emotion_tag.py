@@ -735,3 +735,156 @@ def test_emotion_telemetry_per_label_distribution_and_unknown_inline_counts(tmp_
     assert tool_out["summary"]["by_inline_label"] == summary["by_inline_label"]
     assert tool_out["summary"]["unknown_inline_labels"] == {"wry_curiosity": 1}
     assert tool_out["summary"]["unknown_inline_label_count"] == 1
+
+
+def test_emotion_format_warnings_and_applied_adjustment_observability(tmp_path: Path) -> None:
+    """sug_7edb74d2c104: surface turn-level emotion_format warnings and applied_adjustment."""
+    from companion.tools.scaffold_read import read_telemetry_summary
+
+    ws = _setup_workspace(tmp_path)
+    cfg = load_models_config()
+    con = open_turns_db(ws["turns_db"])
+    try:
+        sess = create_session(con, title="Format observability", owner_username="sofia")
+        create_turn(con, session_id=sess["session_id"], role="user", content="First message.")
+        pt1 = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+        create_turn(con, session_id=sess["session_id"], role="user", content="Second message.")
+        pt2 = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+        create_turn(con, session_id=sess["session_id"], role="user", content="Third message.")
+        pt3 = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+    finally:
+        con.close()
+
+    # Turn 1: inline non-neutral -> applied_adjustment == +0.10, no emotion_format warning.
+    llm1 = _ScriptedHybridLLM(
+        stream_rounds=[
+            [
+                StreamChunk(
+                    "text",
+                    "<shadow>Clear reply.</shadow>\nopened: intrigued\n"
+                    "Here is the answer.\n"
+                    "<emotion>intrigued | stayed curious</emotion>",
+                ),
+                StreamChunk("done", prompt_tokens=100, completion_tokens=20),
+            ]
+        ],
+        completions=[],
+    )
+    list(
+        run_turn(
+            session_id=sess["session_id"],
+            turn_id=pt1["turn_id"],
+            tier_id="cheap",
+            client=llm1,
+            models_cfg=cfg,
+            turns_db_path=ws["turns_db"],
+            locks_db_path=ws["locks_db"],
+            shelf_dir=ws["shelf_dir"],
+            library_dir=ws["library_dir"],
+            archive_dir=ws["archive_dir"],
+            backups_dir=ws["backups_dir"],
+            changes_dir=ws["changes_dir"],
+            logs_dir=ws["logs_dir"],
+            stats_dir=ws["stats_dir"],
+        )
+    )
+
+    # Turn 2: start_only non-neutral -> forfeits +0.10 -> applied_adjustment == 0.0 + warning.
+    llm2 = _ScriptedHybridLLM(
+        stream_rounds=[
+            [
+                StreamChunk(
+                    "text",
+                    "<shadow>Missed the closing tag.</shadow>\nopened: intrigued\n"
+                    "Answer without a closing tag.",
+                ),
+                StreamChunk("done", prompt_tokens=110, completion_tokens=18),
+            ]
+        ],
+        completions=[],
+    )
+    list(
+        run_turn(
+            session_id=sess["session_id"],
+            turn_id=pt2["turn_id"],
+            tier_id="cheap",
+            client=llm2,
+            models_cfg=cfg,
+            turns_db_path=ws["turns_db"],
+            locks_db_path=ws["locks_db"],
+            shelf_dir=ws["shelf_dir"],
+            library_dir=ws["library_dir"],
+            archive_dir=ws["archive_dir"],
+            backups_dir=ws["backups_dir"],
+            changes_dir=ws["changes_dir"],
+            logs_dir=ws["logs_dir"],
+            stats_dir=ws["stats_dir"],
+        )
+    )
+
+    # Turn 3: neither (fallback) -> applied_adjustment == 0.0 + emotion_format warning.
+    llm3 = _ScriptedHybridLLM(
+        stream_rounds=[
+            [
+                StreamChunk("text", "<shadow>No tags.</shadow>\nBare reply."),
+                StreamChunk("done", prompt_tokens=120, completion_tokens=14),
+            ]
+        ],
+        completions=[_mk_comp("guarded")],
+    )
+    list(
+        run_turn(
+            session_id=sess["session_id"],
+            turn_id=pt3["turn_id"],
+            tier_id="cheap",
+            client=llm3,
+            models_cfg=cfg,
+            turns_db_path=ws["turns_db"],
+            locks_db_path=ws["locks_db"],
+            shelf_dir=ws["shelf_dir"],
+            library_dir=ws["library_dir"],
+            archive_dir=ws["archive_dir"],
+            backups_dir=ws["backups_dir"],
+            changes_dir=ws["changes_dir"],
+            logs_dir=ws["logs_dir"],
+            stats_dir=ws["stats_dir"],
+        )
+    )
+
+    fmt_warns = read_logs(
+        source="companion",
+        level="warning",
+        category="emotion_format",
+        logs_dir=ws["logs_dir"],
+    )
+    assert fmt_warns["companion_count"] == 2
+    by_tid = {ev["detail"]["turn_id"]: ev["detail"] for ev in fmt_warns["companion_events"]}
+    assert pt1["turn_id"] not in by_tid
+    assert by_tid[pt2["turn_id"]]["emotion_source"] == "start_only"
+    assert by_tid[pt2["turn_id"]]["opened_emotion"] == "intrigued"
+    assert by_tid[pt2["turn_id"]]["applied_adjustment"] == 0.0
+    assert by_tid[pt3["turn_id"]]["emotion_source"] == "fallback"
+    assert by_tid[pt3["turn_id"]]["opened_emotion"] == ""
+    assert by_tid[pt3["turn_id"]]["applied_adjustment"] == 0.0
+
+    # Persisted emotion_telemetry.jsonl + read_telemetry_summary(stream="emotion")
+    events = load_emotion_telemetry_events(stats_dir=ws["stats_dir"])
+    ev_by_tid = {ev["turn_id"]: ev for ev in events}
+    assert ev_by_tid[pt1["turn_id"]]["applied_adjustment"] == 0.10
+    assert ev_by_tid[pt2["turn_id"]]["applied_adjustment"] == 0.0
+    assert ev_by_tid[pt3["turn_id"]]["applied_adjustment"] == 0.0
+
+    tool_out = read_telemetry_summary(
+        stream="emotion",
+        stats_dir=ws["stats_dir"],
+        shelf_dir=ws["shelf_dir"],
+        logs_dir=ws["logs_dir"],
+    )
+    assert tool_out["ok"] is True
+    assert tool_out["summary"]["zero_adjustment_end_miss_count"] == 2
+    assert tool_out["summary"]["forfeited_non_neutral_start_only_count"] == 1
+    recent_by_tid = {r["turn_id"]: r for r in tool_out["recent"]}
+    assert recent_by_tid[pt1["turn_id"]]["applied_adjustment"] == 0.10
+    assert recent_by_tid[pt2["turn_id"]]["applied_adjustment"] == 0.0
+    assert recent_by_tid[pt3["turn_id"]]["applied_adjustment"] == 0.0
+
