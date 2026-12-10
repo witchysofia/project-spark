@@ -873,6 +873,19 @@ class TurnTaintState:
             # Conditional allow: `turns.taint_sources_json` (Q3) preserves origin-turn auditability.
             return "allow", ""
 
+        # Block visibility flips on suggestions during web-tainted turns so external text
+        # cannot widen a private suggestion to the whole house (`sug_008a2ce987e8`).
+        if clean_tool == "review_suggestion":
+            act = str(call_args.get("action") or "").strip().lower()
+            if act == "set_visibility":
+                cfg_vis = security_cfg if security_cfg is not None else SecurityConfig()
+                if str(cfg_vis.taint_write_policy or "").strip().lower() != "allow":
+                    return (
+                        "block",
+                        f"blocked `review_suggestion(action='set_visibility')` during web-tainted turn "
+                        f"(sources: {sources_preview}); change suggestion visibility only in an untainted turn",
+                    )
+
         if clean_tool in TAINT_STAMP_TOOLS:
             return (
                 "stamp",

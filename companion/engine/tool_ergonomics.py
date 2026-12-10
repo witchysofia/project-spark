@@ -49,11 +49,12 @@ COMPLEX_TOOL_HELP: dict[str, str] = {
         "(and `counter_content` when `decision='counter_propose'`)."
     ),
     "review_suggestion": (
-        "- `review_suggestion`: pass `action` (`list|inspect|respond|request_review`).\n"
+        "- `review_suggestion`: pass `action` (`list|inspect|respond|request_review|set_visibility`).\n"
         "  `inspect` requires `suggestion_id`; `respond` requires `suggestion_id` + `note` "
         "(append-only; original text is never modified) plus optional `request_review_from` "
         "(another resident or `'primary_host'`, max 5 resident back-and-forths) and `request_note`; "
-        "`request_review` requires `suggestion_id` + `request_review_from`."
+        "`request_review` requires `suggestion_id` + `request_review_from`; "
+        "`set_visibility` (author-only on open suggestions) requires `suggestion_id` + boolean `shared_visibility`."
     ),
     "manage_mistakes": (
         "- `manage_mistakes`: pass `action` (`list|add_mistake|update_triggers|correct_mistake|archive_mistake`).\n"
@@ -205,6 +206,9 @@ def _write_summary(tool_name: str, result: dict[str, Any]) -> str:
     if tool_name == "review_suggestion":
         sid = result.get("suggestion_id", "")
         st = result.get("status", "reviewed")
+        if st in ("visibility_updated", "unchanged") and "shared_visibility" in result:
+            vis_label = "shared" if result.get("shared_visibility") else "private"
+            return f"set suggestion {sid} visibility -> {vis_label} ({st})".strip()
         req = result.get("review_request") if isinstance(result.get("review_request"), dict) else None
         req_part = (
             f" -> handed to {req.get('target_display_name') or req.get('target_slug')}"
@@ -436,7 +440,18 @@ def annotate_tool_result(
 
     if tool_name == "review_suggestion":
         action = str((args or {}).get("action") or "").strip().lower()
-        if action in ("respond", "comment", "request_review"):
+        if action == "set_visibility":
+            if status == "unchanged":
+                vis_label = "shared" if out.get("shared_visibility") else "private"
+                out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+                out["result_line"] = (
+                    f"RAN BUT FOUND NOTHING / NO-OP: suggestion {out.get('suggestion_id', '')} "
+                    f"was already {vis_label}"
+                )
+            else:
+                out["outcome_state"] = "SUCCEEDED AND WROTE"
+                out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
+        elif action in ("respond", "comment", "request_review"):
             out["outcome_state"] = "SUCCEEDED AND WROTE"
             out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
         elif action == "list":

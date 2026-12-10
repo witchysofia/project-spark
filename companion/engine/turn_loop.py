@@ -1935,6 +1935,7 @@ def _make_default_tool_handlers(
             suggestions_dir=suggestions_dir,
             companion_cfg=companion_cfg,
             turn_taint=turn_taint,
+            logs_dir=logs_dir,
             now_fn=now_fn,
         )
 

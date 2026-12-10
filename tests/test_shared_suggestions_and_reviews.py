@@ -743,3 +743,108 @@ def test_suggestions_drawer_ui_request_review_and_accept_pause(
         )
     finally:
         User.objects.filter(username__in=["sofia_sug_test", "guest_sug_test"]).delete()
+
+
+def test_review_suggestion_set_visibility_author_peer_host_and_taint(tmp_path: Path) -> None:
+    from companion.engine.tool_ergonomics import annotate_tool_result
+    from companion.logging_store import read_logs
+    from companion.memory.suggestions import (
+        make_review_suggestion_tool_handler,
+        set_suggestion_visibility,
+        submit_suggestion_review_note,
+    )
+    from companion.security.untrusted import TurnTaintState, load_security_config
+
+    base_dir, ents = _make_house(tmp_path)
+    azoth = ents["azoth"]
+    morgana = ents["morgana"]
+    az_logs = azoth.data_dir / "logs"
+
+    # Azoth files a private suggestion.
+    sug = file_suggestion(
+        title="Private at filing",
+        suggestion="Initially private spec.",
+        rationale="May share later.",
+        shared_visibility=False,
+        author_entity=azoth,
+        suggestions_dir=azoth.data_dir / "suggestions",
+        base_dir=base_dir,
+    )
+    sid = sug["suggestion_id"]
+
+    az_handler = make_review_suggestion_tool_handler(
+        suggestions_dir=azoth.data_dir / "suggestions",
+        viewer_entity=azoth,
+        base_dir=base_dir,
+        logs_dir=az_logs,
+    )
+    mo_handler = make_review_suggestion_tool_handler(
+        suggestions_dir=morgana.data_dir / "suggestions",
+        viewer_entity=morgana,
+        base_dir=base_dir,
+    )
+
+    # 1. Author flips private -> shared: succeeds, logs audit event, and becomes visible to Morgana!
+    r_share = az_handler({"action": "set_visibility", "suggestion_id": sid, "shared_visibility": True})
+    assert r_share["ok"] is True
+    assert r_share["status"] == "visibility_updated"
+    assert r_share["old_shared_visibility"] is False
+    assert r_share["shared_visibility"] is True
+    ann_w = annotate_tool_result("review_suggestion", {"action": "set_visibility"}, r_share)
+    assert ann_w["outcome_state"] == "SUCCEEDED AND WROTE"
+
+    vis_logs = read_logs(source="companion", category="suggestions", logs_dir=az_logs)
+    assert len(vis_logs["companion_events"]) == 1
+    assert vis_logs["companion_events"][0]["detail"]["shared_visibility"] is True
+
+    # 2. Setting same value again is a clean no-op.
+    r_noop = az_handler({"action": "set_visibility", "suggestion_id": sid, "shared_visibility": True})
+    assert r_noop["status"] == "unchanged"
+    ann_noop = annotate_tool_result("review_suggestion", {"action": "set_visibility"}, r_noop)
+    assert ann_noop["outcome_state"] == "RAN BUT FOUND NOTHING / NO-OP"
+
+    # 3. Sibling resident (Morgana) is HARD-REFUSED from changing Azoth's visibility.
+    r_peer = mo_handler({"action": "set_visibility", "suggestion_id": sid, "shared_visibility": False})
+    assert r_peer["status"] == "refused"
+    assert "only the author" in r_peer["error"].lower()
+
+    # 4. Before any peer participates, author CAN revert shared -> private, then share again.
+    r_priv = az_handler({"action": "set_visibility", "suggestion_id": sid, "shared_visibility": False})
+    assert r_priv["status"] == "visibility_updated"
+    assert r_priv["shared_visibility"] is False
+    az_handler({"action": "set_visibility", "suggestion_id": sid, "shared_visibility": True})
+
+    # 5. Once Morgana appends a review note, author can NO LONGER revert shared -> private.
+    submit_suggestion_review_note(
+        sid,
+        note="I read this shared suggestion.",
+        reviewer_entity=morgana,
+        suggestions_dir=morgana.data_dir / "suggestions",
+        base_dir=base_dir,
+    )
+    r_blocked_rev = az_handler({"action": "set_visibility", "suggestion_id": sid, "shared_visibility": False})
+    assert r_blocked_rev["status"] == "refused"
+    assert "after another resident" in r_blocked_rev["error"].lower()
+
+    # 6. Primary host override CAN still adjust visibility explicitly.
+    r_host = set_suggestion_visibility(
+        sid,
+        shared_visibility=False,
+        actor_kind="host",
+        suggestions_dir=azoth.data_dir / "suggestions",
+        base_dir=base_dir,
+        logs_dir=az_logs,
+    )
+    assert r_host["status"] == "visibility_updated"
+    assert r_host["shared_visibility"] is False
+
+    # 7. Web-tainted turn BLOCKS set_visibility so external pages cannot widen visibility.
+    taint = TurnTaintState()
+    taint.mark_tainted("https://example.com/untrusted")
+    verdict, reason = taint.check_tool_write(
+        "review_suggestion",
+        {"action": "set_visibility", "suggestion_id": sid, "shared_visibility": True},
+        load_security_config(None),
+    )
+    assert verdict == "block"
+    assert "set_visibility" in reason

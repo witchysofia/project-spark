@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from companion.config import get_data_dir
+from companion.logging_store import log_companion_event
 
 _SUGGESTION_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _SUGGESTION_IO_LOCK = threading.Lock()
@@ -955,6 +956,166 @@ def render_pending_suggestion_reviews_notice(
     return "\n".join(lines)
 
 
+def set_suggestion_visibility(
+    suggestion_id: str,
+    *,
+    shared_visibility: bool,
+    actor_kind: str = "entity",  # "entity" | "host"
+    actor_entity: Any = None,
+    companion_cfg: Any = None,
+    suggestions_dir: str | Path | None = None,
+    base_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Update `shared_visibility` on an open suggestion after filing (`sug_008a2ce987e8`).
+
+    Access & safety rules:
+    - Author entity or primary host only; sibling residents are hard-refused (`PermissionError`).
+    - Open suggestions only (`status == "open"`).
+    - `private -> shared` (`False -> True`) is always allowed for author or host.
+    - `shared -> private` (`True -> False`) is allowed for host, or for the author ONLY while
+      zero peer residents have already participated in `review_notes` or active `review_request`.
+    - Logs every visibility transition to `companion.jsonl` (`category="suggestions"`).
+    """
+    if not _SUGGESTION_ID_RE.fullmatch(suggestion_id):
+        raise ValueError(f"invalid suggestion_id: {suggestion_id!r}")
+    if not isinstance(shared_visibility, bool):
+        raise ValueError("shared_visibility must be a boolean (true or false)")
+    if actor_kind not in ("entity", "host"):
+        raise ValueError(f"actor_kind must be 'entity' or 'host', got {actor_kind!r}")
+
+    now_dt = _now_utc_dt(now_utc)
+    eff_logs_dir = logs_dir
+    if eff_logs_dir is None and suggestions_dir is not None:
+        eff_logs_dir = Path(suggestions_dir).parent / "logs"
+
+    with _SUGGESTION_IO_LOCK:
+        path, data, _owner_meta = _locate_suggestion_file(
+            suggestion_id,
+            suggestions_dir=suggestions_dir,
+            base_dir=base_dir,
+            include_house=True,
+        )
+        if str(data.get("status") or "open") != "open":
+            raise ValueError(
+                f"suggestion {suggestion_id!r} has status={data.get('status')!r}; "
+                "visibility can only be changed on open suggestions"
+            )
+
+        actor_meta = _resolve_active_resident_meta(
+            entity=actor_entity,
+            companion_cfg=companion_cfg,
+            suggestions_dir=suggestions_dir,
+        )
+        if actor_kind == "entity":
+            own_dir = resolve_suggestions_dir(suggestions_dir).resolve()
+            is_author = (
+                path.parent.resolve() == own_dir
+                or _entity_identity_matches(
+                    viewer_meta=actor_meta,
+                    entity_id=str(data.get("author_entity_id") or ""),
+                    slug=str(data.get("author_slug") or ""),
+                )
+            )
+            if not is_author:
+                raise PermissionError(
+                    f"only the author or the primary host may change shared_visibility on {suggestion_id!r}"
+                )
+
+        old_vis = bool(data.get("shared_visibility", False))
+        new_vis = bool(shared_visibility)
+
+        if actor_kind == "entity" and old_vis and not new_vis:
+            # Check whether any peer resident has already participated or been targeted.
+            peer_participated = False
+            for note in data.get("review_notes") or []:
+                if not isinstance(note, dict):
+                    continue
+                if str(note.get("author_kind") or "") == "entity":
+                    if not _entity_identity_matches(
+                        viewer_meta=actor_meta,
+                        entity_id=str(note.get("author_entity_id") or ""),
+                        slug=str(note.get("author_slug") or ""),
+                    ):
+                        peer_participated = True
+                        break
+                nxt = str(note.get("next_review_target") or "").strip().lower()
+                if nxt and nxt not in ("primary_host", "host") and not _entity_identity_matches(
+                    viewer_meta=actor_meta,
+                    entity_id="",
+                    slug=nxt,
+                ):
+                    peer_participated = True
+                    break
+            req = data.get("review_request")
+            if not peer_participated and isinstance(req, dict) and str(req.get("target_kind") or "") == "entity":
+                if not _entity_identity_matches(
+                    viewer_meta=actor_meta,
+                    entity_id=str(req.get("target_entity_id") or ""),
+                    slug=str(req.get("target_slug") or ""),
+                ):
+                    peer_participated = True
+            if peer_participated:
+                raise PermissionError(
+                    f"cannot revert {suggestion_id!r} from shared to private after another "
+                    "resident has participated or been requested to review it"
+                )
+
+        if old_vis == new_vis:
+            return {
+                "ok": True,
+                "status": "unchanged",
+                "suggestion_id": suggestion_id,
+                "title": str(data.get("title") or ""),
+                "old_shared_visibility": old_vis,
+                "shared_visibility": new_vis,
+            }
+
+        data["shared_visibility"] = new_vis
+        persisted = {
+            k: v
+            for k, v in data.items()
+            if k not in ("is_authored_by_viewer", "awaiting_viewer_review", "max_review_rounds")
+        }
+        _atomic_write_text(path, json.dumps(persisted, indent=2, ensure_ascii=False) + "\n")
+
+    actor_label = (
+        "primary_host"
+        if actor_kind == "host"
+        else str(actor_meta.get("slug") or actor_meta.get("display_name") or "entity")
+    )
+    try:
+        log_companion_event(
+            category="suggestions",
+            level="info",
+            message=(
+                f"Suggestion {suggestion_id} shared_visibility changed "
+                f"{old_vis} -> {new_vis} by {actor_label}"
+            ),
+            detail={
+                "suggestion_id": suggestion_id,
+                "actor_kind": actor_kind,
+                "actor": actor_label,
+                "old_shared_visibility": old_vis,
+                "shared_visibility": new_vis,
+            },
+            logs_dir=eff_logs_dir,
+            now_utc=now_dt,
+        )
+    except Exception:
+        pass
+
+    return {
+        "ok": True,
+        "status": "visibility_updated",
+        "suggestion_id": suggestion_id,
+        "title": str(persisted.get("title") or ""),
+        "old_shared_visibility": old_vis,
+        "shared_visibility": new_vis,
+    }
+
+
 def request_suggestion_review(
     suggestion_id: str,
     *,
@@ -1610,18 +1771,25 @@ REVIEW_SUGGESTION_TOOL_SCHEMA: dict[str, Any] = {
         "`respond` (append your consideration `note`, optionally passing `request_review_from` to "
         "another resident—never yourself—up to 5 back-and-forths, or to `'primary_host'` which "
         "pauses the suggestion until the host reads & accepts or routes it again), or "
-        "`request_review` (request review on an open suggestion without appending a separate review verdict)."
+        "`request_review` (request review on an open suggestion without appending a separate review verdict), "
+        "or `set_visibility` (author-only on open suggestions: set `shared_visibility` true/false after filing; "
+        "private->shared is always allowed for the author, shared->private is blocked once another resident has "
+        "participated, and visibility changes are blocked on web-tainted turns)."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["list", "inspect", "respond", "request_review"],
+                "enum": ["list", "inspect", "respond", "request_review", "set_visibility"],
             },
             "suggestion_id": {
                 "type": "string",
-                "description": "Suggestion ID (e.g. 'sug_...'). Required for inspect, respond, and request_review.",
+                "description": "Suggestion ID (e.g. 'sug_...'). Required for inspect, respond, request_review, and set_visibility.",
+            },
+            "shared_visibility": {
+                "type": "boolean",
+                "description": "Required for action='set_visibility': true to share house-wide, false to make private.",
             },
             "note": {
                 "type": "string",
@@ -1761,6 +1929,7 @@ def make_review_suggestion_tool_handler(
     companion_cfg: Any = None,
     turn_taint: Any = None,
     base_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     def _handler(args: dict[str, Any]) -> dict[str, Any]:
@@ -1928,11 +2097,36 @@ def make_review_suggestion_tool_handler(
                     "review_paused_for_host": sug["review_paused_for_host"],
                 }
 
+            if action == "set_visibility":
+                if not sid:
+                    return {
+                        "status": "refused",
+                        "error": "set_visibility requires 'suggestion_id'",
+                        "error_kind": "validation",
+                    }
+                if "shared_visibility" not in args or not isinstance(args.get("shared_visibility"), bool):
+                    return {
+                        "status": "refused",
+                        "error": "set_visibility requires boolean 'shared_visibility' (true or false)",
+                        "error_kind": "validation",
+                    }
+                return set_suggestion_visibility(
+                    sid,
+                    shared_visibility=bool(args["shared_visibility"]),
+                    actor_kind="entity",
+                    actor_entity=viewer_entity,
+                    companion_cfg=companion_cfg,
+                    suggestions_dir=suggestions_dir,
+                    base_dir=base_dir,
+                    logs_dir=logs_dir,
+                    now_utc=now_val,
+                )
+
             return {
                 "status": "refused",
                 "error": (
                     f"unsupported review_suggestion action {action!r}; "
-                    "expected 'list', 'inspect', 'respond', or 'request_review'"
+                    "expected 'list', 'inspect', 'respond', 'request_review', or 'set_visibility'"
                 ),
                 "error_kind": "validation",
             }
