@@ -3,7 +3,7 @@
 Design & Invariants (Collette's Item 1, 3, & 4):
 - Holds up to `MAX_CARRYOVER_ITEMS = 3` half-formed thoughts, open curiosities, or
   lingering observations from `idle_thoughts` so they appear unconditionally in
-  Azoth's next primary-user turn without needing a keyword cue match or formal
+  the resident's next primary-user turn without needing a keyword cue match or formal
   justification.
 - **Strict 3-item cap & eviction receipt:** Adding a 4th item when 3 are already
   on the pad is HARD-REFUSED unless `evict_id` and a non-empty `evict_reason` are
@@ -1067,7 +1067,7 @@ RESOLVE_CARRYOVER_THOUGHT_TOOL_SCHEMA: dict[str, Any] = {
                 "type": "string",
                 "description": (
                     "Existing verified ID matching `ref_type` (e.g. 'out_0779af48fffc', "
-                    "'thread-slug', 'people/sofia:sof-01', 'sug_...', 'knock_...', or turn_id/'current')."
+                    "'thread-slug', 'people/<username>:<claim-id>', 'sug_...', 'knock_...', or turn_id/'current')."
                 ),
             },
         },

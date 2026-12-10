@@ -1,7 +1,7 @@
 """Direct Thread Hygiene (`data/library/threads.json`) + `manage_threads` tool.
 
 Implements Requirement #4 of Azoth's Reach-Out & Agency specification:
-- Azoth can open (`open_thread`), refine/touch (`touch_thread`), or explicitly
+- The resident can open (`open_thread`), refine/touch (`touch_thread`), or explicitly
   close (`close_thread` with `resolution="resolved"|"dead"|"superseded"` and a
   written `reason`) open threads directly in `data/library/threads.json`.
 - Closing a thread removes it from active `threads.json` immediately so dead or
@@ -10,7 +10,7 @@ Implements Requirement #4 of Azoth's Reach-Out & Agency specification:
   `data/archive/threads_archive.json` (recoverable via `search_archive`).
 - Every write flows through `companion.memory.autonomy.apply_autonomous_library_change`,
   guaranteeing an out-of-band backup in `data/backups/threads/` and an audit
-  entry in Sofia's Soft-Review Change Feed (`data/changes/`).
+  entry in the primary host's Soft-Review Change Feed (`data/changes/`).
 """
 
 from __future__ import annotations
