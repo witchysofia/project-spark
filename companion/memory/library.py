@@ -114,6 +114,7 @@ class Claim:
     processing_mode: str | None = None
     clip_window: dict[str, Any] | None = None
     question_asked: str | None = None
+    watch_thoughts: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         if self.entry_schema == "belief":
@@ -207,6 +208,8 @@ class Claim:
                 data["clip_window"] = dict(self.clip_window)
             if self.question_asked is not None:
                 data["question_asked"] = self.question_asked
+            if self.watch_thoughts:
+                data["watch_thoughts"] = [dict(t) for t in self.watch_thoughts]
             if self.web_tainted is True:
                 data["web_tainted"] = True
                 data["taint_sources"] = list(self.taint_sources)
@@ -815,6 +818,26 @@ def parse_library_block(
             clip_val = dict(raw_clip) if isinstance(raw_clip, dict) and raw_clip else None
             raw_q = item.get("question_asked")
             q_val = str(raw_q).strip() if raw_q is not None and str(raw_q).strip() else None
+            raw_wt_list = item.get("watch_thoughts")
+            wt_parsed: list[dict[str, Any]] = []
+            if isinstance(raw_wt_list, list):
+                for wt_item in raw_wt_list:
+                    if not isinstance(wt_item, dict):
+                        continue
+                    wt_tid = str(wt_item.get("turn_id") or "").strip()
+                    if not wt_tid:
+                        continue
+                    clean_wt: dict[str, Any] = {"turn_id": wt_tid}
+                    if str(wt_item.get("timestamp_utc") or "").strip():
+                        clean_wt["timestamp_utc"] = str(wt_item["timestamp_utc"]).strip()
+                    if str(wt_item.get("watch_mode") or "").strip():
+                        clean_wt["watch_mode"] = str(wt_item["watch_mode"]).strip().lower()
+                    if str(wt_item.get("model") or "").strip():
+                        clean_wt["model"] = str(wt_item["model"]).strip()
+                    if isinstance(wt_item.get("clip_window"), dict) and wt_item["clip_window"]:
+                        clean_wt["clip_window"] = dict(wt_item["clip_window"])
+                    wt_parsed.append(clean_wt)
+            watch_thoughts_val = tuple(wt_parsed)
             claims.append(
                 Claim(
                     id=cid,
@@ -849,6 +872,7 @@ def parse_library_block(
                     processing_mode=pmode_val,
                     clip_window=clip_val,
                     question_asked=q_val,
+                    watch_thoughts=watch_thoughts_val,
                 )
             )
             continue
@@ -1159,6 +1183,14 @@ def _format_claim_meta(claim: Claim) -> str:
                 parts.append(f"receipt:{claim.receipt_id},{claim.retrieved_chars}ch{trunc_flag}")
             else:
                 parts.append(f"receipt:{claim.receipt_id}")
+        if claim.watch_thoughts:
+            modes = [
+                str(t.get("watch_mode") or "watch")
+                for t in claim.watch_thoughts
+                if isinstance(t, dict)
+            ]
+            mode_tag = f"({','.join(modes)})" if modes else ""
+            parts.append(f"thinking_traces:{len(claim.watch_thoughts)}{mode_tag}")
         return " | ".join(p for p in parts if p)
 
     parts = [claim.id, str(claim.evidence or ""), claim.status]

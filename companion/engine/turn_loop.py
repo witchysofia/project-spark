@@ -259,8 +259,11 @@ from companion.memory.thinking_store import (
     ATTACH_THINKING_TOOL_SCHEMA,
     READ_MISTAKE_THINKING_TOOL_SCHEMA,
     READ_SESSION_THINKING_TOOL_SCHEMA,
+    READ_WATCHING_THINKING_TOOL_SCHEMA,
     has_ephemeral_thinking,
     make_thinking_tool_handlers,
+    pin_recent_session_watch_turns_for_entry,
+    pin_watching_thinking,
     save_ephemeral_thinking,
 )
 from companion.memory.threads import (
@@ -327,11 +330,14 @@ from companion.tools.web_search import (
 )
 from companion.tools.youtube import (
     CAPTURE_YOUTUBE_FRAME_TOOL_SCHEMA,
+    REWATCH_YOUTUBE_TOOL_SCHEMA,
     SECONDHAND_YOUTUBE_SUMMARY_TOOL_SCHEMA,
     WATCH_YOUTUBE_TOOL_SCHEMA,
     _classify_gemini_youtube_http_error,
+    lookup_watching_entry_for_rewatch,
     make_capture_youtube_frame_tool_handler,
     make_direct_watch_youtube_tool_handler,
+    make_rewatch_youtube_tool_handler,
     make_secondhand_youtube_summary_tool_handler,
     parse_youtube_url,
 )
@@ -2025,11 +2031,12 @@ def _make_default_tool_handlers(
             now_fn=now_fn,
         )
 
-        # Native thinking tools (`sug_d754e4361c95`, `sug_21dd1f7544f8`) — PRIMARY ONLY.
+        # Native thinking tools (`sug_d754e4361c95`, `sug_21dd1f7544f8`, + pinned watching thinking) — PRIMARY ONLY.
         schemas.extend(
             [
                 ATTACH_THINKING_TOOL_SCHEMA,
                 READ_MISTAKE_THINKING_TOOL_SCHEMA,
+                READ_WATCHING_THINKING_TOOL_SCHEMA,
                 READ_SESSION_THINKING_TOOL_SCHEMA,
             ]
         )
@@ -2041,6 +2048,7 @@ def _make_default_tool_handlers(
                 turns_db_path=turns_db_path,
                 thinking_dir=thinking_dir,
                 library_dir=library_dir,
+                archive_dir=archive_dir,
                 logs_dir=logs_dir,
                 primary_username=(
                     str(getattr(companion_cfg, "primary_username", "") or "").strip()
@@ -2094,6 +2102,7 @@ def _make_default_tool_handlers(
                 now_fn=now_fn,
             )
             if supports_video:
+                direct_video_calls_used = {"count": 0}
                 schemas.append(WATCH_YOUTUBE_TOOL_SCHEMA)
                 handlers["watch_youtube"] = make_direct_watch_youtube_tool_handler(
                     supports_video=True,
@@ -2103,6 +2112,20 @@ def _make_default_tool_handlers(
                     logs_dir=logs_dir,
                     session_id=session_id,
                     turn_id=turn_id,
+                    calls_used=direct_video_calls_used,
+                    now_fn=now_fn,
+                )
+                schemas.append(REWATCH_YOUTUBE_TOOL_SCHEMA)
+                handlers["rewatch_youtube"] = make_rewatch_youtube_tool_handler(
+                    supports_video=True,
+                    library_dir=library_dir,
+                    archive_dir=archive_dir,
+                    stats_dir=stats_dir,
+                    switches_dir=switches_dir,
+                    logs_dir=logs_dir,
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    calls_used=direct_video_calls_used,
                     now_fn=now_fn,
                 )
             if supports_vision:
@@ -2618,7 +2641,12 @@ def _execute_tool_call(
                 tc.name == "review_suggestion"
                 and str(tc.arguments.get("action") or "").strip().lower() in ("list", "inspect")
             )
-            or tc.name in ("read_mistake_thinking", "read_session_thinking", "read_shared")
+            or tc.name in (
+                "read_mistake_thinking",
+                "read_watching_thinking",
+                "read_session_thinking",
+                "read_shared",
+            )
         )
         if not is_readonly_list:
             check_args = dict(tc.arguments)
@@ -2707,7 +2735,13 @@ def _execute_tool_call(
                 ).strip()
                 taint_state.mark_tainted(src_u)
         elif (
-            tc.name in ("watch_youtube", "secondhand_youtube_summary", "capture_youtube_frame")
+            tc.name
+            in (
+                "watch_youtube",
+                "rewatch_youtube",
+                "secondhand_youtube_summary",
+                "capture_youtube_frame",
+            )
             and result.get("ok") is True
         ):
             if taint_state is not None:
@@ -2769,6 +2803,90 @@ def _execute_tool_call(
                 taint_state.mark_tainted(str(result.get("url") or tc.name))
 
     return result
+
+
+def _auto_pin_watching_thinking_for_turn(
+    *,
+    targets: Sequence[dict[str, Any]],
+    turn_id: str,
+    session_id: str,
+    thinking_dir: str | Path | None,
+    library_dir: str | Path | None,
+    archive_dir: str | Path | None,
+    logs_dir: str | Path | None,
+    now_utc: dt.datetime | None,
+) -> None:
+    """Auto-pin permanent watching native thinking traces for videos watched, rewatched, or logged in this turn."""
+    if not targets:
+        return
+    resolved: dict[str, dict[str, Any]] = {}
+    for item in targets:
+        eid = str(item.get("entry_id") or "").strip()
+        vid = str(item.get("video_id") or "").strip()
+        mode = str(item.get("watch_mode") or "").strip().lower()
+        cwin = item.get("clip_window") if isinstance(item.get("clip_window"), dict) else None
+        recorded_now = bool(item.get("recorded_in_turn"))
+        if not eid and vid:
+            matched = lookup_watching_entry_for_rewatch(
+                video_id=vid,
+                library_dir=library_dir,
+                archive_dir=archive_dir,
+            )
+            if matched is not None:
+                eid = str(matched.get("entry_id") or "").strip()
+        if not eid:
+            continue
+        prev = resolved.get(eid)
+        if prev is None:
+            resolved[eid] = {
+                "entry_id": eid,
+                "video_id": vid,
+                "watch_mode": mode,
+                "clip_window": cwin,
+                "recorded_in_turn": recorded_now,
+            }
+        else:
+            if mode in ("direct", "direct_rewatch") and prev.get("watch_mode") not in (
+                "direct",
+                "direct_rewatch",
+            ):
+                prev["watch_mode"] = mode
+            if cwin and not prev.get("clip_window"):
+                prev["clip_window"] = cwin
+            if recorded_now:
+                prev["recorded_in_turn"] = True
+            if vid and not prev.get("video_id"):
+                prev["video_id"] = vid
+
+    for eid, info in resolved.items():
+        try:
+            pin_watching_thinking(
+                eid,
+                turn_id,
+                watch_mode=str(info.get("watch_mode") or ""),
+                clip_window=info.get("clip_window"),
+                thinking_dir=thinking_dir,
+                library_dir=library_dir,
+                archive_dir=archive_dir,
+                now_utc=now_utc,
+            )
+        except Exception:
+            pass
+        if info.get("recorded_in_turn") and info.get("video_id") and session_id:
+            try:
+                pin_recent_session_watch_turns_for_entry(
+                    eid,
+                    str(info["video_id"]),
+                    session_id,
+                    thinking_dir=thinking_dir,
+                    library_dir=library_dir,
+                    archive_dir=archive_dir,
+                    logs_dir=logs_dir,
+                    exclude_turn_id=turn_id,
+                    now_utc=now_utc,
+                )
+            except Exception:
+                pass
 
 
 def run_turn(
@@ -3802,6 +3920,7 @@ def run_turn(
         round_index = 0
         pending_direct_video_round = False
         pending_direct_video_urls: list[str] = []
+        turn_watched_targets: list[dict[str, Any]] = []
         while True:
             max_tool_cap = base_tool_rounds + validation_bonus_rounds
             if round_index > max_tool_cap and not format_retry_active:
@@ -4176,6 +4295,64 @@ def run_turn(
                     )
                     if isinstance(inline_vid, dict) and inline_vid.get("file_uri"):
                         round_inline_videos.append(inline_vid)
+                    if isinstance(raw_tool_result, dict):
+                        if tc.name == "rewatch_youtube" and raw_tool_result.get("ok") is True:
+                            turn_watched_targets.append(
+                                {
+                                    "entry_id": str(raw_tool_result.get("entry_id") or ""),
+                                    "video_id": str(raw_tool_result.get("video_id") or ""),
+                                    "watch_mode": "direct_rewatch",
+                                    "clip_window": raw_tool_result.get("clip_window"),
+                                    "recorded_in_turn": False,
+                                }
+                            )
+                        elif tc.name == "watch_youtube" and raw_tool_result.get("ok") is True:
+                            turn_watched_targets.append(
+                                {
+                                    "entry_id": "",
+                                    "video_id": str(raw_tool_result.get("video_id") or ""),
+                                    "watch_mode": "direct",
+                                    "clip_window": raw_tool_result.get("clip_window"),
+                                    "recorded_in_turn": False,
+                                }
+                            )
+                        elif tc.name == "secondhand_youtube_summary" and raw_tool_result.get("ok") is True:
+                            turn_watched_targets.append(
+                                {
+                                    "entry_id": "",
+                                    "video_id": str(raw_tool_result.get("video_id") or ""),
+                                    "watch_mode": str(raw_tool_result.get("processing_mode") or "static"),
+                                    "clip_window": raw_tool_result.get("clip_window"),
+                                    "recorded_in_turn": False,
+                                }
+                            )
+                        elif tc.name == "record_watching" and raw_tool_result.get("status") in (
+                            "recorded",
+                            "duplicate_skipped",
+                        ):
+                            rec_eid = str(
+                                raw_tool_result.get("entry_id")
+                                or raw_tool_result.get("existing_id")
+                                or ""
+                            ).strip()
+                            rec_vid = str(raw_tool_result.get("video_id") or "").strip()
+                            rec_mode = str(raw_tool_result.get("processing_mode") or "").strip().lower()
+                            matched_existing = False
+                            for wt in turn_watched_targets:
+                                if rec_vid and wt.get("video_id") == rec_vid and not wt.get("entry_id"):
+                                    wt["entry_id"] = rec_eid
+                                    wt["recorded_in_turn"] = True
+                                    matched_existing = True
+                            if not matched_existing and rec_eid:
+                                turn_watched_targets.append(
+                                    {
+                                        "entry_id": rec_eid,
+                                        "video_id": rec_vid,
+                                        "watch_mode": rec_mode or "recorded",
+                                        "clip_window": raw_tool_result.get("clip_window"),
+                                        "recorded_in_turn": True,
+                                    }
+                                )
                     if tc.name == "read_logs" and isinstance(raw_tool_result, dict):
                         serialized_logs = json.dumps(raw_tool_result, ensure_ascii=False)
                         if (
@@ -4538,6 +4715,17 @@ def run_turn(
                     )
                 except Exception:
                     pass
+            if active_speaker.is_primary and turn_watched_targets:
+                _auto_pin_watching_thinking_for_turn(
+                    targets=turn_watched_targets,
+                    turn_id=turn_id,
+                    session_id=session_id,
+                    thinking_dir=effective_thinking_dir,
+                    library_dir=library_dir,
+                    archive_dir=archive_dir,
+                    logs_dir=effective_logs_dir,
+                    now_utc=clock_fn(),
+                )
             yield TurnEvent("portrait", {"state": "neutral"})
             yield TurnEvent(
                 "done",
@@ -5128,6 +5316,17 @@ def run_turn(
                 )
             except Exception:
                 pass
+        if active_speaker.is_primary and turn_watched_targets:
+            _auto_pin_watching_thinking_for_turn(
+                targets=turn_watched_targets,
+                turn_id=turn_id,
+                session_id=session_id,
+                thinking_dir=effective_thinking_dir,
+                library_dir=library_dir,
+                archive_dir=archive_dir,
+                logs_dir=effective_logs_dir,
+                now_utc=clock_fn(),
+            )
 
         # Machine-parse claim-anchored `<shadow>` trial telemetry (`sug_c564c0c39f4b`).
         if companion_cfg.shadow_claim_anchor_trial and shadow_note:

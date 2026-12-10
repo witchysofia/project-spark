@@ -26,13 +26,13 @@ import os
 import re
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from companion.config import get_data_dir
 from companion.logging_store import log_companion_event
-from companion.memory.library import load_library_block
+from companion.memory.library import load_library_block, resolve_library_dir
 
 THINKING_RETENTION_DAYS: int = 30
 THINKING_RETENTION_SECONDS: float = float(THINKING_RETENTION_DAYS * 86400)
@@ -58,6 +58,10 @@ def _ephemeral_dir(thinking_dir: str | Path | None = None) -> Path:
 
 def _pinned_dir(mistake_id: str, thinking_dir: str | Path | None = None) -> Path:
     return resolve_thinking_dir(thinking_dir) / "pinned" / mistake_id
+
+
+def _watching_dir(entry_id: str, thinking_dir: str | Path | None = None) -> Path:
+    return resolve_thinking_dir(thinking_dir) / "watching" / entry_id
 
 
 def _now_dt(now_utc: dt.datetime | None = None) -> dt.datetime:
@@ -870,6 +874,600 @@ def read_mistake_thinking(
 read_thinking = read_mistake_thinking
 
 
+def _resolve_watching_archive_path(archive_dir: str | Path | None = None) -> Path:
+    from companion.memory.autonomy import resolve_archive_dir
+
+    return resolve_archive_dir(archive_dir) / "watching_archive.json"
+
+
+def _lookup_watching_entry_for_thinking(
+    entry_id: str,
+    *,
+    library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+) -> tuple[str, dict[str, Any], str]:
+    """Verify `entry_id` exists in `watching_log.json` or `watching_archive.json`.
+
+    Returns `(clean_entry_id, entry_dict, location)` where `location` is `'active'` or `'archive'`.
+    Raises `KeyError` if the entry does not exist in either store.
+    """
+    eid = _validate_safe_id(entry_id, field_name="entry_id")
+    blk = load_library_block("watching_log", library_dir=library_dir)
+    if blk is not None:
+        for claim in blk.claims:
+            if claim.id == eid:
+                return eid, claim.to_dict(), "active"
+
+    arch_path = _resolve_watching_archive_path(archive_dir)
+    if arch_path.is_file():
+        try:
+            raw = json.loads(arch_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, dict) and isinstance(raw.get("entries"), list):
+            for rec in raw["entries"]:
+                if not isinstance(rec, dict):
+                    continue
+                inner = rec.get("entry") if isinstance(rec.get("entry"), dict) else None
+                cand_id = str(
+                    (inner.get("id") if inner is not None else None)
+                    or rec.get("evicted_id")
+                    or ""
+                ).strip()
+                if cand_id == eid:
+                    return eid, dict(inner or rec), "archive"
+
+    raise KeyError(
+        f"entry_id {eid!r} does not exist in watching_log.json or watching_archive.json; "
+        "watching thinking can only be pinned to or read through an existing watching entry"
+    )
+
+
+def _merge_watch_thought_pointers(
+    existing: Any,
+    pointer: dict[str, Any],
+) -> list[dict[str, Any]]:
+    tid = str(pointer.get("turn_id") or "").strip()
+    items: list[dict[str, Any]] = []
+    if isinstance(existing, list):
+        for raw_item in existing:
+            if isinstance(raw_item, dict) and str(raw_item.get("turn_id") or "").strip():
+                items.append(dict(raw_item))
+    found = False
+    for idx, item in enumerate(items):
+        if str(item.get("turn_id") or "").strip() == tid:
+            merged = dict(item)
+            for k, v in pointer.items():
+                if v and not merged.get(k):
+                    merged[k] = v
+                elif k == "watch_mode" and v and merged.get(k) in ("", "recorded", "watch"):
+                    merged[k] = v
+            items[idx] = merged
+            found = True
+            break
+    if not found and tid:
+        items.append(dict(pointer))
+    # Stable sort by timestamp_utc only so same-second watch -> rewatch preserves chronological order.
+    items.sort(key=lambda r: str(r.get("timestamp_utc") or ""))
+    return items
+
+
+def _append_watch_thought_pointer(
+    entry_id: str,
+    pointer: dict[str, Any],
+    *,
+    library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+) -> bool:
+    """Atomically attach/dedupe a compact `watch_thoughts` pointer onto `watching_log` or `watching_archive`."""
+    lib_path = resolve_library_dir(library_dir) / "watching_log.json"
+    if lib_path.is_file():
+        try:
+            raw = json.loads(lib_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, dict) and isinstance(raw.get("claims"), list):
+            for claim_dict in raw["claims"]:
+                if isinstance(claim_dict, dict) and str(claim_dict.get("id") or "") == entry_id:
+                    updated_list = _merge_watch_thought_pointers(
+                        claim_dict.get("watch_thoughts"), pointer
+                    )
+                    if claim_dict.get("watch_thoughts") != updated_list:
+                        claim_dict["watch_thoughts"] = updated_list
+                        _atomic_write_json(lib_path, raw)
+                    return True
+
+    arch_path = _resolve_watching_archive_path(archive_dir)
+    if arch_path.is_file():
+        try:
+            raw_arch = json.loads(arch_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw_arch = None
+        if isinstance(raw_arch, dict) and isinstance(raw_arch.get("entries"), list):
+            for rec in raw_arch["entries"]:
+                if not isinstance(rec, dict):
+                    continue
+                inner = rec.get("entry") if isinstance(rec.get("entry"), dict) else None
+                cand_id = str(
+                    (inner.get("id") if inner is not None else None)
+                    or rec.get("evicted_id")
+                    or ""
+                ).strip()
+                if cand_id == entry_id and inner is not None:
+                    updated_list = _merge_watch_thought_pointers(
+                        inner.get("watch_thoughts"), pointer
+                    )
+                    if inner.get("watch_thoughts") != updated_list:
+                        inner["watch_thoughts"] = updated_list
+                        _atomic_write_json(arch_path, raw_arch)
+                    return True
+    return False
+
+
+def pin_watching_thinking(
+    entry_id: str,
+    turn_id: str,
+    *,
+    watch_mode: str = "",
+    clip_window: Mapping[str, Any] | None = None,
+    thinking_dir: str | Path | None = None,
+    library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Permanently pin a turn's native thinking trace to an existing `watching_log` / `watching_archive` entry.
+
+    Pinned watching traces live under `data/thinking/watching/<entry_id>/<turn_id>.json` and are
+    permanently exempt from `prune_expired_thinking()`. Idempotent on repeat calls and appends a
+    compact metadata pointer (`watch_thoughts`) onto the watching entry (never raw prose).
+    """
+    eid, entry, location = _lookup_watching_entry_for_thinking(
+        entry_id, library_dir=library_dir, archive_dir=archive_dir
+    )
+    tid = _validate_safe_id(turn_id, field_name="turn_id")
+    ts_dt = _now_dt(now_utc)
+    clean_mode = (
+        str(watch_mode or "").strip().lower()
+        or str(entry.get("processing_mode") or "").strip().lower()
+        or "watch"
+    )
+    clean_clip = dict(clip_window) if isinstance(clip_window, Mapping) and clip_window else None
+
+    w_dir = _watching_dir(eid, thinking_dir)
+    pinned_path = w_dir / f"{tid}.json"
+    if pinned_path.is_file():
+        try:
+            existing_rec = json.loads(pinned_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing_rec = {}
+        if not isinstance(existing_rec, dict):
+            existing_rec = {}
+        pointer: dict[str, Any] = {
+            "turn_id": tid,
+            "timestamp_utc": str(existing_rec.get("created_at_utc") or ""),
+            "watch_mode": str(existing_rec.get("watch_mode") or clean_mode),
+            "model": str(existing_rec.get("model") or ""),
+        }
+        if isinstance(existing_rec.get("clip_window"), dict) and existing_rec["clip_window"]:
+            pointer["clip_window"] = dict(existing_rec["clip_window"])
+        elif clean_clip:
+            pointer["clip_window"] = clean_clip
+        _append_watch_thought_pointer(
+            eid, pointer, library_dir=library_dir, archive_dir=archive_dir
+        )
+        return {
+            "status": "already_pinned",
+            "entry_id": eid,
+            "turn_id": tid,
+            "watch_mode": pointer["watch_mode"],
+            "source_location": location,
+            "path": str(pinned_path),
+        }
+
+    eph_path = _ephemeral_dir(thinking_dir) / f"{tid}.json"
+    if not eph_path.is_file():
+        return {
+            "status": "not_found",
+            "entry_id": eid,
+            "turn_id": tid,
+            "source_location": location,
+            "reason": "ephemeral_trace_missing",
+        }
+    try:
+        rec = json.loads(eph_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {
+            "status": "not_found",
+            "entry_id": eid,
+            "turn_id": tid,
+            "source_location": location,
+            "reason": "ephemeral_trace_unreadable",
+        }
+    if not isinstance(rec, dict) or not any(
+        isinstance(r, dict) and str(r.get("text") or "").strip()
+        for r in (rec.get("rounds") or ())
+    ):
+        return {
+            "status": "not_found",
+            "entry_id": eid,
+            "turn_id": tid,
+            "source_location": location,
+            "reason": "ephemeral_trace_empty",
+        }
+
+    pinned_rec: dict[str, Any] = {
+        **rec,
+        "attached_to_watching_id": eid,
+        "video_id": str(entry.get("video_id") or ""),
+        "title": str(entry.get("title") or ""),
+        "watch_mode": clean_mode,
+        "pinned_at_utc": ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if clean_clip:
+        pinned_rec["clip_window"] = clean_clip
+    _atomic_write_json(pinned_path, pinned_rec)
+
+    pointer = {
+        "turn_id": tid,
+        "timestamp_utc": str(rec.get("created_at_utc") or ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")),
+        "watch_mode": clean_mode,
+        "model": str(rec.get("model") or ""),
+    }
+    if clean_clip:
+        pointer["clip_window"] = clean_clip
+    _append_watch_thought_pointer(
+        eid, pointer, library_dir=library_dir, archive_dir=archive_dir
+    )
+    return {
+        "status": "pinned",
+        "entry_id": eid,
+        "turn_id": tid,
+        "watch_mode": clean_mode,
+        "source_location": location,
+        "path": str(pinned_path),
+    }
+
+
+def read_watching_thinking(
+    entry_id: str,
+    turn_id: str | None = None,
+    *,
+    thinking_dir: str | Path | None = None,
+    library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    active_turn_id: str = "",
+    session_id: str = "",
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Retrieve permanently pinned native thinking traces for an existing watching entry (remains UNTAINTED)."""
+    eid, entry, location = _lookup_watching_entry_for_thinking(
+        entry_id, library_dir=library_dir, archive_dir=archive_dir
+    )
+    w_dir = _watching_dir(eid, thinking_dir)
+    ts_dt = _now_dt(now_utc)
+
+    artifacts: list[dict[str, Any]] = []
+    clean_tid: str | None = None
+    if turn_id is not None and str(turn_id).strip():
+        clean_tid = _validate_safe_id(str(turn_id), field_name="turn_id")
+        target = w_dir / f"{clean_tid}.json"
+        if target.is_file():
+            try:
+                rec = json.loads(target.read_text(encoding="utf-8"))
+                if isinstance(rec, dict):
+                    artifacts.append(rec)
+            except (OSError, ValueError):
+                pass
+    elif w_dir.is_dir():
+        for path in sorted(w_dir.glob("*.json")):
+            try:
+                rec = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(rec, dict):
+                artifacts.append(rec)
+        artifacts.sort(
+            key=lambda r: (
+                float(r.get("created_at") or 0.0),
+                str(r.get("created_at_utc") or ""),
+            )
+        )
+
+    try:
+        tid_prefix = f"[{active_turn_id}] " if active_turn_id else ""
+        tids_read = [str(a.get("turn_id") or "") for a in artifacts]
+        log_companion_event(
+            category="thinking_audit",
+            level="info",
+            message=(
+                f"{tid_prefix}read_watching_thinking ({eid}): "
+                f"found={len(artifacts)} trace(s) ({', '.join(tids_read) or 'none'})"
+            ),
+            detail={
+                "tool": "read_watching_thinking",
+                "active_turn_id": active_turn_id,
+                "session_id": session_id,
+                "entry_id": eid,
+                "requested_turn_id": clean_tid,
+                "source_location": location,
+                "turn_ids": tids_read,
+                "count": len(artifacts),
+            },
+            logs_dir=logs_dir,
+            now_utc=ts_dt,
+        )
+    except Exception:
+        pass
+
+    res: dict[str, Any] = {
+        "status": "ok" if artifacts else "not_found",
+        "found": bool(artifacts),
+        "entry_id": eid,
+        "video_id": str(entry.get("video_id") or ""),
+        "title": str(entry.get("title") or ""),
+        "source_location": location,
+        "count": len(artifacts),
+        "artifacts": artifacts,
+    }
+    if clean_tid is not None:
+        res["turn_id"] = clean_tid
+    return res
+
+
+def _scan_youtube_watch_log_events(
+    *,
+    logs_dir: str | Path | None = None,
+    session_id: str | None = None,
+    video_id: str | None = None,
+) -> list[dict[str, Any]]:
+    """Read `category='youtube'` companion log events carrying `turn_id` and `video_id`."""
+    from companion.logging_store import resolve_logs_dir
+
+    log_path = resolve_logs_dir(logs_dir) / "companion.jsonl"
+    if not log_path.is_file():
+        return []
+    clean_sess = str(session_id or "").strip()
+    clean_vid = str(video_id or "").strip()
+    events: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    try:
+        lines = log_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    for raw_line in lines:
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            ev = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(ev, dict) or str(ev.get("category") or "") != "youtube":
+            continue
+        detail = ev.get("detail")
+        if not isinstance(detail, dict):
+            continue
+        tid = str(detail.get("turn_id") or "").strip()
+        vid = str(detail.get("video_id") or "").strip()
+        if not tid or not vid:
+            continue
+        if clean_sess and str(detail.get("session_id") or "").strip() != clean_sess:
+            continue
+        if clean_vid and vid != clean_vid:
+            continue
+        key = (vid, tid)
+        if key in seen:
+            continue
+        seen.add(key)
+        wmode = str(
+            detail.get("watch_mode") or detail.get("processing_mode") or "watch"
+        ).strip().lower()
+        cwin = detail.get("clip_window") if isinstance(detail.get("clip_window"), dict) else None
+        events.append(
+            {
+                "turn_id": tid,
+                "video_id": vid,
+                "session_id": str(detail.get("session_id") or "").strip(),
+                "watch_mode": wmode,
+                "clip_window": cwin,
+                "timestamp_utc": str(ev.get("timestamp_utc") or ""),
+            }
+        )
+    events.sort(key=lambda r: (r["timestamp_utc"], r["turn_id"]))
+    return events
+
+
+def pin_recent_session_watch_turns_for_entry(
+    entry_id: str,
+    video_id: str,
+    session_id: str,
+    *,
+    thinking_dir: str | Path | None = None,
+    library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    exclude_turn_id: str = "",
+    now_utc: dt.datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Pin any earlier watch turns in `session_id` for `video_id` onto `entry_id`."""
+    if not entry_id or not video_id or not session_id:
+        return []
+    events = _scan_youtube_watch_log_events(
+        logs_dir=logs_dir, session_id=session_id, video_id=video_id
+    )
+    results: list[dict[str, Any]] = []
+    for ev in events:
+        if exclude_turn_id and ev["turn_id"] == exclude_turn_id:
+            continue
+        res = pin_watching_thinking(
+            entry_id,
+            ev["turn_id"],
+            watch_mode=ev["watch_mode"],
+            clip_window=ev["clip_window"],
+            thinking_dir=thinking_dir,
+            library_dir=library_dir,
+            archive_dir=archive_dir,
+            now_utc=now_utc,
+        )
+        results.append(res)
+    return results
+
+
+def _parse_iso_ts(raw: str) -> float:
+    s = str(raw or "").strip()
+    if not s:
+        return 0.0
+    try:
+        d = dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=dt.timezone.utc)
+        return d.timestamp()
+    except ValueError:
+        return 0.0
+
+
+def backfill_watching_thinking_from_logs(
+    *,
+    thinking_dir: str | Path | None = None,
+    library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    dry_run: bool = False,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Backfill permanently pinned watching thinking traces from `companion.jsonl` + existing `ephemeral/` traces.
+
+    Matches every `watching_log.json` and `watching_archive.json` entry against verified
+    `category='youtube'` log events whose `ephemeral/<turn_id>.json` trace still exists on disk.
+    Idempotent and safe to re-run.
+    """
+    entries: list[dict[str, Any]] = []
+    blk = load_library_block("watching_log", library_dir=library_dir)
+    if blk is not None:
+        for claim in blk.claims:
+            d = claim.to_dict()
+            d["_location"] = "active"
+            entries.append(d)
+
+    arch_path = _resolve_watching_archive_path(archive_dir)
+    if arch_path.is_file():
+        try:
+            raw_arch = json.loads(arch_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw_arch = None
+        if isinstance(raw_arch, dict) and isinstance(raw_arch.get("entries"), list):
+            for rec in raw_arch["entries"]:
+                if not isinstance(rec, dict):
+                    continue
+                inner = rec.get("entry") if isinstance(rec.get("entry"), dict) else None
+                if inner is not None and str(inner.get("id") or "").strip():
+                    d = dict(inner)
+                    d["_location"] = "archive"
+                    entries.append(d)
+
+    entries_by_vid: dict[str, list[dict[str, Any]]] = {}
+    for entry in entries:
+        vid = str(entry.get("video_id") or "").strip()
+        if vid:
+            entries_by_vid.setdefault(vid, []).append(entry)
+
+    yt_events = _scan_youtube_watch_log_events(logs_dir=logs_dir)
+    eph_dir = _ephemeral_dir(thinking_dir)
+
+    planned: list[dict[str, Any]] = []
+    pinned_count = 0
+    already_pinned_count = 0
+    skipped_missing_eph = 0
+    matched_entry_ids: set[str] = set()
+
+    for ev in yt_events:
+        vid = ev["video_id"]
+        tid = ev["turn_id"]
+        cands = entries_by_vid.get(vid)
+        if not cands:
+            continue
+        eph_file = eph_dir / f"{tid}.json"
+        if not eph_file.is_file():
+            skipped_missing_eph += 1
+            continue
+
+        # Choose target watching entry: single match directly; otherwise prefer mode match + closest timestamp.
+        if len(cands) == 1:
+            target_entry = cands[0]
+        else:
+            ev_ts = _parse_iso_ts(ev["timestamp_utc"])
+            ev_mode = ev["watch_mode"]
+
+            def _score(cand: dict[str, Any]) -> tuple[int, float]:
+                cand_mode = str(cand.get("processing_mode") or "").strip().lower()
+                mode_mismatch = 0 if (ev_mode and cand_mode and ev_mode.startswith(cand_mode)) else 1
+                cand_ts = _parse_iso_ts(str(cand.get("timestamp_utc") or ""))
+                return (mode_mismatch, abs(cand_ts - ev_ts))
+
+            target_entry = min(cands, key=_score)
+
+        eid = str(target_entry.get("id") or "")
+        matched_entry_ids.add(eid)
+        if dry_run:
+            already_exists = (_watching_dir(eid, thinking_dir) / f"{tid}.json").is_file()
+            planned.append(
+                {
+                    "entry_id": eid,
+                    "video_id": vid,
+                    "turn_id": tid,
+                    "watch_mode": ev["watch_mode"],
+                    "timestamp_utc": ev["timestamp_utc"],
+                    "status": "would_skip_already_pinned" if already_exists else "would_pin",
+                }
+            )
+            if already_exists:
+                already_pinned_count += 1
+            else:
+                pinned_count += 1
+        else:
+            res = pin_watching_thinking(
+                eid,
+                tid,
+                watch_mode=ev["watch_mode"],
+                clip_window=ev["clip_window"],
+                thinking_dir=thinking_dir,
+                library_dir=library_dir,
+                archive_dir=archive_dir,
+                now_utc=now_utc,
+            )
+            planned.append(
+                {
+                    "entry_id": eid,
+                    "video_id": vid,
+                    "turn_id": tid,
+                    "watch_mode": ev["watch_mode"],
+                    "timestamp_utc": ev["timestamp_utc"],
+                    "status": res["status"],
+                }
+            )
+            if res["status"] == "pinned":
+                pinned_count += 1
+            elif res["status"] == "already_pinned":
+                already_pinned_count += 1
+
+    unmatched_entries = [
+        str(e.get("id") or "")
+        for e in entries
+        if str(e.get("id") or "") not in matched_entry_ids
+    ]
+    return {
+        "dry_run": bool(dry_run),
+        "total_watching_entries": len(entries),
+        "matched_entries": len(matched_entry_ids),
+        "unmatched_entry_ids": unmatched_entries,
+        "pinned_count": pinned_count,
+        "already_pinned_count": already_pinned_count,
+        "skipped_missing_ephemeral": skipped_missing_eph,
+        "items": planned,
+    }
+
+
 ATTACH_THINKING_TOOL_SCHEMA: dict[str, Any] = {
     "name": "attach_thinking",
     "description": (
@@ -949,6 +1547,36 @@ READ_SESSION_THINKING_TOOL_SCHEMA: dict[str, Any] = {
 }
 
 
+READ_WATCHING_THINKING_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "read_watching_thinking",
+    "description": (
+        "Read your permanently pinned raw native thinking traces from when you watched or rewatched "
+        "a video recorded in `watching_log.json` or `watching_archive.json` (exempt from the 30-day "
+        "ephemeral cutoff; reaches any past session; stays UNTAINTED because it reads your own "
+        "thinking trace rather than external video/receipt text). Supply `entry_id` (and optionally "
+        "`turn_id` to inspect a specific watch/rewatch pass; omitting `turn_id` returns all pinned "
+        "passes chronologically)."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "entry_id": {
+                "type": "string",
+                "description": (
+                    "Required existing watching entry ID in `watching_log.json` or "
+                    "`watching_archive.json` (e.g. 'watch-20261210-...')."
+                ),
+            },
+            "turn_id": {
+                "type": "string",
+                "description": "Optional specific pinned turn_id to inspect.",
+            },
+        },
+        "required": ["entry_id"],
+    },
+}
+
+
 def make_thinking_tool_handlers(
     *,
     is_primary: bool = True,
@@ -957,11 +1585,12 @@ def make_thinking_tool_handlers(
     turns_db_path: str | Path | None = None,
     thinking_dir: str | Path | None = None,
     library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
     primary_username: str = "",
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Callable[[dict[str, Any]], dict[str, Any]]]:
-    """Build primary-only `attach_thinking`, `read_mistake_thinking`, and `read_session_thinking` handlers."""
+    """Build primary-only `attach_thinking`, `read_mistake_thinking`, `read_watching_thinking`, and `read_session_thinking` handlers."""
 
     def _attach(args: dict[str, Any]) -> dict[str, Any]:
         if not is_primary:
@@ -1024,8 +1653,32 @@ def make_thinking_tool_handlers(
             now_utc=now_fn() if now_fn is not None else None,
         )
 
+    def _read_watching(args: dict[str, Any]) -> dict[str, Any]:
+        if not is_primary:
+            return {
+                "status": "refused",
+                "error": "read_watching_thinking is not accessible in guest sessions",
+                "error_kind": "semantic_refusal",
+            }
+        try:
+            tid = str(args.get("turn_id") or "").strip() or None
+            return read_watching_thinking(
+                str(args.get("entry_id") or ""),
+                turn_id=tid,
+                thinking_dir=thinking_dir,
+                library_dir=library_dir,
+                archive_dir=archive_dir,
+                logs_dir=logs_dir,
+                active_turn_id=active_turn_id,
+                session_id=session_id,
+                now_utc=now_fn() if now_fn is not None else None,
+            )
+        except (KeyError, ValueError) as exc:
+            return {"status": "refused", "error": str(exc), "error_kind": "semantic_refusal"}
+
     return {
         "attach_thinking": _attach,
         "read_mistake_thinking": _read_mistake,
+        "read_watching_thinking": _read_watching,
         "read_session_thinking": _read_session,
     }

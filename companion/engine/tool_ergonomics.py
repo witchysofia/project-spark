@@ -871,6 +871,25 @@ def annotate_tool_result(
             out["result_line"] = f"FAILED: {out.get('error') or 'watch_youtube failed'}"
         return out
 
+    if tool_name == "rewatch_youtube":
+        if status == "refused":
+            out["outcome_state"] = "REFUSED"
+            out["result_line"] = f"REFUSED: {out.get('error') or 'rewatch_youtube refused'}"
+        elif out.get("ok") is True:
+            eid = str(out.get("entry_id") or "")
+            vid = str(out.get("video_id") or "")
+            clip = out.get("clip_window")
+            clip_part = f", clip={clip}" if clip else ""
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): rewatch_youtube({eid or vid}{clip_part}, "
+                "direct video/audio rewatch attached for next round only)"
+            )
+        else:
+            out["outcome_state"] = "FAILED"
+            out["result_line"] = f"FAILED: {out.get('error') or 'rewatch_youtube failed'}"
+        return out
+
     if tool_name == "secondhand_youtube_summary":
         if status == "refused":
             out["outcome_state"] = "REFUSED"
@@ -1125,6 +1144,23 @@ def annotate_tool_result(
             out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
             out["result_line"] = (
                 f"SUCCEEDED (READ-ONLY): loaded {cnt} attached thinking trace(s) for {out.get('mistake_id', '')}"
+            ).strip()
+        return out
+
+    if tool_name == "read_watching_thinking":
+        if status == "refused":
+            out["outcome_state"] = "REFUSED"
+            out["result_line"] = f"REFUSED: {out.get('error') or 'read_watching_thinking refused'}"
+        elif not out.get("found"):
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = (
+                f"RAN BUT FOUND NOTHING / NO-OP: no pinned watching thinking found for {out.get('entry_id', '')}"
+            ).strip()
+        else:
+            cnt = len(out.get("artifacts") or [])
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): loaded {cnt} pinned watching thinking trace(s) for {out.get('entry_id', '')}"
             ).strip()
         return out
 

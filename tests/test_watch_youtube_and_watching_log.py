@@ -489,7 +489,13 @@ def test_watch_youtube_in_cheap_deepseek_turn_routes_to_gemini_and_taints_turn(
     assert all(s["name"] != "secondhand_youtube_summary" for s in guest_schemas)
     assert "record_watching" not in guest_handlers
     assert "read_watching_source" not in guest_handlers
-    assert all(s["name"] not in ("record_watching", "read_watching_source") for s in guest_schemas)
+    assert "rewatch_youtube" not in guest_handlers
+    assert "read_watching_thinking" not in guest_handlers
+    assert all(
+        s["name"]
+        not in ("record_watching", "read_watching_source", "rewatch_youtube", "read_watching_thinking")
+        for s in guest_schemas
+    )
 
 
 def test_watching_log_receipt_anchoring_truncation_eviction_integrity_and_taint_parity(
@@ -1638,5 +1644,690 @@ def test_direct_watch_youtube_http_403_and_429_classified_and_recovered_not_prov
     codes = {ev["detail"]["error_code"] for ev in yt_logs["companion_events"]}
     assert "video_inaccessible_or_private" in codes
     assert "quota_exceeded" in codes
+
+
+def test_rewatch_youtube_auto_pinned_thinking_survives_pruning_and_stays_untainted(
+    tmp_path: Path,
+) -> None:
+    """End-to-end: watch_youtube auto-pins thinking, rewatch_youtube streams logged video without prompt URL and appends thinking, read_watching_thinking survives 30-day prune & stays untainted, guest isolation & backfill work."""
+    from companion.memory.library import load_library_block, render_block_for_context
+    from companion.memory.thinking_store import (
+        backfill_watching_thinking_from_logs,
+        prune_expired_thinking,
+        read_watching_thinking,
+        save_ephemeral_thinking,
+    )
+    from companion.memory.watching_log import record_watching_entry
+    from companion.tools.youtube import prepare_direct_youtube_rewatch
+
+    cfg = load_models_config()
+    shelf_dir = materialize_starter_shelf(tmp_path / "shelf")
+    lib_dir = materialize_starter_library(tmp_path / "library")
+    turns_db = tmp_path / "db" / "turns.sqlite"
+    locks_db = tmp_path / "db" / "locks.sqlite"
+    thinking_dir = tmp_path / "thinking"
+    archive_dir = tmp_path / "archive"
+    logs_dir = tmp_path / "logs"
+    t0 = dt.datetime(2026, 12, 10, 6, 0, tzinfo=dt.timezone.utc)
+
+    # 1. Turn 1: direct watch_youtube + record_watching with native thinking -> auto-pins watch trace!
+    con = open_turns_db(turns_db)
+    try:
+        sess = create_session(con, title="Song Watch & Rewatch", owner_username="host")
+        create_turn(
+            con,
+            session_id=sess["session_id"],
+            role="user",
+            content="Listen to https://youtu.be/FnGfgb_YNE8 and log it.",
+        )
+        pt1 = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+    finally:
+        con.close()
+
+    class _WatchTurnLLM(LLMClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.round_idx = 0
+            self.entry_id = ""
+
+        def stream_chat(
+            self, tier: Any, *, system_prompt: str, messages: list[dict[str, Any]], tools: Any = None, **kw: Any
+        ) -> Iterator[StreamChunk]:
+            self.round_idx += 1
+            if self.round_idx == 1:
+                tool_names = {t["name"] for t in (tools or [])}
+                assert "watch_youtube" in tool_names
+                assert "rewatch_youtube" in tool_names
+                assert "read_watching_thinking" in tool_names
+                yield StreamChunk("thought", "Opening the song stream now.")
+                yield StreamChunk(
+                    "done",
+                    tool_calls=(
+                        ToolCall(
+                            id="w1",
+                            name="watch_youtube",
+                            arguments={"url": "https://youtu.be/FnGfgb_YNE8"},
+                        ),
+                    ),
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=100,
+                    completion_tokens=20,
+                    thinking_tokens=30,
+                    finish_reason="STOP",
+                )
+            elif self.round_idx == 2:
+                assert any(m.get("videos") for m in messages)
+                yield StreamChunk(
+                    "thought",
+                    "FIRST_WATCH_THOUGHT: The brass chorus hits hard right at the refrain.",
+                )
+                yield StreamChunk(
+                    "done",
+                    tool_calls=(
+                        ToolCall(
+                            id="rw1",
+                            name="record_watching",
+                            arguments={
+                                "source_url": "https://youtu.be/FnGfgb_YNE8",
+                                "title": "IZA - Dona de Mim",
+                                "summary": "Soulful vocal performance with brass chorus.",
+                                "processing_mode": "direct",
+                            },
+                        ),
+                    ),
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=15_000,
+                    completion_tokens=40,
+                    thinking_tokens=80,
+                    finish_reason="STOP",
+                )
+            else:
+                for m in messages:
+                    if m.get("role") == "tool" and m.get("name") == "record_watching":
+                        self.entry_id = str(json.loads(m["content"]).get("entry_id") or "")
+                yield StreamChunk(
+                    "text",
+                    "<shadow>Logged the song.</shadow>\nopened: happy\nThat chorus landed hard.\n<emotion>happy | brass refrain</emotion>",
+                )
+                yield StreamChunk(
+                    "done",
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=300,
+                    completion_tokens=30,
+                    finish_reason="STOP",
+                )
+
+    llm1 = _WatchTurnLLM()
+    evs1 = list(
+        run_turn(
+            session_id=sess["session_id"],
+            turn_id=pt1["turn_id"],
+            tier_id="premium",
+            client=llm1,
+            models_cfg=cfg,
+            turns_db_path=turns_db,
+            locks_db_path=locks_db,
+            shelf_dir=shelf_dir,
+            library_dir=lib_dir,
+            archive_dir=archive_dir,
+            backups_dir=tmp_path / "backups",
+            changes_dir=tmp_path / "changes",
+            thinking_dir=thinking_dir,
+            stats_dir=tmp_path / "stats",
+            switches_dir=tmp_path / "switches",
+            logs_dir=logs_dir,
+            now_fn=lambda: t0,
+        )
+    )
+    assert next(e.data for e in evs1 if e.event == "done")["status"] == "done"
+    eid = llm1.entry_id
+    assert eid.startswith("watch-")
+
+    # Verify pinned trace exists under `thinking/watching/<entry_id>/<turn_id>.json` and pointer added to watching_log!
+    pinned1 = thinking_dir / "watching" / eid / f"{pt1['turn_id']}.json"
+    assert pinned1.is_file()
+    blk1 = load_library_block("watching_log", library_dir=lib_dir)
+    assert blk1 is not None
+    claim1 = next(c for c in blk1.claims if c.id == eid)
+    assert len(claim1.watch_thoughts) == 1
+    assert claim1.watch_thoughts[0]["turn_id"] == pt1["turn_id"]
+    assert claim1.watch_thoughts[0]["watch_mode"] == "direct"
+    assert "thinking_traces:1(direct)" in render_block_for_context(blk1)
+
+    # 2. Turn 2: `rewatch_youtube` WITHOUT the URL in the user's prompt!
+    #    Verifies provenance bypass via watching_log, ephemeral single-round stream, tainting, and appended pinned thinking!
+    con2 = open_turns_db(turns_db)
+    try:
+        create_turn(
+            con2,
+            session_id=sess["session_id"],
+            role="user",
+            content="Can you rewatch that IZA song from 10s to 45s and notice the harmonies?",
+        )
+        pt2 = create_turn(con2, session_id=sess["session_id"], role="assistant", status="pending")
+    finally:
+        con2.close()
+
+    class _RewatchTurnLLM(LLMClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.round_idx = 0
+            self.round_messages: list[list[dict[str, Any]]] = []
+
+        def stream_chat(
+            self, tier: Any, *, system_prompt: str, messages: list[dict[str, Any]], tools: Any = None, **kw: Any
+        ) -> Iterator[StreamChunk]:
+            self.round_idx += 1
+            self.round_messages.append([dict(m) for m in messages])
+            if self.round_idx == 1:
+                yield StreamChunk(
+                    "done",
+                    tool_calls=(
+                        ToolCall(
+                            id="rew1",
+                            name="rewatch_youtube",
+                            arguments={
+                                "entry_id": eid,
+                                "start_offset": "10s",
+                                "end_offset": "45s",
+                                "note": "listen closely to backing harmonies",
+                            },
+                        ),
+                        ToolCall(
+                            id="pn_tainted",
+                            name="update_person_notes",
+                            arguments={"username": "host", "operation": "add_claim", "payload": {}},
+                        ),
+                    ),
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=120,
+                    completion_tokens=25,
+                    finish_reason="STOP",
+                )
+            else:
+                assert any(m.get("videos") for m in messages)
+                yield StreamChunk(
+                    "thought",
+                    "REWATCH_THOUGHT: Caught the low alto harmony underneath the second verse.",
+                )
+                yield StreamChunk(
+                    "text",
+                    "<shadow>Rewatched 10s..45s.</shadow>\nopened: intrigued\nHeard the alto harmony this time.\n<emotion>intrigued | harmonies</emotion>",
+                )
+                yield StreamChunk(
+                    "done",
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=10_000,
+                    completion_tokens=30,
+                    thinking_tokens=70,
+                    finish_reason="STOP",
+                )
+
+    llm2 = _RewatchTurnLLM()
+    t1 = t0 + dt.timedelta(hours=2)
+    evs2 = list(
+        run_turn(
+            session_id=sess["session_id"],
+            turn_id=pt2["turn_id"],
+            tier_id="premium",
+            client=llm2,
+            models_cfg=cfg,
+            turns_db_path=turns_db,
+            locks_db_path=locks_db,
+            shelf_dir=shelf_dir,
+            library_dir=lib_dir,
+            archive_dir=archive_dir,
+            backups_dir=tmp_path / "backups",
+            changes_dir=tmp_path / "changes",
+            thinking_dir=thinking_dir,
+            stats_dir=tmp_path / "stats",
+            switches_dir=tmp_path / "switches",
+            logs_dir=logs_dir,
+            now_fn=lambda: t1,
+        )
+    )
+    assert next(e.data for e in evs2 if e.event == "done")["status"] == "done"
+    r2_tools = {m["name"]: json.loads(m["content"]) for m in llm2.round_messages[1] if m.get("role") == "tool"}
+    assert r2_tools["rewatch_youtube"]["ok"] is True
+    assert r2_tools["rewatch_youtube"]["watch_mode"] == "direct_rewatch"
+    assert r2_tools["rewatch_youtube"]["entry_id"] == eid
+    # Taint parity enforced on rewatch_youtube!
+    assert r2_tools["update_person_notes"]["status"] == "refused"
+    assert r2_tools["update_person_notes"]["tainted_turn"] is True
+
+    # Both traces are now pinned chronologically on the entry!
+    blk2 = load_library_block("watching_log", library_dir=lib_dir)
+    assert blk2 is not None
+    claim2 = next(c for c in blk2.claims if c.id == eid)
+    assert [w["turn_id"] for w in claim2.watch_thoughts] == [pt1["turn_id"], pt2["turn_id"]]
+    assert [w["watch_mode"] for w in claim2.watch_thoughts] == ["direct", "direct_rewatch"]
+    assert "thinking_traces:2(direct,direct_rewatch)" in render_block_for_context(blk2)
+
+    # 3. 45 days later: ephemeral traces are pruned, pinned watching traces SURVIVE permanently!
+    t_future = t0 + dt.timedelta(days=45)
+    pruned = prune_expired_thinking(thinking_dir=thinking_dir, now_utc=t_future)
+    assert pruned == 2
+    assert not (thinking_dir / "ephemeral" / f"{pt1['turn_id']}.json").exists()
+    assert not (thinking_dir / "ephemeral" / f"{pt2['turn_id']}.json").exists()
+    rwt = read_watching_thinking(
+        eid,
+        thinking_dir=thinking_dir,
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        logs_dir=logs_dir,
+        now_utc=t_future,
+    )
+    assert rwt["status"] == "ok"
+    assert rwt["count"] == 2
+    assert "FIRST_WATCH_THOUGHT" in rwt["artifacts"][0]["rounds"][1]["text"]
+    assert "REWATCH_THOUGHT" in rwt["artifacts"][1]["rounds"][0]["text"]
+
+    # 4. `read_watching_thinking` stays UNTAINTED in a waking turn (even on text-only `cheap` chip!)
+    #    so calling `read_watching_thinking` + `manage_threads` / `update_person_notes` is NOT blocked!
+    con3 = open_turns_db(turns_db)
+    try:
+        create_turn(
+            con3,
+            session_id=sess["session_id"],
+            role="user",
+            content="What did you think when you listened to that song?",
+        )
+        pt3 = create_turn(con3, session_id=sess["session_id"], role="assistant", status="pending")
+    finally:
+        con3.close()
+
+    class _ReadThinkingUntaintedLLM(LLMClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.round_idx = 0
+            self.tool_results: dict[str, dict[str, Any]] = {}
+
+        def stream_chat(
+            self, tier: Any, *, system_prompt: str, messages: list[dict[str, Any]], tools: Any = None, **kw: Any
+        ) -> Iterator[StreamChunk]:
+            self.round_idx += 1
+            if self.round_idx == 1:
+                tool_names = {t["name"] for t in (tools or [])}
+                # Non-video chip does NOT mount rewatch_youtube, DOES mount read_watching_thinking!
+                assert "rewatch_youtube" not in tool_names
+                assert "read_watching_thinking" in tool_names
+                yield StreamChunk(
+                    "done",
+                    tool_calls=(
+                        ToolCall(id="rwt1", name="read_watching_thinking", arguments={"entry_id": eid}),
+                        ToolCall(
+                            id="thr1",
+                            name="manage_threads",
+                            arguments={
+                                "action": "open_thread",
+                                "thread_id": "thr-song-harmonies",
+                                "text": "Song harmonies reflection — follow up on vocal arrangements.",
+                            },
+                        ),
+                    ),
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=100,
+                    completion_tokens=20,
+                    finish_reason="STOP",
+                )
+            else:
+                for m in messages:
+                    if m.get("role") == "tool":
+                        self.tool_results[m["name"]] = json.loads(m["content"])
+                yield StreamChunk(
+                    "text",
+                    "<shadow>Read my own watching thinking cleanly.</shadow>\nopened: neutral\nI remembered the brass chorus and alto harmony.\n<emotion>neutral | clear</emotion>",
+                )
+                yield StreamChunk(
+                    "done",
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=200,
+                    completion_tokens=25,
+                    finish_reason="STOP",
+                )
+
+    llm3 = _ReadThinkingUntaintedLLM()
+    evs3 = list(
+        run_turn(
+            session_id=sess["session_id"],
+            turn_id=pt3["turn_id"],
+            tier_id="cheap",
+            client=llm3,
+            models_cfg=cfg,
+            turns_db_path=turns_db,
+            locks_db_path=locks_db,
+            shelf_dir=shelf_dir,
+            library_dir=lib_dir,
+            archive_dir=archive_dir,
+            backups_dir=tmp_path / "backups",
+            changes_dir=tmp_path / "changes",
+            thinking_dir=thinking_dir,
+            stats_dir=tmp_path / "stats",
+            switches_dir=tmp_path / "switches",
+            logs_dir=logs_dir,
+            now_fn=lambda: t_future,
+        )
+    )
+    assert next(e.data for e in evs3 if e.event == "done")["status"] == "done"
+    assert llm3.tool_results["read_watching_thinking"]["found"] is True
+    assert llm3.tool_results["read_watching_thinking"]["count"] == 2
+    assert llm3.tool_results["manage_threads"].get("tainted_turn") is not True
+    assert llm3.tool_results["manage_threads"]["status"] != "refused"
+
+    # 5. `rewatch_youtube` refuses unlogged videos (provenance invariant!)
+    refused = prepare_direct_youtube_rewatch(
+        url="https://youtu.be/unlogged123",
+        supports_video=True,
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+    )
+    assert refused["ok"] is False
+    assert refused["error_code"] == "not_in_watching_log"
+
+    # 6. `backfill_watching_thinking_from_logs` backfills a pre-existing unpinned entry cleanly & idempotently!
+    bf_rec = record_watching_entry(
+        source_url="https://youtu.be/dQw4w9WgXcQ",
+        title="Legacy Watched Video",
+        summary="Watched before auto-pinning existed.",
+        processing_mode="direct",
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        backups_dir=tmp_path / "backups",
+        changes_dir=tmp_path / "changes",
+        now_utc=t0,
+    )
+    bf_tid = "legacy_watch_turn_001"
+    save_ephemeral_thinking(
+        turn_id=bf_tid,
+        session_id="legacy_sess",
+        chip_id="premium",
+        model="gemini-3.8-flash",
+        rounds=[{"round_index": 0, "round_number": 1, "text": "LEGACY_WATCH_THOUGHT"}],
+        thinking_dir=thinking_dir,
+        now_utc=t0,
+    )
+    from companion.logging_store import log_companion_event
+
+    log_companion_event(
+        category="youtube",
+        level="info",
+        message="watch_youtube(direct, dQw4w9WgXcQ) attached",
+        detail={
+            "turn_id": bf_tid,
+            "session_id": "legacy_sess",
+            "video_id": "dQw4w9WgXcQ",
+            "watch_mode": "direct",
+        },
+        logs_dir=logs_dir,
+        now_utc=t0,
+    )
+    dry = backfill_watching_thinking_from_logs(
+        thinking_dir=thinking_dir,
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        logs_dir=logs_dir,
+        dry_run=True,
+        now_utc=t0,
+    )
+    assert dry["pinned_count"] == 1
+    assert not (thinking_dir / "watching" / bf_rec["entry_id"] / f"{bf_tid}.json").exists()
+
+    applied = backfill_watching_thinking_from_logs(
+        thinking_dir=thinking_dir,
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        logs_dir=logs_dir,
+        dry_run=False,
+        now_utc=t0,
+    )
+    assert applied["pinned_count"] == 1
+    assert (thinking_dir / "watching" / bf_rec["entry_id"] / f"{bf_tid}.json").is_file()
+    rwt_bf = read_watching_thinking(
+        bf_rec["entry_id"],
+        thinking_dir=thinking_dir,
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        logs_dir=logs_dir,
+    )
+    assert rwt_bf["found"] is True
+    assert "LEGACY_WATCH_THOUGHT" in rwt_bf["artifacts"][0]["rounds"][0]["text"]
+    # Second run is 100% idempotent!
+    rerun = backfill_watching_thinking_from_logs(
+        thinking_dir=thinking_dir,
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        logs_dir=logs_dir,
+        dry_run=False,
+        now_utc=t0,
+    )
+    assert rerun["pinned_count"] == 0
+    assert rerun["already_pinned_count"] >= 1
+
+
+def test_cross_turn_watch_then_record_pins_earlier_watch_thinking_and_supports_archive(
+    tmp_path: Path,
+) -> None:
+    """Turn 1 calls watch_youtube (with thinking) without record_watching; Turn 2 calls record_watching -> Turn 1's direct-watch thinking is STILL pinned! Archived entries remain readable via read_watching_thinking and rewatch_youtube."""
+    from companion.memory.thinking_store import read_watching_thinking
+    from companion.memory.watching_log import _append_watching_archive
+    from companion.tools.youtube import prepare_direct_youtube_rewatch
+
+    cfg = load_models_config()
+    shelf_dir = materialize_starter_shelf(tmp_path / "shelf")
+    lib_dir = materialize_starter_library(tmp_path / "library")
+    turns_db = tmp_path / "db" / "turns.sqlite"
+    locks_db = tmp_path / "db" / "locks.sqlite"
+    thinking_dir = tmp_path / "thinking"
+    archive_dir = tmp_path / "archive"
+    logs_dir = tmp_path / "logs"
+    t0 = dt.datetime(2026, 12, 10, 7, 0, tzinfo=dt.timezone.utc)
+
+    con = open_turns_db(turns_db)
+    try:
+        sess = create_session(con, title="Cross-Turn Watch Pin", owner_username="host")
+        create_turn(
+            con,
+            session_id=sess["session_id"],
+            role="user",
+            content="Watch https://youtu.be/YOBJ_TZO1lI directly.",
+        )
+        pt1 = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+    finally:
+        con.close()
+
+    class _Turn1WatchOnlyLLM(LLMClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.round_idx = 0
+
+        def stream_chat(
+            self, tier: Any, *, system_prompt: str, messages: list[dict[str, Any]], tools: Any = None, **kw: Any
+        ) -> Iterator[StreamChunk]:
+            self.round_idx += 1
+            if self.round_idx == 1:
+                yield StreamChunk(
+                    "done",
+                    tool_calls=(
+                        ToolCall(id="w1", name="watch_youtube", arguments={"url": "https://youtu.be/YOBJ_TZO1lI"}),
+                    ),
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=100,
+                    completion_tokens=15,
+                    finish_reason="STOP",
+                )
+            else:
+                yield StreamChunk("thought", "TURN1_DIRECT_WATCH_THOUGHT: The cello swell broke me.")
+                yield StreamChunk(
+                    "text",
+                    "<shadow>Watched without logging yet.</shadow>\nopened: intrigued\nThat cello swell hit hard.\n<emotion>intrigued | cello</emotion>",
+                )
+                yield StreamChunk(
+                    "done",
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=12_000,
+                    completion_tokens=20,
+                    thinking_tokens=40,
+                    finish_reason="STOP",
+                )
+
+    list(
+        run_turn(
+            session_id=sess["session_id"],
+            turn_id=pt1["turn_id"],
+            tier_id="premium",
+            client=_Turn1WatchOnlyLLM(),
+            models_cfg=cfg,
+            turns_db_path=turns_db,
+            locks_db_path=locks_db,
+            shelf_dir=shelf_dir,
+            library_dir=lib_dir,
+            archive_dir=archive_dir,
+            thinking_dir=thinking_dir,
+            stats_dir=tmp_path / "stats",
+            switches_dir=tmp_path / "switches",
+            logs_dir=logs_dir,
+            now_fn=lambda: t0,
+        )
+    )
+
+    # Turn 2: resident logs the video with NO native thinking of its own -> Turn 1's direct-watch thinking MUST still be pinned!
+    con2 = open_turns_db(turns_db)
+    try:
+        create_turn(con2, session_id=sess["session_id"], role="user", content="Go ahead and log that one.")
+        pt2 = create_turn(con2, session_id=sess["session_id"], role="assistant", status="pending")
+    finally:
+        con2.close()
+
+    class _Turn2LogOnlyLLM(LLMClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.round_idx = 0
+            self.entry_id = ""
+
+        def stream_chat(
+            self, tier: Any, *, system_prompt: str, messages: list[dict[str, Any]], tools: Any = None, **kw: Any
+        ) -> Iterator[StreamChunk]:
+            self.round_idx += 1
+            if self.round_idx == 1:
+                yield StreamChunk(
+                    "done",
+                    tool_calls=(
+                        ToolCall(
+                            id="rw2",
+                            name="record_watching",
+                            arguments={
+                                "source_url": "https://youtu.be/YOBJ_TZO1lI",
+                                "title": "Arcane Edit",
+                                "summary": "Emotional cello edit.",
+                                "processing_mode": "direct",
+                            },
+                        ),
+                    ),
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=100,
+                    completion_tokens=20,
+                    finish_reason="STOP",
+                )
+            else:
+                for m in messages:
+                    if m.get("role") == "tool" and m.get("name") == "record_watching":
+                        self.entry_id = str(json.loads(m["content"]).get("entry_id") or "")
+                yield StreamChunk(
+                    "text",
+                    "<shadow>Logged in follow-up turn.</shadow>\nopened: neutral\nLogged it.\n<emotion>neutral | clear</emotion>",
+                )
+                yield StreamChunk(
+                    "done",
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=150,
+                    completion_tokens=15,
+                    finish_reason="STOP",
+                )
+
+    llm2 = _Turn2LogOnlyLLM()
+    list(
+        run_turn(
+            session_id=sess["session_id"],
+            turn_id=pt2["turn_id"],
+            tier_id="cheap",
+            client=llm2,
+            models_cfg=cfg,
+            turns_db_path=turns_db,
+            locks_db_path=locks_db,
+            shelf_dir=shelf_dir,
+            library_dir=lib_dir,
+            archive_dir=archive_dir,
+            backups_dir=tmp_path / "backups",
+            changes_dir=tmp_path / "changes",
+            thinking_dir=thinking_dir,
+            stats_dir=tmp_path / "stats",
+            switches_dir=tmp_path / "switches",
+            logs_dir=logs_dir,
+            now_fn=lambda: t0 + dt.timedelta(minutes=2),
+        )
+    )
+    assert llm2.entry_id.startswith("watch-")
+    rwt = read_watching_thinking(
+        llm2.entry_id,
+        thinking_dir=thinking_dir,
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        logs_dir=logs_dir,
+    )
+    assert rwt["found"] is True
+    assert rwt["count"] == 1
+    assert rwt["artifacts"][0]["turn_id"] == pt1["turn_id"]
+    assert "TURN1_DIRECT_WATCH_THOUGHT" in rwt["artifacts"][0]["rounds"][0]["text"]
+
+    # Move entry into watching_archive.json (simulating FIFO-30 eviction) -> BOTH read_watching_thinking & rewatch_youtube still work!
+    wl_path = lib_dir / "watching_log.json"
+    wl_raw = json.loads(wl_path.read_text(encoding="utf-8"))
+    evicted_entry = next(c for c in wl_raw["claims"] if c["id"] == llm2.entry_id)
+    wl_raw["claims"] = [c for c in wl_raw["claims"] if c["id"] != llm2.entry_id]
+    wl_path.write_text(json.dumps(wl_raw, indent=2) + "\n", encoding="utf-8")
+    _append_watching_archive(
+        entry_dict=evicted_entry,
+        reason="fifo_cap_30_eviction",
+        archive_dir=archive_dir,
+        now_dt=t0 + dt.timedelta(days=1),
+    )
+
+    rwt_arch = read_watching_thinking(
+        llm2.entry_id,
+        thinking_dir=thinking_dir,
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        logs_dir=logs_dir,
+    )
+    assert rwt_arch["found"] is True
+    assert rwt_arch["source_location"] == "archive"
+    assert "TURN1_DIRECT_WATCH_THOUGHT" in rwt_arch["artifacts"][0]["rounds"][0]["text"]
+
+    rew_arch = prepare_direct_youtube_rewatch(
+        entry_id=llm2.entry_id,
+        supports_video=True,
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        stats_dir=tmp_path / "stats",
+        switches_dir=tmp_path / "switches",
+        logs_dir=logs_dir,
+        now_utc=t0 + dt.timedelta(days=2),
+    )
+    assert rew_arch["ok"] is True
+    assert rew_arch["watch_mode"] == "direct_rewatch"
+    assert rew_arch["video_id"] == "YOBJ_TZO1lI"
+
+
 
 
