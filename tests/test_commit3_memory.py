@@ -213,4 +213,55 @@ class TestSearchArchive:
             archive_dir=empty_archive,
         )
         assert res["total"] == 0
+        assert res["truncated"] is False
+        assert res["hidden_matches"] == 0
         assert not missing_db.exists()
+
+    def test_search_archive_reports_truncation_metadata_when_capped(self, tmp_path: Path) -> None:
+        from companion.engine.tool_ergonomics import annotate_tool_result
+
+        db_path = tmp_path / "turns.sqlite"
+        archive_dir = tmp_path / "archive"
+        archive_dir.mkdir()
+        con = open_turns_db(db_path)
+        try:
+            sess = create_session(con, title="Archive Cap")
+            for idx in range(5):
+                create_turn(
+                    con,
+                    session_id=sess["session_id"],
+                    role="assistant",
+                    status="done",
+                    content=f"Turn {idx} mentions silver compass needle.",
+                )
+        finally:
+            con.close()
+
+        capped = search_archive(
+            "silver compass",
+            turns_db_path=db_path,
+            archive_dir=archive_dir,
+            limit=3,
+        )
+        assert capped["total"] == 3
+        assert capped["returned_matches"] == 3
+        assert capped["total_matches"] == 5
+        assert capped["hidden_matches"] == 2
+        assert capped["truncated"] is True
+        assert capped["cap_reason"] == "limit_cap"
+
+        ann = annotate_tool_result("search_archive", {"query": "silver compass"}, capped)
+        assert ann["outcome_state"] == "SUCCEEDED (READ-ONLY)"
+        assert "found 5 match(es) (truncated; showing 3, 2 hidden)" in ann["result_line"]
+
+        uncapped = search_archive(
+            "silver compass",
+            turns_db_path=db_path,
+            archive_dir=archive_dir,
+            limit=10,
+        )
+        assert uncapped["total_matches"] == 5
+        assert uncapped["returned_matches"] == 5
+        assert uncapped["hidden_matches"] == 0
+        assert uncapped["truncated"] is False
+        assert uncapped["cap_reason"] == ""

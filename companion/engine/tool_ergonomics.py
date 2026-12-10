@@ -525,13 +525,34 @@ def annotate_tool_result(
         return out
 
     if tool_name == "search_archive":
-        total = int(out.get("total") or len(out.get("matches") or []))
-        if total == 0:
+        matches_list = out.get("matches") or []
+        ret_m = int(
+            out["returned_matches"]
+            if out.get("returned_matches") is not None
+            else (out.get("total") if out.get("total") is not None else len(matches_list))
+        )
+        total_m = int(
+            out["total_matches"]
+            if out.get("total_matches") is not None
+            else (out.get("total") if out.get("total") is not None else len(matches_list))
+        )
+        hidden_m = int(
+            out["hidden_matches"]
+            if out.get("hidden_matches") is not None
+            else max(0, total_m - ret_m)
+        )
+        if total_m == 0:
             out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
             out["result_line"] = f"RAN BUT FOUND NOTHING / NO-OP: search_archive matched 0 results for {out.get('query', '')!r}"
         else:
             out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
-            out["result_line"] = f"SUCCEEDED (READ-ONLY): search_archive found {total} match(es)"
+            if out.get("truncated") or hidden_m > 0:
+                out["result_line"] = (
+                    f"SUCCEEDED (READ-ONLY): search_archive found {total_m} match(es) "
+                    f"(truncated; showing {ret_m}, {hidden_m} hidden)"
+                )
+            else:
+                out["result_line"] = f"SUCCEEDED (READ-ONLY): search_archive found {total_m} match(es)"
         return out
 
     if tool_name == "list_sessions":

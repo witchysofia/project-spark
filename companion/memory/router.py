@@ -548,12 +548,22 @@ def search_archive(
 
     Supports exact phrase matching (ranked first) AND multi-word all-tokens
     matching with accent folding. Labels every matched turn with its actual
-    `speaker` (`Azoth`, `Sofia`, or `@guest`) and `timestamp_utc` rather than
+    `speaker` (resident name, host name, or `@guest`) and `timestamp_utc` rather than
     raw API role strings. Never creates or mutates SQLite files or archive files.
     """
+    eff_limit = max(1, int(limit or 10))
     cleaned = (query or "").strip()
     if not cleaned:
-        return {"query": cleaned, "matches": [], "total": 0}
+        return {
+            "query": cleaned,
+            "matches": [],
+            "total": 0,
+            "total_matches": 0,
+            "returned_matches": 0,
+            "hidden_matches": 0,
+            "truncated": False,
+            "cap_reason": "",
+        }
 
     q_lower = cleaned.lower()
     query_tokens = [
@@ -728,11 +738,20 @@ def search_archive(
 
     # Sort exact-phrase matches first, then newest first.
     ranked_matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
-    final_matches = [m[2] for m in ranked_matches[:limit]]
+    total_matches = len(ranked_matches)
+    final_matches = [m[2] for m in ranked_matches[:eff_limit]]
+    returned_matches = len(final_matches)
+    hidden_matches = max(0, total_matches - returned_matches)
+    truncated = hidden_matches > 0
     return {
         "query": cleaned,
         "matches": final_matches,
-        "total": len(final_matches),
+        "total": returned_matches,
+        "total_matches": total_matches,
+        "returned_matches": returned_matches,
+        "hidden_matches": hidden_matches,
+        "truncated": truncated,
+        "cap_reason": "limit_cap" if truncated else "",
     }
 
 
