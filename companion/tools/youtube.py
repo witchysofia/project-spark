@@ -220,18 +220,32 @@ def _classify_gemini_youtube_http_error(status_code: int, body: str) -> tuple[st
             "Gemini API quota or rate limit reached (note: free-tier API keys have an 8-hour/day "
             "YouTube processing limit). Try again later or check Gemini API quota.",
         )
-    if status_code in (400, 403, 404) and any(
-        tok in low
-        for tok in (
-            "private",
-            "unlisted",
-            "unavailable",
-            "not found",
-            "permission",
-            "inaccessible",
-            "restricted",
-            "cannot access",
-            "video",
+    is_api_key_error = any(
+        tok in low for tok in ("api key", "api_key", "key not valid", "invalid key")
+    )
+    if (
+        status_code in (400, 403, 404)
+        and not is_api_key_error
+        and any(
+            tok in low
+            for tok in (
+                "private",
+                "unlisted",
+                "unavailable",
+                "not found",
+                "permission",
+                "permission_denied",
+                "forbidden",
+                "inaccessible",
+                "restricted",
+                "cannot access",
+                "access",
+                "video",
+                "youtube",
+                "file_uri",
+                "failed_precondition",
+                "invalid_argument",
+            )
         )
     ):
         return (

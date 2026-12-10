@@ -1475,3 +1475,168 @@ def test_watching_log_dedupe_does_not_collide_direct_with_secondhand_or_empty_fi
     assert r_clip_dup["status"] == "duplicate_skipped"
     assert r_clip_dup["existing_id"] == r_clip_1["entry_id"]
 
+
+def test_direct_watch_youtube_http_403_and_429_classified_and_recovered_not_provider_auth_crash(
+    tmp_path: Path,
+) -> None:
+    """sug_abab5b5a4764: direct watch_youtube Gemini 403/429 classifies as video-access/quota error and recovers cleanly."""
+    from companion.llm.client import LLMError
+    from companion.logging_store import read_logs
+
+    cfg = load_models_config()
+    shelf_dir = materialize_starter_shelf(tmp_path / "shelf")
+    lib_dir = materialize_starter_library(tmp_path / "library")
+    turns_db = tmp_path / "db" / "turns.sqlite"
+    locks_db = tmp_path / "db" / "locks.sqlite"
+    logs_dir = tmp_path / "logs"
+    t0 = dt.datetime(2026, 12, 8, 9, 0, tzinfo=dt.timezone.utc)
+
+    con = open_turns_db(turns_db)
+    try:
+        sess = create_session(con, title="Direct Video Error Classification", owner_username="host")
+        create_turn(
+            con,
+            session_id=sess["session_id"],
+            role="user",
+            content="Watch https://youtu.be/privVid1234 directly.",
+        )
+        pt1 = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+    finally:
+        con.close()
+
+    class _FailingDirectVideoLLM(LLMClient):
+        def __init__(self, fail_status: int, fail_body: str, video_url: str) -> None:
+            super().__init__()
+            self.round_idx = 0
+            self.fail_status = fail_status
+            self.fail_body = fail_body
+            self.video_url = video_url
+            self.retry_messages: list[dict[str, Any]] = []
+
+        def stream_chat(
+            self,
+            tier: Any,
+            *,
+            system_prompt: str,
+            messages: list[dict[str, Any]],
+            tools: Any = None,
+            **kw: Any,
+        ) -> Iterator[StreamChunk]:
+            self.round_idx += 1
+            if self.round_idx == 1:
+                yield StreamChunk(
+                    "done",
+                    tool_calls=(
+                        ToolCall(
+                            id="dw_err",
+                            name="watch_youtube",
+                            arguments={"url": self.video_url},
+                        ),
+                    ),
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=100,
+                    completion_tokens=20,
+                    finish_reason="STOP",
+                )
+            elif self.round_idx == 2:
+                assert any(m.get("videos") for m in messages)
+                raise LLMError(
+                    f"Google AI Studio endpoint returned HTTP {self.fail_status}: {self.fail_body[:200]}",
+                    status_code=self.fail_status,
+                    provider="gemini",
+                    response_body=self.fail_body,
+                )
+            else:
+                self.retry_messages = [dict(m) for m in messages]
+                yield StreamChunk(
+                    "text",
+                    "<shadow>Video could not be opened.</shadow>\nopened: neutral\n"
+                    "Gemini could not open that YouTube video directly.\n"
+                    "<emotion>neutral | clear</emotion>",
+                )
+                yield StreamChunk(
+                    "done",
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=150,
+                    completion_tokens=25,
+                    finish_reason="STOP",
+                )
+
+    # 1. HTTP 403 PERMISSION_DENIED on private/age-gated YouTube video -> classified & recovered!
+    llm_403 = _FailingDirectVideoLLM(
+        403,
+        '{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Cannot access private YouTube video"}}',
+        "https://youtu.be/privVid1234",
+    )
+    evs1 = list(
+        run_turn(
+            session_id=sess["session_id"],
+            turn_id=pt1["turn_id"],
+            tier_id="premium",
+            client=llm_403,
+            models_cfg=cfg,
+            turns_db_path=turns_db,
+            locks_db_path=locks_db,
+            shelf_dir=shelf_dir,
+            library_dir=lib_dir,
+            stats_dir=tmp_path / "stats",
+            switches_dir=tmp_path / "switches",
+            logs_dir=logs_dir,
+            now_fn=lambda: t0,
+        )
+    )
+    assert next(e.data for e in evs1 if e.event == "done")["status"] == "done"
+    assert all(not m.get("videos") for m in llm_403.retry_messages)
+    assert any(
+        "DIRECT YOUTUBE WATCH FAILED: code=video_inaccessible_or_private, http_status=403" in str(m.get("content") or "")
+        for m in llm_403.retry_messages
+    )
+
+    # 2. HTTP 429 RESOURCE_EXHAUSTED -> classified as quota_exceeded & recovered!
+    con2 = open_turns_db(turns_db)
+    try:
+        create_turn(
+            con2,
+            session_id=sess["session_id"],
+            role="user",
+            content="Watch https://youtu.be/quotaVid123 directly.",
+        )
+        pt2 = create_turn(con2, session_id=sess["session_id"], role="assistant", status="pending")
+    finally:
+        con2.close()
+    llm_429 = _FailingDirectVideoLLM(
+        429,
+        '{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded"}}',
+        "https://youtu.be/quotaVid123",
+    )
+    evs2 = list(
+        run_turn(
+            session_id=sess["session_id"],
+            turn_id=pt2["turn_id"],
+            tier_id="premium",
+            client=llm_429,
+            models_cfg=cfg,
+            turns_db_path=turns_db,
+            locks_db_path=locks_db,
+            shelf_dir=shelf_dir,
+            library_dir=lib_dir,
+            stats_dir=tmp_path / "stats",
+            switches_dir=tmp_path / "switches",
+            logs_dir=logs_dir,
+            now_fn=lambda: t0 + dt.timedelta(minutes=1),
+        )
+    )
+    assert next(e.data for e in evs2 if e.event == "done")["status"] == "done"
+    assert any(
+        "DIRECT YOUTUBE WATCH FAILED: code=quota_exceeded, http_status=429" in str(m.get("content") or "")
+        for m in llm_429.retry_messages
+    )
+
+    yt_logs = read_logs(source="companion", level="warning", category="youtube", logs_dir=logs_dir)
+    codes = {ev["detail"]["error_code"] for ev in yt_logs["companion_events"]}
+    assert "video_inaccessible_or_private" in codes
+    assert "quota_exceeded" in codes
+
+

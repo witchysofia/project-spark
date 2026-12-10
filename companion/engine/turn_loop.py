@@ -329,6 +329,7 @@ from companion.tools.youtube import (
     CAPTURE_YOUTUBE_FRAME_TOOL_SCHEMA,
     SECONDHAND_YOUTUBE_SUMMARY_TOOL_SCHEMA,
     WATCH_YOUTUBE_TOOL_SCHEMA,
+    _classify_gemini_youtube_http_error,
     make_capture_youtube_frame_tool_handler,
     make_direct_watch_youtube_tool_handler,
     make_secondhand_youtube_summary_tool_handler,
@@ -3800,6 +3801,7 @@ def run_turn(
         # Allow up to `base_tool_rounds` of tool calls (+up to `max_validation_retries` bonus rounds on schema validation retries).
         round_index = 0
         pending_direct_video_round = False
+        pending_direct_video_urls: list[str] = []
         while True:
             max_tool_cap = base_tool_rounds + validation_bonus_rounds
             if round_index > max_tool_cap and not format_retry_active:
@@ -3924,6 +3926,57 @@ def run_turn(
                         total_completion_tokens += chunk.completion_tokens
             except LLMError as exc:
                 err_cat = getattr(exc, "category", "") or classify_exception(exc)
+                if pending_direct_video_round and not talking_emitted:
+                    http_status = int(getattr(exc, "status_code", 0) or 0)
+                    raw_body = str(getattr(exc, "response_body", "") or str(exc))
+                    low_body = raw_body.lower()
+                    is_api_key_auth_err = http_status == 401 or any(
+                        tok in low_body
+                        for tok in ("api key", "api_key", "key not valid", "invalid key")
+                    )
+                    if http_status in (400, 403, 404, 429) and not is_api_key_auth_err:
+                        yt_err_code, yt_diagnosis = _classify_gemini_youtube_http_error(
+                            http_status, raw_body
+                        )
+                        failed_urls = list(pending_direct_video_urls)
+                        pending_direct_video_round = False
+                        pending_direct_video_urls = []
+                        for _msg in messages:
+                            if isinstance(_msg, dict) and _msg.get("videos"):
+                                _msg.pop("videos", None)
+                                _msg["content"] = (
+                                    f"[DIRECT YOUTUBE WATCH FAILED: code={yt_err_code}, "
+                                    f"http_status={http_status}, "
+                                    f"urls={', '.join(failed_urls) or 'unknown'}]\n"
+                                    f"{yt_diagnosis}\n"
+                                    "Do NOT fabricate what is in the video. Tell the user plainly "
+                                    "why the direct YouTube stream could not be opened."
+                                )
+                        log_companion_event(
+                            category="youtube",
+                            level="warning",
+                            message=(
+                                f"[{turn_id}] Direct watch_youtube Gemini HTTP {http_status} "
+                                f"classified as {yt_err_code} "
+                                f"({', '.join(failed_urls) or 'unknown'}): {yt_diagnosis}"
+                            ),
+                            detail={
+                                "turn_id": turn_id,
+                                "session_id": session_id,
+                                "chip_id": tier.chip_id,
+                                "model": tier.model,
+                                "http_status": http_status,
+                                "error_code": yt_err_code,
+                                "diagnosis": yt_diagnosis,
+                                "urls": failed_urls,
+                                "raw_error": str(exc)[:300],
+                            },
+                            logs_dir=effective_logs_dir,
+                            now_utc=clock_fn(),
+                        )
+                        round_shadow_notes = pre_round_shadow_notes
+                        turn_opened_raw = pre_round_opened_raw
+                        continue
                 if (
                     round_index == 0
                     and not overflow_retried
@@ -4043,6 +4096,7 @@ def run_turn(
                         )
                         _m["content"] = f"{_prev_txt}\n{_drop_note}".strip()
                 pending_direct_video_round = False
+                pending_direct_video_urls = []
 
             if round_thought_parts:
                 joined_thought = "".join(round_thought_parts)
@@ -4273,6 +4327,9 @@ def run_turn(
                         }
                     )
                     pending_direct_video_round = True
+                    pending_direct_video_urls = [
+                        str(v["file_uri"]) for v in round_inline_videos if v.get("file_uri")
+                    ]
                 if emotions_updated_mid_turn:
                     # Append AFTER every `role: "tool"` message so `tool_calls` -> `tool` stays contiguous.
                     updated_labels = ", ".join(allowed_emotions.keys()) if allowed_emotions else "neutral"

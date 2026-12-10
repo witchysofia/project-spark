@@ -40,11 +40,13 @@ class LLMError(RuntimeError):
         category: str = ERROR_PROVIDER_ERROR,
         status_code: int | None = None,
         provider: str = "",
+        response_body: str = "",
     ) -> None:
         super().__init__(message)
         self.category: str = category
         self.status_code: int | None = status_code
         self.provider: str = provider
+        self.response_body: str = response_body
 
 
 CLEAN_FINISH_REASONS: frozenset[str] = frozenset(
@@ -1300,6 +1302,7 @@ class LLMClient:
                         category=classify_http_error("gemini", resp.status_code, body),
                         status_code=resp.status_code,
                         provider="gemini",
+                        response_body=body,
                     )
 
                 for raw_line in resp.iter_lines():
