@@ -140,6 +140,7 @@ def run_backfill_memory_vectors(
             "ltm_synced": int(ltm_res.get("synced", 0)),
             "ltm_skipped_unchanged": int(ltm_res.get("skipped_unchanged", 0)),
             "ltm_archived_stale": int(ltm_res.get("archived_stale", 0)),
+            "cue_descriptors_synced": int(ltm_res.get("cue_descriptors_synced", 0)),
         }
     finally:
         vcon.close()

@@ -392,6 +392,7 @@ class AssociativeRecallResult:
     class_tokens: dict[str, int] = field(default_factory=dict)
     token_trimmed_count: int = 0
     dropped_count: int = 0
+    query_vector: tuple[float, ...] = ()
 
     @property
     def recalled_stm_ids(self) -> tuple[str, ...]:
@@ -1378,6 +1379,9 @@ def recall_associative_memories(
         ltm_gate_meta: dict[str, tuple[str, float]] = {}
 
         for row in visible_ltm:
+            kind = str(row.get("kind") or "").strip().lower()
+            if kind == "cue_descriptor":
+                continue
             bid = str(row.get("source_block_id") or "").strip().lower()
             if bid and bid in excl_blocks:
                 continue
@@ -1390,7 +1394,6 @@ def recall_associative_memories(
             created_at = float(row.get("created_at") or now_epoch)
             age_days = max(0.0, (now_epoch - created_at) / 86400.0)
             salience = float(row.get("salience") or 0.65)
-            kind = str(row.get("kind") or "").strip().lower()
             src_kind = str(row.get("source_kind") or "library").lower()
             owner = str(row.get("owner_scope") or "").strip().lower()
             if kind == "mistake_pointer" or bid == "mistakes":
@@ -1640,6 +1643,7 @@ def recall_associative_memories(
         class_tokens=class_tokens,
         token_trimmed_count=token_trimmed_count,
         dropped_count=dropped_count,
+        query_vector=tuple(query_vec),
     )
     try:
         log_associative_shadow_event(
@@ -2103,6 +2107,7 @@ def sync_library_pointers_to_ltm(
     vectors_con: sqlite3.Connection,
     *,
     library_dir: str | Path | None = None,
+    shelf_dir: str | Path | None = None,
     embedding_client: EmbeddingClient | None = None,
     primary_username: str = "host",
     dry_run: bool = False,
@@ -2110,16 +2115,18 @@ def sync_library_pointers_to_ltm(
     logs_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Idempotently sync Tier 2 library claims into `ltm_memories` with `source_text_sha256`.
+    """Idempotently sync Tier 2 library claims and block cue descriptors into `ltm_memories`.
 
     - Uses `kind='mistake_pointer'` for `mistakes`, `'belief_pointer'` for `beliefs`,
-      and `'library_pointer'` for all other blocks.
-    - Batches embeddings (`embed_batch`, up to 50 claims/call) with automatic single-call fallback.
+      `'library_pointer'` for all other claim pointers, and `'cue_descriptor'` (with
+      `source_claim_id=''`) for routable block cue descriptors used by the semantic cue arm.
+    - Batches embeddings (`embed_batch`, up to 50 items/call) with automatic single-call fallback.
     - Safety guard (`sug_aed5a1fa44f5`): if any Tier 2 block file fails to parse, or if `live_keys`
       is unexpectedly empty while active pointers exist, the archive pass is skipped and a warning
       is logged so a partial/corrupt read can NEVER silently delete healthy pointers.
     """
-    from companion.memory.library import list_library_blocks_safe
+    from companion.memory.library import list_library_blocks_safe, resolve_library_dir
+    from companion.memory.router import load_effective_cue_entries
 
     now_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
     if now_dt.tzinfo is None:
@@ -2149,9 +2156,66 @@ def sync_library_pointers_to_ltm(
     synced = 0
     skipped_unchanged = 0
     archived_stale = 0
+    cue_descriptors_synced = 0
+    cue_descriptors_archived = 0
     changed_rows: list[dict[str, Any]] = []
     live_keys: set[tuple[str, str]] = set()
+    live_cue_block_ids: set[str] = set()
     pending_to_embed: list[dict[str, Any]] = []
+
+    blocks_by_id = {b.id: b for b in blocks}
+    eff_shelf_dir: Path | None = (
+        Path(shelf_dir)
+        if shelf_dir is not None
+        else (resolve_library_dir(library_dir).parent / "shelf" if library_dir is not None else None)
+    )
+    cue_load_res = load_effective_cue_entries(
+        shelf_dir=eff_shelf_dir,
+        library_dir=library_dir,
+    )
+    for cue_entry in cue_load_res.entries:
+        if cue_entry.id not in blocks_by_id or not cue_entry.cues:
+            continue
+        live_cue_block_ids.add(cue_entry.id)
+        owner_scope, visibility = visibility_for_library_block(
+            cue_entry.id,
+            primary_username=primary_username,
+        )
+        desc_text = f"[cue_descriptor:{cue_entry.id}] {cue_entry.summary} | cues: {', '.join(cue_entry.cues)}"
+        desc_sha = hashlib.sha256(desc_text.encode("utf-8")).hexdigest()
+        cue_ltm_id = f"ltm_cue_{cue_entry.id.replace('/', '_')}"
+
+        existing_cue = vectors_con.execute(
+            "SELECT id, producer_json, metadata_json, status FROM ltm_memories WHERE id = ?",
+            (cue_ltm_id,),
+        ).fetchone()
+        if existing_cue is not None and str(existing_cue["status"] or "") == "active":
+            try:
+                prev_meta = json.loads(str(existing_cue["metadata_json"] or "{}"))
+            except ValueError:
+                prev_meta = {}
+            if prev_meta.get("source_text_sha256") == desc_sha:
+                continue
+
+        if dry_run:
+            cue_descriptors_synced += 1
+            continue
+
+        pending_to_embed.append(
+            {
+                "block_id": cue_entry.id,
+                "claim_id": "",
+                "entry_schema": "cue_descriptor",
+                "evidence": "",
+                "source_url": "",
+                "owner_scope": owner_scope,
+                "visibility": visibility,
+                "kind": "cue_descriptor",
+                "ltm_id": cue_ltm_id,
+                "pointer_text": desc_text,
+                "text_sha": desc_sha,
+            }
+        )
 
     for block in blocks:
         owner_scope, visibility = visibility_for_library_block(
@@ -2284,17 +2348,20 @@ def sync_library_pointers_to_ltm(
                 producer_json=json.dumps(producer, ensure_ascii=False),
                 metadata={"source_text_sha256": text_sha},
             )
-            synced += 1
-            changed_rows.append(
-                {
-                    "ltm_id": ltm_id,
-                    "owner_scope": item["owner_scope"],
-                    "block_id": block_id,
-                    "claim_id": item["claim_id"],
-                    "text": pointer_text,
-                    "vector": list(embed_res.values),
-                }
-            )
+            if kind == "cue_descriptor":
+                cue_descriptors_synced += 1
+            else:
+                synced += 1
+                changed_rows.append(
+                    {
+                        "ltm_id": ltm_id,
+                        "owner_scope": item["owner_scope"],
+                        "block_id": block_id,
+                        "claim_id": item["claim_id"],
+                        "text": pointer_text,
+                        "vector": list(embed_res.values),
+                    }
+                )
 
     # Archive LTM library pointers whose source claim is no longer active on disk.
     # Guarded: NEVER archive if any library block failed to parse or if `live_keys` came back
@@ -2342,10 +2409,37 @@ def sync_library_pointers_to_ltm(
                         vectors_con.execute("ROLLBACK")
                     raise
 
+            # Also archive stale cue_descriptor rows (e.g., block set "cues": [] or removed).
+            existing_cues = vectors_con.execute(
+                "SELECT id, source_block_id FROM ltm_memories "
+                "WHERE status = 'active' AND kind = 'cue_descriptor'"
+            ).fetchall()
+            stale_cue_ids = [
+                str(r["id"])
+                for r in existing_cues
+                if str(r["source_block_id"] or "").strip().lower() not in live_cue_block_ids
+            ]
+            if stale_cue_ids:
+                vectors_con.execute("BEGIN IMMEDIATE")
+                try:
+                    for sid in stale_cue_ids:
+                        vectors_con.execute(
+                            "UPDATE ltm_memories SET status = 'archived' WHERE id = ?",
+                            (sid,),
+                        )
+                    vectors_con.execute("COMMIT")
+                    cue_descriptors_archived = len(stale_cue_ids)
+                except Exception:
+                    if vectors_con.in_transaction:
+                        vectors_con.execute("ROLLBACK")
+                    raise
+
     return {
         "synced": synced,
         "skipped_unchanged": skipped_unchanged,
         "archived_stale": archived_stale,
+        "cue_descriptors_synced": cue_descriptors_synced,
+        "cue_descriptors_archived": cue_descriptors_archived,
         "archive_pass_skipped": archive_pass_skipped,
         "changed_rows": changed_rows,
         "failed_blocks": failed_blocks,
@@ -2457,6 +2551,7 @@ def post_turn_associative_update(
                 ltm_sync_res = sync_library_pointers_to_ltm(
                     vcon,
                     library_dir=library_dir,
+                    shelf_dir=shelf_dir,
                     embedding_client=client,
                     primary_username=cfg.primary_username,
                     logs_dir=logs_dir,

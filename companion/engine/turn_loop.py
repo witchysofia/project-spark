@@ -215,7 +215,9 @@ from companion.memory.router import (
     READ_SESSION_TURNS_TOOL_SCHEMA,
     list_sessions_for_tool,
     load_block,
+    load_effective_cue_entries,
     match_cue_blocks,
+    merge_semantic_cue_hints,
     read_session_turns_for_tool,
     render_cue_matches_block,
     search_archive,
@@ -3202,8 +3204,13 @@ def run_turn(
                 unseen_changelog_ids = [ev.id for ev in unseen_events]
                 changelog_block = render_unseen_changelog_block(unseen_events)
 
+        cue_load_result = load_effective_cue_entries(
+            shelf_dir=shelf_dir,
+            library_dir=library_dir,
+        )
         matched_cues = match_cue_blocks(
             last_user_prompt,
+            cue_load_result=cue_load_result,
             shelf_dir=shelf_dir,
             library_dir=library_dir,
             allowed_block_filter=block_filter,
@@ -3408,6 +3415,26 @@ def run_turn(
             associative_recall_block = associative_recall_result.rendered_block
             if associative_recall_result.mode == "active":
                 attention_clip_line = associative_recall_result.clip_stats.render_inventory_line()
+            # Zero-extra-call semantic cue hint arm: reuses the turn's existing multilingual query vector.
+            if (
+                companion_cfg.cue_semantic_enabled
+                and associative_recall_result.query_vector
+            ):
+                matched_cues = merge_semantic_cue_hints(
+                    matched_cues,
+                    query_vector=associative_recall_result.query_vector,
+                    vectors_db_path=effective_vectors_db_path,
+                    cue_load_result=cue_load_result,
+                    speaker_username=active_speaker.username,
+                    is_primary=active_speaker.is_primary,
+                    allowed_block_filter=block_filter,
+                    min_cosine=companion_cfg.cue_semantic_min_cosine,
+                    logs_dir=effective_logs_dir,
+                )
+                matched_cues_block = render_cue_matches_block(
+                    matched_cues,
+                    max_auto_load=companion_cfg.max_cue_autoload,
+                )
         except Exception as exc:
             log_companion_event(
                 category="memory",

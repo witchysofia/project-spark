@@ -147,6 +147,8 @@ class CompanionSettings:
     primary_username: str = "host"
     primary_display_name: str = "Host"
     max_cue_autoload: int = 2
+    cue_semantic_enabled: bool = True
+    cue_semantic_min_cosine: float = 0.72
     associative_recall_mode: str = "shadow"
     associative_min_cosine: float = 0.62
     associative_max_stm: int = 2
@@ -410,6 +412,18 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
             "companion.json 'associative_dim_turns' must be an integer >= associative_warm_turns"
         )
 
+    cue_semantic_enabled = raw.get("cue_semantic_enabled", True)
+    if not isinstance(cue_semantic_enabled, bool):
+        raise ConfigError("companion.json 'cue_semantic_enabled' must be a boolean")
+
+    cue_semantic_min_cos = raw.get("cue_semantic_min_cosine", 0.72)
+    if (
+        not isinstance(cue_semantic_min_cos, (int, float))
+        or isinstance(cue_semantic_min_cos, bool)
+        or not (0.0 <= float(cue_semantic_min_cos) <= 1.0)
+    ):
+        raise ConfigError("companion.json 'cue_semantic_min_cosine' must be a float in [0.0, 1.0]")
+
     shadow_claim_anchor_trial = raw.get("shadow_claim_anchor_trial", False)
     if not isinstance(shadow_claim_anchor_trial, bool):
         raise ConfigError("companion.json 'shadow_claim_anchor_trial' must be a boolean")
@@ -536,6 +550,8 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         primary_username=primary_username.strip().lower(),
         primary_display_name=primary_display_name.strip(),
         max_cue_autoload=max_cue_autoload,
+        cue_semantic_enabled=cue_semantic_enabled,
+        cue_semantic_min_cosine=float(cue_semantic_min_cos),
         associative_recall_mode=assoc_mode,
         associative_min_cosine=float(assoc_min_cos),
         associative_max_stm=assoc_max_stm,

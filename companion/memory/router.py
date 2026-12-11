@@ -15,7 +15,7 @@ import datetime as dt
 import re
 import sqlite3
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -561,34 +561,175 @@ def _clip_cue_summary(summary: str, *, max_chars: int = 120) -> str:
     return clean[: max(1, max_chars - 1)].rstrip() + "…"
 
 
+def merge_semantic_cue_hints(
+    deterministic_items: Sequence[CueAutoLoadItem],
+    *,
+    query_vector: Sequence[float],
+    vectors_db_path: str | Path | None,
+    cue_load_result: CueIndexLoadResult,
+    speaker_username: str,
+    is_primary: bool = True,
+    allowed_block_filter: Callable[[str], bool] | None = None,
+    min_cosine: float = 0.72,
+    max_hints: int = 2,
+    logs_dir: str | Path | None = None,
+) -> list[CueAutoLoadItem]:
+    """Combine deterministic cue matches with zero-extra-call semantic cue hints.
+
+    Reuses the turn's existing multilingual query vector against cached `kind='cue_descriptor'`
+    rows in `memory_vectors.sqlite` (opened strictly read-only):
+    - Deterministic items that ALSO pass `min_cosine` are annotated with `match_arm='both'`.
+    - Additional blocks above `min_cosine` (up to `max_hints`) are appended strictly as
+      `loaded=False` (`NOT LOADED`) hints with `match_arm='semantic'` so they never
+      auto-load noise or eat full block tokens uninvited.
+    """
+    base_items = list(deterministic_items)
+    if not query_vector or vectors_db_path is None:
+        return base_items
+    vpath = Path(vectors_db_path)
+    if not vpath.is_file():
+        return base_items
+
+    routable_by_id: dict[str, CueEntry] = {
+        e.id: e for e in cue_load_result.entries if e.cues
+    }
+    disabled_set = set(cue_load_result.explicitly_disabled_blocks)
+    if not routable_by_id:
+        return base_items
+
+    try:
+        from companion.memory.vector_store import open_vectors_db, query_visible_ltm
+
+        vcon = open_vectors_db(vpath, readonly=True)
+        try:
+            scored_rows = query_visible_ltm(
+                vcon,
+                query_vector=query_vector,
+                viewer_username=speaker_username,
+                is_primary=is_primary,
+                kinds=("cue_descriptor",),
+                min_cosine=float(min_cosine),
+                limit=max(10, int(max_hints) + len(base_items) + 4),
+                logs_dir=logs_dir,
+            )
+        finally:
+            vcon.close()
+    except Exception:
+        return base_items
+
+    if not scored_rows:
+        return base_items
+
+    sem_scores_by_block: dict[str, float] = {}
+    for row in scored_rows:
+        bid = str(row.get("source_block_id") or "").strip().lower()
+        if not bid or bid in disabled_set or bid not in routable_by_id:
+            continue
+        if allowed_block_filter is not None and not allowed_block_filter(bid):
+            continue
+        cos = float(row.get("cosine") or 0.0)
+        if cos < float(min_cosine):
+            continue
+        if bid not in sem_scores_by_block or cos > sem_scores_by_block[bid]:
+            sem_scores_by_block[bid] = cos
+
+    if not sem_scores_by_block:
+        return base_items
+
+    out: list[CueAutoLoadItem] = []
+    seen_ids: set[str] = set()
+    for item in base_items:
+        bid = item.id.strip().lower()
+        seen_ids.add(bid)
+        if bid in sem_scores_by_block:
+            out.append(
+                CueAutoLoadItem(
+                    id=item.id,
+                    matched_cues=item.matched_cues,
+                    score=item.score,
+                    loaded=item.loaded,
+                    summary=item.summary,
+                    block=item.block,
+                    match_arm="both",
+                    semantic_cosine=round(sem_scores_by_block[bid], 3),
+                )
+            )
+        else:
+            out.append(item)
+
+    hint_cap = max(0, int(max_hints))
+    if hint_cap > 0:
+        new_candidates = sorted(
+            (
+                (bid, cos)
+                for bid, cos in sem_scores_by_block.items()
+                if bid not in seen_ids
+            ),
+            key=lambda kv: (-kv[1], kv[0]),
+        )
+        for bid, cos in new_candidates[:hint_cap]:
+            entry = routable_by_id[bid]
+            out.append(
+                CueAutoLoadItem(
+                    id=entry.id,
+                    matched_cues=(),
+                    score=cos,
+                    loaded=False,
+                    summary=entry.summary,
+                    block=None,
+                    match_arm="semantic",
+                    semantic_cosine=round(cos, 3),
+                )
+            )
+
+    return out
+
+
 def render_cue_matches_block(
     items: list[CueAutoLoadItem],
     *,
     max_auto_load: int = 2,
     summary_max_chars: int = 120,
 ) -> str:
-    """Format deterministic cue matches with LOADED contents and NOT LOADED pointers."""
+    """Format deterministic cue matches and semantic cue hints with explicit arm provenance."""
     if not items:
         return ""
 
-    lines = [
-        "\n\n=== MATCHED CUES (DETERMINISTIC) ===",
-        f"Deterministic Tier 2 cue matches for the latest user message (auto-load cap: {max(0, int(max_auto_load))} per turn).",
-        "Blocks marked LOADED are already provided below; blocks marked NOT LOADED were capped—use `load_block` to get them if you want.",
-    ]
+    has_semantic = any(item.match_arm in ("semantic", "both") for item in items)
+    if has_semantic:
+        lines = [
+            "\n\n=== MATCHED CUES (DETERMINISTIC + SEMANTIC HINTS) ===",
+            f"Tier 2 cue matches for the latest user message (deterministic auto-load cap: {max(0, int(max_auto_load))} per turn; semantic cue hits surface as NOT LOADED hints only).",
+            "Blocks marked LOADED are already provided below; blocks marked NOT LOADED were capped or matched semantically—use `load_block` to get them if you want.",
+        ]
+    else:
+        lines = [
+            "\n\n=== MATCHED CUES (DETERMINISTIC) ===",
+            f"Deterministic Tier 2 cue matches for the latest user message (auto-load cap: {max(0, int(max_auto_load))} per turn).",
+            "Blocks marked LOADED are already provided below; blocks marked NOT LOADED were capped—use `load_block` to get them if you want.",
+        ]
 
     for item in items:
         cues_label = ", ".join(item.matched_cues)
         clipped_summary = _clip_cue_summary(item.summary, max_chars=summary_max_chars)
         summary_part = f" | {clipped_summary}" if clipped_summary else ""
+        if item.match_arm == "semantic":
+            cos_part = f" (cos={item.semantic_cosine:.2f})" if item.semantic_cosine is not None else ""
+            header_meta = f"via: semantic{cos_part}"
+        elif item.match_arm == "both":
+            cos_part = f" (cos={item.semantic_cosine:.2f})" if item.semantic_cosine is not None else ""
+            header_meta = f"matched: {cues_label} | via: both{cos_part}"
+        else:
+            header_meta = f"matched: {cues_label}"
+
         if item.loaded and item.block is not None:
             lines.append("")
-            lines.append(f"[CUE: {item.id} | matched: {cues_label}] LOADED{summary_part}")
+            lines.append(f"[CUE: {item.id} | {header_meta}] LOADED{summary_part}")
             lines.append(render_block_for_context(item.block))
         else:
             lines.append("")
             lines.append(
-                f'[CUE: {item.id} | matched: {cues_label}] NOT LOADED{summary_part} — use `load_block("{item.id}")` to get it if you want.'
+                f'[CUE: {item.id} | {header_meta}] NOT LOADED{summary_part} — use `load_block("{item.id}")` to get it if you want.'
             )
 
     return "\n".join(lines)
