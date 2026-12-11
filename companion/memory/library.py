@@ -1117,6 +1117,58 @@ def list_library_blocks(
     return blocks
 
 
+def list_library_blocks_safe(
+    *,
+    library_dir: str | Path | None = None,
+    include_people: bool = True,
+) -> tuple[list[LibraryBlock], list[dict[str, str]]]:
+    """Load all valid Tier 2 blocks while recording per-file parse errors instead of aborting silently."""
+    base_dir = resolve_library_dir(library_dir)
+    if not base_dir.is_dir():
+        return [], []
+    blocks: list[LibraryBlock] = []
+    errors: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    example_files: list[Path] = []
+    for file_path in sorted(base_dir.glob("*.json")):
+        if file_path.name.endswith(".example.json"):
+            example_files.append(file_path)
+            continue
+        try:
+            raw = json.loads(file_path.read_text(encoding="utf-8"))
+            blk = parse_library_block(raw, path=file_path)
+            blocks.append(blk)
+            seen_ids.add(blk.id)
+        except Exception as exc:
+            errors.append({"block_id": file_path.stem.lower(), "path": str(file_path), "error": str(exc)})
+    for file_path in example_files:
+        stem_id = file_path.name.removesuffix(".example.json").lower()
+        if stem_id in seen_ids or any(e["block_id"] == stem_id for e in errors):
+            continue
+        try:
+            raw = json.loads(file_path.read_text(encoding="utf-8"))
+            blk = parse_library_block(raw, path=file_path)
+            if blk.id not in seen_ids:
+                blocks.append(blk)
+                seen_ids.add(blk.id)
+        except Exception as exc:
+            errors.append({"block_id": stem_id, "path": str(file_path), "error": str(exc)})
+    if include_people:
+        people_dir = base_dir / "people"
+        if people_dir.is_dir():
+            for file_path in sorted(people_dir.glob("*.json")):
+                if file_path.name.endswith(".example.json"):
+                    continue
+                person_bid = f"people/{file_path.stem.lower()}"
+                try:
+                    raw = json.loads(file_path.read_text(encoding="utf-8"))
+                    blocks.append(parse_library_block(raw, path=file_path))
+                except Exception as exc:
+                    errors.append({"block_id": person_bid, "path": str(file_path), "error": str(exc)})
+    blocks.sort(key=lambda b: b.id)
+    return blocks, errors
+
+
 def _format_claim_meta(claim: Claim) -> str:
     if claim.entry_schema == "belief":
         parts = [claim.id, f"chosen:{claim.chosen_on or ''}", claim.status]

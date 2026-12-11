@@ -20,13 +20,17 @@ import json
 import math
 import sqlite3
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from companion.memory.library import load_library_block
+from companion.memory.library import list_library_blocks_safe, load_library_block
 
-POINTER_LTM_KINDS: tuple[str, str] = ("library_pointer", "mistake_pointer")
+POINTER_LTM_KINDS: tuple[str, ...] = (
+    "library_pointer",
+    "mistake_pointer",
+    "belief_pointer",
+)
 
 
 @dataclass(frozen=True)
@@ -41,6 +45,10 @@ class PointerConsistencyReport:
     reembedded_ids: tuple[str, ...]
     missing_blocks: tuple[str, ...]
     notes: tuple[str, ...]
+    disk_active_claims: int = 0
+    missing_claims_count: int = 0
+    unindexed_blocks: tuple[str, ...] = ()
+    missing_by_block: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -51,6 +59,10 @@ class PointerConsistencyReport:
             "drifted_flagged": list(self.drifted_flagged),
             "reembedded_ids": list(self.reembedded_ids),
             "missing_blocks": list(self.missing_blocks),
+            "disk_active_claims": self.disk_active_claims,
+            "missing_claims_count": self.missing_claims_count,
+            "unindexed_blocks": list(self.unindexed_blocks),
+            "missing_by_block": dict(self.missing_by_block),
             "notes": list(self.notes),
         }
 
@@ -81,16 +93,28 @@ def _pack_normalized_f32(values: list[float]) -> bytes:
 
 
 def _embed_text_via_client(embedding_client: Any, text: str) -> bytes | None:
-    """Call any compatible embedding client (`embed_text`, `embed_one`, or `embed`)."""
+    """Call any compatible embedding client (`embed_text`, `embed_one`, `EmbeddingClient.embed`, or batch mock)."""
     raw_vec: Any = None
     if hasattr(embedding_client, "embed_text") and callable(embedding_client.embed_text):
         raw_vec = embedding_client.embed_text(text)
     elif hasattr(embedding_client, "embed_one") and callable(embedding_client.embed_one):
         raw_vec = embedding_client.embed_one(text)
     elif hasattr(embedding_client, "embed") and callable(embedding_client.embed):
-        batch = embedding_client.embed([text])
-        if isinstance(batch, (list, tuple)) and batch:
-            raw_vec = batch[0]
+        from companion.memory.embeddings import EmbedInput, EmbedPart
+
+        try:
+            raw_vec = embedding_client.embed(
+                EmbedInput(
+                    parts=(EmbedPart(kind="text", text=text),),
+                    task_type="RETRIEVAL_DOCUMENT",
+                )
+            )
+        except TypeError:
+            batch = embedding_client.embed([text])
+            if isinstance(batch, (list, tuple)) and batch:
+                raw_vec = batch[0]
+            else:
+                raw_vec = batch
     if raw_vec is None:
         return None
     if isinstance(raw_vec, bytes):
@@ -190,7 +214,8 @@ def verify_ltm_pointer_consistency(
     has_text_col = "text" in cols
     embed_cols = [c for c in ("vector", "embedding", "embedding_blob") if c in cols]
 
-    where_sql = "kind IN ('library_pointer', 'mistake_pointer')"
+    kinds_sql = ", ".join(f"'{k}'" for k in POINTER_LTM_KINDS)
+    where_sql = f"kind IN ({kinds_sql})"
     if has_status:
         where_sql += " AND status = 'active'"
 
@@ -339,6 +364,44 @@ def verify_ltm_pointer_consistency(
                     vectors_con.execute("ROLLBACK")
                 raise
 
+    # Measure disk-vs-vector coverage so unindexed active claims and missing blocks fail loudly!
+    active_pointer_keys: set[tuple[str, str]] = set()
+    active_pointer_blocks: set[str] = set()
+    orphans_set = set(orphans_archived)
+    for row in rows:
+        ltm_id = str(row.get(id_col) or "").strip()
+        if not ltm_id or ltm_id in orphans_set:
+            continue
+        bid, cid, _sha, _meta = _extract_pointer_fields(row)
+        if bid and cid:
+            active_pointer_keys.add((bid, cid))
+            active_pointer_blocks.add(bid)
+
+    disk_blocks, parse_errors = list_library_blocks_safe(
+        library_dir=library_dir,
+        include_people=True,
+    )
+    for err in parse_errors:
+        notes.append(f"library parse error ({err['block_id']}): {err['error']}")
+
+    disk_active_claims = 0
+    missing_claims_count = 0
+    missing_by_block: dict[str, int] = {}
+    unindexed_blocks: list[str] = []
+    for blk in disk_blocks:
+        blk_active = [c for c in blk.claims if c.status == "active"]
+        if not blk_active:
+            continue
+        disk_active_claims += len(blk_active)
+        blk_missing = sum(
+            1 for c in blk_active if (blk.id, c.id) not in active_pointer_keys
+        )
+        if blk_missing > 0:
+            missing_claims_count += blk_missing
+            missing_by_block[blk.id] = blk_missing
+            if blk.id not in active_pointer_blocks:
+                unindexed_blocks.append(blk.id)
+
     return PointerConsistencyReport(
         vectors_db_present=True,
         checked_count=len(rows),
@@ -348,6 +411,10 @@ def verify_ltm_pointer_consistency(
         reembedded_ids=tuple(reembedded_ids),
         missing_blocks=tuple(sorted(missing_blocks)),
         notes=tuple(notes),
+        disk_active_claims=disk_active_claims,
+        missing_claims_count=missing_claims_count,
+        unindexed_blocks=tuple(sorted(unindexed_blocks)),
+        missing_by_block=missing_by_block,
     )
 
 

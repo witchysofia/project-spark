@@ -153,6 +153,8 @@ MEMORY_OR_WRITE_TOOLS: frozenset[str] = frozenset(
         "file_design_objection",
         "file_suggestion",
         "record_reading",
+        "record_watching",
+        "review_dream_candidates",
         "resolve_carryover_thought",
     }
 )
@@ -2099,22 +2101,44 @@ def sync_library_pointers_to_ltm(
     embedding_client: EmbeddingClient | None = None,
     primary_username: str = "host",
     dry_run: bool = False,
+    batch_size: int = 50,
+    logs_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Idempotently sync Tier 2 library claims into `ltm_memories` with `source_text_sha256`.
 
     - Uses `kind='mistake_pointer'` for `mistakes`, `'belief_pointer'` for `beliefs`,
       and `'library_pointer'` for all other blocks.
-    - Enforces exact visibility split (`shared` vs `private_to_owner`).
-    - Returns `changed_rows` so Phase 08 Gate can run Core `L1` contradiction NLI on newly
-      inserted/updated pointers.
+    - Batches embeddings (`embed_batch`, up to 50 claims/call) with automatic single-call fallback.
+    - Safety guard (`sug_aed5a1fa44f5`): if any Tier 2 block file fails to parse, or if `live_keys`
+      is unexpectedly empty while active pointers exist, the archive pass is skipped and a warning
+      is logged so a partial/corrupt read can NEVER silently delete healthy pointers.
     """
+    from companion.memory.library import list_library_blocks_safe
+
     now_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
     if now_dt.tzinfo is None:
         now_dt = now_dt.replace(tzinfo=dt.timezone.utc)
     now_epoch = now_dt.timestamp()
 
-    blocks = list_library_blocks(library_dir=library_dir, include_people=True)
+    blocks, failed_blocks = list_library_blocks_safe(
+        library_dir=library_dir,
+        include_people=True,
+    )
+    if failed_blocks:
+        log_companion_event(
+            category="memory",
+            level="warning",
+            message=(
+                f"sync_library_pointers_to_ltm encountered {len(failed_blocks)} unreadable "
+                f"block(s); archive pass skipped for safety: "
+                + ", ".join(f["block_id"] for f in failed_blocks)
+            ),
+            detail={"failed_blocks": failed_blocks},
+            logs_dir=logs_dir,
+            now_utc=now_dt,
+        )
+
     client = embedding_client if embedding_client is not None else EmbeddingClient()
 
     synced = 0
@@ -2122,6 +2146,7 @@ def sync_library_pointers_to_ltm(
     archived_stale = 0
     changed_rows: list[dict[str, Any]] = []
     live_keys: set[tuple[str, str]] = set()
+    pending_to_embed: list[dict[str, Any]] = []
 
     for block in blocks:
         owner_scope, visibility = visibility_for_library_block(
@@ -2170,12 +2195,55 @@ def sync_library_pointers_to_ltm(
                 synced += 1
                 continue
 
-            embed_res = client.embed(
-                EmbedInput(
-                    parts=(EmbedPart(kind="text", text=pointer_text),),
-                    task_type="RETRIEVAL_DOCUMENT",
-                )
+            pending_to_embed.append(
+                {
+                    "block_id": block.id,
+                    "claim_id": claim.id,
+                    "entry_schema": claim.entry_schema,
+                    "evidence": "" if claim.entry_schema == "belief" else str(claim.evidence or "TOLD"),
+                    "source_url": str(getattr(claim, "source_url", "") or ""),
+                    "owner_scope": owner_scope,
+                    "visibility": visibility,
+                    "kind": kind,
+                    "ltm_id": ltm_id,
+                    "pointer_text": pointer_text,
+                    "text_sha": text_sha,
+                }
             )
+
+    if pending_to_embed and not dry_run:
+        eff_batch = max(1, min(50, int(batch_size or 50)))
+        embed_vectors: list[Any] = []
+        has_batch = hasattr(client, "embed_batch") and callable(client.embed_batch)
+        if has_batch and len(pending_to_embed) > 1:
+            for start in range(0, len(pending_to_embed), eff_batch):
+                chunk = pending_to_embed[start : start + eff_batch]
+                inputs = [
+                    EmbedInput(
+                        parts=(EmbedPart(kind="text", text=item["pointer_text"]),),
+                        task_type="RETRIEVAL_DOCUMENT",
+                    )
+                    for item in chunk
+                ]
+                embed_vectors.extend(client.embed_batch(inputs))
+        else:
+            for item in pending_to_embed:
+                embed_vectors.append(
+                    client.embed(
+                        EmbedInput(
+                            parts=(EmbedPart(kind="text", text=item["pointer_text"]),),
+                            task_type="RETRIEVAL_DOCUMENT",
+                        )
+                    )
+                )
+
+        for item, embed_res in zip(pending_to_embed, embed_vectors):
+            block_id = item["block_id"]
+            kind = item["kind"]
+            visibility = item["visibility"]
+            text_sha = item["text_sha"]
+            ltm_id = item["ltm_id"]
+            pointer_text = item["pointer_text"]
             producer = build_artifact_header(
                 producer_pass="library_ltm_pointer_sync",
                 chip_id="embedding",
@@ -2183,24 +2251,23 @@ def sync_library_pointers_to_ltm(
                 endpoint="embeddings",
                 temperature=0.0,
                 audience=visibility,
-                purpose=f"ltm_sync:{block.id}",
+                purpose=f"ltm_sync:{block_id}",
                 now_utc=now_dt,
             )
             producer["source_text_sha256"] = text_sha
-            producer["entry_schema"] = claim.entry_schema
+            producer["entry_schema"] = item["entry_schema"]
 
-            evidence_val = "" if claim.entry_schema == "belief" else str(claim.evidence or "TOLD")
-            src_kind = "external" if block.id == "reading_log" else "library"
+            src_kind = "external" if block_id == "reading_log" else "library"
             insert_ltm_memory(
                 vectors_con,
                 memory_id=ltm_id,
-                owner_scope=owner_scope,
+                owner_scope=item["owner_scope"],
                 visibility=visibility,
                 kind=kind,
                 source_kind=src_kind,
-                source_block_id=block.id,
-                source_claim_id=claim.id,
-                source_url=str(getattr(claim, "source_url", "") or ""),
+                source_block_id=block_id,
+                source_claim_id=item["claim_id"],
+                source_url=item["source_url"],
                 text=pointer_text,
                 vector=pack_f32_vector(embed_res.values),
                 embedding_model=embed_res.model,
@@ -2208,7 +2275,7 @@ def sync_library_pointers_to_ltm(
                 salience=0.75 if kind == "mistake_pointer" else 0.65,
                 stability_days=DEFAULT_LTM_STABILITY_DAYS,
                 created_at=now_epoch,
-                evidence=evidence_val,
+                evidence=item["evidence"],
                 producer_json=json.dumps(producer, ensure_ascii=False),
                 metadata={"source_text_sha256": text_sha},
             )
@@ -2216,45 +2283,67 @@ def sync_library_pointers_to_ltm(
             changed_rows.append(
                 {
                     "ltm_id": ltm_id,
-                    "owner_scope": owner_scope,
-                    "block_id": block.id,
-                    "claim_id": claim.id,
+                    "owner_scope": item["owner_scope"],
+                    "block_id": block_id,
+                    "claim_id": item["claim_id"],
                     "text": pointer_text,
                     "vector": list(embed_res.values),
                 }
             )
 
     # Archive LTM library pointers whose source claim is no longer active on disk.
+    # Guarded: NEVER archive if any library block failed to parse or if `live_keys` came back
+    # unexpectedly empty while active pointers already exist (prevents catastrophic blind archival).
+    archive_pass_skipped = False
     if not dry_run:
         existing_ptrs = vectors_con.execute(
             "SELECT id, source_block_id, source_claim_id FROM ltm_memories "
-            "WHERE status = 'active' AND source_block_id != '' AND source_claim_id != ''"
+            "WHERE status = 'active' AND source_block_id != '' AND source_claim_id != '' "
+            "  AND kind IN ('library_pointer', 'mistake_pointer', 'belief_pointer')"
         ).fetchall()
-        stale_ids = [
-            str(r["id"])
-            for r in existing_ptrs
-            if (str(r["source_block_id"]), str(r["source_claim_id"])) not in live_keys
-        ]
-        if stale_ids:
-            vectors_con.execute("BEGIN IMMEDIATE")
-            try:
-                for sid in stale_ids:
-                    vectors_con.execute(
-                        "UPDATE ltm_memories SET status = 'archived' WHERE id = ?",
-                        (sid,),
-                    )
-                vectors_con.execute("COMMIT")
-                archived_stale = len(stale_ids)
-            except Exception:
-                if vectors_con.in_transaction:
-                    vectors_con.execute("ROLLBACK")
-                raise
+        if failed_blocks:
+            archive_pass_skipped = True  # Warning already logged above; skip archive pass safely.
+        elif existing_ptrs and not live_keys and not blocks:
+            archive_pass_skipped = True
+            log_companion_event(
+                category="memory",
+                level="warning",
+                message=(
+                    "sync_library_pointers_to_ltm saw 0 library blocks on disk while "
+                    f"{len(existing_ptrs)} active pointer(s) exist; archive pass skipped for safety."
+                ),
+                detail={"active_pointers": len(existing_ptrs)},
+                logs_dir=logs_dir,
+                now_utc=now_dt,
+            )
+        else:
+            stale_ids = [
+                str(r["id"])
+                for r in existing_ptrs
+                if (str(r["source_block_id"]), str(r["source_claim_id"])) not in live_keys
+            ]
+            if stale_ids:
+                vectors_con.execute("BEGIN IMMEDIATE")
+                try:
+                    for sid in stale_ids:
+                        vectors_con.execute(
+                            "UPDATE ltm_memories SET status = 'archived' WHERE id = ?",
+                            (sid,),
+                        )
+                    vectors_con.execute("COMMIT")
+                    archived_stale = len(stale_ids)
+                except Exception:
+                    if vectors_con.in_transaction:
+                        vectors_con.execute("ROLLBACK")
+                    raise
 
     return {
         "synced": synced,
         "skipped_unchanged": skipped_unchanged,
         "archived_stale": archived_stale,
+        "archive_pass_skipped": archive_pass_skipped,
         "changed_rows": changed_rows,
+        "failed_blocks": failed_blocks,
         "dry_run": dry_run,
     }
 
@@ -2359,13 +2448,32 @@ def post_turn_associative_update(
             )
 
         if used_write:
-            ltm_sync_res = sync_library_pointers_to_ltm(
-                vcon,
-                library_dir=library_dir,
-                embedding_client=client,
-                primary_username=cfg.primary_username,
-                now_utc=now_dt,
-            )
+            try:
+                ltm_sync_res = sync_library_pointers_to_ltm(
+                    vcon,
+                    library_dir=library_dir,
+                    embedding_client=client,
+                    primary_username=cfg.primary_username,
+                    logs_dir=logs_dir,
+                    now_utc=now_dt,
+                )
+            except Exception as sync_exc:
+                log_companion_event(
+                    category="memory",
+                    level="warning",
+                    message=(
+                        f"[{assistant_turn_id}] Post-turn library pointer sync failed: {sync_exc}"
+                    ),
+                    detail={
+                        "turn_id": assistant_turn_id,
+                        "executed_write_tools": [
+                            n for n in executed_tool_names if n in MEMORY_OR_WRITE_TOOLS
+                        ],
+                        "error": str(sync_exc),
+                    },
+                    logs_dir=logs_dir,
+                    now_utc=now_dt,
+                )
 
         if ltm_sync_res.get("changed_rows"):
             from companion.memory.contradiction_nli import evaluate_write_contradictions

@@ -419,6 +419,7 @@ def _best_effort_sync_idle_ltm(
     library_dir: str | Path | None,
     carryover_path: str | Path | None,
     owner_scope: str,
+    logs_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> None:
     """Best-effort sync of updated threads pointers into `memory_vectors.sqlite`."""
@@ -433,12 +434,27 @@ def _best_effort_sync_idle_ltm(
                 vcon,
                 library_dir=library_dir,
                 primary_username=owner_scope,
+                logs_dir=logs_dir,
                 now_utc=now_utc,
             )
         finally:
             vcon.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        try:
+            log_companion_event(
+                category="memory",
+                level="warning",
+                message=f"idle_thoughts LTM pointer sync failed: {type(exc).__name__}: {exc}",
+                detail={
+                    "source": "idle_thoughts",
+                    "vectors_db_path": str(vectors_db_path or ""),
+                    "error": f"{type(exc).__name__}: {exc}",
+                },
+                logs_dir=logs_dir,
+                now_utc=now_utc,
+            )
+        except Exception:
+            pass
 
 
 def _run_idle_completion(
@@ -1249,6 +1265,7 @@ def run_idle_thoughts(
                             library_dir=library_dir,
                             carryover_path=effective_carryover,
                             owner_scope=companion_cfg.primary_username,
+                            logs_dir=effective_logs_dir,
                             now_utc=now_utc,
                         )
                     return IdleThoughtsResult(
@@ -1454,6 +1471,7 @@ def run_idle_thoughts(
                             library_dir=library_dir,
                             carryover_path=effective_carryover,
                             owner_scope=companion_cfg.primary_username,
+                            logs_dir=effective_logs_dir,
                             now_utc=now_utc,
                         )
                     return IdleThoughtsResult(

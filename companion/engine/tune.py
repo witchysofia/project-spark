@@ -530,8 +530,15 @@ def _run_pointer_audit_preflight(
     library_dir: str | Path | None,
     logs_dir: str | Path | None,
     now_utc: dt.datetime,
+    primary_username: str = "host",
+    embedding_client: Any = None,
 ) -> dict[str, Any]:
-    """Run `2.1B` `verify_ltm_pointer_consistency()` preflight (graceful no-op if DB absent)."""
+    """Run `2.1B` `verify_ltm_pointer_consistency()` preflight (graceful no-op if DB absent).
+
+    When coverage gaps (`missing_claims_count > 0`) or drifted pointers are detected,
+    performs a best-effort `sync_library_pointers_to_ltm()` self-heal pass and logs any
+    sync failure loudly (`category="memory"`).
+    """
     if vectors_db_path is not None:
         vpath = Path(vectors_db_path)
     elif base_data_dir is not None:
@@ -544,6 +551,9 @@ def _run_pointer_audit_preflight(
             "vectors_db_present": False,
             "checked_count": 0,
             "healthy_count": 0,
+            "disk_active_claims": 0,
+            "missing_claims_count": 0,
+            "unindexed_blocks": [],
             "orphans_archived": [],
             "drifted_flagged": [],
             "notes": ["memory_vectors.sqlite absent; pointer audit skipped cleanly"],
@@ -556,6 +566,9 @@ def _run_pointer_audit_preflight(
             "vectors_db_present": True,
             "checked_count": 0,
             "healthy_count": 0,
+            "disk_active_claims": 0,
+            "missing_claims_count": 0,
+            "unindexed_blocks": [],
             "orphans_archived": [],
             "drifted_flagged": [],
             "notes": ["vector_store module not installed yet; pointer audit deferred"],
@@ -568,19 +581,64 @@ def _run_pointer_audit_preflight(
             library_dir=library_dir,
             now_utc=now_utc,
         )
+        rep_dict = dataclasses.asdict(rep) if dataclasses.is_dataclass(rep) else dict(rep)
+        orphans = list(rep_dict.get("orphans_archived") or [])
+        drifted = list(rep_dict.get("drifted_flagged") or [])
+        missing_count = int(rep_dict.get("missing_claims_count") or 0)
+        unindexed_blocks = list(rep_dict.get("unindexed_blocks") or [])
+
+        if missing_count > 0 or drifted:
+            try:
+                from companion.memory.associative import sync_library_pointers_to_ltm
+                from companion.memory.embeddings import EmbeddingClient
+
+                client = (
+                    embedding_client
+                    if embedding_client is not None
+                    else EmbeddingClient(allow_fallback=False)
+                )
+                sync_res = sync_library_pointers_to_ltm(
+                    vcon,
+                    library_dir=library_dir,
+                    embedding_client=client,
+                    primary_username=primary_username,
+                    logs_dir=logs_dir,
+                    now_utc=now_utc,
+                )
+                rep_dict["self_heal_sync"] = {
+                    "synced": int(sync_res.get("synced") or 0),
+                    "skipped_unchanged": int(sync_res.get("skipped_unchanged") or 0),
+                    "archived_stale": int(sync_res.get("archived_stale") or 0),
+                }
+            except Exception as sync_exc:
+                log_companion_event(
+                    category="memory",
+                    level="warning",
+                    message=(
+                        f"Tune preflight pointer self-heal sync failed "
+                        f"(missing_claims={missing_count}, drifted={len(drifted)}): "
+                        f"{type(sync_exc).__name__}: {sync_exc}"
+                    ),
+                    detail={
+                        "missing_claims_count": missing_count,
+                        "unindexed_blocks": unindexed_blocks,
+                        "drifted_flagged": drifted,
+                        "error": f"{type(sync_exc).__name__}: {sync_exc}",
+                    },
+                    logs_dir=logs_dir,
+                    now_utc=now_utc,
+                )
     finally:
         vcon.close()
 
-    rep_dict = dataclasses.asdict(rep) if dataclasses.is_dataclass(rep) else dict(rep)
-    orphans = list(rep_dict.get("orphans_archived") or [])
-    drifted = list(rep_dict.get("drifted_flagged") or [])
-    if orphans or drifted:
+    if orphans or drifted or missing_count > 0:
         log_companion_event(
             category="tune",
             level="warning",
             message=(
                 f"Tune preflight pointer audit repaired/flagged LTM pointers "
-                f"(orphans_archived={len(orphans)}, drifted_flagged={len(drifted)})"
+                f"(orphans_archived={len(orphans)}, drifted_flagged={len(drifted)}, "
+                f"missing_claims={missing_count})"
             ),
             detail=rep_dict,
             logs_dir=logs_dir,
@@ -911,12 +969,17 @@ def run_tune(
         lock_acquired = True
 
         # Preflight 2.1B: LTM pointer consistency audit (graceful no-op if memory_vectors.sqlite absent).
+        try:
+            _tune_primary_user = load_companion_config(companion_cfg_path).primary_username
+        except Exception:
+            _tune_primary_user = "host"
         pointer_report = _run_pointer_audit_preflight(
             vectors_db_path=vectors_db_path,
             base_data_dir=base_data_dir,
             library_dir=library_dir,
             logs_dir=effective_logs_dir,
             now_utc=now_utc,
+            primary_username=_tune_primary_user,
         )
 
         # Zero-call preflight: exit before generation if shelf/diary/carryover has not changed/aged.

@@ -1,9 +1,9 @@
 """Django management command: `python manage.py check_vector_consistency`.
 
-Audits active `library_pointer` and `mistake_pointer` rows in
+Audits active `library_pointer`, `mistake_pointer`, and `belief_pointer` rows in
 `data/db/memory_vectors.sqlite` against canonical disk Tier 2 JSON files in
-`data/library/` (`2.1B`). Gracefully no-ops with exit code 0 when
-`memory_vectors.sqlite` does not yet exist on disk.
+`data/library/` (`2.1B`), and reports disk-vs-vector coverage gaps. Gracefully
+no-ops with exit code 0 when `memory_vectors.sqlite` does not yet exist on disk.
 """
 
 from __future__ import annotations
@@ -22,8 +22,9 @@ from companion.memory.pointer_audit import verify_ltm_pointer_consistency
 
 class Command(EntityScopedCommandMixin, BaseCommand):
     help = (
-        "Audit LTM library_pointer and mistake_pointer rows in memory_vectors.sqlite "
-        "against canonical disk JSON blocks in data/library/ (graceful no-op if DB absent)."
+        "Audit LTM library_pointer, mistake_pointer, and belief_pointer rows in "
+        "memory_vectors.sqlite against canonical disk JSON blocks in data/library/ "
+        "(graceful no-op if DB absent)."
     )
 
     def add_arguments(self, parser: Any) -> None:
@@ -86,11 +87,17 @@ class Command(EntityScopedCommandMixin, BaseCommand):
                 )
                 return
 
+            unindexed_summary = (
+                ", ".join(report.unindexed_blocks) if report.unindexed_blocks else "none"
+            )
             self.stdout.write(
                 self.style.SUCCESS(
                     "check_vector_consistency complete:\n"
+                    f"  - disk_active_claims: {report.disk_active_claims}\n"
                     f"  - checked: {report.checked_count}\n"
                     f"  - healthy: {report.healthy_count}\n"
+                    f"  - missing_claims: {report.missing_claims_count}\n"
+                    f"  - unindexed_blocks: {unindexed_summary}\n"
                     f"  - orphans_archived: {len(report.orphans_archived)}\n"
                     f"  - drifted_flagged: {len(report.drifted_flagged)}\n"
                     f"  - reembedded: {len(report.reembedded_ids)}"

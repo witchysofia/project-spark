@@ -842,6 +842,7 @@ def query_visible_stm(
     exclude_turn_ids: Sequence[str] = (),
     include_external: bool = True,
     include_vector: bool = False,
+    logs_dir: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """Query `stm_memories` strictly behind the symmetric SQL visibility wall BEFORE any scoring."""
     _ = is_primary  # Visibility wall is symmetric for primary AND guest accounts alike!
@@ -881,8 +882,13 @@ def query_visible_stm(
     qvec = [float(x) for x in query_vector]
     qdim = len(qvec)
     scored: list[dict[str, Any]] = []
+    dim_mismatch_dropped = 0
+    seen_row_dims: set[int] = set()
     for r in rows:
-        if int(r["embedding_dim"]) != qdim:
+        rdim = int(r["embedding_dim"])
+        if rdim != qdim:
+            dim_mismatch_dropped += 1
+            seen_row_dims.add(rdim)
             continue
         rvec = unpack_f32_vector(r["vector"])
         cos = cosine_similarity_unit(qvec, rvec)
@@ -895,6 +901,28 @@ def query_visible_stm(
         item["cosine"] = cos
         item["similarity"] = cos
         scored.append(item)
+
+    if dim_mismatch_dropped > 0:
+        try:
+            from companion.logging_store import log_companion_event
+
+            log_companion_event(
+                category="memory",
+                level="warning",
+                message=(
+                    f"query_visible_stm skipped {dim_mismatch_dropped} row(s) due to "
+                    f"embedding dimension mismatch (query_dim={qdim}, row_dims={sorted(seen_row_dims)})"
+                ),
+                detail={
+                    "table": "stm_memories",
+                    "dropped_count": dim_mismatch_dropped,
+                    "query_dim": qdim,
+                    "row_dims": sorted(seen_row_dims),
+                },
+                logs_dir=logs_dir,
+            )
+        except Exception:
+            pass
 
     scored.sort(key=lambda d: (-float(d["cosine"]), -float(d.get("created_at") or 0.0), str(d["id"])))
     cap = 5 if limit is None else max(0, int(limit))
@@ -919,6 +947,7 @@ def query_visible_ltm(
     embedding_model: str | None = None,
     include_external: bool = True,
     include_vector: bool = False,
+    logs_dir: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """Query `ltm_memories` strictly behind the symmetric SQL visibility wall BEFORE any scoring."""
     _ = is_primary  # Symmetric visibility wall applies identically to primary & guests.
@@ -961,8 +990,13 @@ def query_visible_ltm(
     qvec = [float(x) for x in query_vector]
     qdim = len(qvec)
     scored: list[dict[str, Any]] = []
+    dim_mismatch_dropped = 0
+    seen_row_dims: set[int] = set()
     for r in rows:
-        if int(r["embedding_dim"]) != qdim:
+        rdim = int(r["embedding_dim"])
+        if rdim != qdim:
+            dim_mismatch_dropped += 1
+            seen_row_dims.add(rdim)
             continue
         rvec = unpack_f32_vector(r["vector"])
         cos = cosine_similarity_unit(qvec, rvec)
@@ -975,6 +1009,28 @@ def query_visible_ltm(
         item["cosine"] = cos
         item["similarity"] = cos
         scored.append(item)
+
+    if dim_mismatch_dropped > 0:
+        try:
+            from companion.logging_store import log_companion_event
+
+            log_companion_event(
+                category="memory",
+                level="warning",
+                message=(
+                    f"query_visible_ltm skipped {dim_mismatch_dropped} row(s) due to "
+                    f"embedding dimension mismatch (query_dim={qdim}, row_dims={sorted(seen_row_dims)})"
+                ),
+                detail={
+                    "table": "ltm_memories",
+                    "dropped_count": dim_mismatch_dropped,
+                    "query_dim": qdim,
+                    "row_dims": sorted(seen_row_dims),
+                },
+                logs_dir=logs_dir,
+            )
+        except Exception:
+            pass
 
     scored.sort(key=lambda d: (-float(d["cosine"]), -float(d.get("updated_at") or 0.0), str(d["id"])))
     cap = 5 if limit is None else max(0, int(limit))

@@ -3501,6 +3501,7 @@ def run_turn(
             handlers.update(extra_tool_handlers)
 
         seen_tools: dict[tuple[str, str], bool] = {}
+        executed_tool_calls_log: list[tuple[str, dict[str, Any]]] = []
         total_prompt_tokens = 0
         total_completion_tokens = 0
         actual_model = tier.model
@@ -4300,6 +4301,16 @@ def run_turn(
                         security_cfg=security_cfg,
                         drafts_dir=effective_drafts_dir,
                     )
+                    if not (
+                        isinstance(raw_tool_result, dict)
+                        and raw_tool_result.get("status") == "not_replayed"
+                    ):
+                        executed_tool_calls_log.append(
+                            (
+                                str(tc.name or ""),
+                                dict(tc.arguments) if isinstance(tc.arguments, dict) else {},
+                            )
+                        )
                     # Pop any multimodal inline image/video attachments BEFORE annotation/JSON
                     # serialization so raw media never bloats `role: "tool"` text; delivered via trailing `role: "user"` below.
                     inline_img = (
@@ -5407,21 +5418,8 @@ def run_turn(
 
         # Non-fatal post-turn STM indexing, spaced LTP, LTM sync, expanded-rate & workspace utilization metrics.
         try:
-            executed_tool_names = sorted({k[0] for k in seen_tools.keys() if k})
-            executed_tool_calls: list[tuple[str, dict[str, Any]]] = []
-            for tool_key in seen_tools.keys():
-                if not tool_key:
-                    continue
-                t_name = str(tool_key[0] or "")
-                t_args: dict[str, Any] = {}
-                if len(tool_key) > 1 and tool_key[1]:
-                    try:
-                        parsed_args = json.loads(str(tool_key[1]))
-                        if isinstance(parsed_args, dict):
-                            t_args = parsed_args
-                    except Exception:
-                        t_args = {}
-                executed_tool_calls.append((t_name, t_args))
+            executed_tool_names = sorted({name for name, _ in executed_tool_calls_log if name})
+            executed_tool_calls: list[tuple[str, dict[str, Any]]] = list(executed_tool_calls_log)
             post_turn_associative_update(
                 turns_con=turns_con,
                 session_id=session_id,

@@ -1444,6 +1444,9 @@ def promote_draft(
     backups_dir: str | Path | None = None,
     ops_db_path: str | Path | None = None,
     changelog_path: str | Path | None = None,
+    vectors_db_path: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    embedding_client: Any = None,
     review_note: str = "",
 ) -> dict[str, Any]:
     """Promote a pending draft atomically through `ops.sqlite`, backing up the original."""
@@ -1669,6 +1672,66 @@ def promote_draft(
                     )
                 except Exception:
                     pass
+
+                # Best-effort immediate LTM pointer sync when memory_vectors.sqlite already exists.
+                eff_vdb = (
+                    Path(vectors_db_path)
+                    if vectors_db_path is not None
+                    else (lib_dir.parent / "db" / "memory_vectors.sqlite")
+                )
+                eff_logs = (
+                    Path(logs_dir)
+                    if logs_dir is not None
+                    else (lib_dir.parent / "logs" if library_dir is not None else None)
+                )
+                if eff_vdb.is_file():
+                    try:
+                        from companion.config import load_companion_config
+                        from companion.memory.associative import sync_library_pointers_to_ltm
+                        from companion.memory.embeddings import EmbeddingClient
+                        from companion.memory.vector_store import open_vectors_db
+
+                        client = (
+                            embedding_client
+                            if embedding_client is not None
+                            else EmbeddingClient(allow_fallback=False)
+                        )
+                        try:
+                            primary_user = load_companion_config().primary_username
+                        except Exception:
+                            primary_user = "host"
+                        vcon = open_vectors_db(eff_vdb)
+                        try:
+                            sync_library_pointers_to_ltm(
+                                vcon,
+                                library_dir=lib_dir,
+                                embedding_client=client,
+                                primary_username=primary_user,
+                                logs_dir=eff_logs,
+                            )
+                        finally:
+                            vcon.close()
+                    except Exception as sync_exc:
+                        try:
+                            from companion.logging_store import log_companion_event
+
+                            log_companion_event(
+                                category="memory",
+                                level="warning",
+                                message=(
+                                    f"Post-promotion LTM pointer sync failed for {normalized_target} "
+                                    f"(draft {draft_id}): {type(sync_exc).__name__}: {sync_exc}"
+                                ),
+                                detail={
+                                    "draft_id": draft_id,
+                                    "block_id": block_id,
+                                    "operation": operation,
+                                    "error": f"{type(sync_exc).__name__}: {sync_exc}",
+                                },
+                                logs_dir=eff_logs,
+                            )
+                        except Exception:
+                            pass
 
             draft["status"] = "promoted"
             draft["reviewed_at"] = time.time()
