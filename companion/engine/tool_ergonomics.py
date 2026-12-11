@@ -557,18 +557,47 @@ def annotate_tool_result(
             if out.get("hidden_matches") is not None
             else max(0, total_m - ret_m)
         )
+        search_status = str(out.get("search_status") or "").strip().lower()
+        turns_db_searched = out.get("turns_db_searched")
+        arch_searched = out.get("archive_files_searched")
+        exact_n = int(out.get("exact_phrase_matches") or 0)
+        fallback_n = int(out.get("token_fallback_matches") or 0)
+        fallback_used = bool(out.get("fallback_used"))
         if total_m == 0:
             out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
-            out["result_line"] = f"RAN BUT FOUND NOTHING / NO-OP: search_archive matched 0 results for {out.get('query', '')!r}"
+            if search_status == "empty_query":
+                out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: search_archive received an empty query"
+            elif search_status == "db_absent" or turns_db_searched is False:
+                arch_part = f"; archive_files_searched={int(arch_searched or 0)}" if arch_searched is not None else ""
+                out["result_line"] = (
+                    f"RAN BUT FOUND NOTHING / NO-OP: search_archive matched 0 results for {out.get('query', '')!r} "
+                    f"(turns.sqlite absent{arch_part})"
+                )
+            else:
+                src_note = (
+                    f" (searched turns.sqlite + {int(arch_searched or 0)} archive file(s))"
+                    if turns_db_searched is True
+                    else ""
+                )
+                out["result_line"] = (
+                    f"RAN BUT FOUND NOTHING / NO-OP: search_archive matched 0 results for {out.get('query', '')!r}{src_note}"
+                )
         else:
             out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            fb_note = (
+                f" [exact_phrase={exact_n}, token_fallback={fallback_n}]"
+                if fallback_used
+                else ""
+            )
             if out.get("truncated") or hidden_m > 0:
                 out["result_line"] = (
                     f"SUCCEEDED (READ-ONLY): search_archive found {total_m} match(es) "
-                    f"(truncated; showing {ret_m}, {hidden_m} hidden)"
+                    f"(truncated; showing {ret_m}, {hidden_m} hidden){fb_note}"
                 )
             else:
-                out["result_line"] = f"SUCCEEDED (READ-ONLY): search_archive found {total_m} match(es)"
+                out["result_line"] = (
+                    f"SUCCEEDED (READ-ONLY): search_archive found {total_m} match(es){fb_note}"
+                )
         return out
 
     if tool_name == "list_sessions":

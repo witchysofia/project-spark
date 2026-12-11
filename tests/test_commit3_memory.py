@@ -265,3 +265,75 @@ class TestSearchArchive:
         assert uncapped["hidden_matches"] == 0
         assert uncapped["truncated"] is False
         assert uncapped["cap_reason"] == ""
+        assert uncapped["search_status"] == "ok"
+        assert uncapped["turns_db_searched"] is True
+        assert uncapped["exact_phrase_matches"] == 5
+        assert uncapped["token_fallback_matches"] == 0
+        assert uncapped["fallback_used"] is False
+        assert all(m["match_type"] == "exact_phrase" for m in uncapped["matches"])
+
+
+def test_search_archive_reports_token_fallback_and_db_absent_status(tmp_path: Path) -> None:
+    """sug_1c678df50462 + sug_1ebd56ab6e43: distinguish exact vs token fallback & zero_matches vs db_absent."""
+    from companion.engine.tool_ergonomics import annotate_tool_result
+    from companion.guards.db import create_session, create_turn, open_turns_db
+
+    # 1. Empty query -> explicit empty_query status
+    empty_res = search_archive("   ", turns_db_path=tmp_path / "missing.sqlite", archive_dir=tmp_path / "missing_arch")
+    assert empty_res["search_status"] == "empty_query"
+    assert empty_res["turns_db_searched"] is False
+    assert empty_res["fallback_used"] is False
+
+    # 2. Absent turns.sqlite & no archive files -> db_absent (distinct from honest zero_matches!)
+    absent_res = search_archive(
+        "orbital resonance",
+        turns_db_path=tmp_path / "nonexistent_turns.sqlite",
+        archive_dir=tmp_path / "nonexistent_archive",
+    )
+    assert absent_res["total_matches"] == 0
+    assert absent_res["search_status"] == "db_absent"
+    assert absent_res["turns_db_searched"] is False
+    assert absent_res["archive_files_searched"] == 0
+    ann_absent = annotate_tool_result("search_archive", {"query": "orbital resonance"}, absent_res)
+    assert "turns.sqlite absent" in ann_absent["result_line"]
+
+    # 3. Present turns.sqlite: test zero_matches vs exact_phrase vs token_fallback!
+    db_path = tmp_path / "turns.sqlite"
+    archive_dir = tmp_path / "archive"
+    archive_dir.mkdir()
+    con = open_turns_db(db_path)
+    try:
+        sess = create_session(con, title="Fallback test")
+        create_turn(
+            con,
+            session_id=sess["session_id"],
+            role="user",
+            status="done",
+            content="Exact phrase copper lantern right here.",
+        )
+        create_turn(
+            con,
+            session_id=sess["session_id"],
+            role="assistant",
+            status="done",
+            content="The copper wire was beside a brass lantern on the bench.",
+        )
+    finally:
+        con.close()
+
+    zero_res = search_archive("unmatched_zzz_token", turns_db_path=db_path, archive_dir=archive_dir)
+    assert zero_res["search_status"] == "zero_matches"
+    assert zero_res["turns_db_searched"] is True
+    ann_zero = annotate_tool_result("search_archive", {"query": "unmatched_zzz_token"}, zero_res)
+    assert "searched turns.sqlite" in ann_zero["result_line"]
+
+    mixed_res = search_archive("copper lantern", turns_db_path=db_path, archive_dir=archive_dir)
+    assert mixed_res["search_status"] == "ok"
+    assert mixed_res["exact_phrase_matches"] == 1
+    assert mixed_res["token_fallback_matches"] == 1
+    assert mixed_res["fallback_used"] is True
+    assert mixed_res["matches"][0]["match_type"] == "exact_phrase"
+    assert mixed_res["matches"][1]["match_type"] == "token_fallback"
+    ann_mixed = annotate_tool_result("search_archive", {"query": "copper lantern"}, mixed_res)
+    assert "[exact_phrase=1, token_fallback=1]" in ann_mixed["result_line"]
+

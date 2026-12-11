@@ -890,6 +890,12 @@ def search_archive(
             "hidden_matches": 0,
             "truncated": False,
             "cap_reason": "",
+            "exact_phrase_matches": 0,
+            "token_fallback_matches": 0,
+            "fallback_used": False,
+            "search_status": "empty_query",
+            "turns_db_searched": False,
+            "archive_files_searched": 0,
         }
 
     q_lower = cleaned.lower()
@@ -901,6 +907,8 @@ def search_archive(
     ref_now = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
     comp_name, prim_user, prim_display = _safe_names()
     ranked_matches: list[tuple[int, float, dict[str, Any]]] = []
+    turns_db_searched = False
+    archive_files_searched = 0
 
     # 1. Read-only search in turns.sqlite (only if it already exists)
     db_path = (
@@ -926,6 +934,7 @@ def search_archive(
                     f"refusing read-only search on {db_path.name}: unexpected tables {sorted(extra)}"
                 )
             if "turns" in present:
+                turns_db_searched = True
                 turn_cols = {
                     str(c["name"])
                     for c in con.execute("PRAGMA table_info(turns)").fetchall()
@@ -1007,6 +1016,7 @@ def search_archive(
                         ts_iso = (row_dict.get("created_at_utc") or "").strip() or format_epoch_utc(ts_val)
                         match_item: dict[str, Any] = {
                             "source": "turns",
+                            "match_type": "exact_phrase" if rank == 2 else "token_fallback",
                             "ref": f"session:{row_dict['session_id']}/turn:{row_dict['turn_id']}",
                             "session_id": row_dict["session_id"],
                             "turn_id": row_dict["turn_id"],
@@ -1045,6 +1055,7 @@ def search_archive(
                 text = file_path.read_text(encoding="utf-8", errors="ignore")
             except OSError:
                 continue
+            archive_files_searched += 1
             rank = _match_rank(text, q_lower, query_tokens)
             if rank > 0:
                 rel = file_path.relative_to(arch_dir).as_posix()
@@ -1052,6 +1063,7 @@ def search_archive(
                 arch_ts_iso = format_epoch_utc(mtime)
                 arch_item: dict[str, Any] = {
                     "source": "archive",
+                    "match_type": "exact_phrase" if rank == 2 else "token_fallback",
                     "ref": rel,
                     "speaker": "archive",
                     "timestamp": mtime,
@@ -1066,10 +1078,19 @@ def search_archive(
     # Sort exact-phrase matches first, then newest first.
     ranked_matches.sort(key=lambda item: (item[0], item[1]), reverse=True)
     total_matches = len(ranked_matches)
+    exact_phrase_matches = sum(1 for item in ranked_matches if item[0] == 2)
+    token_fallback_matches = sum(1 for item in ranked_matches if item[0] == 1)
+    fallback_used = token_fallback_matches > 0
     final_matches = [m[2] for m in ranked_matches[:eff_limit]]
     returned_matches = len(final_matches)
     hidden_matches = max(0, total_matches - returned_matches)
     truncated = hidden_matches > 0
+    if total_matches > 0:
+        search_status = "ok"
+    elif not turns_db_searched and archive_files_searched == 0:
+        search_status = "db_absent"
+    else:
+        search_status = "zero_matches"
     return {
         "query": cleaned,
         "matches": final_matches,
@@ -1079,6 +1100,12 @@ def search_archive(
         "hidden_matches": hidden_matches,
         "truncated": truncated,
         "cap_reason": "limit_cap" if truncated else "",
+        "exact_phrase_matches": exact_phrase_matches,
+        "token_fallback_matches": token_fallback_matches,
+        "fallback_used": fallback_used,
+        "search_status": search_status,
+        "turns_db_searched": turns_db_searched,
+        "archive_files_searched": archive_files_searched,
     }
 
 
