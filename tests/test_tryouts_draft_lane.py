@@ -176,6 +176,24 @@ class TestTryoutsPendingDraftLane:
                     drafts_dir=tmp_path / "data" / "drafts",
                 )
 
+        # Per-entity `tryouts_max_tokens` override in companion.json is honored
+        _write_companion_cfg(
+            cfg_dir / "companion.json",
+            tryouts_draft_enabled=True,
+            tryouts_max_tokens=150,
+        )
+        with override_settings(COMPANION_CONFIG_DIR=cfg_dir, COMPANION_DATA_DIR=tmp_path / "data"):
+            medium = "word " * 200  # ~250 tokens: under 1000 default, over 150 per-entity cap
+            with pytest.raises(ValueError, match="> 150 tokens"):
+                propose_memory_update(
+                    target="data/shelf/tryouts.md",
+                    operation="replace_file",
+                    payload={"content": medium},
+                    rationale="Over per-entity cap must fail",
+                    shelf_dir=shelf_dir,
+                    drafts_dir=tmp_path / "data" / "drafts",
+                )
+
     def test_autonomous_write_and_tier1a_anchors_stay_hard_refused(self, tmp_path: Path) -> None:
         with pytest.raises(PermissionError, match="tryouts.md"):
             normalize_autonomous_block_id("tryouts.md")

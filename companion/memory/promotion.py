@@ -544,6 +544,15 @@ def _clean_block_cues_list(raw_cues: Any) -> list[str]:
     return cleaned
 
 
+def _resolve_tryouts_max_tokens() -> int:
+    try:
+        from companion.config import load_companion_config
+
+        return int(load_companion_config().tryouts_max_tokens)
+    except Exception:
+        return MAX_TRYOUTS_SHELF_TOKENS
+
+
 def _validate_payload(
     target_kind: str,
     operation: str,
@@ -604,9 +613,10 @@ def _validate_payload(
         if not isinstance(content, str) or not content.strip():
             raise ValueError("tryouts.md replace_file requires a non-empty string 'content'")
         tok_est = estimate_tokens(content.strip())
-        if tok_est > MAX_TRYOUTS_SHELF_TOKENS:
+        max_tok = _resolve_tryouts_max_tokens()
+        if tok_est > max_tok:
             raise ValueError(
-                f"tryouts.md content exceeds token discipline ({tok_est} > {MAX_TRYOUTS_SHELF_TOKENS} tokens)"
+                f"tryouts.md content exceeds token discipline ({tok_est} > {max_tok} tokens)"
             )
         return
 
@@ -983,9 +993,10 @@ def _simulate_tryouts_shelf_mutation(
         raise ValueError("tryouts.md replace_file requires a non-empty string 'content'")
     after_md = content.rstrip() + "\n"
     tok_est = estimate_tokens(after_md)
-    if tok_est > MAX_TRYOUTS_SHELF_TOKENS:
+    max_tok = _resolve_tryouts_max_tokens()
+    if tok_est > max_tok:
         raise ValueError(
-            f"tryouts.md content exceeds token discipline ({tok_est} > {MAX_TRYOUTS_SHELF_TOKENS} tokens)"
+            f"tryouts.md content exceeds token discipline ({tok_est} > {max_tok} tokens)"
         )
     tryouts_path = shelf_dir / TRYOUTS_SHELF_FILENAME
     before_md = tryouts_path.read_text(encoding="utf-8") if tryouts_path.is_file() else ""

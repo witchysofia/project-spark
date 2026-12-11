@@ -164,6 +164,7 @@ class CompanionSettings:
     mobile_sticky_portrait: bool = False
     format_shelf_enabled: bool = False
     tryouts_draft_enabled: bool = False
+    tryouts_max_tokens: int = 1000
     read_no_reply_enabled: bool = False
     typing_indicator_enabled: bool = False
     typing_dispatch_delay_seconds: float = 2.5
@@ -448,6 +449,14 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     if not isinstance(tryouts_draft_enabled, bool):
         raise ConfigError("companion.json 'tryouts_draft_enabled' must be a boolean")
 
+    tryouts_max_tokens = raw.get("tryouts_max_tokens", 1000)
+    if (
+        not isinstance(tryouts_max_tokens, int)
+        or isinstance(tryouts_max_tokens, bool)
+        or tryouts_max_tokens < 100
+    ):
+        raise ConfigError("companion.json 'tryouts_max_tokens' must be an integer >= 100")
+
     read_no_reply_enabled = raw.get("read_no_reply_enabled", False)
     if not isinstance(read_no_reply_enabled, bool):
         raise ConfigError("companion.json 'read_no_reply_enabled' must be a boolean")
@@ -567,6 +576,7 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         mobile_sticky_portrait=mobile_sticky_portrait,
         format_shelf_enabled=format_shelf_enabled,
         tryouts_draft_enabled=tryouts_draft_enabled,
+        tryouts_max_tokens=tryouts_max_tokens,
         read_no_reply_enabled=read_no_reply_enabled,
         typing_indicator_enabled=typing_indicator_enabled,
         typing_dispatch_delay_seconds=typing_dispatch_delay_seconds,
