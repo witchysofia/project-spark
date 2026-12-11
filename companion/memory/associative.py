@@ -290,6 +290,7 @@ def compute_topic_warmth_context(
     recent_user_prompts: Sequence[str] = (),
     recent_assistant_emotions: Sequence[str] = (),
     shelf_dir: str | Path | None = None,
+    library_dir: str | Path | None = None,
     primary_username: str = "host",
     is_primary: bool = True,
     warm_turns: int = DEFAULT_WARM_TURNS,
@@ -298,9 +299,10 @@ def compute_topic_warmth_context(
     """Compute per-block topic warmth (`warm`/`cooling`) + matched cue words + distress signal.
 
     `recent_user_prompts` should be ordered newest-first (turn age 1, 2, ... prior to the
-    current turn). Uses `route_phrase` deterministically against `cue_index.md` with zero LLM calls.
+    current turn). Uses effective cues (per-block JSON `cues` + `cue_index.md` fallback)
+    deterministically with zero LLM calls.
     """
-    from companion.memory.router import _normalize_text, load_cue_index
+    from companion.memory.router import _normalize_text, load_effective_cue_entries
 
     w_turns = max(1, int(warm_turns))
     d_turns = max(w_turns, int(dim_turns))
@@ -332,9 +334,12 @@ def compute_topic_warmth_context(
 
     if recent_user_prompts:
         try:
-            entries = load_cue_index(shelf_dir=shelf_dir)
+            entries = load_effective_cue_entries(
+                shelf_dir=shelf_dir,
+                library_dir=library_dir,
+            ).entries
         except Exception:
-            entries = []
+            entries = ()
         if entries:
             for idx, prompt_text in enumerate(recent_user_prompts[:d_turns], start=1):
                 norm_prompt = _normalize_text(str(prompt_text or ""))

@@ -523,6 +523,27 @@ def _clean_cue_list(raw_cues: Any) -> list[str]:
     return cleaned
 
 
+def _clean_block_cues_list(raw_cues: Any) -> list[str]:
+    """Validate and normalize a per-block `cues` list (empty `[]` explicitly disables routing)."""
+    if not isinstance(raw_cues, list):
+        raise ValueError(
+            "update_cues payload requires a 'cues' list of strings (pass [] to disable routing)"
+        )
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for idx, item in enumerate(raw_cues):
+        if not isinstance(item, str):
+            raise ValueError(f"update_cues 'cues[{idx}]' must be a string")
+        val = " ".join(item.replace(",", " ").replace("|", " ").split()).strip()
+        if not val:
+            raise ValueError(f"update_cues 'cues[{idx}]' must be a non-empty string")
+        key = val.lower()
+        if key not in seen:
+            seen.add(key)
+            cleaned.append(val)
+    return cleaned
+
+
 def _validate_payload(
     target_kind: str,
     operation: str,
@@ -598,6 +619,10 @@ def _validate_payload(
             isinstance(r, str) and r.strip() for r in raw_rules
         ):
             raise ValueError("library block 'rules' must be a list of non-empty strings")
+
+    if operation == "update_cues":
+        _clean_block_cues_list(payload.get("cues"))
+        return
 
     if entry_schema == "belief":
         if operation == "upsert_claim":
@@ -806,6 +831,8 @@ def _simulate_library_mutation(
             raise KeyError(
                 f"claim {claim_id!r} not found in library block {block_id!r}"
             )
+    elif operation == "update_cues":
+        raw_after["cues"] = _clean_block_cues_list(payload.get("cues"))
     elif operation == "archive_claim":
         claim_id = payload["claim_id"].strip()
         remaining: list[dict[str, Any]] = []
@@ -1912,8 +1939,8 @@ PROPOSE_MEMORY_UPDATE_TOOL_SCHEMA: dict[str, Any] = {
     "description": (
         "Draft a proposed memory update into data/drafts/ for the host's explicit "
         "approval. May target existing or new `data/library/<block_id>.json` files "
-        "(using upsert_claim/correct_claim/archive_claim; for belief-schema blocks like "
-        "`data/library/beliefs.json`, use upsert_claim/add_reaffirmation/archive_claim with "
+        "(using upsert_claim/correct_claim/archive_claim/update_cues; for belief-schema blocks like "
+        "`data/library/beliefs.json`, use upsert_claim/add_reaffirmation/archive_claim/update_cues with "
         "`chosen_on`, `commits_to`, `abandonment_condition` and NO `evidence` field) OR "
         "`data/shelf/cue_index.md` (using upsert_cue_entry/remove_cues to add or point cues "
         "at blocks including `people/<slug>`), `data/shelf/format.md` (using `replace_file` "
@@ -1940,6 +1967,7 @@ PROPOSE_MEMORY_UPDATE_TOOL_SCHEMA: dict[str, Any] = {
                     "add_reaffirmation",
                     "correct_claim",
                     "archive_claim",
+                    "update_cues",
                     "upsert_cue_entry",
                     "remove_cues",
                     "replace_file",

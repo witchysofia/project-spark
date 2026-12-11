@@ -1,9 +1,11 @@
 """Tier 1 Resident Shelf loader (always loaded fresh from disk on every turn).
 
 Disk is truth; conversation history is not. Every turn boots fresh from
-`data/shelf/` (`charter.md`, `voice_anchors.md`, `stance.md`, `cue_index.md`),
-substitutes `{{COMPANION_NAME}}` from `config/companion.json`, and checks the
-rendered size against `shelf_token_cap`.
+`data/shelf/` (`charter.md`, `tryouts.md`, `voice_anchors.md`, `stance.md`,
+`emotions.md`, plus `format.md` when opted in), substitutes `{{COMPANION_NAME}}`
+from `config/companion.json`, and checks the rendered size against
+`shelf_token_cap`. `cue_index.md` is kept on disk for deterministic router
+fallback without consuming Tier 1 prompt tokens.
 """
 
 from __future__ import annotations
@@ -27,10 +29,10 @@ SHELF_FILENAMES: tuple[str, ...] = (
     "tryouts.md",
     "voice_anchors.md",
     "stance.md",
-    "cue_index.md",
     "emotions.md",
 )
 
+CUE_INDEX_FILENAME = "cue_index.md"
 EMOTIONS_SHELF_FILENAME = "emotions.md"
 MAX_EMOTIONS_SHELF_TOKENS = 600
 FORMAT_SHELF_FILENAME = "format.md"
@@ -156,14 +158,24 @@ def validate_live_shelf_files(
     shelf_dir: str | Path | None = None,
     include_format: bool = False,
 ) -> list[Path]:
-    """Return missing required live Tier 1 shelf file paths (never falling back to `.example.md`)."""
+    """Return missing or empty/whitespace-only required live Tier 1 shelf file paths.
+
+    Never falls back to `.example.md`. Fails closed on 0-byte or whitespace-only
+    files (`sug_bf411988e034`) so truncated identity anchors cannot boot silently.
+    """
     base_dir = resolve_shelf_dir(shelf_dir)
-    missing: list[Path] = []
+    missing_or_empty: list[Path] = []
     for filename in active_shelf_filenames(include_format=include_format):
         primary = base_dir / filename
         if not primary.is_file():
-            missing.append(primary)
-    return missing
+            missing_or_empty.append(primary)
+            continue
+        try:
+            if not primary.read_text(encoding="utf-8").strip():
+                missing_or_empty.append(primary)
+        except OSError:
+            missing_or_empty.append(primary)
+    return missing_or_empty
 
 
 def check_all_live_shelves(*, base_dir: str | Path | None = None) -> list[tuple[str, Path]]:
@@ -211,13 +223,13 @@ def check_all_live_shelves(*, base_dir: str | Path | None = None) -> list[tuple[
 
 
 def assert_live_shelves_present(*, base_dir: str | Path | None = None) -> None:
-    """Fail closed at boot if any live Tier 1 shelf file is missing."""
+    """Fail closed at boot if any live Tier 1 shelf file is missing or empty."""
     missing = check_all_live_shelves(base_dir=base_dir)
     if not missing:
         return
     details = ", ".join(f"{label}:{path}" for label, path in missing)
     raise FileNotFoundError(
-        f"Refusing to boot: required live Tier 1 shelf file(s) missing ({details}). "
+        f"Refusing to boot: required live Tier 1 shelf file(s) missing or empty ({details}). "
         "Restore the live file(s) or run materialize_starter_shelf explicitly."
     )
 
@@ -228,7 +240,11 @@ def materialize_starter_shelf(
     src_dir: str | Path | None = None,
     include_format: bool = False,
 ) -> Path:
-    """Copy starter shelf files into `dest_dir`, preferring `*.example.md` templates."""
+    """Copy starter shelf files into `dest_dir`, preferring `*.example.md` templates.
+
+    Also copies `cue_index.md` (when its template exists) as an unrendered router
+    fallback file on disk.
+    """
     source_base = resolve_shelf_dir(src_dir)
     target_base = Path(dest_dir)
     target_base.mkdir(parents=True, exist_ok=True)
@@ -239,6 +255,14 @@ def materialize_starter_shelf(
             raise FileNotFoundError(f"starter shelf template missing: {src_path}")
         (target_base / filename).write_text(
             src_path.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+    # Materialize unrendered `cue_index.md` fallback if template exists in source_base.
+    cue_ex = source_base / example_shelf_filename(CUE_INDEX_FILENAME)
+    cue_src = cue_ex if cue_ex.is_file() else (source_base / CUE_INDEX_FILENAME)
+    if cue_src.is_file():
+        (target_base / CUE_INDEX_FILENAME).write_text(
+            cue_src.read_text(encoding="utf-8"),
             encoding="utf-8",
         )
     return target_base
@@ -276,6 +300,10 @@ def load_shelf(
         if is_fallback:
             substituted_files.append(filename)
         raw_text = file_path.read_text(encoding="utf-8")
+        if not raw_text.strip():
+            raise ValueError(
+                f"required Tier 1 shelf file is empty (0 non-whitespace bytes): {expected_path}"
+            )
         rendered = _substitute_names(
             raw_text,
             name=(cfg.name.strip() or cfg.slug.strip()),

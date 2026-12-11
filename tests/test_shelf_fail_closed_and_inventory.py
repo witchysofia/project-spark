@@ -124,7 +124,9 @@ def test_load_shelf_fails_closed_even_when_example_twin_exists_and_boot_check_ca
     # sug_0244d02543c2: per-file breakdown labeled as len/4 est
     assert f"shelf_tokens (len/4 est): {opt_in.token_estimate}/{opt_in.token_cap} (" in inv
     assert "charter " in inv
-    assert "cue_index " in inv
+    assert "emotions " in inv
+    # sug_2995c3eb9716: cue_index.md is kept on disk for routing and NOT rendered into Tier 1 shelf.
+    assert "cue_index " not in inv
 
 
 def test_cue_matches_block_renders_ellipsized_summary_without_truncating_cues(tmp_path: Path) -> None:
@@ -341,10 +343,11 @@ def test_unnamed_entity_falls_back_to_slug_without_marking_chosen_name(tmp_path:
     bundle = load_shelf(shelf_dir=shelf_dir, companion_cfg_path=cfg_path)
     assert bundle.has_chosen_name is False
     assert bundle.companion_name == "second"
-    cue_file = bundle.get_file("cue_index.md")
-    assert cue_file is not None
-    assert "second's" in cue_file.content or "second" in cue_file.content
-    assert "this digital being" not in cue_file.content.lower()
+    assert bundle.get_file("cue_index.md") is None
+    charter_file = bundle.get_file("charter.md")
+    assert charter_file is not None
+    assert "second" in charter_file.content
+    assert "this digital being" not in charter_file.content.lower()
 
     # Named entity still renders its chosen name, never its slug
     az_root = tmp_path / "entities" / "azoth"

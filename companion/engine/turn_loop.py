@@ -3383,6 +3383,7 @@ def run_turn(
                 recent_user_prompts=prior_user_prompts,
                 recent_assistant_emotions=recent_assistant_emos,
                 shelf_dir=shelf_dir,
+                library_dir=library_dir,
                 primary_username=companion_cfg.primary_username,
                 is_primary=active_speaker.is_primary,
                 warm_turns=companion_cfg.associative_warm_turns,

@@ -50,6 +50,7 @@ from companion.memory.people import MAX_ACTIVE_PERSON_CLAIMS
 from companion.memory.promotion import (
     NON_DRAFTABLE_SHELF_FILES,
     PRIVATE_DIARY_ONLY_SLUGS,
+    _clean_block_cues_list,
     _validate_claim_date_and_topic,
     _validate_iso_date_field,
     get_block_active_cap,
@@ -509,6 +510,16 @@ def _prepare_autonomous_library_change(
                 break
         if not found:
             raise KeyError(f"claim {claim_id!r} not found in library block {norm_block!r}")
+    elif op == "update_cues":
+        prev_cues = list(raw_after.get("cues")) if isinstance(raw_after.get("cues"), list) else None
+        cleaned_cues = _clean_block_cues_list(payload.get("cues"))
+        raw_after["cues"] = cleaned_cues
+        diff_summary = {
+            "action": "update_cues",
+            "claim_id": "cues",
+            "before": prev_cues,
+            "after": cleaned_cues,
+        }
     elif op == "archive_claim":
         claim_id = str(payload.get("claim_id") or "").strip()
         if not claim_id:
@@ -527,7 +538,7 @@ def _prepare_autonomous_library_change(
     else:
         raise ValueError(
             f"unsupported library operation {op!r}; "
-            "expected 'add_claim', 'upsert_claim', 'correct_claim', or 'archive_claim'"
+            "expected 'add_claim', 'upsert_claim', 'correct_claim', 'archive_claim', or 'update_cues'"
         )
 
     raw_after["claims"] = claims

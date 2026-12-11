@@ -181,10 +181,16 @@ def create_era_snapshot(
         )
 
     # Verify all required live shelf files exist (fail closed; never snapshot .example.md).
-    from companion.memory.shelf import FORMAT_SHELF_FILENAME, active_shelf_filenames
+    from companion.memory.shelf import (
+        CUE_INDEX_FILENAME,
+        FORMAT_SHELF_FILENAME,
+        active_shelf_filenames,
+    )
 
     include_format = bool(cfg.format_shelf_enabled) or (src_shelf / FORMAT_SHELF_FILENAME).is_file()
     snapshot_shelf_files = active_shelf_filenames(include_format=include_format)
+    if (src_shelf / CUE_INDEX_FILENAME).is_file():
+        snapshot_shelf_files = snapshot_shelf_files + (CUE_INDEX_FILENAME,)
     resolved_files = {
         f: resolve_shelf_file(f, shelf_dir=src_shelf, fallback_to_example=False)
         for f in snapshot_shelf_files

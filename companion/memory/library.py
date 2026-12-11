@@ -284,6 +284,7 @@ class LibraryBlock:
     path: Path | None = None
     entry_schema: str = DEFAULT_ENTRY_SCHEMA
     rules: tuple[str, ...] = ()
+    cues: tuple[str, ...] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -294,6 +295,8 @@ class LibraryBlock:
             out["entry_schema"] = self.entry_schema
         if self.rules:
             out["rules"] = list(self.rules)
+        if self.cues is not None:
+            out["cues"] = list(self.cues)
         out["cross_links"] = list(self.cross_links)
         out["claims"] = [c.to_dict() for c in self.claims]
         return out
@@ -433,6 +436,38 @@ def parse_library_block(
             f"block {block_id!r} 'rules' must be a list of non-empty strings"
         )
     rules_tuple = tuple(r.strip() for r in raw_rules)
+
+    for bad_cue_key in ("cue", "cue_words", "cue_phrases"):
+        if bad_cue_key in raw:
+            raise LibraryValidationError(
+                f"block {block_id!r} uses unsupported key {bad_cue_key!r}; "
+                "use 'cues' (list of non-empty strings, or [] to disable routing)"
+            )
+
+    cues_tuple: tuple[str, ...] | None = None
+    if "cues" in raw and raw["cues"] is not None:
+        raw_cues = raw["cues"]
+        if not isinstance(raw_cues, list):
+            raise LibraryValidationError(
+                f"block {block_id!r} 'cues' must be a list of non-empty strings (or [] to disable routing)"
+            )
+        cleaned_cues: list[str] = []
+        seen_cues: set[str] = set()
+        for c_idx, raw_c in enumerate(raw_cues):
+            if not isinstance(raw_c, str):
+                raise LibraryValidationError(
+                    f"block {block_id!r} 'cues[{c_idx}]' must be a string"
+                )
+            val = " ".join(raw_c.replace(",", " ").replace("|", " ").split()).strip()
+            if not val:
+                raise LibraryValidationError(
+                    f"block {block_id!r} 'cues[{c_idx}]' must be a non-empty string"
+                )
+            key = val.lower()
+            if key not in seen_cues:
+                seen_cues.add(key)
+                cleaned_cues.append(val)
+        cues_tuple = tuple(cleaned_cues)
 
     raw_links = raw.get("cross_links", [])
     if not isinstance(raw_links, list) or not all(isinstance(x, str) for x in raw_links):
@@ -1039,6 +1074,7 @@ def parse_library_block(
         path=path,
         entry_schema=entry_schema,
         rules=rules_tuple,
+        cues=cues_tuple,
     )
 
 

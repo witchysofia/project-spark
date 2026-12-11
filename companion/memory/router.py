@@ -36,6 +36,7 @@ from companion.memory.library import (
     Claim,
     LibraryBlock,
     list_library_blocks,
+    list_library_blocks_safe,
     load_library_block,
     normalize_block_id,
     render_block_for_context,
@@ -71,6 +72,32 @@ class CueEntry:
     id: str
     summary: str
     cues: tuple[str, ...]
+    source: str = "cue_index_md"  # "block_json" | "cue_index_md"
+
+
+@dataclass(frozen=True)
+class CueIndexLoadResult:
+    """Explicit diagnostic result of resolving effective Tier 2 cue routing entries.
+
+    Precedence per Tier 2 block (`sug_2995c3eb9716`):
+    1. `block.cues` is non-empty -> authoritative from block JSON.
+    2. `block.cues == ()` (explicit `"cues": []`) -> explicitly excluded from routing.
+    3. `block.cues is None` -> falls back to `data/shelf/cue_index.md` if present.
+    4. Neither present -> tracked in `unconfigured_blocks` so absence is measurable.
+    """
+
+    entries: tuple[CueEntry, ...]
+    status: str = "ok"  # "ok" | "degraded" | "error"
+    source: str = "none"  # "block_json" | "cue_index_md" | "mixed" | "none"
+    total_blocks: int = 0
+    routable_blocks: int = 0
+    explicitly_disabled_blocks: tuple[str, ...] = ()
+    unconfigured_blocks: tuple[str, ...] = ()
+    orphan_cue_ids: tuple[str, ...] = ()
+    failed_blocks: tuple[str, ...] = ()
+    cue_index_present: bool = False
+    cue_index_parse_error: str = ""
+    error: str = ""
 
 
 @dataclass(frozen=True)
@@ -90,6 +117,8 @@ class CueAutoLoadItem:
     loaded: bool
     summary: str
     block: LibraryBlock | None = None
+    match_arm: str = "deterministic"  # "deterministic" | "semantic" | "both"
+    semantic_cosine: float | None = None
 
 
 def _ascii_fold(text: str) -> str:
@@ -149,10 +178,153 @@ def load_cue_index(*, shelf_dir: str | Path | None = None) -> list[CueEntry]:
     return parse_cue_index_text(cue_path.read_text(encoding="utf-8"))
 
 
+def load_effective_cue_entries(
+    *,
+    shelf_dir: str | Path | None = None,
+    library_dir: str | Path | None = None,
+) -> CueIndexLoadResult:
+    """Resolve effective cue routing entries from per-block JSON `cues` + `cue_index.md` fallback.
+
+    Fails closed diagnostically (`status='error'` / `'degraded'`) instead of returning a silent
+    empty list when `cue_index.md` is missing or unparseable and blocks lack JSON `cues`.
+    """
+    cue_path = resolve_shelf_dir(shelf_dir) / "cue_index.md"
+    cue_index_present = cue_path.is_file()
+    cue_index_parse_error = ""
+    md_entries: list[CueEntry] = []
+    if cue_index_present:
+        try:
+            raw_md = cue_path.read_text(encoding="utf-8")
+            if not raw_md.strip():
+                cue_index_parse_error = f"{cue_path.name} is empty (0 non-whitespace bytes)"
+            else:
+                md_entries = parse_cue_index_text(raw_md)
+                if not md_entries:
+                    cue_index_parse_error = (
+                        f"{cue_path.name} parsed 0 valid cue entries (check bullet syntax)"
+                    )
+        except OSError as exc:
+            cue_index_parse_error = f"failed reading {cue_path.name}: {exc}"
+
+    md_by_id: dict[str, CueEntry] = {e.id: e for e in md_entries}
+
+    # Inspect disk Tier 2 blocks only when library_dir is explicitly provided or exists on disk.
+    disk_blocks: list[LibraryBlock] = []
+    failed_block_ids: list[str] = []
+    lib_dir_path = resolve_library_dir(library_dir)
+    if lib_dir_path.is_dir():
+        disk_blocks, failed_info = list_library_blocks_safe(
+            library_dir=lib_dir_path,
+            include_people=True,
+        )
+        failed_block_ids = [str(fb.get("block_id") or "") for fb in failed_info if fb.get("block_id")]
+
+    blocks_by_id: dict[str, LibraryBlock] = {b.id: b for b in disk_blocks}
+    effective: list[CueEntry] = []
+    disabled_ids: list[str] = []
+    unconfigured_ids: list[str] = []
+    used_json = False
+    used_md = False
+
+    # 1. Resolve every disk block using strict 3-state semantics.
+    for blk in disk_blocks:
+        if blk.cues is not None:
+            if len(blk.cues) == 0:
+                disabled_ids.append(blk.id)
+            else:
+                used_json = True
+                effective.append(
+                    CueEntry(
+                        id=blk.id,
+                        summary=blk.summary,
+                        cues=blk.cues,
+                        source="block_json",
+                    )
+                )
+        elif blk.id in md_by_id:
+            used_md = True
+            md_e = md_by_id[blk.id]
+            effective.append(
+                CueEntry(
+                    id=blk.id,
+                    summary=blk.summary or md_e.summary,
+                    cues=md_e.cues,
+                    source="cue_index_md",
+                )
+            )
+        else:
+            unconfigured_ids.append(blk.id)
+
+    # 2. Preserve cue_index.md entries whose target isn't in `blocks_by_id` (tracks orphans when
+    #    a live library exists, and preserves pure cue_index.md routing when no library_dir exists).
+    orphan_ids: list[str] = []
+    seen_eff_ids = {e.id for e in effective} | set(disabled_ids)
+    for md_e in md_entries:
+        if md_e.id in seen_eff_ids:
+            continue
+        if blocks_by_id:
+            orphan_ids.append(md_e.id)
+        used_md = True
+        effective.append(md_e)
+
+    if used_json and used_md:
+        source = "mixed"
+    elif used_json:
+        source = "block_json"
+    elif used_md:
+        source = "cue_index_md"
+    else:
+        source = "none"
+
+    routable_count = sum(1 for e in effective if e.id in blocks_by_id) if blocks_by_id else len(effective)
+
+    status = "ok"
+    error_msg = ""
+    if not effective:
+        if blocks_by_id and len(disabled_ids) == len(blocks_by_id):
+            status = "ok"
+        elif cue_index_parse_error:
+            status = "error"
+            error_msg = f"cue routing unavailable: {cue_index_parse_error} and 0 blocks declare JSON cues"
+        elif not cue_index_present:
+            status = "error"
+            error_msg = "cue routing unavailable: cue_index.md missing and 0 blocks declare JSON cues"
+        else:
+            status = "error"
+            error_msg = "cue routing unavailable: 0 routable entries found"
+    elif cue_index_parse_error and unconfigured_ids:
+        status = "degraded"
+        error_msg = (
+            f"{cue_index_parse_error}; {len(unconfigured_ids)} block(s) unconfigured: "
+            + ", ".join(unconfigured_ids[:8])
+        )
+    elif failed_block_ids:
+        status = "degraded"
+        error_msg = f"{len(failed_block_ids)} unreadable library block(s): {', '.join(failed_block_ids[:6])}"
+    elif unconfigured_ids:
+        status = "degraded"
+        error_msg = f"{len(unconfigured_ids)} block(s) have no cues configured"
+
+    return CueIndexLoadResult(
+        entries=tuple(effective),
+        status=status,
+        source=source,
+        total_blocks=len(blocks_by_id),
+        routable_blocks=routable_count,
+        explicitly_disabled_blocks=tuple(sorted(disabled_ids)),
+        unconfigured_blocks=tuple(sorted(unconfigured_ids)),
+        orphan_cue_ids=tuple(sorted(orphan_ids)),
+        failed_blocks=tuple(sorted(failed_block_ids)),
+        cue_index_present=cue_index_present,
+        cue_index_parse_error=cue_index_parse_error,
+        error=error_msg,
+    )
+
+
 def route_phrase(
     phrase: str,
     *,
-    entries: list[CueEntry] | None = None,
+    entries: list[CueEntry] | tuple[CueEntry, ...] | None = None,
     shelf_dir: str | Path | None = None,
     library_dir: str | Path | None = None,
     min_score: float = 1.0,
@@ -161,7 +333,11 @@ def route_phrase(
     if not phrase or not phrase.strip():
         return None
 
-    cue_entries = entries if entries is not None else load_cue_index(shelf_dir=shelf_dir)
+    cue_entries = (
+        entries
+        if entries is not None
+        else load_effective_cue_entries(shelf_dir=shelf_dir, library_dir=library_dir).entries
+    )
     if not cue_entries:
         return None
 
@@ -250,20 +426,22 @@ def _filter_block_claims(
         path=block.path,
         entry_schema=block.entry_schema,
         rules=block.rules,
+        cues=block.cues,
     )
 
 
 def match_cue_blocks(
     phrase: str,
     *,
-    entries: list[CueEntry] | None = None,
+    entries: list[CueEntry] | tuple[CueEntry, ...] | None = None,
+    cue_load_result: CueIndexLoadResult | None = None,
     shelf_dir: str | Path | None = None,
     library_dir: str | Path | None = None,
     allowed_block_filter: Callable[[str], bool] | None = None,
     allowed_claim_filter: Callable[[str, Claim], bool] | None = None,
     max_auto_load: int = 2,
 ) -> list[CueAutoLoadItem]:
-    """Deterministically match explicit cues in a user message against `cue_index.md`.
+    """Deterministically match explicit cues in a user message against per-block JSON `cues` + `cue_index.md`.
 
     Matches use exact normalized phrase boundaries (plus full stemmed matching
     for cues composed strictly of content words, so stopword phrases like
@@ -275,7 +453,15 @@ def match_cue_blocks(
     if not phrase or not phrase.strip():
         return []
 
-    cue_entries = entries if entries is not None else load_cue_index(shelf_dir=shelf_dir)
+    if entries is not None:
+        cue_entries = entries
+    elif cue_load_result is not None:
+        cue_entries = cue_load_result.entries
+    else:
+        cue_entries = load_effective_cue_entries(
+            shelf_dir=shelf_dir,
+            library_dir=library_dir,
+        ).entries
     if not cue_entries:
         return []
 
