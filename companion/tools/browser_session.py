@@ -58,6 +58,8 @@ BLOCKED_MUTATING_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "D
 BLOCKED_MUTATING_RESOURCE_TYPES: frozenset[str] = frozenset({"document", "xhr", "fetch"})
 MAX_FIND_EXCERPTS: int = 10
 MAX_FIND_MATCH_OFFSETS: int = 200
+BYPASS_MAX_OPEN_TABS: int = 32
+BYPASS_MAX_PAGE_CHARS: int = 36_000
 
 
 def _find_text_matches(
@@ -415,11 +417,12 @@ class FakeBrowserBackend:
             for t in self._tabs.values()
         ]
 
-    def new_tab(self, url: str = "") -> dict[str, Any]:
+    def new_tab(self, url: str = "", *, max_open_tabs_override: int | None = None) -> dict[str, Any]:
         if not self._running:
             self._running = True
-        if len(self._tabs) >= self._max_open_tabs:
-            raise ValueError(f"max_open_tabs ({self._max_open_tabs}) reached; close a tab first")
+        tab_cap = int(max_open_tabs_override) if max_open_tabs_override is not None else self._max_open_tabs
+        if len(self._tabs) >= tab_cap:
+            raise ValueError(f"max_open_tabs ({tab_cap}) reached; close a tab first")
         self._tab_seq += 1
         tid = f"tab_{self._tab_seq}"
         self._tabs[tid] = _FakeTab(tab_id=tid)
@@ -641,11 +644,12 @@ class PlaywrightBrowserBackend:
             )
         return out
 
-    def new_tab(self, url: str = "") -> dict[str, Any]:
+    def new_tab(self, url: str = "", *, max_open_tabs_override: int | None = None) -> dict[str, Any]:
         if not self.is_running:
             self.start()
-        if len(self._tabs) >= self._cfg.max_open_tabs:
-            raise ValueError(f"max_open_tabs ({self._cfg.max_open_tabs}) reached; close a tab first")
+        tab_cap = int(max_open_tabs_override) if max_open_tabs_override is not None else self._cfg.max_open_tabs
+        if len(self._tabs) >= tab_cap:
+            raise ValueError(f"max_open_tabs ({tab_cap}) reached; close a tab first")
         page = self._context.new_page()
         self._tab_seq += 1
         tid = f"tab_{self._tab_seq}"
@@ -1027,6 +1031,19 @@ class BrowserSessionManager:
         self._library_dir: Path | None = Path(library_dir) if library_dir is not None else None
         self._current_turn_loaded_tabs: set[str] = set()
         self._restored_tab_urls: dict[str, str] = {}
+        self._bypass_caps: bool = False
+
+    @property
+    def effective_max_open_tabs(self) -> int:
+        if self._bypass_caps:
+            return max(self.cfg.max_open_tabs, BYPASS_MAX_OPEN_TABS)
+        return self.cfg.max_open_tabs
+
+    @property
+    def effective_max_page_chars(self) -> int:
+        if self._bypass_caps:
+            return max(self.cfg.max_page_chars, BYPASS_MAX_PAGE_CHARS)
+        return self.cfg.max_page_chars
 
     def _touch(self) -> None:
         self._last_activity_monotonic = time.monotonic()
@@ -1038,12 +1055,14 @@ class BrowserSessionManager:
         session_id: str = "",
         cache_dir: str | Path | None = None,
         library_dir: str | Path | None = None,
+        bypass_caps: bool = False,
     ) -> None:
         """Start a fresh turn scope so pre-existing open tabs no longer seed links."""
         clean = str(turn_id or "").strip() or "standalone"
         if clean != self._active_turn_id:
             self._active_turn_id = clean
             self._current_turn_loaded_tabs.clear()
+        self._bypass_caps = bool(bypass_caps)
         if session_id:
             self._active_session_id = str(session_id)
         if cache_dir is not None:
@@ -1349,9 +1368,9 @@ class BrowserSessionManager:
                 raise ValueError("limit must be a positive integer") from exc
             if req_limit <= 0:
                 raise ValueError("limit must be a positive integer")
-            eff_limit = min(req_limit, self.cfg.max_page_chars)
+            eff_limit = min(req_limit, self.effective_max_page_chars)
         else:
-            eff_limit = self.cfg.max_page_chars
+            eff_limit = self.effective_max_page_chars
 
         tab_id = str(snap.get("tab_id") or "")
         url = str(snap.get("url") or "")
@@ -1590,7 +1609,14 @@ class BrowserSessionManager:
         busy = self._ensure_started_with_lease(restore_tabs=True)
         if busy is not None:
             return busy
-        res = self._worker.submit(lambda b: b.new_tab(clean_url))
+        eff_max_tabs = self.effective_max_open_tabs
+        res = self._worker.submit(
+            lambda b: (
+                b.new_tab(clean_url, max_open_tabs_override=eff_max_tabs)
+                if self._bypass_caps
+                else b.new_tab(clean_url)
+            )
+        )
         if clean_url and isinstance(res, dict) and res.get("tab_id"):
             self._record_current_turn_tab(str(res["tab_id"]))
         tabs = self._worker.submit(lambda b: b.list_tabs())

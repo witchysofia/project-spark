@@ -16,11 +16,13 @@ Implements Phase 02a defense-in-depth primitives:
 
 from __future__ import annotations
 
+import datetime as dt
 import json
+import math
 import os
 import re
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from html import escape as html_escape
 from pathlib import Path
@@ -232,6 +234,90 @@ def _parse_injection_scanner_config(raw: Any) -> InjectionScannerConfig:
     )
 
 
+MAX_BROWSING_CAPS_BYPASS_MINUTES: int = 1440
+
+
+def _normalize_utc_dt(now_utc: dt.datetime | None = None) -> dt.datetime:
+    ts = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ts.tzinfo is None:
+        return ts.replace(tzinfo=dt.timezone.utc)
+    return ts.astimezone(dt.timezone.utc)
+
+
+@dataclass(frozen=True)
+class BrowsingCapsBypassConfig:
+    """Optional temporary bypass for per-turn browsing/search/YouTube call, tab, and char caps.
+
+    Hard safety rails (SSRF/localhost blocking, read-only browser network lock, CAPTCHA
+    fail-closed backoff, guest isolation, and daily spend ceilings) ALWAYS remain enforced.
+    """
+
+    enabled: bool = False
+    expires_at_utc: str = ""
+
+    def _parsed_expiry(self) -> dt.datetime | None:
+        raw = str(self.expires_at_utc or "").strip()
+        if not raw:
+            return None
+        try:
+            parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc)
+
+    def is_active(self, now_utc: dt.datetime | None = None) -> bool:
+        if not self.enabled:
+            return False
+        exp = self._parsed_expiry()
+        if exp is None:
+            # Explicit enabled=True with empty expiry -> manual until toggled off.
+            return str(self.expires_at_utc or "").strip() == ""
+        return _normalize_utc_dt(now_utc) < exp
+
+    def remaining_minutes(self, now_utc: dt.datetime | None = None) -> int | None:
+        if not self.is_active(now_utc):
+            return None
+        exp = self._parsed_expiry()
+        if exp is None:
+            return None
+        delta_s = (exp - _normalize_utc_dt(now_utc)).total_seconds()
+        if delta_s <= 0:
+            return 0
+        return max(1, int(math.ceil(delta_s / 60.0)))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "expires_at_utc": str(self.expires_at_utc or "").strip(),
+        }
+
+
+def _parse_browsing_caps_bypass_config(raw: Any) -> BrowsingCapsBypassConfig:
+    if raw is None:
+        return BrowsingCapsBypassConfig()
+    if not isinstance(raw, dict):
+        raise ConfigError("security.json 'browsing_caps_bypass' must be an object")
+    enabled = raw.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ConfigError("security.json 'browsing_caps_bypass.enabled' must be a boolean")
+    raw_exp = raw.get("expires_at_utc", "")
+    if raw_exp is None:
+        raw_exp = ""
+    if not isinstance(raw_exp, str):
+        raise ConfigError("security.json 'browsing_caps_bypass.expires_at_utc' must be a string")
+    clean_exp = raw_exp.strip()
+    if clean_exp:
+        try:
+            dt.datetime.fromisoformat(clean_exp.replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ConfigError(
+                f"security.json 'browsing_caps_bypass.expires_at_utc' is not valid ISO-8601 UTC: {clean_exp!r}"
+            ) from exc
+    return BrowsingCapsBypassConfig(enabled=enabled, expires_at_utc=clean_exp)
+
+
 @dataclass(frozen=True)
 class SecurityConfig:
     taint_write_policy: str = "block"
@@ -242,6 +328,9 @@ class SecurityConfig:
     anomalous_zero_width_threshold: int = 3
     injection_scanner: InjectionScannerConfig = field(
         default_factory=InjectionScannerConfig
+    )
+    browsing_caps_bypass: BrowsingCapsBypassConfig = field(
+        default_factory=BrowsingCapsBypassConfig
     )
 
     def __post_init__(self) -> None:
@@ -337,6 +426,7 @@ def load_security_config(cfg_path: str | Path | None = None) -> SecurityConfig:
         )
 
     scanner_cfg = _parse_injection_scanner_config(raw.get("injection_scanner"))
+    caps_bypass_cfg = _parse_browsing_caps_bypass_config(raw.get("browsing_caps_bypass"))
 
     return SecurityConfig(
         taint_write_policy=policy,
@@ -346,26 +436,22 @@ def load_security_config(cfg_path: str | Path | None = None) -> SecurityConfig:
         pin_connect_ip=pin_connect_ip,
         anomalous_zero_width_threshold=zw_threshold,
         injection_scanner=scanner_cfg,
+        browsing_caps_bypass=caps_bypass_cfg,
     )
 
 
-def set_injection_scanner_enabled(
-    enabled: bool,
+def _update_security_json_atomically(
+    mutator: Callable[[dict[str, Any]], None],
     *,
     cfg_path: str | Path | None = None,
 ) -> SecurityConfig:
-    """Atomically toggle `injection_scanner.enabled` in `config/security.json` (changelog-tracked)."""
     path = resolve_security_config_path(cfg_path)
     raw: dict[str, Any] = {}
     if path.is_file():
         loaded = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             raw = dict(loaded)
-    current = _parse_injection_scanner_config(raw.get("injection_scanner"))
-    updated_scanner = current.to_dict()
-    updated_scanner["enabled"] = bool(enabled)
-    raw["injection_scanner"] = updated_scanner
-
+    mutator(raw)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     try:
@@ -379,6 +465,89 @@ def set_injection_scanner_enabled(
             tmp_path.unlink(missing_ok=True)
         raise
     return load_security_config(path)
+
+
+def set_injection_scanner_enabled(
+    enabled: bool,
+    *,
+    cfg_path: str | Path | None = None,
+) -> SecurityConfig:
+    """Atomically toggle `injection_scanner.enabled` in `config/security.json` (changelog-tracked)."""
+    def _mutate(raw: dict[str, Any]) -> None:
+        current = _parse_injection_scanner_config(raw.get("injection_scanner"))
+        updated_scanner = current.to_dict()
+        updated_scanner["enabled"] = bool(enabled)
+        raw["injection_scanner"] = updated_scanner
+
+    return _update_security_json_atomically(_mutate, cfg_path=cfg_path)
+
+
+def set_url_provenance_allowlist_enabled(
+    enabled: bool,
+    *,
+    cfg_path: str | Path | None = None,
+) -> SecurityConfig:
+    """Atomically toggle `url_provenance_allowlist.enabled` in `config/security.json` (changelog-tracked)."""
+    def _mutate(raw: dict[str, Any]) -> None:
+        existing = raw.get("url_provenance_allowlist")
+        updated = dict(existing) if isinstance(existing, dict) else {}
+        updated["enabled"] = bool(enabled)
+        if "secondary_max_query_chars" not in updated:
+            updated["secondary_max_query_chars"] = 256
+        raw["url_provenance_allowlist"] = updated
+
+    return _update_security_json_atomically(_mutate, cfg_path=cfg_path)
+
+
+def set_taint_write_policy(
+    policy: str,
+    *,
+    cfg_path: str | Path | None = None,
+) -> SecurityConfig:
+    """Atomically update `taint_write_policy` ('block' or 'allow') in `config/security.json` (changelog-tracked)."""
+    clean_policy = str(policy or "").strip().lower()
+    if clean_policy not in _VALID_TAINT_POLICIES:
+        raise ConfigError(
+            f"taint_write_policy must be one of {sorted(_VALID_TAINT_POLICIES)}, got {policy!r}"
+        )
+
+    def _mutate(raw: dict[str, Any]) -> None:
+        raw["taint_write_policy"] = clean_policy
+
+    return _update_security_json_atomically(_mutate, cfg_path=cfg_path)
+
+
+def set_browsing_caps_bypass(
+    *,
+    enabled: bool,
+    duration_minutes: int | None = None,
+    cfg_path: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> SecurityConfig:
+    """Atomically toggle temporary `browsing_caps_bypass` in `config/security.json` (changelog-tracked)."""
+    if enabled and duration_minutes is not None:
+        if (
+            isinstance(duration_minutes, bool)
+            or not isinstance(duration_minutes, int)
+            or duration_minutes < 1
+            or duration_minutes > MAX_BROWSING_CAPS_BYPASS_MINUTES
+        ):
+            raise ConfigError(
+                f"browsing_caps_bypass duration_minutes must be between 1 and {MAX_BROWSING_CAPS_BYPASS_MINUTES}"
+            )
+        exp_iso = (
+            _normalize_utc_dt(now_utc) + dt.timedelta(minutes=duration_minutes)
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    else:
+        exp_iso = ""
+
+    def _mutate(raw: dict[str, Any]) -> None:
+        raw["browsing_caps_bypass"] = {
+            "enabled": bool(enabled),
+            "expires_at_utc": exp_iso if enabled else "",
+        }
+
+    return _update_security_json_atomically(_mutate, cfg_path=cfg_path)
 
 
 @dataclass(frozen=True)

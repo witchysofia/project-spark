@@ -1296,17 +1296,21 @@ FETCH_WEBPAGE_TOOL_SCHEMA: dict[str, Any] = {
 }
 
 
+BYPASS_MAX_FETCH_CHARS: int = 24_000
+
+
 def make_web_search_tool_handler(
     *,
     cfg: WebSearchConfig | None = None,
     cfg_path: str | Path | None = None,
     http_client: httpx.Client | None = None,
+    bypass_caps: bool = False,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     effective_cfg = cfg if cfg is not None else load_web_search_config(cfg_path)
     calls_used = {"count": 0}
 
     def _handler(args: dict[str, Any]) -> dict[str, Any]:
-        if calls_used["count"] >= effective_cfg.max_calls_per_turn:
+        if not bypass_caps and calls_used["count"] >= effective_cfg.max_calls_per_turn:
             return {
                 "ok": False,
                 "error": (
@@ -1344,12 +1348,31 @@ def make_fetch_webpage_tool_handler(
     library_dir: str | Path | None = None,
     session_id: str = "",
     turn_id: str = "",
+    bypass_caps: bool = False,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    effective_cfg = cfg if cfg is not None else load_web_search_config(cfg_path)
+    base_cfg = cfg if cfg is not None else load_web_search_config(cfg_path)
+    effective_cfg = (
+        WebSearchConfig(
+            enabled=base_cfg.enabled,
+            provider=base_cfg.provider,
+            max_results=base_cfg.max_results,
+            timeout_seconds=base_cfg.timeout_seconds,
+            max_calls_per_turn=base_cfg.max_calls_per_turn,
+            fetch_enabled=base_cfg.fetch_enabled,
+            max_fetch_calls_per_turn=base_cfg.max_fetch_calls_per_turn,
+            max_fetch_chars=max(base_cfg.max_fetch_chars, BYPASS_MAX_FETCH_CHARS),
+            allow_guests=base_cfg.allow_guests,
+            allow_permanent_users=base_cfg.allow_permanent_users,
+            searxng_base_url=base_cfg.searxng_base_url,
+            brave_api_key_env=base_cfg.brave_api_key_env,
+        )
+        if bypass_caps
+        else base_cfg
+    )
     calls_used = {"count": 0}
 
     def _handler(args: dict[str, Any]) -> dict[str, Any]:
-        if calls_used["count"] >= effective_cfg.max_fetch_calls_per_turn:
+        if not bypass_caps and calls_used["count"] >= effective_cfg.max_fetch_calls_per_turn:
             return {
                 "ok": False,
                 "error": (

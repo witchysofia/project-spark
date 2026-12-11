@@ -1788,6 +1788,7 @@ def _make_default_tool_handlers(
     url_allowlist: UrlProvenanceAllowlist | None = None,
     turn_taint: TurnTaintState | None = None,
     security_cfg: SecurityConfig | None = None,
+    browsing_caps_bypassed: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Callable[[dict[str, Any]], dict[str, Any]]]]:
     def _handle_load_block(args: dict[str, Any]) -> dict[str, Any]:
         return load_block(
@@ -2099,6 +2100,7 @@ def _make_default_tool_handlers(
                 library_dir=library_dir,
                 session_id=session_id,
                 turn_id=turn_id,
+                bypass_caps=browsing_caps_bypassed,
                 now_fn=now_fn,
             )
             if supports_video:
@@ -2113,6 +2115,7 @@ def _make_default_tool_handlers(
                     session_id=session_id,
                     turn_id=turn_id,
                     calls_used=direct_video_calls_used,
+                    bypass_caps=browsing_caps_bypassed,
                     now_fn=now_fn,
                 )
                 schemas.append(REWATCH_YOUTUBE_TOOL_SCHEMA)
@@ -2126,6 +2129,7 @@ def _make_default_tool_handlers(
                     session_id=session_id,
                     turn_id=turn_id,
                     calls_used=direct_video_calls_used,
+                    bypass_caps=browsing_caps_bypassed,
                     now_fn=now_fn,
                 )
             if supports_vision:
@@ -2137,6 +2141,7 @@ def _make_default_tool_handlers(
                     logs_dir=logs_dir,
                     session_id=session_id,
                     turn_id=turn_id,
+                    bypass_caps=browsing_caps_bypassed,
                     frame_fetcher=youtube_frame_fetcher,
                     now_fn=now_fn,
                 )
@@ -2223,6 +2228,7 @@ def _make_default_tool_handlers(
                 session_id=session_id,
                 cache_dir=cache_dir,
                 library_dir=library_dir,
+                bypass_caps=browsing_caps_bypassed,
             )
             raw_browser_handlers = make_browser_tool_handlers(
                 manager=browser_mgr,
@@ -2522,11 +2528,13 @@ def _make_default_tool_handlers(
     except Exception:
         ws_cfg = None
     if ws_cfg is not None and ws_cfg.enabled and _speaker_may_use_web_tools(speaker, ws_cfg):
+        primary_cap_bypass = bool(browsing_caps_bypassed and speaker.is_primary)
         schemas.append(WEB_SEARCH_TOOL_SCHEMA)
         handlers["web_search"] = _wrap_web_search_with_scanner(
             make_web_search_tool_handler(
                 cfg=ws_cfg,
                 http_client=web_search_http_client,
+                bypass_caps=primary_cap_bypass,
             )
         )
         if ws_cfg.fetch_enabled:
@@ -2541,6 +2549,7 @@ def _make_default_tool_handlers(
                     library_dir=library_dir,
                     session_id=session_id,
                     turn_id=turn_id,
+                    bypass_caps=primary_cap_bypass,
                 )
             )
 
@@ -3408,13 +3417,24 @@ def run_turn(
                 now_utc=turn_now_utc,
             )
 
-        # A0-5a: Always-on URL provenance allowlist + per-turn voice-laundering taint tracker.
+        # A0-5a: Per-turn URL provenance allowlist (flippable per entity for primary turns via
+        # `security.json -> url_provenance_allowlist.enabled`; ALWAYS enforced for non-primary turns;
+        # SSRF/localhost checks remain unconditional) + voice-laundering taint tracker + optional
+        # temporary browsing caps bypass (`security.json -> browsing_caps_bypass`).
         security_cfg = load_security_config(security_cfg_path)
-        url_allowlist = _build_turn_url_allowlist(
-            current_user_prompt=last_user_prompt,
-            security_cfg=security_cfg,
-            library_dir=library_dir,
-            data_dir=base_data_dir,
+        url_allowlist = (
+            _build_turn_url_allowlist(
+                current_user_prompt=last_user_prompt,
+                security_cfg=security_cfg,
+                library_dir=library_dir,
+                data_dir=base_data_dir,
+            )
+            if (security_cfg.allowlist_enabled or not active_speaker.is_primary)
+            else None
+        )
+        browsing_caps_bypassed = (
+            active_speaker.is_primary
+            and security_cfg.browsing_caps_bypass.is_active(turn_now_utc)
         )
         taint_state = TurnTaintState()
 
@@ -3456,6 +3476,7 @@ def run_turn(
             url_allowlist=url_allowlist,
             turn_taint=taint_state,
             security_cfg=security_cfg,
+            browsing_caps_bypassed=browsing_caps_bypassed,
             client=llm,
             models_cfg=cfg,
             now_fn=clock_fn,

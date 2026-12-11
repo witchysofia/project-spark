@@ -841,13 +841,14 @@ def make_secondhand_youtube_summary_tool_handler(
     session_id: str = "",
     turn_id: str = "",
     max_calls_per_turn: int = DEFAULT_YOUTUBE_MAX_CALLS_PER_TURN,
+    bypass_caps: bool = False,
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     calls_used = {"count": 0}
     cap = max(1, int(max_calls_per_turn))
 
     def _handler(args: dict[str, Any]) -> dict[str, Any]:
-        if calls_used["count"] >= cap:
+        if not bypass_caps and calls_used["count"] >= cap:
             return {
                 "ok": False,
                 "status": "refused",
@@ -1120,13 +1121,14 @@ def make_direct_watch_youtube_tool_handler(
     turn_id: str = "",
     max_calls_per_turn: int = DEFAULT_DIRECT_YOUTUBE_MAX_CALLS_PER_TURN,
     calls_used: dict[str, int] | None = None,
+    bypass_caps: bool = False,
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     counter = calls_used if calls_used is not None else {"count": 0}
     cap = max(1, int(max_calls_per_turn))
 
     def _handler(args: dict[str, Any]) -> dict[str, Any]:
-        if counter["count"] >= cap:
+        if not bypass_caps and counter["count"] >= cap:
             return {
                 "ok": False,
                 "status": "refused",
@@ -1388,13 +1390,14 @@ def make_rewatch_youtube_tool_handler(
     turn_id: str = "",
     max_calls_per_turn: int = DEFAULT_DIRECT_YOUTUBE_MAX_CALLS_PER_TURN,
     calls_used: dict[str, int] | None = None,
+    bypass_caps: bool = False,
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     counter = calls_used if calls_used is not None else {"count": 0}
     cap = max(1, int(max_calls_per_turn))
 
     def _handler(args: dict[str, Any]) -> dict[str, Any]:
-        if counter["count"] >= cap:
+        if not bypass_caps and counter["count"] >= cap:
             return {
                 "ok": False,
                 "status": "refused",
@@ -1873,6 +1876,7 @@ def make_capture_youtube_frame_tool_handler(
     session_id: str = "",
     turn_id: str = "",
     max_calls_per_turn: int = DEFAULT_YOUTUBE_FRAME_MAX_CALLS_PER_TURN,
+    bypass_caps: bool = False,
     frame_fetcher: Callable[..., dict[str, Any]] | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
@@ -1880,7 +1884,7 @@ def make_capture_youtube_frame_tool_handler(
     cap = max(1, int(max_calls_per_turn))
 
     def _handler(args: dict[str, Any]) -> dict[str, Any]:
-        if calls_used["count"] >= cap:
+        if not bypass_caps and calls_used["count"] >= cap:
             return {
                 "ok": False,
                 "status": "refused",

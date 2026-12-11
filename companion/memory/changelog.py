@@ -300,6 +300,7 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
         fetch_ssrf = raw.get("fetch_ssrf")
         uni_san = raw.get("unicode_sanitizer")
         scanner = raw.get("injection_scanner")
+        caps_bypass = raw.get("browsing_caps_bypass")
         return {
             "taint_write_policy": raw.get("taint_write_policy", "block_live_allow_drafts"),
             "url_provenance_allowlist": (
@@ -338,6 +339,14 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
                 }
                 if isinstance(scanner, dict)
                 else {}
+            ),
+            "browsing_caps_bypass": (
+                {
+                    "enabled": bool(caps_bypass.get("enabled", False)),
+                    "expires_at_utc": str(caps_bypass.get("expires_at_utc") or ""),
+                }
+                if isinstance(caps_bypass, dict)
+                else {"enabled": False, "expires_at_utc": ""}
             ),
         }
     if filename == "browser.json":

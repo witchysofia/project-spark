@@ -18,5 +18,9 @@
     "chunk_chars": 4000,
     "max_chunks": 4,
     "audit_log_enabled": true
+  },
+  "browsing_caps_bypass": {
+    "enabled": false,
+    "expires_at_utc": ""
   }
 }
