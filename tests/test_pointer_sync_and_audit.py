@@ -10,8 +10,13 @@ import math
 from pathlib import Path
 from typing import Any
 
+from companion.auth import SpeakerIdentity
 from companion.config import ModelsConfig, ModelTierConfig
-from companion.engine.turn_loop import run_turn
+from companion.engine.turn_loop import (
+    _build_runtime_inventory,
+    _make_block_filter,
+    run_turn,
+)
 from companion.guards.db import create_session, create_turn, open_turns_db
 from companion.llm.client import StreamChunk, ToolCall
 from companion.logging_store import read_logs
@@ -566,3 +571,232 @@ def test_vector_store_logs_warning_on_embedding_dimension_mismatch(tmp_path: Pat
     msgs = [str(ev.get("message", "")) for ev in logs["companion_events"]]
     assert any("query_visible_stm skipped 1 row(s)" in m for m in msgs)
     assert any("query_visible_ltm skipped 1 row(s)" in m for m in msgs)
+
+
+def test_runtime_inventory_loud_cue_router_and_library_pointers_lines(tmp_path: Path) -> None:
+    """Block 3 emits explicit cue_router & library_pointers lines for primary turns only."""
+    from companion.memory.router import CueAutoLoadItem, CueIndexLoadResult, load_effective_cue_entries
+    from companion.memory.shelf import load_shelf
+
+    shelf_dir = tmp_path / "shelf"
+    lib_dir = tmp_path / "library"
+    vectors_db = tmp_path / "memory_vectors.sqlite"
+    materialize_starter_shelf(shelf_dir)
+    (lib_dir / "people").mkdir(parents=True)
+    (lib_dir / "interests.json").write_text(
+        json.dumps(
+            {
+                "id": "interests",
+                "summary": "Interests",
+                "cues": ["music"],
+                "claims": [
+                    {"id": "i-1", "text": "Polyphony.", "evidence": "TOLD", "status": "active"},
+                    {"id": "i-2", "text": "Kepler orbits.", "evidence": "TOLD", "status": "active"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg_path = tmp_path / "companion.json"
+    cfg_path.write_text(
+        json.dumps({"name": "Morgana", "primary_username": "sofia", "primary_display_name": "Sofia"}),
+        encoding="utf-8",
+    )
+    shelf = load_shelf(shelf_dir=shelf_dir, companion_cfg_path=cfg_path)
+    primary = SpeakerIdentity(username="sofia", display_name="Sofia", is_primary=True)
+    guest = SpeakerIdentity(username="guest_x", display_name="Guest", is_primary=False)
+    now_dt = dt.datetime(2026, 12, 11, 21, 0, tzinfo=dt.timezone.utc)
+
+    # Seed ONLY 1 of 2 active claims into memory_vectors.sqlite -> MUST show UNINDEXED warning!
+    vcon = open_vectors_db(vectors_db)
+    try:
+        insert_ltm_memory(
+            vcon,
+            memory_id="ltm_interests_i-1",
+            kind="library_pointer",
+            owner_scope="sofia",
+            visibility="shared",
+            text="[interests / i-1] Polyphony.",
+            vector=_unit_vec(0),
+            embedding_model="embed-v1",
+            source_block_id="interests",
+            source_claim_id="i-1",
+        )
+    finally:
+        vcon.close()
+
+    cue_ok = load_effective_cue_entries(shelf_dir=shelf_dir, library_dir=lib_dir)
+    inv_zero = _build_runtime_inventory(
+        now_utc=now_dt,
+        active_tools=[],
+        shelf=shelf,
+        chip_id="cheap",
+        model="test-model",
+        speaker=primary,
+        block_filter=_make_block_filter(primary),
+        library_dir=lib_dir,
+        drafts_dir=tmp_path / "drafts",
+        suggestions_dir=tmp_path / "suggestions",
+        carryover_path=tmp_path / "carryover.json",
+        cue_load_result=cue_ok,
+        matched_cues=[],
+        vectors_db_path=vectors_db,
+    )
+    assert "cue_router: ok (" in inv_zero
+    assert "matched=0)" in inv_zero
+    assert "library_pointers: 1/2 active (50%) [WARNING: 1 UNINDEXED" in inv_zero
+
+    # Broken cue index MUST surface ERROR loudly instead of looking like zero matches!
+    cue_err = CueIndexLoadResult(
+        entries=(),
+        status="error",
+        source="none",
+        total_blocks=1,
+        routable_blocks=0,
+        error="cue routing unavailable: cue_index.md missing and 0 blocks declare JSON cues",
+    )
+    inv_err = _build_runtime_inventory(
+        now_utc=now_dt,
+        active_tools=[],
+        shelf=shelf,
+        chip_id="cheap",
+        model="test-model",
+        speaker=primary,
+        block_filter=_make_block_filter(primary),
+        library_dir=lib_dir,
+        drafts_dir=tmp_path / "drafts",
+        suggestions_dir=tmp_path / "suggestions",
+        carryover_path=tmp_path / "carryover.json",
+        cue_load_result=cue_err,
+        matched_cues=[
+            CueAutoLoadItem(id="interests", matched_cues=("music",), score=5.0, loaded=True, summary="Interests", match_arm="deterministic"),
+            CueAutoLoadItem(id="wants", matched_cues=(), score=0.8, loaded=False, summary="Wants", match_arm="semantic", semantic_cosine=0.8),
+        ],
+        vectors_db_path=vectors_db,
+    )
+    assert "cue_router: ERROR (cue routing unavailable" in inv_err
+
+    # Sync second claim -> 100% healthy, and verify matched breakdown formatting!
+    vcon = open_vectors_db(vectors_db)
+    try:
+        sync_library_pointers_to_ltm(
+            vcon,
+            library_dir=lib_dir,
+            shelf_dir=shelf_dir,
+            embedding_client=ScriptedEmbeddingClient(default_vector=_unit_vec(0), model="embed-v1"),
+            primary_username="sofia",
+        )
+    finally:
+        vcon.close()
+
+    inv_healthy = _build_runtime_inventory(
+        now_utc=now_dt,
+        active_tools=[],
+        shelf=shelf,
+        chip_id="cheap",
+        model="test-model",
+        speaker=primary,
+        block_filter=_make_block_filter(primary),
+        library_dir=lib_dir,
+        drafts_dir=tmp_path / "drafts",
+        suggestions_dir=tmp_path / "suggestions",
+        carryover_path=tmp_path / "carryover.json",
+        cue_load_result=cue_ok,
+        matched_cues=[
+            CueAutoLoadItem(id="interests", matched_cues=("music",), score=5.0, loaded=True, summary="Interests", match_arm="deterministic"),
+            CueAutoLoadItem(id="wants", matched_cues=(), score=0.8, loaded=False, summary="Wants", match_arm="semantic", semantic_cosine=0.8),
+        ],
+        vectors_db_path=vectors_db,
+    )
+    assert "matched=2 [det=1, sem=1; loaded=1, hinted=1]" in inv_healthy
+    assert "library_pointers: 2/2 active (100%)" in inv_healthy
+
+    # Guest isolation: guests MUST NOT see cue_router or library_pointers lines!
+    inv_guest = _build_runtime_inventory(
+        now_utc=now_dt,
+        active_tools=[],
+        shelf=shelf,
+        chip_id="cheap",
+        model="test-model",
+        speaker=guest,
+        block_filter=_make_block_filter(guest),
+        library_dir=lib_dir,
+        drafts_dir=tmp_path / "drafts",
+        suggestions_dir=tmp_path / "suggestions",
+        carryover_path=tmp_path / "carryover.json",
+        cue_load_result=cue_ok,
+        matched_cues=[],
+        vectors_db_path=vectors_db,
+    )
+    assert "cue_router:" not in inv_guest
+    assert "library_pointers:" not in inv_guest
+
+
+def test_ui_vector_health_coverage_and_sync_library_pointers_primary_only(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """Reflection drawer shows Library pointer coverage and primary-only Sync Library Pointers works."""
+    from django.conf import settings
+    from django.contrib.auth import get_user_model
+    from django.test import Client
+
+    data_dir = tmp_path / "data"
+    materialize_starter_shelf(data_dir / "shelf")
+    (data_dir / "library" / "people").mkdir(parents=True)
+    (data_dir / "library" / "interests.json").write_text(
+        json.dumps(
+            {
+                "id": "interests",
+                "summary": "Interests",
+                "cues": ["astronomy"],
+                "claims": [
+                    {"id": "i-1", "text": "Orbital resonance.", "evidence": "TOLD", "status": "active"},
+                    {"id": "i-2", "text": "Polyphonic music.", "evidence": "TOLD", "status": "active"},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(settings, "COMPANION_DATA_DIR", data_dir)
+
+    # Pre-create empty vector DB so Vector Health card shows 0/2 unindexed before sync.
+    vcon = open_vectors_db(data_dir / "db" / "memory_vectors.sqlite")
+    vcon.close()
+
+    import companion.memory.embeddings as emb_mod
+
+    monkeypatch.setattr(
+        emb_mod,
+        "EmbeddingClient",
+        lambda *a, **kw: ScriptedEmbeddingClient(default_vector=_unit_vec(2), model="embed-v1"),
+    )
+
+    User = get_user_model()
+    primary, _ = User.objects.get_or_create(username="sofia")
+    primary.set_password("pw123456")
+    primary.save()
+    guest, _ = User.objects.get_or_create(username="guest_vec_sync")
+    guest.set_password("pw123456")
+    guest.save()
+
+    guest_client = Client()
+    assert guest_client.login(username="guest_vec_sync", password="pw123456")
+    assert guest_client.post("/reflection/vectors/sync-pointers/").status_code == 403
+
+    primary_client = Client()
+    assert primary_client.login(username="sofia", password="pw123456")
+
+    r_before = primary_client.get("/drawers/reflection/?section=memory")
+    assert r_before.status_code == 200
+    html_before = r_before.content.decode("utf-8")
+    assert "0/2 (0%)" in html_before
+    assert "2 unindexed" in html_before
+    assert "Sync Library Pointers" in html_before
+
+    r_sync = primary_client.post("/reflection/vectors/sync-pointers/", {"section": "memory"})
+    assert r_sync.status_code == 200
+    html_after = r_sync.content.decode("utf-8")
+    assert "2 claim pointer(s) synced" in html_after
+    assert "2/2 (100%)" in html_after
+

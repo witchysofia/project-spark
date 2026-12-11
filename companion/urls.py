@@ -128,6 +128,11 @@ _ROOM_ROUTE_SPECS: tuple[tuple[str, Callable[..., Any], str], ...] = (
         "set_presence_override",
     ),
     (
+        "reflection/vectors/sync-pointers/",
+        views.sync_library_pointers_view,
+        "sync_library_pointers",
+    ),
+    (
         "reflection/security/toggle-scanner/",
         views.toggle_injection_scanner_view,
         "toggle_injection_scanner",

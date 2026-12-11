@@ -1143,6 +1143,9 @@ def _build_runtime_inventory(
     thinking_dir: str | Path | None = None,
     scratchpad_debug: bool = False,
     scratchpad_stats: dict[str, Any] | None = None,
+    cue_load_result: Any | None = None,
+    matched_cues: Sequence[Any] = (),
+    vectors_db_path: str | Path | None = None,
 ) -> str:
     """Build a `[RUNTIME INVENTORY]` snapshot (measured once at turn start in Block 3)."""
     utc_dt = (
@@ -1212,6 +1215,94 @@ def _build_runtime_inventory(
             lines.append(f"carryover_pad: {pad_items}/{MAX_CARRYOVER_ITEMS}")
         except Exception:
             lines.append("carryover_pad: unavailable")
+        if cue_load_result is not None:
+            try:
+                det_n = sum(
+                    1
+                    for item in matched_cues
+                    if getattr(item, "match_arm", "deterministic") in ("deterministic", "both")
+                )
+                sem_n = sum(
+                    1
+                    for item in matched_cues
+                    if getattr(item, "match_arm", "deterministic") in ("semantic", "both")
+                )
+                loaded_n = sum(1 for item in matched_cues if getattr(item, "loaded", False))
+                hinted_n = max(0, len(matched_cues) - loaded_n)
+                match_str = (
+                    "matched=0"
+                    if not matched_cues
+                    else (
+                        f"matched={len(matched_cues)} "
+                        f"[det={det_n}, sem={sem_n}; loaded={loaded_n}, hinted={hinted_n}]"
+                    )
+                )
+                if cue_load_result.status == "error":
+                    lines.append(f"cue_router: ERROR ({cue_load_result.error})")
+                else:
+                    unconf = len(cue_load_result.unconfigured_blocks)
+                    extra = f"; unconfigured={unconf}" if unconf > 0 else ""
+                    if cue_load_result.failed_blocks:
+                        extra += f"; unreadable={len(cue_load_result.failed_blocks)}"
+                    status_lbl = "DEGRADED" if cue_load_result.status == "degraded" else "ok"
+                    lines.append(
+                        f"cue_router: {status_lbl} "
+                        f"({cue_load_result.routable_blocks}/{cue_load_result.total_blocks} routable "
+                        f"via {cue_load_result.source}; {match_str}{extra})"
+                    )
+            except Exception:
+                lines.append("cue_router: unavailable")
+        if vectors_db_path is not None:
+            try:
+                from companion.memory.library import list_library_blocks_safe
+                from companion.memory.vector_store import open_vectors_db
+
+                disk_blocks, failed_disk = list_library_blocks_safe(
+                    library_dir=library_dir,
+                    include_people=True,
+                )
+                disk_active = sum(
+                    1 for b in disk_blocks for c in b.claims if c.status == "active"
+                )
+                vpath = Path(vectors_db_path)
+                if not vpath.is_file():
+                    if disk_active > 0:
+                        lines.append(
+                            f"library_pointers: 0/{disk_active} active (vector store not initialized)"
+                        )
+                    else:
+                        lines.append("library_pointers: 0/0 active")
+                else:
+                    vcon_ro = open_vectors_db(vpath, readonly=True)
+                    try:
+                        ptr_active = int(
+                            vcon_ro.execute(
+                                "SELECT COUNT(*) FROM ltm_memories "
+                                "WHERE status = 'active' "
+                                "  AND source_block_id != '' AND source_claim_id != '' "
+                                "  AND kind IN ('library_pointer', 'mistake_pointer', 'belief_pointer')"
+                            ).fetchone()[0]
+                        )
+                    finally:
+                        vcon_ro.close()
+                    missing_ptrs = max(0, disk_active - ptr_active)
+                    fail_note = (
+                        f"; {len(failed_disk)} unreadable block(s)" if failed_disk else ""
+                    )
+                    if disk_active == 0:
+                        lines.append(f"library_pointers: {ptr_active}/0 active{fail_note}")
+                    elif missing_ptrs == 0:
+                        lines.append(
+                            f"library_pointers: {ptr_active}/{disk_active} active (100%{fail_note})"
+                        )
+                    else:
+                        pct = int(round((ptr_active / disk_active) * 100.0))
+                        lines.append(
+                            f"library_pointers: {ptr_active}/{disk_active} active ({pct}%) "
+                            f"[WARNING: {missing_ptrs} UNINDEXED — backfill/sync needed{fail_note}]"
+                        )
+            except Exception:
+                lines.append("library_pointers: unavailable")
         try:
             eff_b_state_path = (
                 Path(browser_state_path)
@@ -3669,6 +3760,9 @@ def run_turn(
             thinking_dir=effective_thinking_dir,
             scratchpad_debug=effective_scratchpad_debug,
             scratchpad_stats=scratchpad_stats,
+            cue_load_result=cue_load_result,
+            matched_cues=matched_cues,
+            vectors_db_path=effective_vectors_db_path,
         )
 
         # Log native_thinking_debug state initialization / transitions with turn_id (`sug_8de7196616dd`).

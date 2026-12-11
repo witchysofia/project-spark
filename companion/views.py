@@ -3016,10 +3016,25 @@ def _read_vector_health_summary() -> dict[str, Any]:
         "available": False,
         "stm_count": 0,
         "active_ltm_count": 0,
+        "active_pointers": 0,
+        "disk_active_claims": 0,
+        "unindexed_claims": 0,
+        "coverage_pct": 100,
+        "cue_descriptor_count": 0,
+        "last_pointer_created_utc": "",
         "contradiction_links": 0,
         "aged_contradictions_14d": 0,
         "last_nrem": None,
     }
+    try:
+        from companion.memory.library import list_library_blocks_safe
+
+        disk_blocks, _ = list_library_blocks_safe(include_people=True)
+        summary["disk_active_claims"] = sum(
+            1 for b in disk_blocks for c in b.claims if c.status == "active"
+        )
+    except Exception:
+        pass
     try:
         vcon = open_vectors_db(readonly=True)
         try:
@@ -3028,6 +3043,29 @@ def _read_vector_health_summary() -> dict[str, Any]:
             summary["active_ltm_count"] = int(
                 vcon.execute("SELECT COUNT(*) FROM ltm_memories WHERE status = 'active'").fetchone()[0]
             )
+            summary["active_pointers"] = int(
+                vcon.execute(
+                    "SELECT COUNT(*) FROM ltm_memories "
+                    "WHERE status = 'active' AND source_block_id != '' AND source_claim_id != '' "
+                    "  AND kind IN ('library_pointer', 'mistake_pointer', 'belief_pointer')"
+                ).fetchone()[0]
+            )
+            summary["cue_descriptor_count"] = int(
+                vcon.execute(
+                    "SELECT COUNT(*) FROM ltm_memories "
+                    "WHERE status = 'active' AND kind = 'cue_descriptor'"
+                ).fetchone()[0]
+            )
+            last_ptr_row = vcon.execute(
+                "SELECT MAX(created_at_utc) FROM ltm_memories "
+                "WHERE status = 'active' AND source_block_id != '' AND source_claim_id != '' "
+                "  AND kind IN ('library_pointer', 'mistake_pointer', 'belief_pointer')"
+            ).fetchone()
+            summary["last_pointer_created_utc"] = str((last_ptr_row[0] if last_ptr_row else "") or "")
+            disk_n = int(summary["disk_active_claims"])
+            ptr_n = int(summary["active_pointers"])
+            summary["unindexed_claims"] = max(0, disk_n - ptr_n)
+            summary["coverage_pct"] = int(round((ptr_n / disk_n) * 100.0)) if disk_n > 0 else 100
             summary["contradiction_links"] = int(
                 vcon.execute(
                     "SELECT COUNT(*) FROM ltm_links WHERE link_type = 'contradicts'"
@@ -3810,6 +3848,69 @@ def toggle_injection_scanner_view(request: HttpRequest) -> HttpResponse:
         )
     except Exception as exc:
         error = str(exc)
+
+    ctx = _reflection_drawer_context(notice=notice, error=error)
+    section = (request.POST.get("section") or "").strip().lower()
+    if section in {"all", "pulses", "memory", "audit", "security"}:
+        ctx["reflection_section"] = section
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        ctx,
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def sync_library_pointers_view(request: HttpRequest) -> HttpResponse:
+    """1-click primary-user sync of Tier 2 library pointers + cue descriptors into memory_vectors.sqlite."""
+    notice = ""
+    error = ""
+    try:
+        from companion.memory.associative import sync_library_pointers_to_ltm
+        from companion.memory.embeddings import EmbeddingClient
+
+        cfg = load_companion_config()
+        vcon = open_vectors_db()
+        try:
+            res = sync_library_pointers_to_ltm(
+                vcon,
+                embedding_client=EmbeddingClient(allow_fallback=False),
+                primary_username=cfg.primary_username,
+            )
+        finally:
+            vcon.close()
+        failed_n = len(res.get("failed_blocks") or [])
+        notice = (
+            f"Library pointer sync complete: {int(res.get('synced', 0))} claim pointer(s) synced, "
+            f"{int(res.get('cue_descriptors_synced', 0))} cue descriptor(s) synced, "
+            f"{int(res.get('skipped_unchanged', 0))} unchanged, "
+            f"{int(res.get('archived_stale', 0))} archived."
+        )
+        if failed_n:
+            notice += f" ({failed_n} unreadable block(s); archive pass skipped safely.)"
+        log_companion_event(
+            category="memory",
+            level="warning" if failed_n else "info",
+            message=notice,
+            detail={
+                "source": "ui_sync_library_pointers",
+                "synced": int(res.get("synced", 0)),
+                "cue_descriptors_synced": int(res.get("cue_descriptors_synced", 0)),
+                "skipped_unchanged": int(res.get("skipped_unchanged", 0)),
+                "archived_stale": int(res.get("archived_stale", 0)),
+                "failed_blocks": res.get("failed_blocks") or [],
+            },
+        )
+    except Exception as exc:
+        error = f"Library pointer sync failed: {type(exc).__name__}: {exc}"
+        log_companion_event(
+            category="memory",
+            level="warning",
+            message=error,
+            detail={"source": "ui_sync_library_pointers", "error": str(exc)},
+        )
 
     ctx = _reflection_drawer_context(notice=notice, error=error)
     section = (request.POST.get("section") or "").strip().lower()
