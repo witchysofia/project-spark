@@ -132,6 +132,21 @@ _ROOM_ROUTE_SPECS: tuple[tuple[str, Callable[..., Any], str], ...] = (
         views.toggle_injection_scanner_view,
         "toggle_injection_scanner",
     ),
+    (
+        "reflection/security/toggle-url-allowlist/",
+        views.toggle_url_allowlist_view,
+        "toggle_url_allowlist",
+    ),
+    (
+        "reflection/security/toggle-taint-policy/",
+        views.toggle_taint_write_policy_view,
+        "toggle_taint_write_policy",
+    ),
+    (
+        "reflection/security/browsing-caps/",
+        views.toggle_browsing_caps_bypass_view,
+        "toggle_browsing_caps_bypass",
+    ),
     ("drawers/mailbox/", views.drawer_mailbox_view, "drawer_mailbox"),
     ("mailbox/inbound/receive/", views.receive_mailbox_inbound_view, "receive_mailbox_inbound"),
     (

@@ -98,11 +98,139 @@
       style="margin: 0;"
     >
       {% csrf_token %}
+      <input type="hidden" name="section" value="{{ reflection_section|default:'security' }}">
       <input type="hidden" name="enabled" value="{% if scanner_enabled %}false{% else %}true{% endif %}">
       <button type="submit" class="btn btn-small {% if scanner_enabled %}btn-primary{% endif %}">
         {% if scanner_enabled %}Scanner: ON (Turn Off){% else %}Scanner: OFF (Turn On){% endif %}
       </button>
     </form>
+  </div>
+</div>
+
+<div class="card" id="browsing-security-controls-card" style="margin-top: 6px;">
+  <div class="section-label" style="margin-bottom: 6px;">Browsing &amp; Taint Controls (Per-Entity)</div>
+
+  <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px; padding-top: 4px; border-top: 1px solid var(--border-dim);">
+    <div>
+      <div style="font-size: 0.78rem; font-weight: 600;">URL Provenance Allowlist</div>
+      <div style="font-size: 0.72rem; color: var(--text-faint);">
+        {% if allowlist_enabled %}
+          <span class="badge pulse-badge-green">ON</span> Prompt, search, &amp; reviewed bookmarks only.
+        {% else %}
+          <span class="badge is-warn">OFF</span> Free public URL navigation (SSRF/localhost still blocked).
+        {% endif %}
+      </div>
+    </div>
+    <form
+      method="post"
+      action="{% room_url 'toggle_url_allowlist' %}"
+      hx-post="{% room_url 'toggle_url_allowlist' %}"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+      style="margin: 0;"
+    >
+      {% csrf_token %}
+      <input type="hidden" name="section" value="{{ reflection_section|default:'security' }}">
+      <input type="hidden" name="enabled" value="{% if allowlist_enabled %}false{% else %}true{% endif %}">
+      <button type="submit" class="btn btn-small {% if not allowlist_enabled %}btn-primary{% endif %}">
+        {% if allowlist_enabled %}Allow Free URLs{% else %}Restore Allowlist{% endif %}
+      </button>
+    </form>
+  </div>
+
+  <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px; padding-top: 6px; margin-top: 6px; border-top: 1px solid var(--border-dim);">
+    <div>
+      <div style="font-size: 0.78rem; font-weight: 600;">Taint Write Policy</div>
+      <div style="font-size: 0.72rem; color: var(--text-faint);">
+        {% if taint_write_policy == "allow" %}
+          <span class="badge is-warn">ALLOW</span> Direct memory/thread writes allowed on web-tainted turns.
+        {% else %}
+          <span class="badge pulse-badge-green">BLOCK</span> Live writes blocked after external web/video reads.
+        {% endif %}
+      </div>
+    </div>
+    <form
+      method="post"
+      action="{% room_url 'toggle_taint_write_policy' %}"
+      hx-post="{% room_url 'toggle_taint_write_policy' %}"
+      hx-target="#drawer-content"
+      hx-swap="innerHTML"
+      style="margin: 0;"
+    >
+      {% csrf_token %}
+      <input type="hidden" name="section" value="{{ reflection_section|default:'security' }}">
+      <input type="hidden" name="policy" value="{% if taint_write_policy == 'allow' %}block{% else %}allow{% endif %}">
+      <button type="submit" class="btn btn-small {% if taint_write_policy == 'allow' %}btn-primary{% endif %}">
+        {% if taint_write_policy == "allow" %}Restore Block{% else %}Allow Writes{% endif %}
+      </button>
+    </form>
+  </div>
+
+  <div style="padding-top: 6px; margin-top: 6px; border-top: 1px solid var(--border-dim);">
+    <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px;">
+      <div>
+        <div style="font-size: 0.78rem; font-weight: 600;">Temporary Browsing Caps Bypass</div>
+        <div style="font-size: 0.72rem; color: var(--text-faint);">
+          {% if browsing_caps_bypass_active %}
+            <span class="badge is-warn">BYPASSED{% if browsing_caps_bypass_remaining_min %} &middot; {{ browsing_caps_bypass_remaining_min }}m left{% else %} &middot; manual{% endif %}</span>
+            Per-turn search/fetch/YouTube calls unlocked; tabs 32, page 36k, fetch 24k.
+          {% else %}
+            <span class="badge">Caps Active</span>
+            Temporarily lift per-turn web/fetch/YouTube call, tab, &amp; char caps.
+          {% endif %}
+        </div>
+      </div>
+      {% if browsing_caps_bypass_active %}
+      <form
+        method="post"
+        action="{% room_url 'toggle_browsing_caps_bypass' %}"
+        hx-post="{% room_url 'toggle_browsing_caps_bypass' %}"
+        hx-target="#drawer-content"
+        hx-swap="innerHTML"
+        style="margin: 0;"
+      >
+        {% csrf_token %}
+        <input type="hidden" name="section" value="{{ reflection_section|default:'security' }}">
+        <input type="hidden" name="action" value="disable">
+        <button type="submit" class="btn btn-small btn-primary">Restore Caps Now</button>
+      </form>
+      {% endif %}
+    </div>
+    {% if not browsing_caps_bypass_active %}
+    <div style="display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px;">
+      <form method="post" action="{% room_url 'toggle_browsing_caps_bypass' %}" hx-post="{% room_url 'toggle_browsing_caps_bypass' %}" hx-target="#drawer-content" hx-swap="innerHTML" style="margin: 0;">
+        {% csrf_token %}
+        <input type="hidden" name="section" value="{{ reflection_section|default:'security' }}">
+        <input type="hidden" name="action" value="enable">
+        <input type="hidden" name="duration_minutes" value="30">
+        <button type="submit" class="btn btn-small">Bypass 30m</button>
+      </form>
+      <form method="post" action="{% room_url 'toggle_browsing_caps_bypass' %}" hx-post="{% room_url 'toggle_browsing_caps_bypass' %}" hx-target="#drawer-content" hx-swap="innerHTML" style="margin: 0;">
+        {% csrf_token %}
+        <input type="hidden" name="section" value="{{ reflection_section|default:'security' }}">
+        <input type="hidden" name="action" value="enable">
+        <input type="hidden" name="duration_minutes" value="60">
+        <button type="submit" class="btn btn-small">Bypass 1h</button>
+      </form>
+      <form method="post" action="{% room_url 'toggle_browsing_caps_bypass' %}" hx-post="{% room_url 'toggle_browsing_caps_bypass' %}" hx-target="#drawer-content" hx-swap="innerHTML" style="margin: 0;">
+        {% csrf_token %}
+        <input type="hidden" name="section" value="{{ reflection_section|default:'security' }}">
+        <input type="hidden" name="action" value="enable">
+        <input type="hidden" name="duration_minutes" value="180">
+        <button type="submit" class="btn btn-small">Bypass 3h</button>
+      </form>
+      <form method="post" action="{% room_url 'toggle_browsing_caps_bypass' %}" hx-post="{% room_url 'toggle_browsing_caps_bypass' %}" hx-target="#drawer-content" hx-swap="innerHTML" style="margin: 0;">
+        {% csrf_token %}
+        <input type="hidden" name="section" value="{{ reflection_section|default:'security' }}">
+        <input type="hidden" name="action" value="enable">
+        <input type="hidden" name="duration_minutes" value="0">
+        <button type="submit" class="btn btn-small">Bypass (Manual)</button>
+      </form>
+    </div>
+    {% endif %}
+    <div style="font-size: 0.68rem; color: var(--text-faint); margin-top: 4px;">
+      SSRF/localhost blocking, read-only browser network lock, guest isolation, and daily spend ceilings always stay enforced.
+    </div>
   </div>
 </div>
 {% endif %}

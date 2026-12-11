@@ -239,7 +239,13 @@ from companion.memory.usage_rates import (
     append_model_rate_entry,
     build_usage_dashboard_report,
 )
-from companion.security.untrusted import load_security_config, set_injection_scanner_enabled
+from companion.security.untrusted import (
+    load_security_config,
+    set_browsing_caps_bypass,
+    set_injection_scanner_enabled,
+    set_taint_write_policy,
+    set_url_provenance_allowlist_enabled,
+)
 
 META_HOST_PRESENCE_OVERRIDE = "host_presence_override"
 VALID_PRESENCE_OVERRIDES: frozenset[str] = frozenset(
@@ -3229,6 +3235,25 @@ def _reflection_drawer_context(
         "scanner_enabled": bool(
             security_cfg is not None and security_cfg.injection_scanner.enabled
         ),
+        "allowlist_enabled": bool(
+            security_cfg is None or security_cfg.allowlist_enabled
+        ),
+        "taint_write_policy": (
+            security_cfg.taint_write_policy if security_cfg is not None else "block"
+        ),
+        "browsing_caps_bypass_active": bool(
+            security_cfg is not None and security_cfg.browsing_caps_bypass.is_active()
+        ),
+        "browsing_caps_bypass_remaining_min": (
+            security_cfg.browsing_caps_bypass.remaining_minutes()
+            if security_cfg is not None
+            else None
+        ),
+        "browsing_caps_bypass_expires_utc": (
+            security_cfg.browsing_caps_bypass.expires_at_utc
+            if security_cfg is not None
+            else ""
+        ),
         "dream_candidates": list_dream_candidates(status="awaiting_waking_endorsement"),
         "vector_health": _read_vector_health_summary(),
         "browser_status": read_browser_status_summary(),
@@ -3786,10 +3811,174 @@ def toggle_injection_scanner_view(request: HttpRequest) -> HttpResponse:
     except Exception as exc:
         error = str(exc)
 
+    ctx = _reflection_drawer_context(notice=notice, error=error)
+    section = (request.POST.get("section") or "").strip().lower()
+    if section in {"all", "pulses", "memory", "audit", "security"}:
+        ctx["reflection_section"] = section
     return render(
         request,
         "companion/partials/_drawer_reflection.html",
-        _reflection_drawer_context(notice=notice, error=error),
+        ctx,
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def toggle_url_allowlist_view(request: HttpRequest) -> HttpResponse:
+    """1-click primary-user toggle for `url_provenance_allowlist.enabled` in `config/security.json`."""
+    notice = ""
+    error = ""
+    try:
+        current_cfg = load_security_config()
+        raw_target = (request.POST.get("enabled") or "").strip().lower()
+        if raw_target in ("1", "true", "on", "yes"):
+            next_enabled = True
+        elif raw_target in ("0", "false", "off", "no"):
+            next_enabled = False
+        else:
+            next_enabled = not current_cfg.allowlist_enabled
+        updated_cfg = set_url_provenance_allowlist_enabled(next_enabled)
+        try:
+            sync_changelog()
+        except Exception:
+            pass
+        state_word = (
+            "ENABLED (prompt/search allowlist)"
+            if updated_cfg.allowlist_enabled
+            else "DISABLED (free public URLs)"
+        )
+        log_companion_event(
+            category="security",
+            level="info",
+            message=f"URL provenance allowlist {state_word} via UI toggle in config/security.json",
+            detail={"allowlist_enabled": updated_cfg.allowlist_enabled},
+        )
+        notice = (
+            f"URL provenance allowlist {state_word} in config/security.json "
+            "(SSRF/localhost protection remains locked on; synced to changelog)."
+        )
+    except Exception as exc:
+        error = str(exc)
+
+    ctx = _reflection_drawer_context(notice=notice, error=error)
+    section = (request.POST.get("section") or "").strip().lower()
+    if section in {"all", "pulses", "memory", "audit", "security"}:
+        ctx["reflection_section"] = section
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        ctx,
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def toggle_taint_write_policy_view(request: HttpRequest) -> HttpResponse:
+    """1-click primary-user toggle for `taint_write_policy` ('block'|'allow') in `config/security.json`."""
+    notice = ""
+    error = ""
+    try:
+        current_cfg = load_security_config()
+        raw_policy = (request.POST.get("policy") or "").strip().lower()
+        if raw_policy in ("block", "allow"):
+            next_policy = raw_policy
+        else:
+            next_policy = "allow" if current_cfg.taint_write_policy != "allow" else "block"
+        updated_cfg = set_taint_write_policy(next_policy)
+        try:
+            sync_changelog()
+        except Exception:
+            pass
+        policy_word = updated_cfg.taint_write_policy.upper()
+        log_companion_event(
+            category="security",
+            level="info",
+            message=f"Taint write policy set to {policy_word} via UI toggle in config/security.json",
+            detail={"taint_write_policy": updated_cfg.taint_write_policy},
+        )
+        notice = (
+            f"Taint write policy set to {policy_word} in config/security.json "
+            "(config diff synced to changelog)."
+        )
+    except Exception as exc:
+        error = str(exc)
+
+    ctx = _reflection_drawer_context(notice=notice, error=error)
+    section = (request.POST.get("section") or "").strip().lower()
+    if section in {"all", "pulses", "memory", "audit", "security"}:
+        ctx["reflection_section"] = section
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        ctx,
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def toggle_browsing_caps_bypass_view(request: HttpRequest) -> HttpResponse:
+    """Primary-user toggle for temporary `browsing_caps_bypass` in `config/security.json`."""
+    notice = ""
+    error = ""
+    try:
+        raw_action = (request.POST.get("action") or "").strip().lower()
+        raw_enabled = (request.POST.get("enabled") or "").strip().lower()
+        if raw_action == "disable" or raw_enabled in ("0", "false", "off", "no"):
+            next_enabled = False
+        elif raw_action == "enable" or raw_enabled in ("1", "true", "on", "yes"):
+            next_enabled = True
+        else:
+            next_enabled = not load_security_config().browsing_caps_bypass.is_active()
+
+        duration_min: int | None = None
+        if next_enabled:
+            raw_dur = (request.POST.get("duration_minutes") or "").strip()
+            if raw_dur and raw_dur != "0":
+                duration_min = int(raw_dur)
+
+        updated_cfg = set_browsing_caps_bypass(
+            enabled=next_enabled,
+            duration_minutes=duration_min,
+        )
+        try:
+            sync_changelog()
+        except Exception:
+            pass
+        if updated_cfg.browsing_caps_bypass.is_active():
+            exp = updated_cfg.browsing_caps_bypass.expires_at_utc
+            dur_desc = f"until {exp}" if exp else "manual (until restored)"
+            log_companion_event(
+                category="security",
+                level="info",
+                message=f"Browsing caps temporarily BYPASSED ({dur_desc}) via UI toggle",
+                detail=updated_cfg.browsing_caps_bypass.to_dict(),
+            )
+            notice = (
+                f"Browsing caps bypassed ({dur_desc}) in config/security.json. "
+                "Hard safety rails (SSRF/localhost, read-only browser, spend ceilings) stay active."
+            )
+        else:
+            log_companion_event(
+                category="security",
+                level="info",
+                message="Browsing caps RESTORED via UI toggle in config/security.json",
+                detail=updated_cfg.browsing_caps_bypass.to_dict(),
+            )
+            notice = "Browsing caps restored to configured defaults in config/security.json."
+    except Exception as exc:
+        error = str(exc)
+
+    ctx = _reflection_drawer_context(notice=notice, error=error)
+    section = (request.POST.get("section") or "").strip().lower()
+    if section in {"all", "pulses", "memory", "audit", "security"}:
+        ctx["reflection_section"] = section
+    return render(
+        request,
+        "companion/partials/_drawer_reflection.html",
+        ctx,
     )
 
 
