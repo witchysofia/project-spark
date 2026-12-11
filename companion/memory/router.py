@@ -895,7 +895,9 @@ def search_archive(
             "fallback_used": False,
             "search_status": "empty_query",
             "turns_db_searched": False,
+            "turns_scored": 0,
             "archive_files_searched": 0,
+            "query_tokens": [],
         }
 
     q_lower = cleaned.lower()
@@ -908,6 +910,7 @@ def search_archive(
     comp_name, prim_user, prim_display = _safe_names()
     ranked_matches: list[tuple[int, float, dict[str, Any]]] = []
     turns_db_searched = False
+    turns_scored = 0
     archive_files_searched = 0
 
     # 1. Read-only search in turns.sqlite (only if it already exists)
@@ -986,6 +989,7 @@ def search_archive(
                 from companion.guards.db import format_silence_turn_summary
 
                 for row in rows:
+                    turns_scored += 1
                     row_dict = dict(row)
                     is_silent_row = str(row_dict.get("status") or "") == "read_no_reply"
                     base_body = (
@@ -1016,6 +1020,7 @@ def search_archive(
                         ts_iso = (row_dict.get("created_at_utc") or "").strip() or format_epoch_utc(ts_val)
                         match_item: dict[str, Any] = {
                             "source": "turns",
+                            "haystack": "turn",
                             "match_type": "exact_phrase" if rank == 2 else "token_fallback",
                             "ref": f"session:{row_dict['session_id']}/turn:{row_dict['turn_id']}",
                             "session_id": row_dict["session_id"],
@@ -1063,6 +1068,7 @@ def search_archive(
                 arch_ts_iso = format_epoch_utc(mtime)
                 arch_item: dict[str, Any] = {
                     "source": "archive",
+                    "haystack": "file",
                     "match_type": "exact_phrase" if rank == 2 else "token_fallback",
                     "ref": rel,
                     "speaker": "archive",
@@ -1105,7 +1111,9 @@ def search_archive(
         "fallback_used": fallback_used,
         "search_status": search_status,
         "turns_db_searched": turns_db_searched,
+        "turns_scored": turns_scored,
         "archive_files_searched": archive_files_searched,
+        "query_tokens": list(query_tokens),
     }
 
 

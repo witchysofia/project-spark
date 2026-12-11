@@ -324,16 +324,22 @@ def test_search_archive_reports_token_fallback_and_db_absent_status(tmp_path: Pa
     zero_res = search_archive("unmatched_zzz_token", turns_db_path=db_path, archive_dir=archive_dir)
     assert zero_res["search_status"] == "zero_matches"
     assert zero_res["turns_db_searched"] is True
+    assert zero_res["turns_scored"] == 2
+    assert zero_res["query_tokens"] == ["unmatched", "zzz", "token"]
     ann_zero = annotate_tool_result("search_archive", {"query": "unmatched_zzz_token"}, zero_res)
-    assert "searched turns.sqlite" in ann_zero["result_line"]
+    assert "searched 2 turn(s)" in ann_zero["result_line"]
 
     mixed_res = search_archive("copper lantern", turns_db_path=db_path, archive_dir=archive_dir)
     assert mixed_res["search_status"] == "ok"
+    assert mixed_res["turns_scored"] == 2
+    assert mixed_res["query_tokens"] == ["copper", "lantern"]
     assert mixed_res["exact_phrase_matches"] == 1
     assert mixed_res["token_fallback_matches"] == 1
     assert mixed_res["fallback_used"] is True
     assert mixed_res["matches"][0]["match_type"] == "exact_phrase"
+    assert mixed_res["matches"][0]["haystack"] == "turn"
     assert mixed_res["matches"][1]["match_type"] == "token_fallback"
+    assert mixed_res["matches"][1]["haystack"] == "turn"
     ann_mixed = annotate_tool_result("search_archive", {"query": "copper lantern"}, mixed_res)
     assert "[exact_phrase=1, token_fallback=1]" in ann_mixed["result_line"]
 

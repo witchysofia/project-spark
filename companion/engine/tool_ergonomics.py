@@ -574,8 +574,14 @@ def annotate_tool_result(
                     f"(turns.sqlite absent{arch_part})"
                 )
             else:
+                turns_scored = out.get("turns_scored")
+                turns_part = (
+                    f"{int(turns_scored)} turn(s)"
+                    if turns_scored is not None
+                    else "turns.sqlite"
+                )
                 src_note = (
-                    f" (searched turns.sqlite + {int(arch_searched or 0)} archive file(s))"
+                    f" (searched {turns_part} + {int(arch_searched or 0)} archive file(s))"
                     if turns_db_searched is True
                     else ""
                 )
