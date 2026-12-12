@@ -391,6 +391,7 @@ def assemble_turn_prompt(
     active_suppressions_note: str = "",
     shadow_claim_anchor_trial: bool = False,
     format_shelf_active: bool = False,
+    prev_turn_format_directive: str = "",
 ) -> AssembledTurnPrompt:
     """Assemble Block 1 (immutable system), Block 2 (verbatim history), and Block 3 (turn context)."""
     styled_shelf = wrap_shelf_for_instruction_style(
@@ -429,19 +430,23 @@ def assemble_turn_prompt(
         prior_completed_turns=prior_completed_turns,
         person_notes_exists=person_notes_exists,
     )
+    reminder_lines: list[str] = []
     if has_untagged_history:
-        drift_note = (
-            "=== FORMAT REMINDER ===\n"
+        reminder_lines.append(
             "(Ignore missing tags in earlier turns above; you MUST still follow "
             "`data/shelf/format.md` here.)"
             if format_shelf_active
             else (
-                "=== FORMAT REMINDER ===\n"
                 "(Ignore missing tags in earlier turns above; you MUST still open with "
                 "<shadow>...</shadow>, emit the start tag `opened: <slug>`, and close with "
                 "the end tag <emotion>label | brief reason</emotion> here.)"
             )
         )
+    clean_prev_directive = str(prev_turn_format_directive or "").strip()
+    if clean_prev_directive:
+        reminder_lines.append(clean_prev_directive)
+    if reminder_lines:
+        drift_note = "=== FORMAT REMINDER ===\n" + "\n".join(reminder_lines)
     else:
         drift_note = ""
 

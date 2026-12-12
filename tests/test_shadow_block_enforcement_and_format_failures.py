@@ -238,9 +238,12 @@ class TestPreSendSelfCheckReemitAndErrorFallback:
         )
         inv_msg = llm2.stream_calls[0]["messages"][-1]["content"]
         assert (
-            f"format_failures_recent: 1 (last {pt1['turn_id'][:8]}, missing_shadow_close (+3); fallbacks=0; nonzero=defect)"
+            f"format_failures_recent: 1 (last {pt1['turn_id'][:8]}, missing_shadow_close (+3); logged=1; fallbacks=0; rescued=0)"
             in inv_msg
         )
+        assert "nonzero=defect" not in inv_msg
+        assert "=== FORMAT REMINDER ===" in inv_msg
+        assert f"Previous turn ({pt1['turn_id'][:8]}" in inv_msg
 
     def test_persistent_empty_visible_after_reemit_stores_error_fences_raw_and_logs_structured_fallback(
         self, tmp_path: Path
@@ -487,8 +490,9 @@ class TestStartTagReclassifiedAndEmDashMeasurement:
         extra_cnt = len(recs[0]["failed_assertions"]) - 1
         assert (
             f"format_failures_recent: 1 (last {pt1['turn_id'][:8]}, "
-            f"start_tag_reclassified_as_body (+{extra_cnt}); fallbacks=0; nonzero=defect)"
+            f"start_tag_reclassified_as_body (+{extra_cnt}); logged=1; fallbacks=0; rescued=1)"
         ) in inv_msg
+        assert "nonzero=defect" not in inv_msg
         assert len(load_format_failure_events(stats_dir=ws["stats_dir"])) == 1
 
     def test_em_dash_measurement_unit_and_turn_loop_logging_without_rewriting(self, tmp_path: Path) -> None:
@@ -597,3 +601,84 @@ class TestStartTagReclassifiedAndEmDashMeasurement:
         )
         inv2 = llm2.stream_calls[0]["messages"][-1]["content"]
         assert "prev_turn_em_dashes_stripped: 0 (measured_unprotected=1, raw=2, rewriting=off)" in inv2
+
+    def test_solo_missing_closing_emotion_reemits_and_reminder_bypasses_retired_gate(
+        self, tmp_path: Path
+    ) -> None:
+        """sug_81b078e2bf41: solo missing end <emotion> triggers re-emit; prev-turn directive survives retired gate."""
+        from companion.auth import default_primary_speaker
+        from companion.engine.prompt_layout import assemble_turn_prompt
+
+        ws = _setup_workspace(tmp_path)
+        cfg = load_models_config()
+        con = open_turns_db(ws["turns_db"])
+        try:
+            sess = create_session(con, title="Solo Missing End Emotion", owner_username="host")
+            create_turn(con, session_id=sess["session_id"], role="user", content="Reply.")
+            pt1 = create_turn(con, session_id=sess["session_id"], role="assistant", status="pending")
+        finally:
+            con.close()
+
+        llm1 = _ScriptedFormatLLM(
+            stream_rounds=[
+                [
+                    StreamChunk(
+                        "text",
+                        "<shadow>Thinking.</shadow>\nopened: happy\nVisible prose with no closing tag.",
+                    ),
+                    StreamChunk("done"),
+                ],
+                [
+                    StreamChunk(
+                        "text",
+                        "<shadow>Thinking.</shadow>\nopened: happy\nVisible prose fixed.\n<emotion>happy | fixed</emotion>",
+                    ),
+                    StreamChunk("done"),
+                ],
+            ]
+        )
+        evs1 = list(
+            run_turn(
+                session_id=sess["session_id"],
+                turn_id=pt1["turn_id"],
+                tier_id="cheap",
+                client=llm1,
+                models_cfg=cfg,
+                **{k: v for k, v in ws.items() if k != "turns_db" and k != "locks_db"},
+                turns_db_path=ws["turns_db"],
+                locks_db_path=ws["locks_db"],
+            )
+        )
+        assert len(llm1.stream_calls) == 2
+        done1 = next(e.data for e in evs1 if e.event == "done")
+        assert done1["emotion"] == "happy"
+        assert done1["emotion_source"] == "inline"
+
+        recs = load_format_failure_events(stats_dir=ws["stats_dir"])
+        assert len(recs) == 1
+        assert recs[0]["reemit_attempted"] is True
+        assert recs[0]["reemit_succeeded"] is True
+        assert recs[0]["fallback_used"] is False
+
+        # Even when has_untagged_history=False (retired 50-turn gate), prev_turn_format_directive renders FORMAT REMINDER.
+        assembled = assemble_turn_prompt(
+            shelf_text="SHELF",
+            speaker=default_primary_speaker(),
+            allowed_emotion_labels=["neutral", "happy"],
+            tool_names=[],
+            messages=[{"role": "user", "content": "Next"}],
+            prior_completed_turns=1,
+            person_notes_exists=False,
+            clock_block="CLOCK",
+            carryover_block="",
+            shelf_proposals_notice="",
+            anchor_notice="",
+            changelog_block="",
+            matched_cues_block="",
+            inventory_block="INV",
+            has_untagged_history=False,
+            prev_turn_format_directive="Previous turn (abc12345) missed format (missing_emotion_tag): close with <emotion>.",
+        )
+        b3 = str(assembled.messages[-1]["content"])
+        assert "=== FORMAT REMINDER ===" in b3
+        assert "Previous turn (abc12345) missed format (missing_emotion_tag)" in b3

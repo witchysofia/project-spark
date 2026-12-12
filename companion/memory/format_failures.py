@@ -77,8 +77,8 @@ def record_format_failure_event(
         "opened_line_reclassified_chars": max(0, int(opened_line_reclassified_chars or 0)),
         "status_after": str(status_after or "done"),
         "diagnostic_note": (
-            "nonzero fallback/failure count signals incomplete tag discipline or parser defect, "
-            "not healthy operation"
+            "logged format events include rescued/re-emitted turns; "
+            "nonzero fallback_used count signals an unrecovered failure"
         ),
     }
 
@@ -155,15 +155,18 @@ def summarize_recent_format_failures(
     if not recent:
         return {
             "recent_count": 0,
+            "logged_count": 0,
             "fallback_count": 0,
+            "rescued_count": 0,
             "reemit_count": 0,
             "last_turn_id": "",
             "last_reason": "",
             "last_timestamp_utc": "",
-            "inventory_line": "format_failures_recent: 0",
+            "inventory_line": "format_failures_recent: 0 (logged=0; fallbacks=0; rescued=0)",
         }
 
     fallback_count = sum(1 for ev in recent if ev.get("fallback_used"))
+    rescued_count = sum(1 for ev in recent if ev.get("rescued_by_parser"))
     reemit_count = sum(1 for ev in recent if ev.get("reemit_attempted"))
     last = recent[-1]
     last_turn = str(last.get("turn_id") or "")
@@ -176,11 +179,14 @@ def summarize_recent_format_failures(
     short_turn = last_turn[:8] if last_turn else "unknown"
     line = (
         f"format_failures_recent: {len(recent)} "
-        f"(last {short_turn}, {last_reason}{extra_marker}; fallbacks={fallback_count}; nonzero=defect)"
+        f"(last {short_turn}, {last_reason}{extra_marker}; "
+        f"logged={len(recent)}; fallbacks={fallback_count}; rescued={rescued_count})"
     )
     return {
         "recent_count": len(recent),
+        "logged_count": len(recent),
         "fallback_count": fallback_count,
+        "rescued_count": rescued_count,
         "reemit_count": reemit_count,
         "last_turn_id": last_turn,
         "last_reason": last_reason,
@@ -223,6 +229,27 @@ def find_format_failure_for_turn(
         f"fallback_used={'true' if fallback else 'false'}; "
         f"reemit_attempted={'true' if reemit_tried else 'false'}; entity-scoped)"
     )
+    assertion_set = set(assertions) | {reason}
+    action_hints: list[str] = []
+    if "missing_emotion_tag" in assertion_set or "malformed_emotion_tag" in assertion_set:
+        action_hints.append(
+            "close this turn with `<emotion>label | brief reason</emotion>` on the final line"
+        )
+    if "missing_shadow_close" in assertion_set or "start_tag_reclassified_as_body" in assertion_set:
+        action_hints.append(
+            "close `</shadow>` BEFORE `opened: <slug>` and put `opened: <slug>` on its own line"
+        )
+    if "missing_opened_tag" in assertion_set or "invalid_opened_tag" in assertion_set:
+        action_hints.append("emit `opened: <allowed_slug>` on its own line right after `</shadow>`")
+    if not action_hints:
+        action_hints.append(
+            f"satisfy all turn-format assertions cleanly on this turn (prior issue: {assert_str})"
+        )
+    instruction_line = (
+        f"Previous turn ({target[:8]} at {ts_utc or 'unknown'}) missed format ({assert_str}): "
+        + "; ".join(action_hints)
+        + "."
+    )
     return {
         "turn_id": target,
         "timestamp_utc": ts_utc,
@@ -233,6 +260,7 @@ def find_format_failure_for_turn(
         "reemit_attempted": reemit_tried,
         "reemit_succeeded": reemit_ok,
         "notice_line": notice_line,
+        "instruction_line": instruction_line,
     }
 
 

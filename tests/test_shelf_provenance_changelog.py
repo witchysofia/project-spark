@@ -339,8 +339,13 @@ def test_inband_shelf_provenance_format_notice_and_read_recent_changes_e2e(tmp_p
                 ),
             ],
             [
-                # Deliberately omit closing <emotion> tag so Turn 1 logs missing_emotion_tag (start_only)
+                # Deliberately omit closing <emotion> tag so Turn 1 triggers re-emit...
                 StreamChunk("text", "Added `sad` to emotions.md."),
+                StreamChunk("done"),
+            ],
+            [
+                # ...and still omits closing <emotion> on retry -> logs missing_emotion_tag (start_only)
+                StreamChunk("text", "Added `sad` to emotions.md cleanly."),
                 StreamChunk("done"),
             ],
             [
@@ -446,10 +451,10 @@ def test_inband_shelf_provenance_format_notice_and_read_recent_changes_e2e(tmp_p
     b3 = str(turn2_call["messages"][-1]["content"])
     assert "shelf_recent_changes: emotions.md (mine via update_emotions" in b3
     assert "changed in this session)" in b3
-    assert f"prev_turn_format_notice: your last reply ({pt1['turn_id'][:8]}" in b3
+    assert "prev_turn_format_notice:" not in b3
+    assert "=== FORMAT REMINDER ===" in b3
+    assert f"Previous turn ({pt1['turn_id'][:8]}" in b3
     assert "missing_emotion_tag" in b3
-    assert "rescued_by_parser=false" in b3
-    assert "fallback_used=false" in b3
     assert "read_recent_changes" in turn2_call["tool_names"]
 
     # Verify strict guest isolation: guests get neither read_recent_changes nor Block 3 provenance lines
@@ -495,6 +500,7 @@ def test_inband_shelf_provenance_format_notice_and_read_recent_changes_e2e(tmp_p
     assert "read_changelog" not in guest_call["tool_names"]
     assert "shelf_recent_changes:" not in str(guest_call["messages"][-1]["content"])
     assert "prev_turn_format_notice:" not in str(guest_call["messages"][-1]["content"])
+    assert f"Previous turn ({pt1['turn_id'][:8]}" not in str(guest_call["messages"][-1]["content"])
 
 
 def test_manual_user_prompt_reflection_bypasses_and_skips_workload_budget_while_recording_spend(

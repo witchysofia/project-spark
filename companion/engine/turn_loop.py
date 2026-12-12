@@ -1469,15 +1469,6 @@ def _build_runtime_inventory(
             except Exception:
                 pass
             if prev_assistant_turn_id:
-                try:
-                    prev_fmt = find_format_failure_for_turn(
-                        prev_assistant_turn_id,
-                        stats_dir=stats_dir,
-                    )
-                    if prev_fmt is not None:
-                        lines.append(str(prev_fmt["notice_line"]))
-                except Exception:
-                    pass
                 if turns_con is not None:
                     try:
                         prev_row = get_turn(turns_con, prev_assistant_turn_id)
@@ -3996,6 +3987,25 @@ def run_turn(
                         stage="pre_turn",
                     )
 
+        prev_turn_format_directive = ""
+        _prev_asst_turn_id = (
+            str(completed_assistant_before[-1].get("turn_id") or "")
+            if completed_assistant_before
+            else ""
+        )
+        if active_speaker.is_primary and _prev_asst_turn_id:
+            try:
+                prev_fmt = find_format_failure_for_turn(
+                    _prev_asst_turn_id,
+                    stats_dir=effective_stats_dir,
+                )
+                if prev_fmt is not None:
+                    prev_turn_format_directive = str(
+                        prev_fmt.get("instruction_line") or prev_fmt.get("notice_line") or ""
+                    ).strip()
+            except Exception:
+                prev_turn_format_directive = ""
+
         # Ontological 4-Block assembly (`A0-2` + `A0-1` instruction_style + `A0-3` trim notice).
         trim_note = (
             f"=== HISTORY WINDOW ===\n"
@@ -4029,6 +4039,7 @@ def run_turn(
             history_window_trimmed_note=trim_note,
             shadow_claim_anchor_trial=companion_cfg.shadow_claim_anchor_trial,
             format_shelf_active=shelf.format_shelf_active,
+            prev_turn_format_directive=prev_turn_format_directive,
         )
         stable_system_prompt = assembled.system_prompt
         messages = assembled.messages
@@ -4794,6 +4805,7 @@ def run_turn(
                 or round_parser.malformed_emotion_tag
                 or r_inline_err.startswith("multiple_emotion_tags")
             )
+            missing_closing_emotion = r_inline_err == "missing_emotion_tag"
             both_emotions_missing_with_format_shelf = (
                 shelf.format_shelf_active
                 and round_parser.had_shadow_opener
@@ -4801,7 +4813,9 @@ def run_turn(
                 and bool(r_inline_err)
             )
             if not format_reemit_attempted and (
-                has_unclosed_or_empty or both_emotions_missing_with_format_shelf
+                has_unclosed_or_empty
+                or missing_closing_emotion
+                or both_emotions_missing_with_format_shelf
             ):
                 raw_discarded = "".join(round_text_parts)
                 format_reemit_attempted = True
@@ -4844,8 +4858,10 @@ def run_turn(
                 continue
 
             if format_retry_active:
-                format_reemit_succeeded = bool(round_parser.visible_text.strip()) and (
-                    "missing_shadow_close" not in assertions
+                format_reemit_succeeded = (
+                    bool(round_parser.visible_text.strip())
+                    and "missing_shadow_close" not in assertions
+                    and r_inline_err == ""
                 )
             format_retry_active = False
             break
