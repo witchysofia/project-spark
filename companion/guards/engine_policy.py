@@ -58,6 +58,7 @@ INTERACTIVE_HOUSE_WRITE_TOOLS: frozenset[str] = frozenset(
         "self_reflect",
         "manage_scratchpad",
         "resolve_carryover_thought",
+        "store_write",
     }
 )
 

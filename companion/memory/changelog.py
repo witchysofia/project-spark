@@ -44,6 +44,7 @@ _NON_SECRET_CONFIG_FILES: tuple[str, ...] = (
     "browser.json",
     "permanence.json",
     "nightmares.json",
+    "shared_store.json",
 )
 _REDACTED_PATH_PREFIXES: tuple[str, ...] = (
     ".env",
@@ -53,6 +54,7 @@ _REDACTED_PATH_PREFIXES: tuple[str, ...] = (
     "data/thinking/",
     "data/mailbox/",
     "data/browser_profile/",
+    "data/store/",
 )
 _HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _TRACKED_SHELF_FILES: tuple[str, ...] = (
@@ -231,6 +233,8 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "manual_reflection_tier": str(raw.get("manual_reflection_tier", "") or "").strip(),
         }
     if filename == "outbound.json":
+        return {"enabled": bool(raw.get("enabled", False))}
+    if filename == "shared_store.json":
         return {"enabled": bool(raw.get("enabled", False))}
     if filename == "pulse.json":
         mods = {}

@@ -55,6 +55,7 @@ TAINT_STAMP_TOOLS: frozenset[str] = frozenset(
         "review_suggestion",
         "file_design_objection",
         "manage_scratchpad",
+        "store_write",
     }
 )
 

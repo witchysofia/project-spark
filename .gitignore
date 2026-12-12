@@ -226,6 +226,8 @@ __marimo__/
 config/companion.json
 config/web_search.json
 config/model_rates.json
+config/shared_store.json
+data/store/*.sqlite*
 data/shelf/*.md
 !data/shelf/*.example.md
 !data/shelf/.gitkeep

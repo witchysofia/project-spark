@@ -156,6 +156,7 @@ MEMORY_OR_WRITE_TOOLS: frozenset[str] = frozenset(
         "record_watching",
         "review_dream_candidates",
         "resolve_carryover_thought",
+        "store_write",
     }
 )
 

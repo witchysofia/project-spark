@@ -702,6 +702,25 @@ def annotate_tool_result(
             out["result_line"] = f"SUCCEEDED (READ-ONLY): {tool_name} returned {cnt} item(s)"
         return out
 
+    if tool_name == "store_read":
+        entries = out.get("entries") or []
+        trunc = " (truncated; more unread entries remain)" if out.get("truncated") else ""
+        if not entries:
+            out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
+            out["result_line"] = "RAN BUT FOUND NOTHING / NO-OP: store_read returned no unread entries"
+        else:
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): store_read returned {len(entries)} discrete entry/entries{trunc}"
+            )
+        return out
+
+    if tool_name == "store_write":
+        eid = str(out.get("entry_id") or "")
+        out["outcome_state"] = "SUCCEEDED AND WROTE"
+        out["result_line"] = f"SUCCEEDED AND WROTE: store_write appended {eid or 'entry'}"
+        return out
+
     if tool_name == "web_search":
         cnt = len(out.get("results") or [])
         if cnt == 0:

@@ -66,6 +66,7 @@ DENIED_PATH_PREFIXES: tuple[str, ...] = (
     "data/browser_profile",
     "data/attachments",
     "data/mailbox",
+    "data/store",
 )
 
 MAX_LIST_ENTRIES: int = 200

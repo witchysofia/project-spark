@@ -278,6 +278,13 @@ from companion.memory.threads import (
     MANAGE_THREADS_TOOL_SCHEMA,
     make_manage_threads_tool_handler,
 )
+from companion.memory.shared_store import (
+    STORE_READ_TOOL_SCHEMA,
+    STORE_WRITE_TOOL_SCHEMA,
+    StoreSeenTracker,
+    load_shared_store_config,
+    make_shared_store_tool_handlers,
+)
 from companion.memory.scheduled_knocks import (
     MAX_PENDING_SCHEDULED_KNOCKS,
     SCHEDULE_KNOCK_TOOL_SCHEMA,
@@ -2173,6 +2180,23 @@ def _make_default_tool_handlers(
             now_fn=now_fn,
         )
 
+        # Shared Resident Store v1 (`sug_166dd1715713`) — PRIMARY ONLY, kill-switch gated (`enabled: false` default).
+        try:
+            if load_shared_store_config().enabled:
+                store_tracker = StoreSeenTracker()
+                store_handlers = make_shared_store_tool_handlers(
+                    is_primary=True,
+                    tracker=store_tracker,
+                    turn_taint=turn_taint,
+                    now_fn=now_fn,
+                )
+                schemas.append(STORE_READ_TOOL_SCHEMA)
+                schemas.append(STORE_WRITE_TOOL_SCHEMA)
+                handlers["store_read"] = store_handlers["store_read"]
+                handlers["store_write"] = store_handlers["store_write"]
+        except Exception:
+            pass
+
         # Native thinking tools (`sug_d754e4361c95`, `sug_21dd1f7544f8`, + pinned watching thinking) — PRIMARY ONLY.
         schemas.extend(
             [
@@ -2796,6 +2820,7 @@ def _execute_tool_call(
                 "read_watching_thinking",
                 "read_session_thinking",
                 "read_shared",
+                "store_read",
             )
         )
         if not is_readonly_list:
