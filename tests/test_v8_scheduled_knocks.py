@@ -701,3 +701,40 @@ def test_presence_override_asleep_dnd_and_zero_activity_history(tmp_path: Path) 
     assert resumed.ran is True
     assert resumed.reason == "silence"
     assert "host_presence_override: available" in llm_ok.calls[0]["messages"][0]["content"]
+
+
+def test_prompts_and_changelog_interpolate_configured_knock_cap(tmp_path: Path) -> None:
+    """sug_51a9f4a6cd9f: prompts, triage, and changelog fallback reflect live configured cap."""
+    from companion.engine.reachout import _render_reachout_system_suffix
+    from companion.engine.reflection import (
+        _build_triage_prompt,
+        _resolve_max_pending_scheduled_knocks,
+    )
+    from companion.memory.changelog import _sanitize_config_snapshot
+
+    assert "up to 7 pending slots" in _render_reachout_system_suffix(7)
+    assert "up to 3 pending slots" not in _render_reachout_system_suffix(7)
+
+    cfg_dir = tmp_path / "config"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    comp_cfg = cfg_dir / "companion.json"
+    comp_cfg.write_text("{}", encoding="utf-8")
+    (cfg_dir / "reachout.json").write_text(
+        json.dumps({"enabled": True, "max_pending_scheduled_knocks": 7}),
+        encoding="utf-8",
+    )
+    assert _resolve_max_pending_scheduled_knocks(comp_cfg) == 7
+
+    triage_sys, _ = _build_triage_prompt(
+        shelf_rendered_text="SHELF",
+        overview_text="OVERVIEW",
+        diary_backlog_text="BACKLOG",
+        compressed_digest_text="",
+        verbatim_transcript_text="",
+        max_pending_scheduled_knocks=7,
+    )
+    assert "max 7 pending slots" in triage_sys
+    assert "max 10 pending slots" not in triage_sys
+
+    ro_snap = _sanitize_config_snapshot("reachout.json", {"enabled": True})
+    assert ro_snap["max_pending_scheduled_knocks"] == 10

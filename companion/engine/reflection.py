@@ -312,7 +312,7 @@ _TRIAGE_SYSTEM_SUFFIX = (
     "- `reach_out`: Optional initiative knock (only when offered) to decide whether to "
     "reach out to the primary host on concrete, verifiable grounds.\n"
     "- `schedule_knock`: Schedule a future reach-out knock opportunity in "
-    "`data/scheduled_knocks.json` (max 10 pending slots, >=15m lead, >=30m spacing, "
+    "`data/scheduled_knocks.json` (max __MAX_PENDING_SCHEDULED_KNOCKS__ pending slots, >=15m lead, >=30m spacing, "
     "with written `rationale`; never sends a message on your behalf).\n\n"
     "Read-only lookups during reflection:\n"
     "- You may optionally include `\"load_blocks\": [\"human\", \"people/lucas\", ...]` in your "
@@ -327,6 +327,30 @@ _TRIAGE_SYSTEM_SUFFIX = (
     '"skip_reason": "required 1-sentence reason when actions is []"}\n'
     "Do not include markdown commentary outside the JSON object."
 )
+
+
+def _resolve_max_pending_scheduled_knocks(
+    companion_cfg_path: str | Path | None = None,
+) -> int:
+    from companion.memory.scheduled_knocks import MAX_PENDING_SCHEDULED_KNOCKS
+
+    try:
+        from companion.engine.reachout import load_reachout_config
+
+        ro_path: Path | None = None
+        if companion_cfg_path is not None:
+            candidate = Path(companion_cfg_path).parent / "reachout.json"
+            if candidate.is_file():
+                ro_path = candidate
+        ro_cfg = load_reachout_config(cfg_path=ro_path)
+        return max(1, int(ro_cfg.max_pending_scheduled_knocks))
+    except Exception:
+        return MAX_PENDING_SCHEDULED_KNOCKS
+
+
+def _render_triage_system_suffix(max_pending_scheduled_knocks: int) -> str:
+    cap = max(1, int(max_pending_scheduled_knocks))
+    return _TRIAGE_SYSTEM_SUFFIX.replace("__MAX_PENDING_SCHEDULED_KNOCKS__", str(cap))
 
 
 @dataclass(frozen=True)
@@ -1562,12 +1586,18 @@ def _build_triage_prompt(
     compressed_digest_text: str,
     verbatim_transcript_text: str,
     clock_block: str = "",
+    max_pending_scheduled_knocks: int | None = None,
 ) -> tuple[str, list[dict[str, Any]]]:
     """Build the 100% IDENTICAL Phase-1 triage prompt across all triggers and chips."""
+    cap = (
+        max(1, int(max_pending_scheduled_knocks))
+        if max_pending_scheduled_knocks is not None
+        else _resolve_max_pending_scheduled_knocks()
+    )
     system_prompt = (
         shelf_rendered_text
         + clock_block
-        + _TRIAGE_SYSTEM_SUFFIX
+        + _render_triage_system_suffix(cap)
         + RETRIEVED_RECORDS_CLOCK_CLAUSE
     )
     sections = [overview_text, diary_backlog_text]
@@ -3117,11 +3147,11 @@ def _execute_schedule_knock_action(
     tool_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
 ) -> tuple[dict[str, Any], int, int]:
     from companion.memory.scheduled_knocks import (
-        MAX_PENDING_SCHEDULED_KNOCKS,
         load_scheduled_knocks,
         schedule_knock,
     )
 
+    max_pending_knocks = _resolve_max_pending_scheduled_knocks(companion_cfg_path)
     pending = load_scheduled_knocks(knocks_path=knocks_path, status="pending")
     pending_lines = (
         "\n".join(
@@ -3134,7 +3164,7 @@ def _execute_schedule_knock_action(
     sys_prompt = (
         shelf_text
         + "\n\n=== SELF-REFLECTION ACTION: SCHEDULE FUTURE KNOCK OPPORTUNITY ===\n"
-        f"Schedule ONE future reach-out knock opportunity ({len(pending)}/{MAX_PENDING_SCHEDULED_KNOCKS} "
+        f"Schedule ONE future reach-out knock opportunity ({len(pending)}/{max_pending_knocks} "
         "slots currently used; >=15m lead, >=30m spacing). This opens a future opportunity carrying "
         "your rationale—it NEVER sends a message automatically.\n"
         "Pass EITHER `target_time_iso` OR `in_duration` (not both) plus non-empty `rationale`.\n"
@@ -3156,6 +3186,7 @@ def _execute_schedule_knock_action(
             turns_db_path=turns_db_path,
             library_dir=library_dir,
             companion_cfg_path=companion_cfg_path,
+            max_pending=max_pending_knocks,
             now_utc=now_utc,
         )
         return {
@@ -3173,7 +3204,7 @@ def _execute_schedule_knock_action(
         system_prompt=sys_prompt,
         user_content=(
             f"Intent: {intent_note}\n\n"
-            f"Current pending scheduled knocks ({len(pending)}/{MAX_PENDING_SCHEDULED_KNOCKS}):\n"
+            f"Current pending scheduled knocks ({len(pending)}/{max_pending_knocks}):\n"
             f"{pending_lines}\n\n{context_text}"
         ),
         apply_fn=_apply,
@@ -3619,6 +3650,9 @@ def run_self_reflection(
             compressed_digest_text=compressed_digest,
             verbatim_transcript_text=verbatim_transcript,
             clock_block=clock_block,
+            max_pending_scheduled_knocks=_resolve_max_pending_scheduled_knocks(
+                companion_cfg_path
+            ),
         )
         llm = client if client is not None else LLMClient()
         triage_res = _complete_with_readonly_tools(

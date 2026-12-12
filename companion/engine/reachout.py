@@ -649,7 +649,7 @@ _REACHOUT_SYSTEM_SUFFIX = (
     "7. **Optional follow-up scheduling:** In EITHER Option A (`silence`) or Option B (`reach_out`), "
     "you may optionally include `\"schedule_knock\": {\"in_duration\": \"2h\", \"rationale\": \"...\", "
     "\"anchor_turn_id\": \"...\", \"anchor_thread_id\": \"...\"}` (or `\"target_time_iso\"` instead "
-    "of `\"in_duration\"`) to schedule a future knock opportunity for yourself (up to 3 pending slots).\n\n"
+    "of `\"in_duration\"`) to schedule a future knock opportunity for yourself (up to __MAX_PENDING_SCHEDULED_KNOCKS__ pending slots).\n\n"
     "Respond ONLY with a single valid JSON object (no prose outside JSON):\n"
     "Option A — Silence (default when nothing concrete warrants reaching out):\n"
     '{"decision": "silence", "skip_reason": "honest 1-sentence reason", '
@@ -668,6 +668,11 @@ _REACHOUT_SYSTEM_SUFFIX = (
     '"emotion_reasoning": "brief honest reason for the emotion label", '
     '"close_threads": []}'
 )
+
+
+def _render_reachout_system_suffix(max_pending_scheduled_knocks: int) -> str:
+    cap = max(1, int(max_pending_scheduled_knocks))
+    return _REACHOUT_SYSTEM_SUFFIX.replace("__MAX_PENDING_SCHEDULED_KNOCKS__", str(cap))
 
 
 def _run_reachout_completion(
@@ -1772,7 +1777,7 @@ def run_reachout_knock(
         sys_prompt = (
             shelf.rendered_text
             + clock_block
-            + _REACHOUT_SYSTEM_SUFFIX
+            + _render_reachout_system_suffix(ro_cfg.max_pending_scheduled_knocks)
             + RETRIEVED_RECORDS_CLOCK_CLAUSE
         )
         user_msg = (

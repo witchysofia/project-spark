@@ -1387,6 +1387,20 @@ def _build_runtime_inventory(
         # Peer mailbox invariant (`sug_04a4ade597fe` Clauses 1 & 4):
         # STRICTLY ZERO mailbox unread counter, badge, preview, or letter count here!
         try:
+            max_pending_knocks = MAX_PENDING_SCHEDULED_KNOCKS
+            try:
+                from companion.engine.reachout import load_reachout_config
+
+                ro_path: Path | None = None
+                if outbound_cfg_path is not None:
+                    cand = Path(outbound_cfg_path).parent / "reachout.json"
+                    if cand.is_file():
+                        ro_path = cand
+                max_pending_knocks = max(
+                    1, int(load_reachout_config(cfg_path=ro_path).max_pending_scheduled_knocks)
+                )
+            except Exception:
+                max_pending_knocks = MAX_PENDING_SCHEDULED_KNOCKS
             pending_knocks = sorted(
                 load_scheduled_knocks(knocks_path=scheduled_knocks_path, status="pending"),
                 key=lambda k: float(k.get("scheduled_for_ts") or 0.0),
@@ -1401,11 +1415,11 @@ def _build_runtime_inventory(
                     "%Y-%m-%d %H:%M %Z"
                 )
                 lines.append(
-                    f"pending_scheduled_knocks: {len(pending_knocks)}/{MAX_PENDING_SCHEDULED_KNOCKS} "
+                    f"pending_scheduled_knocks: {len(pending_knocks)}/{max_pending_knocks} "
                     f"(next: {next_local})"
                 )
             else:
-                lines.append(f"pending_scheduled_knocks: 0/{MAX_PENDING_SCHEDULED_KNOCKS}")
+                lines.append(f"pending_scheduled_knocks: 0/{max_pending_knocks}")
         except Exception:
             lines.append("pending_scheduled_knocks: unavailable")
         host_label = (
