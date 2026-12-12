@@ -808,6 +808,8 @@ def run_mailbox_cycle(
                 str(args.get("session_id", "")),
                 limit=int(args.get("limit", 20)),
                 around_turn_id=str(args.get("around_turn_id") or "") or None,
+                include_shadow_notes=bool(args.get("include_shadow_notes", False)),
+                allow_shadow_notes=True,
                 turns_db_path=effective_turns_db,
                 owner_username=None,
                 now_utc=clock_fn(),

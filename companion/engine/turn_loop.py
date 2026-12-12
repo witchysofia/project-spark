@@ -1955,6 +1955,8 @@ def _make_default_tool_handlers(
             str(args.get("session_id", "")),
             limit=int(args.get("limit", 20)),
             around_turn_id=str(args.get("around_turn_id") or "") or None,
+            include_shadow_notes=bool(args.get("include_shadow_notes", False)),
+            allow_shadow_notes=speaker.is_primary,
             turns_db_path=turns_db_path,
             owner_username=None if speaker.is_primary else speaker.username,
             now_utc=now_fn(),

@@ -1206,6 +1206,8 @@ def read_session_turns_for_tool(
     *,
     limit: int = 20,
     around_turn_id: str | None = None,
+    include_shadow_notes: bool = False,
+    allow_shadow_notes: bool | None = None,
     turns_db_path: str | Path | None = None,
     owner_username: str | None = None,
     now_utc: dt.datetime | None = None,
@@ -1214,6 +1216,19 @@ def read_session_turns_for_tool(
     sid = (session_id or "").strip()
     if not sid:
         return {"found": False, "error": "session_id is required"}
+    eff_allow_shadow = (
+        bool(allow_shadow_notes)
+        if allow_shadow_notes is not None
+        else (owner_username is None)
+    )
+    if include_shadow_notes and not eff_allow_shadow:
+        return {
+            "found": False,
+            "status": "refused",
+            "session_id": sid,
+            "error": "include_shadow_notes is restricted to primary-host sessions",
+            "error_kind": "semantic_refusal",
+        }
     db_path = (
         Path(turns_db_path)
         if turns_db_path is not None
@@ -1307,8 +1322,10 @@ def read_session_turns_for_tool(
             turn_entry["status"] = "read_no_reply"
             turn_entry["silence_kind"] = str(r.get("silence_kind") or "")
             turn_entry["silence_reason"] = str(r.get("silence_reason") or "")
-            if str(r.get("shadow_note") or "").strip():
+            if eff_allow_shadow and str(r.get("shadow_note") or "").strip():
                 turn_entry["shadow_note"] = str(r.get("shadow_note") or "").strip()
+        if include_shadow_notes and eff_allow_shadow and str(r.get("role") or "") == "assistant":
+            turn_entry["shadow_note"] = str(r.get("shadow_note") or "").strip()
         if r.get("typing_char_count") is not None:
             turn_entry["typing_char_count"] = int(r["typing_char_count"])
             turn_entry["typing_checked_at_utc"] = str(r.get("typing_checked_at_utc") or "")
@@ -1359,8 +1376,9 @@ READ_SESSION_TURNS_TOOL_SCHEMA: dict[str, Any] = {
     "description": (
         "Read-only cross-session continuity tool. Read completed messages from a specific session "
         "by `session_id` (optionally centered around `around_turn_id`). Each turn includes exact "
-        "`turn_id`, `speaker` (actual name), `timestamp_utc`, and `content`. Strictly scoped to "
-        "the current user on guest turns."
+        "`turn_id`, `speaker` (actual name), `timestamp_utc`, and `content`. Pass "
+        "`include_shadow_notes=true` on primary-host sessions to also return stored `shadow_note` "
+        "entries for assistant turns. Strictly scoped to the current user on guest turns."
     ),
     "parameters": {
         "type": "object",
@@ -1376,6 +1394,13 @@ READ_SESSION_TURNS_TOOL_SCHEMA: dict[str, Any] = {
             "around_turn_id": {
                 "type": "string",
                 "description": "Optional turn_id to center the returned window around.",
+            },
+            "include_shadow_notes": {
+                "type": "boolean",
+                "description": (
+                    "Optional (default false, primary-host sessions only): include each assistant "
+                    "turn's stored `shadow_note` column."
+                ),
             },
         },
         "required": ["session_id"],

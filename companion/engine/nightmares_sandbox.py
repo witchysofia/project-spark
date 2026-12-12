@@ -748,11 +748,23 @@ def _make_readonly_session_turns(
         ).fetchall()
         from companion.guards.db import format_silence_turn_summary
 
+        include_shadow = bool(args.get("include_shadow_notes", False))
+        if include_shadow and not speaker.is_primary:
+            return {
+                "found": False,
+                "status": "refused",
+                "session_id": sid,
+                "error": "include_shadow_notes is restricted to primary-host sessions",
+                "error_kind": "semantic_refusal",
+            }
         turns_out: list[dict[str, Any]] = []
         for r in reversed(rows):
             item = dict(r)
-            if str(item.get("status") or "") == "read_no_reply":
+            is_silent = str(item.get("status") or "") == "read_no_reply"
+            if is_silent:
                 item["content"] = format_silence_turn_summary(item)
+            if not speaker.is_primary or (not include_shadow and not is_silent):
+                item.pop("shadow_note", None)
             turns_out.append(item)
         return {
             "found": True,

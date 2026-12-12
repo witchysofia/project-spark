@@ -728,6 +728,8 @@ def _run_reachout_completion(
             str(args.get("session_id", "")),
             limit=int(args.get("limit", 20)),
             around_turn_id=str(args.get("around_turn_id") or "") or None,
+            include_shadow_notes=bool(args.get("include_shadow_notes", False)),
+            allow_shadow_notes=True,
             turns_db_path=turns_db_path,
             owner_username=primary_username,
             now_utc=now_fn() if now_fn is not None else None,
