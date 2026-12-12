@@ -341,7 +341,8 @@ class TestBracketDisplayAndTwoSampleOutcomes:
         assert info_after_1["companion_events"][0]["detail"]["outcome"] == "both_present"
         assert info_after_1["companion_events"][0]["detail"]["revised"] is True
 
-        # 2. `start_only` across a tool round (Round 0 emits `opened: neutral`, Round 1 omits end tag).
+        # 2. `start_only` across a tool round (Round 0 emits `opened: neutral`, Round 1 omits end tag,
+        # and the single pre-send re-emit also omits the end tag so it settles as `start_only`).
         llm2 = _ScriptedHybridLLM(
             stream_rounds=[
                 [
@@ -355,6 +356,10 @@ class TestBracketDisplayAndTwoSampleOutcomes:
                 ],
                 [
                     StreamChunk("text", "Checked it and everything lines up."),
+                    StreamChunk("done", prompt_tokens=140, completion_tokens=18),
+                ],
+                [
+                    StreamChunk("text", "<shadow>Checking human block.</shadow>\nopened: neutral\nChecked it and everything lines up."),
                     StreamChunk("done", prompt_tokens=140, completion_tokens=18),
                 ],
             ],
@@ -393,7 +398,7 @@ class TestBracketDisplayAndTwoSampleOutcomes:
         assert done2["emotion_revised"] is False
         assert "Start tag sample used" in done2["emotion_reasoning"]
         assert (resolve_raw_model_logs_dir(ws["logs_dir"]) / f"{pt2['turn_id']}.json").is_file()
-        warn_after_2 = read_logs(source="companion", level="warning", category="emotion", logs_dir=ws["logs_dir"])
+        warn_after_2 = read_logs(source="companion", level="warning", category="emotion_format", logs_dir=ws["logs_dir"])
         assert warn_after_2["companion_count"] == 1
         assert warn_after_2["companion_events"][0]["detail"]["outcome"] == "start_only"
 
@@ -789,7 +794,7 @@ def test_emotion_format_warnings_and_applied_adjustment_observability(tmp_path: 
         )
     )
 
-    # Turn 2: start_only non-neutral -> forfeits +0.10 -> applied_adjustment == 0.0 + warning.
+    # Turn 2: start_only non-neutral (persists past single re-emit) -> forfeits +0.10 -> applied_adjustment == 0.0 + warning.
     llm2 = _ScriptedHybridLLM(
         stream_rounds=[
             [
@@ -799,7 +804,15 @@ def test_emotion_format_warnings_and_applied_adjustment_observability(tmp_path: 
                     "Answer without a closing tag.",
                 ),
                 StreamChunk("done", prompt_tokens=110, completion_tokens=18),
-            ]
+            ],
+            [
+                StreamChunk(
+                    "text",
+                    "<shadow>Still missed the closing tag.</shadow>\nopened: intrigued\n"
+                    "Answer without a closing tag.",
+                ),
+                StreamChunk("done", prompt_tokens=110, completion_tokens=18),
+            ],
         ],
         completions=[],
     )

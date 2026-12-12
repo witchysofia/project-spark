@@ -4911,7 +4911,11 @@ def run_turn(
                 or round_parser.malformed_emotion_tag
                 or r_inline_err.startswith("multiple_emotion_tags")
             )
-            missing_closing_emotion = r_inline_err == "missing_emotion_tag"
+            solo_missing_closing_emotion = (
+                bool(turn_opened_raw)
+                and not r_opened_err
+                and r_inline_err == "missing_emotion_tag"
+            )
             both_emotions_missing_with_format_shelf = (
                 shelf.format_shelf_active
                 and round_parser.had_shadow_opener
@@ -4920,7 +4924,7 @@ def run_turn(
             )
             if not format_reemit_attempted and (
                 has_unclosed_or_empty
-                or missing_closing_emotion
+                or solo_missing_closing_emotion
                 or both_emotions_missing_with_format_shelf
             ):
                 raw_discarded = "".join(round_text_parts)

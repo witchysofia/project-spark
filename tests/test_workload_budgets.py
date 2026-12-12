@@ -18,7 +18,7 @@ from companion.guards.workload_budgets import (
 )
 
 
-def test_workload_budgets_registry_is_immutable_and_covers_all_14_workloads() -> None:
+def test_workload_budgets_registry_is_immutable_and_covers_all_15_workloads() -> None:
     expected = {
         "self_reflection",
         "diary",
@@ -34,9 +34,10 @@ def test_workload_budgets_registry_is_immutable_and_covers_all_14_workloads() ->
         "nightmares",
         "mailbox",
         "watch_youtube",
+        "video_frame",
     }
     assert set(WORKLOAD_BUDGETS.keys()) == expected
-    assert len(WORKLOAD_BUDGETS) == 14
+    assert len(WORKLOAD_BUDGETS) == 15
 
     # Mapping is immutable at runtime.
     with pytest.raises(TypeError):

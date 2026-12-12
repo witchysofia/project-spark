@@ -643,7 +643,8 @@ def test_runtime_inventory_loud_cue_router_and_library_pointers_lines(tmp_path: 
         vectors_db_path=vectors_db,
     )
     assert "cue_router: ok (" in inv_zero
-    assert "invoked=1 [det=0, sem=0]; matched=0)" in inv_zero
+    assert "invoked=1 [det=0, sem=0, sem_scored=0" in inv_zero
+    assert "; matched=0" in inv_zero
     assert "library_pointers: 1/2 active (50%) [WARNING: 1 UNINDEXED" in inv_zero
 
     # Broken cue index MUST surface ERROR loudly instead of looking like zero matches!
@@ -709,7 +710,7 @@ def test_runtime_inventory_loud_cue_router_and_library_pointers_lines(tmp_path: 
         cue_telemetry={"det_invoked": True, "sem_invoked": True, "sem_top_block": "wants", "sem_top_cosine": 0.652},
         vectors_db_path=vectors_db,
     )
-    assert "invoked=1 [det=1, sem=1; loaded=1, hinted=1, sem_top=wants:0.652]; matched=2" in inv_healthy
+    assert "invoked=1 [det=1, sem=1; loaded=1, hinted=1, sem_scored=0, sem_top=wants:0.652]; matched=2" in inv_healthy
     assert "library_pointers: 2/2 active (100%)" in inv_healthy
 
     # Guest isolation: guests MUST NOT see cue_router or library_pointers lines!
