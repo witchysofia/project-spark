@@ -198,7 +198,12 @@ from companion.memory.people import (
     make_update_person_notes_tool_handler,
     person_profile_exists,
 )
-from companion.memory.promotion import list_drafts, resolve_drafts_dir
+from companion.memory.promotion import (
+    LIST_DRAFTS_TOOL_SCHEMA,
+    list_drafts,
+    make_list_drafts_tool_handler,
+    resolve_drafts_dir,
+)
 from companion.memory.reading_log import (
     READ_READING_SOURCE_TOOL_SCHEMA,
     RECORD_READING_TOOL_SCHEMA,
@@ -1193,7 +1198,16 @@ def _build_runtime_inventory(
         lines.append(f"shelf_example_fallbacks: {', '.join(shelf.substituted_files)}")
     if speaker.is_primary:
         try:
-            pending_str = str(len(list_drafts(drafts_dir=drafts_dir, status="pending")))
+            pending_list = list_drafts(drafts_dir=drafts_dir, status="pending")
+            if pending_list:
+                preview_items = [
+                    f"{d.get('draft_id', '')} -> {d.get('target_path', '')}"
+                    for d in pending_list[:8]
+                ]
+                more = f", +{len(pending_list) - 8} more" if len(pending_list) > 8 else ""
+                pending_str = f"{len(pending_list)} ({', '.join(preview_items)}{more})"
+            else:
+                pending_str = "0"
         except Exception:
             pending_str = "unavailable"
         lines.append(f"pending_drafts: {pending_str}")
@@ -2032,6 +2046,12 @@ def _make_default_tool_handlers(
         schemas.append(READ_RECENT_CHANGES_TOOL_SCHEMA)
         handlers["read_recent_changes"] = make_read_recent_changes_tool_handler(
             changes_dir=changes_dir
+        )
+
+        schemas.append(LIST_DRAFTS_TOOL_SCHEMA)
+        handlers["list_drafts"] = make_list_drafts_tool_handler(
+            drafts_dir=drafts_dir,
+            is_primary=True,
         )
 
         schemas.append(FILE_DESIGN_OBJECTION_TOOL_SCHEMA)

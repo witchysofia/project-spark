@@ -683,11 +683,15 @@ def annotate_tool_result(
             out["result_line"] = f"SUCCEEDED (READ-ONLY): read {cnt} log record(s)"
         return out
 
-    if tool_name in ("read_suggestions", "read_design_objections", "read_changelog"):
+    if tool_name in ("read_suggestions", "read_design_objections", "read_changelog", "list_drafts"):
         list_key = (
             "suggestions"
             if tool_name == "read_suggestions"
-            else ("objections" if tool_name == "read_design_objections" else "events")
+            else (
+                "objections"
+                if tool_name == "read_design_objections"
+                else ("drafts" if tool_name == "list_drafts" else "events")
+            )
         )
         cnt = len(out.get(list_key) or [])
         if cnt == 0:

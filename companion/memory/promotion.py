@@ -1563,6 +1563,8 @@ def promote_draft(
                     cl_details = [f"via Pending Draft ({draft_id})", f"operation: {operation}"]
                     if draft.get("rationale"):
                         cl_details.append(f"rationale: {str(draft['rationale'])[:180]}")
+                    if review_note.strip():
+                        cl_details.append(f"host_note: {review_note.strip()[:240]}")
                     if backup_path is not None:
                         cl_details.append(f"backup: {backup_path.name}")
                     record_changelog_event(
@@ -1604,6 +1606,8 @@ def promote_draft(
                     cl_details = [f"via Pending Draft ({draft_id})"]
                     if draft.get("rationale"):
                         cl_details.append(f"rationale: {str(draft['rationale'])[:180]}")
+                    if review_note.strip():
+                        cl_details.append(f"host_note: {review_note.strip()[:240]}")
                     if backup_path is not None:
                         cl_details.append(f"backup: {backup_path.name}")
                     record_changelog_event(
@@ -1645,6 +1649,8 @@ def promote_draft(
                     cl_details = [f"via Pending Draft ({draft_id})"]
                     if draft.get("rationale"):
                         cl_details.append(f"rationale: {str(draft['rationale'])[:180]}")
+                    if review_note.strip():
+                        cl_details.append(f"host_note: {review_note.strip()[:240]}")
                     if backup_path is not None:
                         cl_details.append(f"backup: {backup_path.name}")
                     record_changelog_event(
@@ -1699,6 +1705,8 @@ def promote_draft(
                     cl_details = [f"via Pending Draft ({draft_id})", f"operation: {operation}"]
                     if draft.get("rationale"):
                         cl_details.append(f"rationale: {str(draft['rationale'])[:180]}")
+                    if review_note.strip():
+                        cl_details.append(f"host_note: {review_note.strip()[:240]}")
                     if backup_path is not None:
                         cl_details.append(f"backup: {backup_path.name}")
                     record_changelog_event(
@@ -1942,6 +1950,7 @@ def respond_to_denied_draft(
         "status": draft["status"],
         "revision": next_rev,
         "target_path": draft["target_path"],
+        "review_note": str(draft.get("review_note") or ""),
     }
 
 
@@ -2044,5 +2053,99 @@ def make_propose_memory_tool_handler(
                 "error": str(exc),
                 "error_kind": classify_tool_error(exc, tool_name="propose_memory_update"),
             }
+
+    return _handler
+
+
+LIST_DRAFTS_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "list_drafts",
+    "description": (
+        "Read-only lookup of your own Pending Drafts and past draft outcomes in `data/drafts/` "
+        "(primary-host sessions only). Returns draft IDs, target paths, operations, statuses, "
+        "short rationales, and host decision notes (`review_note`) for both approvals and denials."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "status": {
+                "type": "string",
+                "enum": [
+                    "pending",
+                    "promoted",
+                    "denied_justified",
+                    "withdrawn",
+                    "rejected",
+                    "all",
+                ],
+                "description": "Filter by draft status (default 'pending'; use 'all' to inspect history).",
+            },
+            "draft_id": {
+                "type": "string",
+                "description": "Optional specific draft_id to inspect directly.",
+            },
+            "limit": {
+                "type": "integer",
+                "description": "Maximum drafts to return (1..50, default 20).",
+            },
+        },
+        "required": [],
+    },
+}
+
+
+def make_list_drafts_tool_handler(
+    *,
+    drafts_dir: str | Path | None = None,
+    is_primary: bool = True,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """Build a primary-only read-only handler for `list_drafts` (`sug_abe566293735`)."""
+
+    def _summarize_draft(d: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "draft_id": str(d.get("draft_id") or ""),
+            "status": str(d.get("status") or ""),
+            "target_path": str(d.get("target_path") or ""),
+            "operation": str(d.get("operation") or ""),
+            "revision": int(d.get("revision") or 1),
+            "created_at_utc": str(d.get("created_at") or d.get("created_at_utc") or ""),
+            "reviewed_at": str(d.get("reviewed_at") or ""),
+            "rationale": str(d.get("rationale") or "")[:240],
+            "review_note": str(d.get("review_note") or ""),
+            "tainted_turn": bool(d.get("tainted_turn", False)),
+        }
+
+    def _handler(args: dict[str, Any]) -> dict[str, Any]:
+        if not is_primary:
+            return {
+                "status": "refused",
+                "error": "list_drafts is restricted to primary-host sessions",
+                "error_kind": "semantic_refusal",
+            }
+        req_id = str(args.get("draft_id") or "").strip()
+        req_status = str(args.get("status") or "pending").strip().lower() or "pending"
+        try:
+            limit = max(1, min(50, int(args.get("limit") or 20)))
+        except (TypeError, ValueError):
+            limit = 20
+
+        all_drafts = list_drafts(drafts_dir=drafts_dir, status=None)
+        if req_id:
+            matched = [d for d in all_drafts if str(d.get("draft_id") or "") == req_id]
+            return {
+                "status": "ok",
+                "filter_status": "by_id",
+                "total_matching": len(matched),
+                "drafts": [_summarize_draft(d) for d in matched[:limit]],
+            }
+        if req_status != "all":
+            matched = [d for d in all_drafts if str(d.get("status") or "").lower() == req_status]
+        else:
+            matched = list(all_drafts)
+        return {
+            "status": "ok",
+            "filter_status": req_status,
+            "total_matching": len(matched),
+            "drafts": [_summarize_draft(d) for d in matched[:limit]],
+        }
 
     return _handler
