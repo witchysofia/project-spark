@@ -21,6 +21,10 @@ _TEST_DJANGO_DB = _TEST_TMP_ROOT / "db" / "django.sqlite"
 _TEST_DJANGO_DB.parent.mkdir(parents=True, exist_ok=True)
 _TEST_CONFIG_DIR = _TEST_TMP_ROOT / "config"
 shutil.copytree(_REPO_ROOT / "config", _TEST_CONFIG_DIR)
+for _live_house_cfg in ("shelf_policy.json", "shared_store.json"):
+    _copied_cfg = _TEST_CONFIG_DIR / _live_house_cfg
+    if _copied_cfg.is_file():
+        _copied_cfg.unlink()
 _TEST_DATA_DIR = _TEST_TMP_ROOT / "data"
 shutil.copytree(_REPO_ROOT / "data" / "shelf", _TEST_DATA_DIR / "shelf")
 shutil.copytree(_REPO_ROOT / "data" / "library", _TEST_DATA_DIR / "library")

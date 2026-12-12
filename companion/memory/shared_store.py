@@ -74,6 +74,13 @@ class SharedStoreConfig:
 def resolve_shared_store_config_path(cfg_path: str | Path | None = None) -> Path:
     if cfg_path is not None:
         return Path(cfg_path)
+    try:
+        from django.conf import settings
+
+        if settings.configured and hasattr(settings, "COMPANION_CONFIG_DIR"):
+            return Path(settings.COMPANION_CONFIG_DIR) / SHARED_STORE_CONFIG_FILENAME
+    except ImportError:
+        pass
     return get_base_dir() / "config" / SHARED_STORE_CONFIG_FILENAME
 
 

@@ -98,6 +98,13 @@ class ShelfPolicyRow:
 def resolve_shelf_policy_path(policy_path: str | Path | None = None) -> Path:
     if policy_path is not None:
         return Path(policy_path)
+    try:
+        from django.conf import settings
+
+        if settings.configured and hasattr(settings, "COMPANION_CONFIG_DIR"):
+            return Path(settings.COMPANION_CONFIG_DIR) / SHELF_POLICY_FILENAME
+    except ImportError:
+        pass
     return get_base_dir() / "config" / SHELF_POLICY_FILENAME
 
 
