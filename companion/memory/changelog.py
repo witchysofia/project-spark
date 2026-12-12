@@ -226,6 +226,7 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "mobile_sticky_portrait": bool(raw.get("mobile_sticky_portrait", False)),
             "format_shelf_enabled": bool(raw.get("format_shelf_enabled", False)),
             "tryouts_draft_enabled": bool(raw.get("tryouts_draft_enabled", False)),
+            "em_dash_strip_enabled": bool(raw.get("em_dash_strip_enabled", False)),
             "read_no_reply_enabled": bool(raw.get("read_no_reply_enabled", False)),
             "typing_indicator_enabled": bool(raw.get("typing_indicator_enabled", False)),
             "typing_dispatch_delay_seconds": float(raw.get("typing_dispatch_delay_seconds", 2.5)),

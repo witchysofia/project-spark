@@ -127,3 +127,25 @@ def render_safe_markdown(value: Any) -> str:
         joined = joined.replace(f"\x00INLINECODE{idx}\x00", code)
 
     return mark_safe(joined)
+
+
+@register.filter(name="render_assistant_markdown")
+def render_assistant_markdown(value: Any) -> str:
+    """Render assistant turn Markdown with opt-in display-layer em-dash stripping.
+
+    Stored `turns.sqlite` rows remain 100% verbatim; stripping applies only when
+    the active entity's `companion.json` has `em_dash_strip_enabled: true`.
+    """
+    raw = str(value or "")
+    if not raw:
+        return ""
+    try:
+        from companion.config import load_companion_config
+        from companion.engine.em_dash import maybe_strip_em_dashes
+
+        cfg = load_companion_config()
+        if bool(getattr(cfg, "em_dash_strip_enabled", False)):
+            raw = maybe_strip_em_dashes(raw, enabled=True)
+    except Exception:
+        pass
+    return render_safe_markdown(raw)

@@ -50,7 +50,7 @@ from companion.config import (
     load_models_config,
 )
 from companion.engine.clock import build_clock_block, format_dual_timestamp
-from companion.engine.em_dash import measure_em_dashes
+from companion.engine.em_dash import measure_em_dashes, strip_em_dashes
 from companion.engine.context_fit import (
     BASE_HISTORY_TURN_WINDOW,
     DEFAULT_STEPPED_EVICTION_CHUNK,
@@ -1520,11 +1520,26 @@ def _build_runtime_inventory(
                     try:
                         prev_row = get_turn(turns_con, prev_assistant_turn_id)
                         if prev_row and prev_row.get("status") == "done":
-                            em_stats = measure_em_dashes(str(prev_row.get("content") or ""))
+                            em_strip_on = bool(
+                                getattr(companion_cfg, "em_dash_strip_enabled", False)
+                                if companion_cfg is not None
+                                else False
+                            )
+                            prev_content = str(prev_row.get("content") or "")
+                            if em_strip_on:
+                                _, em_strip_stats = strip_em_dashes(prev_content)
+                                stripped_n = int(em_strip_stats.get("stripped_count") or 0)
+                                unprot_n = int(em_strip_stats.get("unprotected_count") or 0)
+                                raw_n = int(em_strip_stats.get("raw_count") or 0)
+                            else:
+                                em_stats = measure_em_dashes(prev_content)
+                                stripped_n = 0
+                                unprot_n = int(em_stats["unprotected_count"])
+                                raw_n = int(em_stats["raw_count"])
                             lines.append(
-                                "prev_turn_em_dashes_stripped: 0 "
-                                f"(measured_unprotected={em_stats['unprotected_count']}, "
-                                f"raw={em_stats['raw_count']}, rewriting=off)"
+                                f"prev_turn_em_dashes_stripped: {stripped_n} "
+                                f"(measured_unprotected={unprot_n}, "
+                                f"raw={raw_n}, rewriting={'on' if em_strip_on else 'off'})"
                             )
                     except Exception:
                         pass
@@ -1559,11 +1574,13 @@ def _build_runtime_inventory(
             try_on = bool(getattr(companion_cfg, "tryouts_draft_enabled", False))
             rnr_on = bool(getattr(companion_cfg, "read_no_reply_enabled", False))
             typ_on = bool(getattr(companion_cfg, "typing_indicator_enabled", False))
+            em_on = bool(getattr(companion_cfg, "em_dash_strip_enabled", False))
             lines.append(
                 f"opt_in_capabilities: format_shelf={'on' if fmt_on else 'off'}, "
                 f"tryouts_draft={'on' if try_on else 'off'}, "
                 f"read_no_reply={'on' if rnr_on else 'off'}, "
-                f"typing_indicator={'on' if typ_on else 'off'}"
+                f"typing_indicator={'on' if typ_on else 'off'}, "
+                f"em_dash_strip={'on' if em_on else 'off'}"
             )
             if rnr_on:
                 try:
@@ -5585,30 +5602,40 @@ def run_turn(
             finished_at=time.time(),
         )
 
-        # Measurement gate for `sug_597fd03c5b08` (4B condition): count em-dashes per completed turn
-        # without rewriting or stripping while leaving `turns.sqlite` verbatim.
+        # Em-dash measurement & opt-in display/outbound stripping telemetry (`sug_597fd03c5b08`).
+        # `turns.sqlite` always stores `visible_reply` 100% verbatim; stripping runs only at
+        # the display layer and outbound mailbox when `companion_cfg.em_dash_strip_enabled` is True.
         try:
+            em_strip_on = bool(getattr(companion_cfg, "em_dash_strip_enabled", False))
             em_stats = measure_em_dashes(visible_reply)
+            stripped_count = 0
+            if em_strip_on:
+                _, em_strip_stats = strip_em_dashes(visible_reply)
+                stripped_count = int(em_strip_stats.get("stripped_count") or 0)
+            style_detail: dict[str, Any] = {
+                "turn_id": turn_id,
+                "session_id": session_id,
+                "chip_id": tier.chip_id,
+                "model": actual_model,
+                "raw_count": em_stats["raw_count"],
+                "unprotected_count": em_stats["unprotected_count"],
+                "protected_count": em_stats["protected_count"],
+                "em_dashes_stripped": stripped_count,
+                "rewriting_enabled": em_strip_on,
+                "excerpts": em_stats["excerpts"],
+                "excerpts_truncated": em_stats["excerpts_truncated"],
+            }
+            if em_strip_on and stripped_count > 0:
+                style_detail["pre_strip_text"] = visible_reply[:2000]
             log_companion_event(
                 category="style",
                 level="info",
                 message=(
                     f"[{turn_id}] Reply em-dash measurement: raw={em_stats['raw_count']}, "
-                    f"unprotected={em_stats['unprotected_count']}, stripped=0 (rewriting=off)"
+                    f"unprotected={em_stats['unprotected_count']}, stripped={stripped_count} "
+                    f"(rewriting={'on' if em_strip_on else 'off'})"
                 ),
-                detail={
-                    "turn_id": turn_id,
-                    "session_id": session_id,
-                    "chip_id": tier.chip_id,
-                    "model": actual_model,
-                    "raw_count": em_stats["raw_count"],
-                    "unprotected_count": em_stats["unprotected_count"],
-                    "protected_count": em_stats["protected_count"],
-                    "em_dashes_stripped": 0,
-                    "rewriting_enabled": False,
-                    "excerpts": em_stats["excerpts"],
-                    "excerpts_truncated": em_stats["excerpts_truncated"],
-                },
+                detail=style_detail,
                 logs_dir=effective_logs_dir,
                 now_utc=clock_fn(),
             )

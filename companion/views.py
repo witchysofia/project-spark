@@ -1761,9 +1761,14 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
             )
             yield format_sse_event("shadow", shadow_html)
             if turn_row["content"]:
+                replay_text = str(turn_row["content"])
+                if bool(getattr(companion_cfg, "em_dash_strip_enabled", False)):
+                    from companion.engine.em_dash import maybe_strip_em_dashes
+
+                    replay_text = maybe_strip_em_dashes(replay_text, enabled=True)
                 yield format_sse_event(
                     "token",
-                    f'<span data-replay="1">{_format_token_chunk_html(turn_row["content"])}</span>',
+                    f'<span data-replay="1">{_format_token_chunk_html(replay_text)}</span>',
                 )
             portrait_html = _render_portrait_partial(
                 settled,
@@ -2134,6 +2139,17 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                             html.escape("system error | format fallback (excluded from history & diary)"),
                         )
                         continue
+                    if bool(getattr(companion_cfg, "em_dash_strip_enabled", False)):
+                        final_content = str(ev.data.get("content") or "")
+                        if final_content:
+                            from companion.engine.em_dash import strip_em_dashes
+
+                            stripped_final, strip_stats = strip_em_dashes(final_content)
+                            if int(strip_stats.get("stripped_count") or 0) > 0:
+                                yield format_sse_event(
+                                    "token",
+                                    f'<span data-replay="1">{_format_token_chunk_html(stripped_final)}</span>',
+                                )
                     emotion_html = _render_emotion_partial(
                         emotion=ev.data.get("emotion", "neutral"),
                         emotion_reasoning=ev.data.get("emotion_reasoning", ""),

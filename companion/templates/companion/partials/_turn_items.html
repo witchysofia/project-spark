@@ -107,7 +107,7 @@
       {% endif %}
     </blockquote>
     {% endif %}
-    <div class="msg-body">{{ turn.content|render_safe_markdown }}</div>
+    <div class="msg-body">{{ turn.content|render_assistant_markdown }}</div>
     {% include "companion/partials/_emotion_details.html" with emotion=turn.emotion emotion_display=turn.emotion_display emotion_reasoning=turn.emotion_reasoning emotion_source=turn.emotion_source %}
   </article>
   {% endif %}

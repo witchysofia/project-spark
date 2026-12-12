@@ -165,6 +165,7 @@ class CompanionSettings:
     format_shelf_enabled: bool = False
     tryouts_draft_enabled: bool = False
     tryouts_max_tokens: int = 1000
+    em_dash_strip_enabled: bool = False
     read_no_reply_enabled: bool = False
     typing_indicator_enabled: bool = False
     typing_dispatch_delay_seconds: float = 2.5
@@ -457,6 +458,10 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     ):
         raise ConfigError("companion.json 'tryouts_max_tokens' must be an integer >= 100")
 
+    em_dash_strip_enabled = raw.get("em_dash_strip_enabled", False)
+    if not isinstance(em_dash_strip_enabled, bool):
+        raise ConfigError("companion.json 'em_dash_strip_enabled' must be a boolean")
+
     read_no_reply_enabled = raw.get("read_no_reply_enabled", False)
     if not isinstance(read_no_reply_enabled, bool):
         raise ConfigError("companion.json 'read_no_reply_enabled' must be a boolean")
@@ -577,6 +582,7 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         format_shelf_enabled=format_shelf_enabled,
         tryouts_draft_enabled=tryouts_draft_enabled,
         tryouts_max_tokens=tryouts_max_tokens,
+        em_dash_strip_enabled=em_dash_strip_enabled,
         read_no_reply_enabled=read_no_reply_enabled,
         typing_indicator_enabled=typing_indicator_enabled,
         typing_dispatch_delay_seconds=typing_dispatch_delay_seconds,

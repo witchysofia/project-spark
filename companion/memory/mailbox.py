@@ -669,6 +669,7 @@ def queue_outbound_letter(
     now_utc: dt.datetime | None = None,
     sender_entity: Any | None = None,
     base_dir: str | Path | None = None,
+    strip_em_dashes_enabled: bool | None = None,
 ) -> dict[str, Any]:
     """Queue an outbound letter from the companion in `data/mailbox/outbox/`.
 
@@ -693,13 +694,38 @@ def queue_outbound_letter(
 
     queued_iso = _now_iso(now_utc)
     clean_subject = str(subject if subject is not None else "")
-    body_b64 = encode_shrug_body(clean_body)
 
     # Check if this is a direct in-house delivery between two residents on the same server.
     from companion.entities import get_active_entity
     from companion.guards.workload_budgets import is_workload_switched_off
 
     active_sender = sender_entity if sender_entity is not None else get_active_entity()
+
+    # Opt-in outbound em-dash stripping (`sug_597fd03c5b08`), fail-safe.
+    em_dashes_stripped = 0
+    if strip_em_dashes_enabled is None:
+        try:
+            from companion.config import load_companion_config
+
+            cfg_path = (
+                active_sender.config_dir / "companion.json"
+                if active_sender is not None
+                else None
+            )
+            comp_cfg = load_companion_config(cfg_path)
+            strip_on = bool(getattr(comp_cfg, "em_dash_strip_enabled", False))
+        except Exception:
+            strip_on = False
+    else:
+        strip_on = bool(strip_em_dashes_enabled)
+
+    if strip_on:
+        from companion.engine.em_dash import strip_em_dashes
+
+        clean_body, em_strip_stats = strip_em_dashes(clean_body)
+        em_dashes_stripped = int(em_strip_stats.get("stripped_count") or 0)
+
+    body_b64 = encode_shrug_body(clean_body)
     sender_mailbox_matches = active_sender is not None and (
         mailbox_dir is None
         or Path(mailbox_dir).resolve() == (active_sender.data_dir / "mailbox").resolve()
@@ -770,6 +796,7 @@ def queue_outbound_letter(
                 "withdrawal_statement": "",
                 "withdrawn_at_utc": None,
                 "delivery_note": "Delivered directly within the house (visible read-only to host).",
+                "em_dashes_stripped": em_dashes_stripped,
             }
             target_inbox_path = target_entity.data_dir / "mailbox" / "inbox" / f"{in_lid}.json"
             _atomic_write_json(target_inbox_path, inbound_record)
@@ -784,6 +811,7 @@ def queue_outbound_letter(
                 "subject": clean_subject,
                 "queued_at_utc": queued_iso,
                 "encoding": MAILBOX_ENCODING,
+                "em_dashes_stripped": em_dashes_stripped,
             }
 
     record: dict[str, Any] = {
@@ -803,6 +831,7 @@ def queue_outbound_letter(
         "withdrawal_statement": "",
         "withdrawn_at_utc": None,
         "delivery_note": "",
+        "em_dashes_stripped": em_dashes_stripped,
     }
     target = _outbox_dir(mailbox_dir) / f"{lid}.json"
     _atomic_write_json(target, record)
@@ -813,6 +842,7 @@ def queue_outbound_letter(
         "recipient": clean_recipient,
         "subject": record["subject"],
         "queued_at_utc": queued_iso,
+        "em_dashes_stripped": em_dashes_stripped,
         "encoding": MAILBOX_ENCODING,
     }
 

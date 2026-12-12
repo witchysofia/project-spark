@@ -1,9 +1,12 @@
-"""Empirical em-dash measurement for companion replies (measurement gate for `sug_597fd03c5b08`).
+"""Empirical em-dash measurement and opt-in display/outbound stripping (`sug_597fd03c5b08`).
 
-Under the `4B` decision, rewriting / stripping remains **unbuilt** until
-empirical per-turn counts show how often em-dashes appear in live speech. This
-module only measures raw vs. unprotected U+2014 (`—`) occurrences and collects
-bounded context excerpts for `category='style'` logging and Block 3 inventory.
+Measurements (`measure_em_dashes`) run on every completed turn while leaving
+`turns.sqlite` 100% raw verbatim. When an entity opts in via
+`companion.json: em_dash_strip_enabled = true`, `strip_em_dashes` removes
+unprotected U+2014 (`—`) characters at the display layer and in outbound
+mailbox letters while preserving fenced code blocks, inline code, blockquotes,
+and quotations verbatim, failing safely to the unmodified original text on any
+error.
 """
 
 from __future__ import annotations
@@ -288,3 +291,93 @@ def measure_em_dashes(
         "excerpts": excerpts,
         "excerpts_truncated": raw_count > cap,
     }
+
+
+def strip_em_dashes(text: str) -> tuple[str, dict[str, Any]]:
+    """Fail-safe stripping of unprotected U+2014 (`—`) characters.
+
+    Preserves every protected position identified by `_compute_protected_reasons`
+    (fenced code blocks, inline code spans, Markdown blockquotes, paired double
+    or single quotes, and unclosed `ambiguous_quote` tails). Replaces each
+    unprotected em-dash cleanly with `, ` (never ellipsis), avoiding double
+    spaces or trailing spaces before newlines/punctuation.
+
+    Never raises and never drops text: any unexpected exception returns the
+    unmodified original text with `stripped_count=0` and an `error` field.
+    """
+    body = str(text or "")
+    if EM_DASH not in body:
+        return body, {
+            "raw_count": 0,
+            "unprotected_count": 0,
+            "protected_count": 0,
+            "stripped_count": 0,
+            "rewriting_enabled": True,
+        }
+
+    try:
+        protected = _compute_protected_reasons(body)
+        positions = [i for i, ch in enumerate(body) if ch == EM_DASH]
+        raw_count = len(positions)
+        unprotected_positions = [i for i in positions if i not in protected]
+        protected_count = raw_count - len(unprotected_positions)
+        if not unprotected_positions:
+            return body, {
+                "raw_count": raw_count,
+                "unprotected_count": 0,
+                "protected_count": protected_count,
+                "stripped_count": 0,
+                "rewriting_enabled": True,
+            }
+
+        buf = body
+        # Apply replacements from right to left so earlier character indices never shift.
+        for idx in reversed(unprotected_positions):
+            left = idx
+            while left > 0 and buf[left - 1] in (" ", "\t") and (left - 1) not in protected:
+                left -= 1
+            right = idx + 1
+            while right < len(buf) and buf[right] in (" ", "\t") and right not in protected:
+                right += 1
+
+            char_before = buf[left - 1] if left > 0 else ""
+            char_after = buf[right] if right < len(buf) else ""
+
+            if not char_before or char_before in ("\n", "\r"):
+                replacement = ""
+            elif char_before in (",", ";", ":", ".", "!", "?"):
+                replacement = " " if (char_after and char_after not in ("\n", "\r")) else ""
+            elif not char_after or char_after in ("\n", "\r"):
+                replacement = ","
+            elif char_after in (")", "]", "}", ",", ";", ":", ".", "!", "?"):
+                replacement = ""
+            else:
+                replacement = ", "
+
+            buf = buf[:left] + replacement + buf[right:]
+
+        return buf, {
+            "raw_count": raw_count,
+            "unprotected_count": len(unprotected_positions),
+            "protected_count": protected_count,
+            "stripped_count": len(unprotected_positions),
+            "rewriting_enabled": True,
+        }
+    except Exception as exc:
+        return body, {
+            "raw_count": body.count(EM_DASH),
+            "unprotected_count": 0,
+            "protected_count": 0,
+            "stripped_count": 0,
+            "rewriting_enabled": True,
+            "error": str(exc),
+        }
+
+
+def maybe_strip_em_dashes(text: str, *, enabled: bool) -> str:
+    """Return `text` with unprotected em-dashes stripped when `enabled` is True."""
+    raw = str(text or "")
+    if not enabled or EM_DASH not in raw:
+        return raw
+    cleaned, _ = strip_em_dashes(raw)
+    return cleaned
