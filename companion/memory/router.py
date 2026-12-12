@@ -229,10 +229,16 @@ def load_effective_cue_entries(
     used_md = False
 
     # 1. Resolve every disk block using strict 3-state semantics.
+    #    An empty stub (`0` active claims) carrying `"cues": []` has nothing to disable and
+    #    counts as `unconfigured_empty` rather than `disabled` (leaving its file untouched).
     for blk in disk_blocks:
+        has_active = any(c.status == "active" for c in blk.claims)
         if blk.cues is not None:
             if len(blk.cues) == 0:
-                disabled_ids.append(blk.id)
+                if has_active:
+                    disabled_ids.append(blk.id)
+                else:
+                    unconfigured_empty_ids.append(blk.id)
             else:
                 used_json = True
                 effective.append(
@@ -255,7 +261,6 @@ def load_effective_cue_entries(
                 )
             )
         else:
-            has_active = any(c.status == "active" for c in blk.claims)
             if has_active:
                 unconfigured_ids.append(blk.id)
             else:
@@ -264,7 +269,7 @@ def load_effective_cue_entries(
     # 2. Preserve cue_index.md entries whose target isn't in `blocks_by_id` (tracks orphans when
     #    a live library exists, and preserves pure cue_index.md routing when no library_dir exists).
     orphan_ids: list[str] = []
-    seen_eff_ids = {e.id for e in effective} | set(disabled_ids)
+    seen_eff_ids = {e.id for e in effective} | set(disabled_ids) | set(unconfigured_empty_ids)
     for md_e in md_entries:
         if md_e.id in seen_eff_ids:
             continue
@@ -284,7 +289,10 @@ def load_effective_cue_entries(
 
     routable_count = sum(1 for e in effective if e.id in blocks_by_id) if blocks_by_id else len(effective)
     active_total_blocks = (
-        max(routable_count, len(blocks_by_id) - len(unconfigured_empty_ids))
+        max(
+            routable_count,
+            len(blocks_by_id) - len(unconfigured_empty_ids) - len(disabled_ids),
+        )
         if blocks_by_id
         else len(effective)
     )

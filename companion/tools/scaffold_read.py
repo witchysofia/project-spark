@@ -55,6 +55,11 @@ ENTITY_SCOPED_READ_ROOTS: tuple[str, ...] = (
     "data/shelf",
 )
 
+# Strictly `config` ONLY may fall back to house-root `config/` in multi-entity mode
+# so residents can inspect house-level configs (`shelf_policy.json`, `shared_store.json`,
+# `models.json`, etc.) without EVER crossing into house/sibling `data/library` or `data/shelf`.
+HOUSE_CONFIG_FALLBACK_ROOT: str = "config"
+
 DENIED_PATH_PREFIXES: tuple[str, ...] = (
     ".env",
     "entities",
@@ -141,6 +146,12 @@ def _matches_entity_scoped_root(rel_posix: str) -> bool:
     return False
 
 
+def _matches_house_config_root(rel_posix: str) -> bool:
+    low = rel_posix.strip().lower().lstrip("/")
+    r = HOUSE_CONFIG_FALLBACK_ROOT.lower().rstrip("/")
+    return low == r or low.startswith(r + "/")
+
+
 def _active_entity_root_for(repo_root: Path) -> Path | None:
     """Return active entity's resolved `root_dir` when it sits under `repo_root`."""
     from companion.entities import get_active_entity
@@ -170,7 +181,8 @@ def _resolve_allowed_file(
         raise ScaffoldAccessError(f"path is denied by scaffold policy: {norm_input!r}")
 
     ent_root = _active_entity_root_for(repo_root)
-    if ent_root is not None and _matches_entity_scoped_root(norm_input):
+    is_ent_scoped = ent_root is not None and _matches_entity_scoped_root(norm_input)
+    if is_ent_scoped:
         anchor_root = ent_root
     else:
         anchor_root = repo_root
@@ -179,11 +191,30 @@ def _resolve_allowed_file(
     try:
         resolved = candidate.resolve(strict=True)
     except FileNotFoundError as exc:
-        if not _matches_allowed_root(norm_input):
-            raise ScaffoldAccessError(
-                f"path is outside allowlisted scaffold roots: {norm_input!r}"
-            ) from exc
-        raise FileNotFoundError(f"scaffold file not found: {norm_input!r}") from exc
+        if is_ent_scoped and _matches_house_config_root(norm_input):
+            # House-root fallback strictly for `config/<file>` (never `data/library` or `data/shelf`).
+            anchor_root = repo_root
+            house_candidate = repo_root / Path(norm_input)
+            try:
+                resolved = house_candidate.resolve(strict=True)
+            except FileNotFoundError as exc2:
+                raise FileNotFoundError(
+                    f"scaffold config file not found in active entity or house config: {norm_input!r}"
+                ) from exc2
+            except OSError as exc2:
+                raise ScaffoldAccessError(
+                    f"cannot resolve scaffold path {norm_input!r}: {exc2}"
+                ) from exc2
+        else:
+            if not _matches_allowed_root(norm_input):
+                raise ScaffoldAccessError(
+                    f"path is outside allowlisted scaffold roots: {norm_input!r}"
+                ) from exc
+            if is_ent_scoped:
+                raise FileNotFoundError(
+                    f"scaffold file not found in active entity scope: {norm_input!r}"
+                ) from exc
+            raise FileNotFoundError(f"scaffold file not found: {norm_input!r}") from exc
     except OSError as exc:
         raise ScaffoldAccessError(f"cannot resolve scaffold path {norm_input!r}: {exc}") from exc
 
@@ -259,49 +290,51 @@ def _iter_allowlisted_files(
     ent_root = _active_entity_root_for(repo_root)
 
     for root_rel in ALLOWED_READ_ROOTS:
-        anchor_root = (
-            ent_root
-            if (ent_root is not None and _matches_entity_scoped_root(root_rel))
-            else repo_root
-        )
-        root_candidate = anchor_root / Path(root_rel)
-        if not root_candidate.exists():
-            continue
-        try:
-            root_resolved = root_candidate.resolve(strict=True)
-        except OSError:
-            continue
-        if not root_resolved.is_relative_to(anchor_root):
-            continue
-        for dirpath, dirnames, filenames in os.walk(root_resolved):
-            dirnames.sort()
-            dirnames[:] = [
-                d
-                for d in dirnames
-                if d != "__pycache__"
-                and not d.startswith(".")
-                and not (Path(dirpath) / d).is_symlink()
-            ]
-            for fname in sorted(filenames):
-                if fname.endswith((".pyc", ".pyo")):
-                    continue
-                fpath = Path(dirpath) / fname
-                try:
-                    fresolved = fpath.resolve(strict=True)
-                except OSError:
-                    continue
-                if not fresolved.is_file() or not fresolved.is_relative_to(anchor_root):
-                    continue
-                crel = fresolved.relative_to(anchor_root).as_posix()
-                if _matches_denied_prefix(crel) or not _matches_allowed_root(crel):
-                    continue
-                if clean_prefix and not (
-                    crel == clean_prefix or crel.startswith(clean_prefix + "/")
-                ):
-                    continue
-                if crel not in seen_rel:
-                    seen_rel.add(crel)
-                    results.append((fresolved, crel))
+        if ent_root is not None and _matches_entity_scoped_root(root_rel):
+            anchor_roots = [ent_root]
+            if _matches_house_config_root(root_rel):
+                anchor_roots.append(repo_root)
+        else:
+            anchor_roots = [repo_root]
+        for anchor_root in anchor_roots:
+            root_candidate = anchor_root / Path(root_rel)
+            if not root_candidate.exists():
+                continue
+            try:
+                root_resolved = root_candidate.resolve(strict=True)
+            except OSError:
+                continue
+            if not root_resolved.is_relative_to(anchor_root):
+                continue
+            for dirpath, dirnames, filenames in os.walk(root_resolved):
+                dirnames.sort()
+                dirnames[:] = [
+                    d
+                    for d in dirnames
+                    if d != "__pycache__"
+                    and not d.startswith(".")
+                    and not (Path(dirpath) / d).is_symlink()
+                ]
+                for fname in sorted(filenames):
+                    if fname.endswith((".pyc", ".pyo")):
+                        continue
+                    fpath = Path(dirpath) / fname
+                    try:
+                        fresolved = fpath.resolve(strict=True)
+                    except OSError:
+                        continue
+                    if not fresolved.is_file() or not fresolved.is_relative_to(anchor_root):
+                        continue
+                    crel = fresolved.relative_to(anchor_root).as_posix()
+                    if _matches_denied_prefix(crel) or not _matches_allowed_root(crel):
+                        continue
+                    if clean_prefix and not (
+                        crel == clean_prefix or crel.startswith(clean_prefix + "/")
+                    ):
+                        continue
+                    if crel not in seen_rel:
+                        seen_rel.add(crel)
+                        results.append((fresolved, crel))
 
     results.sort(key=lambda item: item[1])
     return results

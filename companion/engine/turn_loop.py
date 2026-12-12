@@ -1303,13 +1303,28 @@ def _build_runtime_inventory(
                 if cue_load_result.status == "error":
                     lines.append(f"cue_router: ERROR ({cue_load_result.error}; {match_str}{sync_suffix})")
                 else:
-                    unconf = len(getattr(cue_load_result, "unconfigured_blocks", ()))
-                    unconf_empty = len(getattr(cue_load_result, "unconfigured_empty_blocks", ()))
-                    extra = f"; unconfigured={unconf}" if unconf > 0 else ""
-                    if unconf_empty > 0:
-                        extra += f"; empty_unconfigured={unconf_empty}"
-                    if getattr(cue_load_result, "failed_blocks", ()):
-                        extra += f"; unreadable={len(cue_load_result.failed_blocks)}"
+                    unconf_ids = tuple(getattr(cue_load_result, "unconfigured_blocks", ()))
+                    unconf_empty_ids = tuple(getattr(cue_load_result, "unconfigured_empty_blocks", ()))
+                    disabled_ids = tuple(getattr(cue_load_result, "explicitly_disabled_blocks", ()))
+                    failed_ids = tuple(getattr(cue_load_result, "failed_blocks", ()))
+
+                    def _fmt_id_list(ids: tuple[str, ...]) -> str:
+                        if not ids:
+                            return ""
+                        shown = ", ".join(ids[:6])
+                        if len(ids) > 6:
+                            shown += f", +{len(ids) - 6}"
+                        return f" [{shown}]"
+
+                    extra = ""
+                    if unconf_ids:
+                        extra += f"; unconfigured={len(unconf_ids)}{_fmt_id_list(unconf_ids)}"
+                    if disabled_ids:
+                        extra += f"; disabled={len(disabled_ids)}{_fmt_id_list(disabled_ids)}"
+                    if unconf_empty_ids:
+                        extra += f"; empty_unconfigured={len(unconf_empty_ids)}{_fmt_id_list(unconf_empty_ids)}"
+                    if failed_ids:
+                        extra += f"; unreadable={len(failed_ids)}{_fmt_id_list(failed_ids)}"
                     status_lbl = "DEGRADED" if cue_load_result.status == "degraded" else "ok"
                     lines.append(
                         f"cue_router: {status_lbl} "
@@ -3251,8 +3266,13 @@ def run_turn(
         effective_drafts_dir = base_data_dir / "drafts"
 
     effective_vectors_db_path: str | Path | None = vectors_db_path
-    if effective_vectors_db_path is None and turns_db_path is not None:
-        effective_vectors_db_path = Path(turns_db_path).parent / "memory_vectors.sqlite"
+    if effective_vectors_db_path is None:
+        if turns_db_path is not None:
+            effective_vectors_db_path = Path(turns_db_path).parent / "memory_vectors.sqlite"
+        else:
+            from companion.memory.vector_store import resolve_vectors_db_path
+
+            effective_vectors_db_path = resolve_vectors_db_path(None)
 
     effective_archive_dir: str | Path | None = archive_dir
     if effective_archive_dir is None and base_data_dir is not None:

@@ -204,7 +204,7 @@ def test_per_block_json_cues_three_state_semantics_and_fail_closed_router(tmp_pa
     assert eff_ok.status == "ok"
     assert eff_ok.unconfigured_blocks == ()
     assert eff_ok.unconfigured_empty_blocks == ("questions",)
-    assert eff_ok.total_blocks == 3  # excludes empty unconfigured `questions` from routable denominator
+    assert eff_ok.total_blocks == 2  # excludes empty unconfigured `questions` and disabled `regrets` from denominator
     assert eff_ok.routable_blocks == 2
 
     # Restore `wants.json` so subsequent assertions keep their exact fixture
