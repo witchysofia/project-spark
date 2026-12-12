@@ -1,7 +1,7 @@
 """Self-Scheduled Knock Opportunities (`data/scheduled_knocks.json`, `sug_6582d81c0f9c`).
 
 Invariants:
-- 3-slot queue (`MAX_PENDING_SCHEDULED_KNOCKS = 3`), decoupled completely from
+- 10-slot queue (`MAX_PENDING_SCHEDULED_KNOCKS = 10`), decoupled completely from
   `turns.sqlite -> meta["pulse:reach_out:next_run_ts"]`.
 - `15m` minimum lead time from `now_utc`; `30m` minimum spacing between pending
   scheduled knocks.
@@ -43,7 +43,7 @@ from companion.memory.threads import list_active_threads
 SCHEDULED_KNOCKS_FILENAME = "scheduled_knocks.json"
 REACHOUT_LOG_FILENAME = "reachout_log.jsonl"
 
-MAX_PENDING_SCHEDULED_KNOCKS = 3
+MAX_PENDING_SCHEDULED_KNOCKS = 10
 MIN_SCHEDULE_LEAD_SECONDS = 15 * 60
 MIN_SCHEDULE_SPACING_SECONDS = 30 * 60
 OVERDUE_EXPIRY_SECONDS = 48 * 3600
@@ -545,8 +545,8 @@ SCHEDULE_KNOCK_TOOL_SCHEMA: dict[str, Any] = {
     "name": "schedule_knock",
     "description": (
         "Schedule, list, reschedule, or cancel your own future reach-out knock opportunities "
-        "(up to 3 pending slots in `data/scheduled_knocks.json`, >=15m lead, >=30m spacing, "
-        "48h overdue expiry). A scheduled knock NEVER sends a message on your behalf—it opens a "
+        f"(up to {MAX_PENDING_SCHEDULED_KNOCKS} pending slots in `data/scheduled_knocks.json`, "
+        ">=15m lead, >=30m spacing, 48h overdue expiry). A scheduled knock NEVER sends a message on your behalf—it opens a "
         "future knock opportunity carrying your written rationale, where silence stays completely "
         "valid. Respects active-conversation deferral (30m quiet gap) and allows up to 2 "
         "idle-exempt scheduled knocks while the primary host's host PC is idle."

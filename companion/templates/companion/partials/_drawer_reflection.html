@@ -287,39 +287,6 @@
   </div>
 </div>
 
-<div class="card" style="margin-top: 4px;">
-  <div class="section-label">Pending Scheduled Knocks ({{ scheduled_knocks|length }}/{{ scheduled_knocks_cap|default:3 }})</div>
-  {% if scheduled_knocks %}
-  {% for sk in scheduled_knocks %}
-  <div style="font-size: 0.76rem; color: var(--text-main); border-top: 1px solid var(--border-dim); padding-top: 5px; margin-top: 4px;">
-    <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px;">
-      <span>
-        <code>{{ sk.knock_id }}</code>
-        <span style="color: var(--text-muted);">{{ sk.local_time_label }}</span>
-        <span style="color: var(--text-faint); font-size: 0.7rem;">({{ sk.scheduled_for_utc }})</span>
-      </span>
-      <span class="badge {% if sk.queued_for_gap %}is-warn{% else %}has-items{% endif %}">{{ sk.countdown_label }}</span>
-    </div>
-    <div style="font-size: 0.74rem; color: var(--text-muted); margin: 3px 0;">{{ sk.rationale }}</div>
-    <form
-      method="post"
-      action="{% room_url 'cancel_scheduled_knock' sk.knock_id %}"
-      hx-post="{% room_url 'cancel_scheduled_knock' sk.knock_id %}"
-      hx-target="#drawer-content"
-      hx-swap="innerHTML"
-      style="margin: 0;"
-    >
-      {% csrf_token %}
-      <input type="hidden" name="cancel_reason" value="Cancelled by the primary host from Self-Reflection drawer.">
-      <button type="submit" class="btn btn-small">Cancel</button>
-    </form>
-  </div>
-  {% endfor %}
-  {% else %}
-  <div style="font-size: 0.74rem; color: var(--text-faint);">No pending self-scheduled knocks.</div>
-  {% endif %}
-</div>
-
 <div style="display: flex; flex-wrap: wrap; gap: 6px;">
   <form
     method="post"

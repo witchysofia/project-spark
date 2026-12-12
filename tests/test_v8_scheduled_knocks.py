@@ -245,7 +245,7 @@ def test_queue_caps_lead_spacing_cancel_reschedule_and_anchors(tmp_path: Path) -
             now_utc=t0,
         )
 
-    # Slots 2 and 3 (ISO-8601 in companion timezone + explicit UTC).
+    # Slots 2..10 (spacing >= 30m each).
     k2 = schedule_knock(
         in_duration="3h",
         rationale="Second slot",
@@ -260,12 +260,20 @@ def test_queue_caps_lead_spacing_cancel_reschedule_and_anchors(tmp_path: Path) -
         companion_cfg_path=env["companion_cfg"],
         now_utc=t0,
     )
-    assert len(load_scheduled_knocks(knocks_path=env["knocks_path"], status="pending")) == 3
+    for slot_idx in range(4, 11):
+        schedule_knock(
+            in_duration=f"{slot_idx + 3}h",
+            rationale=f"Slot {slot_idx}",
+            knocks_path=env["knocks_path"],
+            companion_cfg_path=env["companion_cfg"],
+            now_utc=t0,
+        )
+    assert len(load_scheduled_knocks(knocks_path=env["knocks_path"], status="pending")) == 10
 
-    # 4th slot refused.
+    # 11th slot refused.
     with pytest.raises(ValueError, match="full"):
         schedule_knock(
-            in_duration="10h",
+            in_duration="20h",
             rationale="Overflow",
             knocks_path=env["knocks_path"],
             companion_cfg_path=env["companion_cfg"],
@@ -293,7 +301,7 @@ def test_queue_caps_lead_spacing_cancel_reschedule_and_anchors(tmp_path: Path) -
         now_utc=t0,
     )
     assert c3["status"] == "cancelled"
-    assert len(load_scheduled_knocks(knocks_path=env["knocks_path"], status="pending")) == 2
+    assert len(load_scheduled_knocks(knocks_path=env["knocks_path"], status="pending")) == 9
 
 
 def test_overdue_48h_expiry_logs_to_reachout_log(tmp_path: Path) -> None:
@@ -601,7 +609,8 @@ def test_pulse_tick_fires_due_scheduled_knock_independently_and_rerolls_next_run
         now_fn=lambda: t_due,
     )
     assert prim_h({"action": "list"})["count"] == 0
-    assert load_reachout_config().max_pending_scheduled_knocks == 3
+    assert prim_h({"action": "list"})["max_slots"] == 10
+    assert load_reachout_config().max_pending_scheduled_knocks == 10
 
 
 def test_presence_override_asleep_dnd_and_zero_activity_history(tmp_path: Path) -> None:

@@ -322,7 +322,10 @@ def load_reachout_config(cfg_path: str | Path | None = None) -> ReachoutConfig:
         allow_external_notify=bool(raw.get("allow_external_notify", False)),
         chip=chip,
         scheduled_knocks_enabled=bool(raw.get("scheduled_knocks_enabled", True)),
-        max_pending_scheduled_knocks=max(1, min(10, int(raw.get("max_pending_scheduled_knocks", 3)))),
+        max_pending_scheduled_knocks=max(
+            1,
+            min(20, int(raw.get("max_pending_scheduled_knocks", MAX_PENDING_SCHEDULED_KNOCKS))),
+        ),
         min_schedule_lead=sched_lead_raw,
         min_schedule_lead_seconds=_parse_duration_s(sched_lead_raw),
         min_schedule_spacing=sched_space_raw,

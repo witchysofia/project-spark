@@ -312,7 +312,7 @@ _TRIAGE_SYSTEM_SUFFIX = (
     "- `reach_out`: Optional initiative knock (only when offered) to decide whether to "
     "reach out to the primary host on concrete, verifiable grounds.\n"
     "- `schedule_knock`: Schedule a future reach-out knock opportunity in "
-    "`data/scheduled_knocks.json` (max 3 pending slots, >=15m lead, >=30m spacing, "
+    "`data/scheduled_knocks.json` (max 10 pending slots, >=15m lead, >=30m spacing, "
     "with written `rationale`; never sends a message on your behalf).\n\n"
     "Read-only lookups during reflection:\n"
     "- You may optionally include `\"load_blocks\": [\"human\", \"people/lucas\", ...]` in your "

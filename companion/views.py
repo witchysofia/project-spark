@@ -27,7 +27,6 @@ import time
 from collections.abc import Iterator
 from typing import Any
 from urllib.parse import quote as url_quote
-from zoneinfo import ZoneInfo
 
 from django.contrib.auth import get_user_model, login as django_login
 from django.contrib.auth.decorators import login_required
@@ -135,7 +134,6 @@ from companion.guards.db import (
     create_session,
     create_turn,
     delete_session,
-    get_last_completed_turn_ts,
     get_last_settled_emotion,
     get_meta,
     get_session,
@@ -230,11 +228,6 @@ from companion.memory.suggestions import (
     summarize_suggestion_triage,
 )
 from companion.memory.threads import list_active_threads
-from companion.memory.scheduled_knocks import (
-    MAX_PENDING_SCHEDULED_KNOCKS,
-    cancel_scheduled_knock,
-    load_scheduled_knocks,
-)
 from companion.memory.usage_rates import (
     append_model_rate_entry,
     build_usage_dashboard_report,
@@ -251,7 +244,6 @@ META_HOST_PRESENCE_OVERRIDE = "host_presence_override"
 VALID_PRESENCE_OVERRIDES: frozenset[str] = frozenset(
     {"available", "asleep", "do_not_disturb"}
 )
-ACTIVE_CONVERSATION_GAP_SECONDS: float = 1800.0
 
 
 def _get_host_presence_override(turns_con: Any) -> str:
@@ -479,14 +471,6 @@ def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
         p for p in all_proposals if p.get("status") not in ("applied", "withdrawn")
     ]
     unread_reachouts = get_unread_reachout_sessions()
-    pending_scheduled_knocks = sorted(
-        load_scheduled_knocks(status="pending"),
-        key=lambda k: float(k.get("scheduled_for_ts") or 0.0),
-    )
-    scheduled_knocks_sig = "|".join(
-        f"{k.get('knock_id', '')}:{k.get('scheduled_for_utc', '')}:{k.get('status', '')}"
-        for k in pending_scheduled_knocks
-    )
     presence_override = "available"
     sessions_sig = ""
     pcon = open_turns_db()
@@ -586,8 +570,6 @@ def _build_menu_status_payload(speaker: SpeakerIdentity) -> dict[str, Any]:
             "unread_reachout_sessions": unread_reachouts,
             "unread_reachout_count": len(unread_reachouts),
             "sessions_sig": sessions_sig,
-            "pending_scheduled_knocks_count": len(pending_scheduled_knocks),
-            "scheduled_knocks_sig": scheduled_knocks_sig,
             "presence_override": presence_override,
             "shelf_token_estimate": shelf.token_estimate,
             "shelf_token_cap": shelf.token_cap,
@@ -3175,56 +3157,14 @@ def _reflection_drawer_context(
         effective_reflection_tier = str(
             getattr(companion_cfg, "manual_reflection_tier", "") or "premium"
         )
-    now_epoch = time.time()
     con = open_turns_db()
     try:
         unreflected_count = count_unreflected_turns(con)
         unrecorded_diary_count = count_unrecorded_turns(con)
         unanswered_reachout_count = get_unanswered_reachout_count(con)
-        last_user_turn_ts = get_last_completed_turn_ts(con, session_id=None, role="user")
         presence_override = _get_host_presence_override(con)
     finally:
         con.close()
-
-    try:
-        local_tz = ZoneInfo(companion_cfg.timezone)
-    except Exception:
-        local_tz = dt.timezone.utc
-
-    raw_pending_knocks = sorted(
-        load_scheduled_knocks(status="pending"),
-        key=lambda k: float(k.get("scheduled_for_ts") or 0.0),
-    )
-    scheduled_knocks_view: list[dict[str, Any]] = []
-    in_active_chat_gap = bool(
-        last_user_turn_ts is not None
-        and (now_epoch - float(last_user_turn_ts)) < ACTIVE_CONVERSATION_GAP_SECONDS
-    )
-    for rec in raw_pending_knocks:
-        sched_ts = float(rec.get("scheduled_for_ts") or 0.0)
-        remaining_s = max(0, int(round(sched_ts - now_epoch)))
-        queued_for_gap = sched_ts <= now_epoch and in_active_chat_gap
-        local_str = (
-            dt.datetime.fromtimestamp(sched_ts, tz=local_tz).strftime("%Y-%m-%d %H:%M %Z")
-            if sched_ts > 0
-            else ""
-        )
-        if remaining_s >= 3600:
-            countdown_label = f"in {remaining_s // 3600}h {(remaining_s % 3600) // 60}m"
-        elif remaining_s > 0:
-            countdown_label = f"in {max(1, remaining_s // 60)}m"
-        elif queued_for_gap:
-            countdown_label = "queued: waiting for conversation gap"
-        else:
-            countdown_label = "due now"
-        scheduled_knocks_view.append(
-            {
-                **rec,
-                "local_time_label": local_str,
-                "countdown_label": countdown_label,
-                "queued_for_gap": queued_for_gap,
-            }
-        )
 
     pulse_info = None
     pulse_modules: list[dict[str, Any]] = []
@@ -3260,8 +3200,6 @@ def _reflection_drawer_context(
         "carryover_items": carryover_items,
         "carryover_cap": MAX_CARRYOVER_ITEMS,
         "active_threads": active_threads,
-        "scheduled_knocks": scheduled_knocks_view,
-        "scheduled_knocks_cap": MAX_PENDING_SCHEDULED_KNOCKS,
         "presence_override": presence_override,
         "reachout_config": ro_cfg,
         "unanswered_reachout_count": unanswered_reachout_count,
@@ -3631,28 +3569,6 @@ def run_tune_view(request: HttpRequest) -> HttpResponse:
 
 # Backwards-compatible alias for `/reflection/dreamcycle/` URL.
 run_dreamcycle_view = run_tune_view
-
-
-@login_required
-@require_primary_user
-@require_POST
-def cancel_scheduled_knock_view(request: HttpRequest, knock_id: str) -> HttpResponse:
-    notice = ""
-    error = ""
-    cancel_reason = (
-        request.POST.get("cancel_reason") or "Cancelled by the primary host from Self-Reflection drawer."
-    ).strip()
-    try:
-        rec = cancel_scheduled_knock(knock_id, cancel_reason=cancel_reason)
-        notice = f"Cancelled scheduled knock {rec['knock_id']} ({rec['scheduled_for_utc']})."
-    except (KeyError, ValueError) as exc:
-        error = str(exc)
-
-    return render(
-        request,
-        "companion/partials/_drawer_reflection.html",
-        _reflection_drawer_context(notice=notice, error=error),
-    )
 
 
 @login_required

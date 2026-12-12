@@ -235,7 +235,7 @@ def test_turn_loop_mounts_schedule_knock_primary_only_and_renders_block3_invento
             timezone_name="UTC",
             outbound_cfg_path=env["cfg_dir"] / "outbound.json",
         )
-        assert "pending_scheduled_knocks: 1/3 (next:" in inv1
+        assert "pending_scheduled_knocks: 1/10 (next:" in inv1
         assert "ACTIVE CHIP PROFILE (MEASURED)" in inv1
 
         # Second call MUST NOT repeat the one-shot chip profile notice!
@@ -306,21 +306,23 @@ def test_reflection_drawer_tune_knocks_cancel_presence_override_and_guest_403(
     c_host = Client()
     c_host.force_login(host)
 
-    # Drawer renders Tune button, Presence Override, Pending Scheduled Knocks, & scheduled/pulse badges.
+    # Drawer renders Tune button, Presence Override, & scheduled/pulse badges,
+    # while keeping pending scheduled knocks hidden from the host UI.
     resp_drawer = c_host.get(reverse("companion:drawer_reflection"))
     assert resp_drawer.status_code == 200
     body = resp_drawer.content.decode("utf-8")
     assert ">Tune<" in body
-    assert "Pending Scheduled Knocks (1/3)" in body
-    assert "Check how the defense prep went." in body
+    assert "Pending Scheduled Knocks" not in body
+    assert rec["knock_id"] not in body
+    assert "Check how the defense prep went." not in body
     assert "Presence Override (Current State Only" in body
     assert ">scheduled<" in body
     assert ">pulse<" in body
 
-    # /api/menu-status/ exposes scheduled_knocks_sig, count, and presence_override for primary ONLY.
+    # /api/menu-status/ exposes presence_override for primary ONLY, without pending knock fields.
     status_host = c_host.get(reverse("companion:menu_status")).json()
-    assert status_host["pending_scheduled_knocks_count"] == 1
-    assert rec["knock_id"] in status_host["scheduled_knocks_sig"]
+    assert "pending_scheduled_knocks_count" not in status_host
+    assert "scheduled_knocks_sig" not in status_host
     assert status_host["presence_override"] == "available"
 
     # Presence override updates single current-state meta key with ZERO history log files created.
@@ -348,20 +350,15 @@ def test_reflection_drawer_tune_knocks_cancel_presence_override_and_guest_403(
     finally:
         con.close()
 
-    # Cancel scheduled knock via POST view.
-    resp_cancel = c_host.post(
-        reverse("companion:cancel_scheduled_knock", args=[rec["knock_id"]]),
-        {"cancel_reason": "Already talked in person."},
-    )
-    assert resp_cancel.status_code == 200
-    assert load_scheduled_knocks(knocks_path=knocks_path, status="pending") == []
+    # Pending knock UI cancel endpoint is removed; pending knock remains on disk for companion use.
+    assert len(load_scheduled_knocks(knocks_path=knocks_path, status="pending")) == 1
+    assert c_host.post(f"/reflection/scheduled-knocks/{rec['knock_id']}/cancel/").status_code == 404
 
-    # Guest isolation: 403 on tune, cancel, presence-override, and zero knock keys in menu_status.
+    # Guest isolation: 403 on tune, presence-override, and zero knock/presence keys in menu_status.
     c_guest = Client()
     c_guest.force_login(guest)
     assert c_guest.post(reverse("companion:run_tune")).status_code == 403
     assert c_guest.post(reverse("companion:run_dreamcycle")).status_code == 403
-    assert c_guest.post(reverse("companion:cancel_scheduled_knock", args=[rec["knock_id"]])).status_code == 403
     assert c_guest.post(reverse("companion:set_presence_override"), {"presence_state": "asleep"}).status_code == 403
     status_guest = c_guest.get(reverse("companion:menu_status")).json()
     assert "scheduled_knocks_sig" not in status_guest

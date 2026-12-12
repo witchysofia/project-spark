@@ -118,11 +118,6 @@ _ROOM_ROUTE_SPECS: tuple[tuple[str, Callable[..., Any], str], ...] = (
         "mark_reading_reviewed",
     ),
     (
-        "reflection/scheduled-knocks/<str:knock_id>/cancel/",
-        views.cancel_scheduled_knock_view,
-        "cancel_scheduled_knock",
-    ),
-    (
         "reflection/presence-override/",
         views.set_presence_override_view,
         "set_presence_override",
