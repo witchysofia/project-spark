@@ -1145,6 +1145,7 @@ def _build_runtime_inventory(
     scratchpad_stats: dict[str, Any] | None = None,
     cue_load_result: Any | None = None,
     matched_cues: Sequence[Any] = (),
+    cue_telemetry: dict[str, Any] | None = None,
     vectors_db_path: str | Path | None = None,
 ) -> str:
     """Build a `[RUNTIME INVENTORY]` snapshot (measured once at turn start in Block 3)."""
@@ -1229,20 +1230,38 @@ def _build_runtime_inventory(
                 )
                 loaded_n = sum(1 for item in matched_cues if getattr(item, "loaded", False))
                 hinted_n = max(0, len(matched_cues) - loaded_n)
-                match_str = (
-                    "matched=0"
-                    if not matched_cues
-                    else (
-                        f"matched={len(matched_cues)} "
-                        f"[det={det_n}, sem={sem_n}; loaded={loaded_n}, hinted={hinted_n}]"
-                    )
+                t_info = cue_telemetry or {}
+                det_inv = bool(t_info.get("det_invoked", True))
+                sem_inv = bool(t_info.get("sem_invoked", False))
+                invoked_flag = 1 if (det_inv or sem_inv) else 0
+                sem_top_b = str(t_info.get("sem_top_block") or "").strip()
+                sem_top_c = t_info.get("sem_top_cosine")
+                top_part = (
+                    f", sem_top={sem_top_b}:{sem_top_c:.3f}"
+                    if sem_top_b and sem_top_c is not None
+                    else ""
                 )
-                if cue_load_result.status == "error":
-                    lines.append(f"cue_router: ERROR ({cue_load_result.error})")
+                if not matched_cues:
+                    if not invoked_flag:
+                        skip_why = str(t_info.get("bypass_reason") or "skipped").strip()
+                        match_str = f"invoked=0 ({skip_why}; matched=0)"
+                    else:
+                        match_str = f"invoked=1 [det=0, sem=0{top_part}]; matched=0"
                 else:
-                    unconf = len(cue_load_result.unconfigured_blocks)
+                    match_str = (
+                        f"invoked={invoked_flag} "
+                        f"[det={det_n}, sem={sem_n}; loaded={loaded_n}, hinted={hinted_n}{top_part}]; "
+                        f"matched={len(matched_cues)}"
+                    )
+                if cue_load_result.status == "error":
+                    lines.append(f"cue_router: ERROR ({cue_load_result.error}; {match_str})")
+                else:
+                    unconf = len(getattr(cue_load_result, "unconfigured_blocks", ()))
+                    unconf_empty = len(getattr(cue_load_result, "unconfigured_empty_blocks", ()))
                     extra = f"; unconfigured={unconf}" if unconf > 0 else ""
-                    if cue_load_result.failed_blocks:
+                    if unconf_empty > 0:
+                        extra += f"; empty_unconfigured={unconf_empty}"
+                    if getattr(cue_load_result, "failed_blocks", ()):
                         extra += f"; unreadable={len(cue_load_result.failed_blocks)}"
                     status_lbl = "DEGRADED" if cue_load_result.status == "degraded" else "ok"
                     lines.append(
@@ -3299,15 +3318,31 @@ def run_turn(
             shelf_dir=shelf_dir,
             library_dir=library_dir,
         )
-        matched_cues = match_cue_blocks(
-            last_user_prompt,
-            cue_load_result=cue_load_result,
-            shelf_dir=shelf_dir,
-            library_dir=library_dir,
-            allowed_block_filter=block_filter,
-            allowed_claim_filter=claim_filter,
-            max_auto_load=companion_cfg.max_cue_autoload,
-        )
+        cue_telemetry: dict[str, Any] = {
+            "det_invoked": False,
+            "sem_invoked": False,
+            "sem_scored": 0,
+            "sem_top_block": "",
+            "sem_top_cosine": None,
+            "bypass_reason": "",
+        }
+        if not str(last_user_prompt or "").strip():
+            cue_telemetry["bypass_reason"] = "empty_prompt"
+            matched_cues = []
+        elif not cue_load_result.entries:
+            cue_telemetry["bypass_reason"] = "no_cue_entries"
+            matched_cues = []
+        else:
+            cue_telemetry["det_invoked"] = True
+            matched_cues = match_cue_blocks(
+                last_user_prompt,
+                cue_load_result=cue_load_result,
+                shelf_dir=shelf_dir,
+                library_dir=library_dir,
+                allowed_block_filter=block_filter,
+                allowed_claim_filter=claim_filter,
+                max_auto_load=companion_cfg.max_cue_autoload,
+            )
         matched_cues_block = render_cue_matches_block(
             matched_cues,
             max_auto_load=companion_cfg.max_cue_autoload,
@@ -3521,6 +3556,7 @@ def run_turn(
                     allowed_block_filter=block_filter,
                     min_cosine=companion_cfg.cue_semantic_min_cosine,
                     logs_dir=effective_logs_dir,
+                    telemetry_out=cue_telemetry,
                 )
                 matched_cues_block = render_cue_matches_block(
                     matched_cues,
@@ -3762,6 +3798,7 @@ def run_turn(
             scratchpad_stats=scratchpad_stats,
             cue_load_result=cue_load_result,
             matched_cues=matched_cues,
+            cue_telemetry=cue_telemetry,
             vectors_db_path=effective_vectors_db_path,
         )
 

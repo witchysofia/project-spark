@@ -170,6 +170,18 @@ def test_per_block_json_cues_three_state_semantics_and_fail_closed_router(tmp_pa
         encoding="utf-8",
     )
 
+    # Block 4b: `"cues"` omitted, absent from cue_index.md, AND 0 active claims -> unconfigured_empty_blocks (does NOT force DEGRADED!)
+    (lib_dir / "questions.json").write_text(
+        json.dumps(
+            {
+                "id": "questions",
+                "summary": "Open questions",
+                "claims": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
     (shelf_dir / "cue_index.md").write_text(
         "# Cue Index\n\n"
         "- `interests` | Legacy interests | cues: old_legacy_cue\n"
@@ -179,11 +191,33 @@ def test_per_block_json_cues_three_state_semantics_and_fail_closed_router(tmp_pa
     )
 
     eff = load_effective_cue_entries(shelf_dir=shelf_dir, library_dir=lib_dir)
-    assert eff.status == "degraded"  # because `wants` is unconfigured
+    assert eff.status == "degraded"  # because `wants` has active claims and no cues
     assert eff.source == "mixed"
     assert eff.explicitly_disabled_blocks == ("regrets",)
     assert eff.unconfigured_blocks == ("wants",)
+    assert eff.unconfigured_empty_blocks == ("questions",)
     assert eff.routable_blocks == 2  # interests + positions
+
+    # Removing active-unconfigured `wants` while empty `questions` remains MUST report status='ok'!
+    (lib_dir / "wants.json").unlink()
+    eff_ok = load_effective_cue_entries(shelf_dir=shelf_dir, library_dir=lib_dir)
+    assert eff_ok.status == "ok"
+    assert eff_ok.unconfigured_blocks == ()
+    assert eff_ok.unconfigured_empty_blocks == ("questions",)
+    assert eff_ok.total_blocks == 3  # excludes empty unconfigured `questions` from routable denominator
+    assert eff_ok.routable_blocks == 2
+
+    # Restore `wants.json` so subsequent assertions keep their exact fixture
+    (lib_dir / "wants.json").write_text(
+        json.dumps(
+            {
+                "id": "wants",
+                "summary": "Wants block",
+                "claims": [{"id": "w-1", "text": "Loud memory errors.", "evidence": "TOLD", "status": "active"}],
+            }
+        ),
+        encoding="utf-8",
+    )
 
     # JSON cues win over legacy cue_index.md for `interests`:
     assert [m.id for m in match_cue_blocks("Tell me about orbital resonance.", shelf_dir=shelf_dir, library_dir=lib_dir)] == ["interests"]

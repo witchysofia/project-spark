@@ -148,7 +148,7 @@ class CompanionSettings:
     primary_display_name: str = "Host"
     max_cue_autoload: int = 2
     cue_semantic_enabled: bool = True
-    cue_semantic_min_cosine: float = 0.72
+    cue_semantic_min_cosine: float = 0.63
     associative_recall_mode: str = "shadow"
     associative_min_cosine: float = 0.62
     associative_max_stm: int = 2
@@ -417,7 +417,7 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     if not isinstance(cue_semantic_enabled, bool):
         raise ConfigError("companion.json 'cue_semantic_enabled' must be a boolean")
 
-    cue_semantic_min_cos = raw.get("cue_semantic_min_cosine", 0.72)
+    cue_semantic_min_cos = raw.get("cue_semantic_min_cosine", 0.63)
     if (
         not isinstance(cue_semantic_min_cos, (int, float))
         or isinstance(cue_semantic_min_cos, bool)

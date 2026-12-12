@@ -93,6 +93,7 @@ class CueIndexLoadResult:
     routable_blocks: int = 0
     explicitly_disabled_blocks: tuple[str, ...] = ()
     unconfigured_blocks: tuple[str, ...] = ()
+    unconfigured_empty_blocks: tuple[str, ...] = ()
     orphan_cue_ids: tuple[str, ...] = ()
     failed_blocks: tuple[str, ...] = ()
     cue_index_present: bool = False
@@ -223,6 +224,7 @@ def load_effective_cue_entries(
     effective: list[CueEntry] = []
     disabled_ids: list[str] = []
     unconfigured_ids: list[str] = []
+    unconfigured_empty_ids: list[str] = []
     used_json = False
     used_md = False
 
@@ -253,7 +255,11 @@ def load_effective_cue_entries(
                 )
             )
         else:
-            unconfigured_ids.append(blk.id)
+            has_active = any(c.status == "active" for c in blk.claims)
+            if has_active:
+                unconfigured_ids.append(blk.id)
+            else:
+                unconfigured_empty_ids.append(blk.id)
 
     # 2. Preserve cue_index.md entries whose target isn't in `blocks_by_id` (tracks orphans when
     #    a live library exists, and preserves pure cue_index.md routing when no library_dir exists).
@@ -277,6 +283,11 @@ def load_effective_cue_entries(
         source = "none"
 
     routable_count = sum(1 for e in effective if e.id in blocks_by_id) if blocks_by_id else len(effective)
+    active_total_blocks = (
+        max(routable_count, len(blocks_by_id) - len(unconfigured_empty_ids))
+        if blocks_by_id
+        else len(effective)
+    )
 
     status = "ok"
     error_msg = ""
@@ -289,6 +300,8 @@ def load_effective_cue_entries(
         elif not cue_index_present:
             status = "error"
             error_msg = "cue routing unavailable: cue_index.md missing and 0 blocks declare JSON cues"
+        elif blocks_by_id and (len(disabled_ids) + len(unconfigured_empty_ids)) == len(blocks_by_id):
+            status = "ok"
         else:
             status = "error"
             error_msg = "cue routing unavailable: 0 routable entries found"
@@ -303,16 +316,17 @@ def load_effective_cue_entries(
         error_msg = f"{len(failed_block_ids)} unreadable library block(s): {', '.join(failed_block_ids[:6])}"
     elif unconfigured_ids:
         status = "degraded"
-        error_msg = f"{len(unconfigured_ids)} block(s) have no cues configured"
+        error_msg = f"{len(unconfigured_ids)} active block(s) have no cues configured"
 
     return CueIndexLoadResult(
         entries=tuple(effective),
         status=status,
         source=source,
-        total_blocks=len(blocks_by_id),
+        total_blocks=active_total_blocks,
         routable_blocks=routable_count,
         explicitly_disabled_blocks=tuple(sorted(disabled_ids)),
         unconfigured_blocks=tuple(sorted(unconfigured_ids)),
+        unconfigured_empty_blocks=tuple(sorted(unconfigured_empty_ids)),
         orphan_cue_ids=tuple(sorted(orphan_ids)),
         failed_blocks=tuple(sorted(failed_block_ids)),
         cue_index_present=cue_index_present,
@@ -570,9 +584,10 @@ def merge_semantic_cue_hints(
     speaker_username: str,
     is_primary: bool = True,
     allowed_block_filter: Callable[[str], bool] | None = None,
-    min_cosine: float = 0.72,
+    min_cosine: float = 0.63,
     max_hints: int = 2,
     logs_dir: str | Path | None = None,
+    telemetry_out: dict[str, Any] | None = None,
 ) -> list[CueAutoLoadItem]:
     """Combine deterministic cue matches with zero-extra-call semantic cue hints.
 
@@ -584,6 +599,11 @@ def merge_semantic_cue_hints(
       auto-load noise or eat full block tokens uninvited.
     """
     base_items = list(deterministic_items)
+    if telemetry_out is not None:
+        telemetry_out.setdefault("sem_invoked", False)
+        telemetry_out.setdefault("sem_scored", 0)
+        telemetry_out.setdefault("sem_top_block", "")
+        telemetry_out.setdefault("sem_top_cosine", None)
     if not query_vector or vectors_db_path is None:
         return base_items
     vpath = Path(vectors_db_path)
@@ -608,8 +628,8 @@ def merge_semantic_cue_hints(
                 viewer_username=speaker_username,
                 is_primary=is_primary,
                 kinds=("cue_descriptor",),
-                min_cosine=float(min_cosine),
-                limit=max(10, int(max_hints) + len(base_items) + 4),
+                min_cosine=0.0,
+                limit=max(32, len(routable_by_id) + 8),
                 logs_dir=logs_dir,
             )
         finally:
@@ -618,8 +638,13 @@ def merge_semantic_cue_hints(
         return base_items
 
     if not scored_rows:
+        if telemetry_out is not None:
+            telemetry_out["sem_invoked"] = True
         return base_items
 
+    top_bid = ""
+    top_cos: float | None = None
+    scored_visible = 0
     sem_scores_by_block: dict[str, float] = {}
     for row in scored_rows:
         bid = str(row.get("source_block_id") or "").strip().lower()
@@ -628,10 +653,20 @@ def merge_semantic_cue_hints(
         if allowed_block_filter is not None and not allowed_block_filter(bid):
             continue
         cos = float(row.get("cosine") or 0.0)
+        scored_visible += 1
+        if top_cos is None or cos > top_cos:
+            top_cos = cos
+            top_bid = bid
         if cos < float(min_cosine):
             continue
         if bid not in sem_scores_by_block or cos > sem_scores_by_block[bid]:
             sem_scores_by_block[bid] = cos
+
+    if telemetry_out is not None:
+        telemetry_out["sem_invoked"] = True
+        telemetry_out["sem_scored"] = scored_visible
+        telemetry_out["sem_top_block"] = top_bid
+        telemetry_out["sem_top_cosine"] = round(top_cos, 3) if top_cos is not None else None
 
     if not sem_scores_by_block:
         return base_items
