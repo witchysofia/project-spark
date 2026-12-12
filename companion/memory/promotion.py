@@ -1826,6 +1826,30 @@ def promote_draft(
                     refresh_shelf_hash("cue_index.md", after_md, changelog_path=eff_cl)
                 except Exception:
                     pass
+                # Best-effort immediate cue_descriptor sync when memory_vectors.sqlite exists (`sug_9aee3b2d9e3d`).
+                try:
+                    eff_vdb_cue = (
+                        Path(vectors_db_path)
+                        if vectors_db_path is not None
+                        else (s_dir.parent / "db" / "memory_vectors.sqlite")
+                    )
+                    if eff_vdb_cue.is_file():
+                        from companion.memory.associative import sync_library_pointers_to_ltm
+                        from companion.memory.vector_store import open_vectors_db
+
+                        vcon_cue = open_vectors_db(eff_vdb_cue)
+                        try:
+                            sync_library_pointers_to_ltm(
+                                vcon_cue,
+                                library_dir=resolve_library_dir(library_dir),
+                                shelf_dir=s_dir,
+                                embedding_client=embedding_client,
+                                logs_dir=logs_dir,
+                            )
+                        finally:
+                            vcon_cue.close()
+                except Exception:
+                    pass
             elif target_kind == "format_shelf":
                 s_dir = resolve_shelf_dir(shelf_dir)
                 s_dir.mkdir(parents=True, exist_ok=True)

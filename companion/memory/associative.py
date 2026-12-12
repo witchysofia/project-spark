@@ -2434,6 +2434,16 @@ def sync_library_pointers_to_ltm(
                     if vectors_con.in_transaction:
                         vectors_con.execute("ROLLBACK")
                     raise
+            if not dry_run:
+                try:
+                    from companion.memory.vector_store import set_vector_meta
+
+                    sync_iso = (now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)).astimezone(
+                        dt.timezone.utc
+                    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    set_vector_meta(vectors_con, "cue_descriptors_last_synced_utc", sync_iso)
+                except Exception:
+                    pass
 
     return {
         "synced": synced,

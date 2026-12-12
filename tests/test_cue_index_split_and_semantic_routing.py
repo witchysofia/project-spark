@@ -640,3 +640,111 @@ def test_semantic_cue_hint_arm_multilingual_zero_extra_calls_and_isolation(tmp_p
     finally:
         vcon.close()
 
+
+def test_cue_semantic_arm_bail_reasons_scored_count_and_sync_freshness(tmp_path: Path) -> None:
+    """sug_9aee3b2d9e3d: sem_bail_reason, unconditional sem_scored, and cue_sync timestamp."""
+    from companion.auth import SpeakerIdentity, TRUST_PRIMARY
+    from companion.engine.turn_loop import _build_runtime_inventory
+    from companion.memory.router import load_effective_cue_entries, merge_semantic_cue_hints
+    from companion.memory.vector_store import get_vector_meta, open_vectors_db
+
+    data_dir = tmp_path / "data"
+    shelf_dir = data_dir / "shelf"
+    lib_dir = data_dir / "library"
+    vectors_db = data_dir / "db" / "memory_vectors.sqlite"
+    materialize_starter_shelf(shelf_dir)
+    materialize_starter_library(lib_dir)
+
+    cue_res = load_effective_cue_entries(shelf_dir=shelf_dir, library_dir=lib_dir)
+
+    # 1. Missing vectors DB records sem_bail_reason='vectors_db_missing'.
+    tel_missing: dict = {"det_invoked": True}
+    merge_semantic_cue_hints(
+        [],
+        query_vector=[1.0, 0.0, 0.0],
+        vectors_db_path=vectors_db,
+        cue_load_result=cue_res,
+        speaker_username="sofia",
+        telemetry_out=tel_missing,
+    )
+    assert tel_missing["sem_bail_reason"] == "vectors_db_missing"
+    assert tel_missing["sem_scored"] == 0
+
+    # 2. Empty vectors DB (0 cue_descriptor rows) records sem_bail_reason='no_cue_descriptors' & renders in inventory.
+    vcon = open_vectors_db(vectors_db)
+    vcon.close()
+    tel_empty: dict = {"det_invoked": True}
+    merge_semantic_cue_hints(
+        [],
+        query_vector=[1.0, 0.0, 0.0],
+        vectors_db_path=vectors_db,
+        cue_load_result=cue_res,
+        speaker_username="sofia",
+        telemetry_out=tel_empty,
+    )
+    assert tel_empty["sem_invoked"] is True
+    assert tel_empty["sem_scored"] == 0
+    assert tel_empty["sem_bail_reason"] == "no_cue_descriptors"
+
+    shelf = load_shelf(shelf_dir=shelf_dir)
+    inv_empty = _build_runtime_inventory(
+        now_utc=dt.datetime(2026, 12, 12, 18, 0, tzinfo=dt.timezone.utc),
+        active_tools=[],
+        shelf=shelf,
+        chip_id="cheap",
+        model="fake",
+        speaker=SpeakerIdentity(username="sofia", display_name="Sofia", is_primary=True, trust_tier=TRUST_PRIMARY),
+        block_filter=lambda _b: True,
+        library_dir=lib_dir,
+        cue_load_result=cue_res,
+        matched_cues=[],
+        cue_telemetry=tel_empty,
+        vectors_db_path=vectors_db,
+    )
+    assert "sem_scored=0" in inv_empty
+    assert "sem_bail=no_cue_descriptors" in inv_empty
+    assert "cue_sync=never" in inv_empty
+
+    # 3. After sync_library_pointers_to_ltm, cue_descriptors_last_synced_utc is stored and rendered.
+    from types import SimpleNamespace
+
+    class _MiniEmbedder:
+        def embed(self, inp):
+            return SimpleNamespace(values=(1.0, 0.0, 0.0), model="fake-embed", dimensions=3)
+
+        def embed_batch(self, items):
+            return [self.embed(x) for x in items]
+
+    embedder = _MiniEmbedder()
+    t_sync = dt.datetime(2026, 12, 12, 18, 30, 0, tzinfo=dt.timezone.utc)
+    vcon2 = open_vectors_db(vectors_db)
+    try:
+        sync_library_pointers_to_ltm(
+            vcon2,
+            library_dir=lib_dir,
+            shelf_dir=shelf_dir,
+            embedding_client=embedder,
+            primary_username="sofia",
+            now_utc=t_sync,
+        )
+        assert get_vector_meta(vcon2, "cue_descriptors_last_synced_utc") == "2026-12-12T18:30:00Z"
+    finally:
+        vcon2.close()
+
+    inv_synced = _build_runtime_inventory(
+        now_utc=t_sync,
+        active_tools=[],
+        shelf=shelf,
+        chip_id="cheap",
+        model="fake",
+        speaker=SpeakerIdentity(username="sofia", display_name="Sofia", is_primary=True, trust_tier=TRUST_PRIMARY),
+        block_filter=lambda _b: True,
+        library_dir=lib_dir,
+        cue_load_result=cue_res,
+        matched_cues=[],
+        cue_telemetry={"det_invoked": True, "sem_invoked": True, "sem_scored": 12},
+        vectors_db_path=vectors_db,
+    )
+    assert "sem_scored=12" in inv_synced
+    assert "cue_sync=2026-12-12T18:30:00Z" in inv_synced
+

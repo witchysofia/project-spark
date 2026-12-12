@@ -604,10 +604,19 @@ def merge_semantic_cue_hints(
         telemetry_out.setdefault("sem_scored", 0)
         telemetry_out.setdefault("sem_top_block", "")
         telemetry_out.setdefault("sem_top_cosine", None)
-    if not query_vector or vectors_db_path is None:
+        telemetry_out.setdefault("sem_bail_reason", "")
+    if not query_vector:
+        if telemetry_out is not None:
+            telemetry_out["sem_bail_reason"] = "empty_query_vector"
+        return base_items
+    if vectors_db_path is None:
+        if telemetry_out is not None:
+            telemetry_out["sem_bail_reason"] = "no_vectors_db_path"
         return base_items
     vpath = Path(vectors_db_path)
     if not vpath.is_file():
+        if telemetry_out is not None:
+            telemetry_out["sem_bail_reason"] = "vectors_db_missing"
         return base_items
 
     routable_by_id: dict[str, CueEntry] = {
@@ -615,6 +624,8 @@ def merge_semantic_cue_hints(
     }
     disabled_set = set(cue_load_result.explicitly_disabled_blocks)
     if not routable_by_id:
+        if telemetry_out is not None:
+            telemetry_out["sem_bail_reason"] = "no_routable_entries"
         return base_items
 
     try:
@@ -635,11 +646,15 @@ def merge_semantic_cue_hints(
         finally:
             vcon.close()
     except Exception:
+        if telemetry_out is not None:
+            telemetry_out["sem_bail_reason"] = "query_error"
         return base_items
 
     if not scored_rows:
         if telemetry_out is not None:
             telemetry_out["sem_invoked"] = True
+            telemetry_out["sem_scored"] = 0
+            telemetry_out["sem_bail_reason"] = "no_cue_descriptors"
         return base_items
 
     top_bid = ""

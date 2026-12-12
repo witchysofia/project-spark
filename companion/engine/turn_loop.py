@@ -1255,6 +1255,8 @@ def _build_runtime_inventory(
                 t_info = cue_telemetry or {}
                 det_inv = bool(t_info.get("det_invoked", True))
                 sem_inv = bool(t_info.get("sem_invoked", False))
+                sem_scored = int(t_info.get("sem_scored") or 0)
+                sem_bail = str(t_info.get("sem_bail_reason") or "").strip()
                 invoked_flag = 1 if (det_inv or sem_inv) else 0
                 sem_top_b = str(t_info.get("sem_top_block") or "").strip()
                 sem_top_c = t_info.get("sem_top_cosine")
@@ -1263,20 +1265,43 @@ def _build_runtime_inventory(
                     if sem_top_b and sem_top_c is not None
                     else ""
                 )
+                bail_part = f", sem_bail={sem_bail}" if sem_bail else ""
+                sem_detail = f", sem_scored={sem_scored}{bail_part}{top_part}"
+                cue_sync_str = str(t_info.get("cue_last_synced_utc") or "").strip()
+                if not cue_sync_str and vectors_db_path is not None and Path(vectors_db_path).is_file():
+                    try:
+                        from companion.memory.vector_store import get_vector_meta, open_vectors_db
+
+                        vcon_ro = open_vectors_db(vectors_db_path, readonly=True)
+                        try:
+                            cue_sync_str = str(
+                                get_vector_meta(vcon_ro, "cue_descriptors_last_synced_utc") or ""
+                            ).strip()
+                            if not cue_sync_str:
+                                row_ts = vcon_ro.execute(
+                                    "SELECT MAX(created_at_utc) FROM ltm_memories "
+                                    "WHERE status = 'active' AND kind = 'cue_descriptor'"
+                                ).fetchone()
+                                cue_sync_str = str(row_ts[0] or "").strip() if row_ts else ""
+                        finally:
+                            vcon_ro.close()
+                    except Exception:
+                        cue_sync_str = ""
+                sync_suffix = f"; cue_sync={cue_sync_str or 'never'}" if vectors_db_path is not None else ""
                 if not matched_cues:
                     if not invoked_flag:
                         skip_why = str(t_info.get("bypass_reason") or "skipped").strip()
                         match_str = f"invoked=0 ({skip_why}; matched=0)"
                     else:
-                        match_str = f"invoked=1 [det=0, sem=0{top_part}]; matched=0"
+                        match_str = f"invoked=1 [det=0, sem=0{sem_detail}]; matched=0"
                 else:
                     match_str = (
                         f"invoked={invoked_flag} "
-                        f"[det={det_n}, sem={sem_n}; loaded={loaded_n}, hinted={hinted_n}{top_part}]; "
+                        f"[det={det_n}, sem={sem_n}; loaded={loaded_n}, hinted={hinted_n}{sem_detail}]; "
                         f"matched={len(matched_cues)}"
                     )
                 if cue_load_result.status == "error":
-                    lines.append(f"cue_router: ERROR ({cue_load_result.error}; {match_str})")
+                    lines.append(f"cue_router: ERROR ({cue_load_result.error}; {match_str}{sync_suffix})")
                 else:
                     unconf = len(getattr(cue_load_result, "unconfigured_blocks", ()))
                     unconf_empty = len(getattr(cue_load_result, "unconfigured_empty_blocks", ()))
@@ -1289,7 +1314,7 @@ def _build_runtime_inventory(
                     lines.append(
                         f"cue_router: {status_lbl} "
                         f"({cue_load_result.routable_blocks}/{cue_load_result.total_blocks} routable "
-                        f"via {cue_load_result.source}; {match_str}{extra})"
+                        f"via {cue_load_result.source}; {match_str}{extra}{sync_suffix})"
                     )
             except Exception:
                 lines.append("cue_router: unavailable")
@@ -3605,10 +3630,11 @@ def run_turn(
             if associative_recall_result.mode == "active":
                 attention_clip_line = associative_recall_result.clip_stats.render_inventory_line()
             # Zero-extra-call semantic cue hint arm: reuses the turn's existing multilingual query vector.
-            if (
-                companion_cfg.cue_semantic_enabled
-                and associative_recall_result.query_vector
-            ):
+            if not companion_cfg.cue_semantic_enabled:
+                cue_telemetry["sem_bail_reason"] = "cue_semantic_disabled"
+            elif not associative_recall_result.query_vector:
+                cue_telemetry["sem_bail_reason"] = "empty_query_vector"
+            else:
                 matched_cues = merge_semantic_cue_hints(
                     matched_cues,
                     query_vector=associative_recall_result.query_vector,
@@ -3626,6 +3652,8 @@ def run_turn(
                     max_auto_load=companion_cfg.max_cue_autoload,
                 )
         except Exception as exc:
+            if not cue_telemetry.get("sem_bail_reason"):
+                cue_telemetry["sem_bail_reason"] = "associative_recall_error"
             log_companion_event(
                 category="memory",
                 level="warning",
