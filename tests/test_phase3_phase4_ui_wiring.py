@@ -109,6 +109,9 @@ def _setup_isolated_web(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict
 
     monkeypatch.setattr(settings, "COMPANION_DATA_DIR", data_dir, raising=False)
     monkeypatch.setattr(settings, "COMPANION_CONFIG_DIR", cfg_dir, raising=False)
+    monkeypatch.setattr("companion.entities.is_multi_entity_mode", lambda *a, **kw: False)
+    monkeypatch.setattr("companion.entity_middleware.is_multi_entity_mode", lambda *a, **kw: False)
+    monkeypatch.setattr("companion.views.is_multi_entity_mode", lambda *a, **kw: False)
     return {"data_dir": data_dir, "cfg_dir": cfg_dir}
 
 
