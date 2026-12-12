@@ -14,7 +14,7 @@
 </div>
 
 <p style="margin: 0; font-size: 0.8rem; color: var(--text-muted);">
-  Read-only, ephemeral session scratchpad notes held in server memory only (cleared on restart; never written to disk or history; visible only because <code>--scratchpad-debug</code> is enabled).
+  Read-only, ephemeral cross-session scratchpad notes held in server memory only (cleared on restart; never written to disk or history; visible only because <code>--scratchpad-debug</code> is enabled).
 </p>
 
 <div id="scratchpad-live-list" data-drawer-url="{% room_url 'drawer_scratchpad' %}" style="display: flex; flex-direction: column; gap: 10px;">
@@ -23,7 +23,7 @@
   <div class="card" data-scratchpad-session="{{ entry.session_id }}">
     <div class="card-title" style="display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap;">
       <span>
-        {% if entry.session_title %}{{ entry.session_title }} &middot; {% endif %}session {{ entry.session_id|slice:":8" }}
+        {% if entry.owner_username %}{{ entry.owner_username }} &middot; {% endif %}{% if entry.session_title %}{{ entry.session_title }} &middot; {% endif %}session {{ entry.session_id|slice:":8" }}
       </span>
       <span class="badge">{{ entry.note_count }} note(s) &middot; {{ entry.total_chars }} chars</span>
     </div>
@@ -34,10 +34,12 @@
           <span class="badge">{{ note.note_id }}</span>
           <span class="badge {% if note.kind == 'commitment' %}has-items{% endif %}">{{ note.kind|upper }}</span>
           {% if note.label %}<span class="badge">{{ note.label }}</span>{% endif %}
+          {% if note.expired %}<span class="badge has-items" title="Expired at {{ note.expires_at_utc }}">EXPIRED</span>{% endif %}
           {% if note.web_tainted %}<span class="badge has-items" title="Written after reading an external web source">web-tainted</span>{% endif %}
           <span>{{ note.char_count }} ch</span>
           <span>&middot; <time class="local-time" datetime="{{ note.created_at_utc }}" title="{{ note.created_at_utc }}">{{ note.created_at_utc }}</time></span>
           {% if note.updated_at_utc %}<span>(updated <time class="local-time" datetime="{{ note.updated_at_utc }}" title="{{ note.updated_at_utc }}">{{ note.updated_at_utc }}</time>)</span>{% endif %}
+          {% if note.expires_at_utc %}<span>&middot; {% if note.expired %}expired{% else %}expires{% endif %} <time class="local-time" datetime="{{ note.expires_at_utc }}" title="{{ note.expires_at_utc }}">{{ note.expires_at_utc }}</time></span>{% endif %}
         </div>
         <pre class="pre-block" style="max-height: 240px; overflow-y: auto; white-space: pre-wrap;">{{ note.text }}</pre>
       </div>

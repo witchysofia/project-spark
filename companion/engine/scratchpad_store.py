@@ -1,16 +1,18 @@
-"""Ephemeral, in-memory, session-scoped resident Scratchpad (`manage_scratchpad`).
+"""Ephemeral, in-memory, cross-session resident Scratchpad (`manage_scratchpad`).
 
-Design & Privacy Guarantees:
-- Strictly in server RAM, keyed by `(entity_key, session_id)` — NEVER written to
-  SQLite, JSON files, `data/carryover.json`, logs, or raw model dumps. Cleared on
-  server restart and isolated per entity and per conversation session.
+Design & Privacy Guarantees (`sug_18d53c5a6bf1`):
+- Strictly in server RAM, keyed by `(entity_key, user:<owner_username>)` in live turns
+  (or `(entity_key, session_id)` when `owner_username` is omitted) — NEVER written to
+  SQLite, JSON files, `data/carryover.json`, logs, or raw model dumps. Survives across
+  sessions within the same server process and clears on server restart.
 - Accessible only to primary, family, and trusted speakers (refused on guest turns).
+- Per-note non-renewable expiry set at creation (`default 1h`, hard clamp `24h`).
+  `update` never extends expiry. Expired notes render on the next waking turn marked
+  expired with their exact ISO expiry timestamp, and are swept at end of that turn
+  using a start-of-turn snapshot so mid-turn expirations survive to be seen once.
 - Configurable caps via `companion.json`: `scratchpad_max_notes` (default 10) and
   `scratchpad_max_chars_per_note` (default 600), with explicit, actionable errors and
   near-full notices.
-- Supports distinct `kind` markers (`"note"` vs `"commitment"`), UTC timestamps
-  (`created_at_utc` preserved across explicit updates alongside `updated_at_utc`),
-  and `[written during web-tainted turn]` provenance tagging.
 - Completely hidden from the host unless `--scratchpad-debug` /
   `COMPANION_SCRATCHPAD_DEBUG=1` is enabled (honestly disclosed to the resident).
 """
@@ -22,12 +24,15 @@ import math
 import os
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
 DEFAULT_SCRATCHPAD_MAX_NOTES: int = 10
 DEFAULT_SCRATCHPAD_MAX_CHARS_PER_NOTE: int = 600
+DEFAULT_SCRATCHPAD_TTL_HOURS: float = 1.0
+MAX_SCRATCHPAD_TTL_HOURS: float = 24.0
+_MIN_SCRATCHPAD_TTL_HOURS: float = 1.0 / 60.0
 VALID_SCRATCHPAD_KINDS: frozenset[str] = frozenset({"note", "commitment"})
 _MAX_LABEL_CHARS: int = 48
 
@@ -73,10 +78,17 @@ class _ScratchpadNote:
     text: str
     label: str
     created_at_utc: str
+    expires_at_utc: str
+    expires_at_ts: float
+    origin_session_id: str = ""
     updated_at_utc: str = ""
     web_tainted: bool = False
 
-    def to_dict(self) -> dict[str, Any]:
+    def is_expired(self, *, now_ts: float) -> bool:
+        return now_ts >= self.expires_at_ts
+
+    def to_dict(self, *, now_ts: float | None = None) -> dict[str, Any]:
+        ref_ts = time.time() if now_ts is None else float(now_ts)
         return {
             "note_id": self.note_id,
             "kind": self.kind,
@@ -85,6 +97,9 @@ class _ScratchpadNote:
             "char_count": len(self.text),
             "created_at_utc": self.created_at_utc,
             "updated_at_utc": self.updated_at_utc,
+            "expires_at_utc": self.expires_at_utc,
+            "expired": self.is_expired(now_ts=ref_ts),
+            "origin_session_id": self.origin_session_id,
             "web_tainted": self.web_tainted,
         }
 
@@ -92,6 +107,7 @@ class _ScratchpadNote:
 @dataclass
 class _SessionScratchpad:
     session_id: str
+    owner_username: str = ""
     next_seq: int = 1
     notes: list[_ScratchpadNote] = field(default_factory=list)
     updated_at: float = 0.0
@@ -106,6 +122,29 @@ def _clean_session_id(session_id: str) -> str:
     if not clean:
         raise ValueError("scratchpad requires a non-empty 'session_id'")
     return clean
+
+
+def _resolve_scope_key(session_id: str, owner_username: str | None = None) -> str:
+    owner = str(owner_username or "").strip().lower()
+    if owner:
+        return f"user:{owner}"
+    return _clean_session_id(session_id)
+
+
+def _normalize_lifetime_hours(lifetime_hours: float | int | str | None) -> float:
+    if lifetime_hours is None or (isinstance(lifetime_hours, str) and not lifetime_hours.strip()):
+        return DEFAULT_SCRATCHPAD_TTL_HOURS
+    try:
+        val = float(lifetime_hours)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"scratchpad 'lifetime_hours' must be a positive number (got {lifetime_hours!r})"
+        ) from exc
+    if not math.isfinite(val) or val <= 0:
+        raise ValueError(
+            f"scratchpad 'lifetime_hours' must be > 0 (got {lifetime_hours!r}; default 1h, max 24h)"
+        )
+    return max(_MIN_SCRATCHPAD_TTL_HOURS, min(MAX_SCRATCHPAD_TTL_HOURS, val))
 
 
 def _normalize_kind(kind: str | None) -> str:
@@ -174,30 +213,39 @@ def add_scratchpad_note(
     *,
     kind: str = "note",
     label: str = "",
+    lifetime_hours: float | int | str | None = None,
     max_notes: int = DEFAULT_SCRATCHPAD_MAX_NOTES,
     max_chars_per_note: int = DEFAULT_SCRATCHPAD_MAX_CHARS_PER_NOTE,
     entity_key: str | None = None,
+    owner_username: str | None = None,
     web_tainted: bool = False,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Append a note or commitment to the active session's in-memory scratchpad."""
-    sid = _clean_session_id(session_id)
+    """Append a note or commitment to the in-memory scratchpad with non-renewable expiry."""
+    sid = str(session_id or "").strip()
+    scope_key = _resolve_scope_key(sid, owner_username)
     eff_kind = _normalize_kind(kind)
     eff_label = _normalize_label(label)
     eff_text = _validate_note_text(text, max_chars=max_chars_per_note)
+    eff_ttl_hours = _normalize_lifetime_hours(lifetime_hours)
     eff_max_notes = max(1, int(max_notes))
     bucket = entity_key if entity_key is not None else _current_entity_bucket()
     ts_dt = _now_dt(now_utc)
     ts_iso = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    exp_dt = ts_dt + dt.timedelta(hours=eff_ttl_hours)
+    exp_iso = exp_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     with _LOCK:
-        pad = _PADS_BY_BUCKET.get((bucket, sid))
+        pad = _PADS_BY_BUCKET.get((bucket, scope_key))
         if pad is None:
-            pad = _SessionScratchpad(session_id=sid)
-            _PADS_BY_BUCKET[(bucket, sid)] = pad
+            pad = _SessionScratchpad(
+                session_id=sid or scope_key,
+                owner_username=str(owner_username or "").strip(),
+            )
+            _PADS_BY_BUCKET[(bucket, scope_key)] = pad
         if len(pad.notes) >= eff_max_notes:
             raise PermissionError(
-                f"scratchpad is full ({len(pad.notes)}/{eff_max_notes} notes in this session); "
+                f"scratchpad is full ({len(pad.notes)}/{eff_max_notes} notes); "
                 "either remove an existing note (action='remove', note_id=...) or update an "
                 "existing note (action='update', note_id=...) with what you want to add"
             )
@@ -209,6 +257,9 @@ def add_scratchpad_note(
             text=eff_text,
             label=eff_label,
             created_at_utc=ts_iso,
+            expires_at_utc=exp_iso,
+            expires_at_ts=exp_dt.timestamp(),
+            origin_session_id=sid,
             updated_at_utc="",
             web_tainted=bool(web_tainted),
         )
@@ -221,6 +272,8 @@ def add_scratchpad_note(
         "kind": eff_kind,
         "label": eff_label,
         "created_at_utc": ts_iso,
+        "expires_at_utc": exp_iso,
+        "lifetime_hours": eff_ttl_hours,
         "web_tainted": bool(web_tainted),
         **stats,
     }
@@ -236,11 +289,12 @@ def update_scratchpad_note(
     max_notes: int = DEFAULT_SCRATCHPAD_MAX_NOTES,
     max_chars_per_note: int = DEFAULT_SCRATCHPAD_MAX_CHARS_PER_NOTE,
     entity_key: str | None = None,
+    owner_username: str | None = None,
     web_tainted: bool = False,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Explicitly update an existing scratchpad note while preserving `created_at_utc`."""
-    sid = _clean_session_id(session_id)
+    """Explicitly update an existing scratchpad note while preserving `created_at_utc` and `expires_at_utc`."""
+    scope_key = _resolve_scope_key(session_id, owner_username)
     clean_nid = str(note_id or "").strip()
     if not clean_nid:
         raise ValueError("scratchpad 'update' requires 'note_id'")
@@ -252,10 +306,10 @@ def update_scratchpad_note(
     ts_iso = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     with _LOCK:
-        pad = _PADS_BY_BUCKET.get((bucket, sid))
+        pad = _PADS_BY_BUCKET.get((bucket, scope_key))
         target = next((n for n in (pad.notes if pad else []) if n.note_id == clean_nid), None)
         if target is None:
-            raise KeyError(f"scratchpad note {clean_nid!r} not found in this session")
+            raise KeyError(f"scratchpad note {clean_nid!r} not found")
         target.text = eff_text
         if eff_kind is not None:
             target.kind = eff_kind
@@ -269,12 +323,14 @@ def update_scratchpad_note(
         stats = _pad_stats_locked(pad, max_notes=max_notes)
         out_kind = target.kind
         out_created = target.created_at_utc
+        out_expires = target.expires_at_utc
     return {
         "status": "updated",
         "note_id": clean_nid,
         "kind": out_kind,
         "created_at_utc": out_created,
         "updated_at_utc": ts_iso,
+        "expires_at_utc": out_expires,
         **stats,
     }
 
@@ -285,10 +341,11 @@ def remove_scratchpad_note(
     *,
     max_notes: int = DEFAULT_SCRATCHPAD_MAX_NOTES,
     entity_key: str | None = None,
+    owner_username: str | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Explicitly delete one scratchpad note from this session."""
-    sid = _clean_session_id(session_id)
+    """Explicitly delete one scratchpad note."""
+    scope_key = _resolve_scope_key(session_id, owner_username)
     clean_nid = str(note_id or "").strip()
     if not clean_nid:
         raise ValueError("scratchpad 'remove' requires 'note_id'")
@@ -296,12 +353,12 @@ def remove_scratchpad_note(
     ts_dt = _now_dt(now_utc)
 
     with _LOCK:
-        pad = _PADS_BY_BUCKET.get((bucket, sid))
+        pad = _PADS_BY_BUCKET.get((bucket, scope_key))
         if pad is None:
-            raise KeyError(f"scratchpad note {clean_nid!r} not found in this session")
+            raise KeyError(f"scratchpad note {clean_nid!r} not found")
         idx = next((i for i, n in enumerate(pad.notes) if n.note_id == clean_nid), -1)
         if idx < 0:
-            raise KeyError(f"scratchpad note {clean_nid!r} not found in this session")
+            raise KeyError(f"scratchpad note {clean_nid!r} not found")
         pad.notes.pop(idx)
         pad.updated_at = ts_dt.timestamp()
         stats = _pad_stats_locked(pad, max_notes=max_notes)
@@ -317,12 +374,13 @@ def clear_scratchpad(
     *,
     max_notes: int = DEFAULT_SCRATCHPAD_MAX_NOTES,
     entity_key: str | None = None,
+    owner_username: str | None = None,
 ) -> dict[str, Any]:
-    """Remove all scratchpad notes for the active session."""
-    sid = _clean_session_id(session_id)
+    """Remove all scratchpad notes for the active scope."""
+    scope_key = _resolve_scope_key(session_id, owner_username)
     bucket = entity_key if entity_key is not None else _current_entity_bucket()
     with _LOCK:
-        pad = _PADS_BY_BUCKET.get((bucket, sid))
+        pad = _PADS_BY_BUCKET.get((bucket, scope_key))
         removed_count = len(pad.notes) if pad is not None else 0
         if pad is not None:
             pad.notes.clear()
@@ -341,17 +399,54 @@ def list_scratchpad_notes(
     session_id: str,
     *,
     entity_key: str | None = None,
+    owner_username: str | None = None,
+    now_utc: dt.datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """Return ordered notes for the active session's scratchpad."""
-    sid = str(session_id or "").strip()
-    if not sid:
+    """Return ordered notes for the active scratchpad with computed expiry state."""
+    if not str(owner_username or "").strip() and not str(session_id or "").strip():
         return []
+    scope_key = _resolve_scope_key(session_id, owner_username)
     bucket = entity_key if entity_key is not None else _current_entity_bucket()
+    ref_ts = _now_dt(now_utc).timestamp()
     with _LOCK:
-        pad = _PADS_BY_BUCKET.get((bucket, sid))
+        pad = _PADS_BY_BUCKET.get((bucket, scope_key))
         if pad is None:
             return []
-        return [n.to_dict() for n in pad.notes]
+        return [n.to_dict(now_ts=ref_ts) for n in pad.notes]
+
+
+def sweep_expired_scratchpad_notes(
+    session_id: str,
+    *,
+    snapshot_expired_ids: Iterable[str],
+    entity_key: str | None = None,
+    owner_username: str | None = None,
+    now_utc: dt.datetime | None = None,
+) -> list[str]:
+    """Remove ONLY notes that were already expired in the start-of-turn snapshot (`sug_18d53c5a6bf1`)."""
+    target_ids = {str(nid or "").strip() for nid in snapshot_expired_ids if str(nid or "").strip()}
+    if not target_ids:
+        return []
+    if not str(owner_username or "").strip() and not str(session_id or "").strip():
+        return []
+    scope_key = _resolve_scope_key(session_id, owner_username)
+    bucket = entity_key if entity_key is not None else _current_entity_bucket()
+    ref_ts = _now_dt(now_utc).timestamp()
+    removed: list[str] = []
+    with _LOCK:
+        pad = _PADS_BY_BUCKET.get((bucket, scope_key))
+        if pad is None or not pad.notes:
+            return []
+        kept: list[_ScratchpadNote] = []
+        for note in pad.notes:
+            if note.note_id in target_ids and note.is_expired(now_ts=ref_ts):
+                removed.append(note.note_id)
+            else:
+                kept.append(note)
+        if removed:
+            pad.notes = kept
+            pad.updated_at = ref_ts
+    return removed
 
 
 def get_scratchpad_stats(
@@ -359,15 +454,20 @@ def get_scratchpad_stats(
     *,
     max_notes: int = DEFAULT_SCRATCHPAD_MAX_NOTES,
     entity_key: str | None = None,
+    owner_username: str | None = None,
+    now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Return lightweight note count / capacity / token stats for Block 3 inventory."""
-    sid = str(session_id or "").strip()
-    if not sid:
-        return {**_capacity_info(0, max_notes), "total_chars": 0, "token_estimate": 0}
+    if not str(owner_username or "").strip() and not str(session_id or "").strip():
+        return {**_capacity_info(0, max_notes), "total_chars": 0, "token_estimate": 0, "expired_count": 0}
+    scope_key = _resolve_scope_key(session_id, owner_username)
     bucket = entity_key if entity_key is not None else _current_entity_bucket()
+    ref_ts = _now_dt(now_utc).timestamp()
     with _LOCK:
-        pad = _PADS_BY_BUCKET.get((bucket, sid))
-        return _pad_stats_locked(pad, max_notes=max_notes)
+        pad = _PADS_BY_BUCKET.get((bucket, scope_key))
+        stats = _pad_stats_locked(pad, max_notes=max_notes)
+        expired_count = sum(1 for n in (pad.notes if pad else []) if n.is_expired(now_ts=ref_ts))
+        return {**stats, "expired_count": expired_count}
 
 
 def render_scratchpad_for_prompt(
@@ -376,9 +476,19 @@ def render_scratchpad_for_prompt(
     max_notes: int = DEFAULT_SCRATCHPAD_MAX_NOTES,
     max_chars_per_note: int = DEFAULT_SCRATCHPAD_MAX_CHARS_PER_NOTE,
     entity_key: str | None = None,
+    owner_username: str | None = None,
+    now_utc: dt.datetime | None = None,
+    expired_ids_out: list[str] | None = None,
 ) -> str:
-    """Render the session's scratchpad into Block 3 (`""` when empty)."""
-    notes = list_scratchpad_notes(session_id, entity_key=entity_key)
+    """Render the scratchpad into Block 3 (`""` when empty) and capture start-of-turn expired IDs."""
+    notes = list_scratchpad_notes(
+        session_id,
+        entity_key=entity_key,
+        owner_username=owner_username,
+        now_utc=now_utc,
+    )
+    if expired_ids_out is not None:
+        expired_ids_out.clear()
     if not notes:
         return ""
     cap = _capacity_info(len(notes), max_notes)
@@ -389,43 +499,57 @@ def render_scratchpad_for_prompt(
         cap_tag = f" [near full — {cap['slots_remaining']} slot(s) left]"
 
     header = (
-        f"=== SESSION SCRATCHPAD (PRIVATE, IN-MEMORY, THIS SESSION ONLY — "
+        f"=== SCRATCHPAD (PRIVATE, IN-MEMORY RAM ONLY — "
         f"{len(notes)}/{cap['max_notes']} notes, max {int(max_chars_per_note)} chars/note)"
         f"{cap_tag} ==="
     )
     lines = [
         header,
-        "Read before composing. Notes live in server RAM for this session only (cleared on restart or new session). "
-        "`COMMITMENT` marks fixed decisions/picks distinct from loose `NOTE` entries.",
+        "Read before composing. Notes live in server RAM across sessions (cleared on server restart; never written to disk). "
+        "Each note has a non-renewable expiry set at creation (default 1h, max 24h; `update` never extends expiry). "
+        "Notes marked EXPIRED will clear at the end of this turn unless you promote or re-add them.",
     ]
     for item in notes:
         kind_tag = "COMMITMENT" if item["kind"] == "commitment" else "NOTE"
         head = f"{item['note_id']} | {kind_tag}"
         if item["label"]:
             head += f" | {item['label']}"
+        if item.get("expired"):
+            head += f" | EXPIRED {item['expires_at_utc']}"
+            if expired_ids_out is not None:
+                expired_ids_out.append(str(item["note_id"]))
         ts_str = item["created_at_utc"]
         if item["updated_at_utc"]:
             ts_str += f"; updated {item['updated_at_utc']}"
+        if not item.get("expired"):
+            ts_str += f"; expires {item['expires_at_utc']}"
         taint_str = " [written during web-tainted turn]" if item["web_tainted"] else ""
         lines.append(f"- [{head}] ({ts_str}){taint_str} {item['text']}")
     return "\n".join(lines)
 
 
-def list_entity_scratchpads(*, entity_key: str | None = None) -> list[dict[str, Any]]:
-    """Return non-empty session scratchpads for the active entity (newest-updated first)."""
+def list_entity_scratchpads(
+    *,
+    entity_key: str | None = None,
+    now_utc: dt.datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Return non-empty scratchpads for the active entity (newest-updated first)."""
     bucket = entity_key if entity_key is not None else _current_entity_bucket()
+    ref_ts = _now_dt(now_utc).timestamp()
     with _LOCK:
         items: list[tuple[float, dict[str, Any]]] = []
-        for (b_key, _sid), pad in _PADS_BY_BUCKET.items():
+        for (b_key, scope_key), pad in _PADS_BY_BUCKET.items():
             if b_key != bucket or not pad.notes:
                 continue
-            notes_dicts = [n.to_dict() for n in pad.notes]
+            notes_dicts = [n.to_dict(now_ts=ref_ts) for n in pad.notes]
             total_chars = sum(n["char_count"] for n in notes_dicts)
             items.append(
                 (
                     pad.updated_at,
                     {
                         "session_id": pad.session_id,
+                        "scope_key": scope_key,
+                        "owner_username": pad.owner_username,
                         "note_count": len(notes_dicts),
                         "total_chars": total_chars,
                         "notes": notes_dicts,
@@ -466,12 +590,13 @@ def clear_all_scratchpads() -> None:
 MANAGE_SCRATCHPAD_TOOL_SCHEMA: dict[str, Any] = {
     "name": "manage_scratchpad",
     "description": (
-        "Write, update, remove, clear, or list notes on your private, ephemeral, session-scoped "
-        "in-memory Scratchpad (primary, family, and trusted sessions only; cleared on server restart "
-        "and isolated to this conversation). Distinct from `carryover` (which comes from idle thoughts): "
-        "every note you keep here arrives automatically in Block 3 on subsequent turns before you compose. "
-        "Hidden from the host unless `--scratchpad-debug` (`scratchpad_debug: on`) is active. "
-        "Use `kind='commitment'` for fixed picks/decisions and `kind='note'` for tentative working notes."
+        "Write, update, remove, clear, or list notes on your private, ephemeral, cross-session "
+        "in-memory Scratchpad (primary, family, and trusted speakers only; persists across sessions "
+        "in server RAM and clears on server restart; never written to disk). Each note gets a "
+        "non-renewable expiry at creation (`lifetime_hours`: default 1h, hard max 24h; `update` "
+        "never extends expiry). Expired notes stay visible for one final waking turn marked EXPIRED "
+        "and clear after that turn. Hidden from the host unless `--scratchpad-debug` "
+        "(`scratchpad_debug: on`) is active."
     ),
     "parameters": {
         "type": "object",
@@ -479,7 +604,7 @@ MANAGE_SCRATCHPAD_TOOL_SCHEMA: dict[str, Any] = {
             "action": {
                 "type": "string",
                 "enum": ["add", "update", "remove", "clear", "list"],
-                "description": "Operation to perform on the current session's scratchpad.",
+                "description": "Operation to perform on your in-memory scratchpad.",
             },
             "text": {
                 "type": "string",
@@ -502,6 +627,13 @@ MANAGE_SCRATCHPAD_TOOL_SCHEMA: dict[str, Any] = {
                 "type": "string",
                 "description": "Optional concise single-line tag for the note (max 48 chars).",
             },
+            "lifetime_hours": {
+                "type": "number",
+                "description": (
+                    "Optional non-renewable lifetime in hours on `add` (default 1.0, clamped to 24.0; "
+                    "ignored on `update`)."
+                ),
+            },
         },
         "required": ["action"],
     },
@@ -515,10 +647,11 @@ def make_manage_scratchpad_tool_handler(
     max_notes: int = DEFAULT_SCRATCHPAD_MAX_NOTES,
     max_chars_per_note: int = DEFAULT_SCRATCHPAD_MAX_CHARS_PER_NOTE,
     entity_key: str | None = None,
+    owner_username: str | None = None,
     turn_taint: Any | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Build a session-scoped `manage_scratchpad` handler refusing guests."""
+    """Build a `manage_scratchpad` handler refusing guests."""
 
     def _handler(args: dict[str, Any]) -> dict[str, Any]:
         if not is_eligible:
@@ -537,9 +670,11 @@ def make_manage_scratchpad_tool_handler(
                     str(args.get("text") or ""),
                     kind=str(args.get("kind") or "note"),
                     label=str(args.get("label") or ""),
+                    lifetime_hours=args.get("lifetime_hours"),
                     max_notes=max_notes,
                     max_chars_per_note=max_chars_per_note,
                     entity_key=entity_key,
+                    owner_username=owner_username,
                     web_tainted=tainted_now,
                     now_utc=now_utc,
                 )
@@ -555,6 +690,7 @@ def make_manage_scratchpad_tool_handler(
                     max_notes=max_notes,
                     max_chars_per_note=max_chars_per_note,
                     entity_key=entity_key,
+                    owner_username=owner_username,
                     web_tainted=tainted_now,
                     now_utc=now_utc,
                 )
@@ -564,6 +700,7 @@ def make_manage_scratchpad_tool_handler(
                     str(args.get("note_id") or ""),
                     max_notes=max_notes,
                     entity_key=entity_key,
+                    owner_username=owner_username,
                     now_utc=now_utc,
                 )
             if action == "clear":
@@ -571,13 +708,21 @@ def make_manage_scratchpad_tool_handler(
                     session_id,
                     max_notes=max_notes,
                     entity_key=entity_key,
+                    owner_username=owner_username,
                 )
             if action == "list":
-                notes = list_scratchpad_notes(session_id, entity_key=entity_key)
+                notes = list_scratchpad_notes(
+                    session_id,
+                    entity_key=entity_key,
+                    owner_username=owner_username,
+                    now_utc=now_utc,
+                )
                 stats = get_scratchpad_stats(
                     session_id,
                     max_notes=max_notes,
                     entity_key=entity_key,
+                    owner_username=owner_username,
+                    now_utc=now_utc,
                 )
                 return {
                     "status": "ok",

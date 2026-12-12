@@ -82,6 +82,7 @@ from companion.engine.scratchpad_store import (
     is_scratchpad_debug_enabled,
     make_manage_scratchpad_tool_handler,
     render_scratchpad_for_prompt,
+    sweep_expired_scratchpad_notes,
 )
 from companion.engine.stream_parser import ShadowStreamParser, validate_opened_emotion
 from companion.engine.thinking_buffer import is_native_thinking_debug_enabled
@@ -1997,6 +1998,7 @@ def _make_default_tool_handlers(
             is_eligible=speaker.is_scratchpad_eligible,
             max_notes=sp_max_notes,
             max_chars_per_note=sp_max_chars,
+            owner_username=speaker.username,
             turn_taint=turn_taint,
             now_fn=now_fn,
         )
@@ -3424,17 +3426,26 @@ def run_turn(
                 DEFAULT_SCRATCHPAD_MAX_CHARS_PER_NOTE,
             )
         )
+        scratchpad_expired_snapshot: list[str] = []
         scratchpad_block = (
             render_scratchpad_for_prompt(
                 session_id,
                 max_notes=sp_max_notes,
                 max_chars_per_note=sp_max_chars,
+                owner_username=active_speaker.username,
+                now_utc=turn_now_utc,
+                expired_ids_out=scratchpad_expired_snapshot,
             )
             if active_speaker.is_scratchpad_eligible
             else ""
         )
         scratchpad_stats = (
-            get_scratchpad_stats(session_id, max_notes=sp_max_notes)
+            get_scratchpad_stats(
+                session_id,
+                max_notes=sp_max_notes,
+                owner_username=active_speaker.username,
+                now_utc=turn_now_utc,
+            )
             if active_speaker.is_scratchpad_eligible
             else None
         )
@@ -4947,6 +4958,13 @@ def run_turn(
                     logs_dir=effective_logs_dir,
                     now_utc=clock_fn(),
                 )
+            if active_speaker.is_scratchpad_eligible and scratchpad_expired_snapshot:
+                sweep_expired_scratchpad_notes(
+                    session_id,
+                    snapshot_expired_ids=scratchpad_expired_snapshot,
+                    owner_username=active_speaker.username,
+                    now_utc=clock_fn(),
+                )
             yield TurnEvent("portrait", {"state": "neutral"})
             yield TurnEvent(
                 "done",
@@ -5649,6 +5667,13 @@ def run_turn(
                 now_utc=clock_fn(),
             )
 
+        if active_speaker.is_scratchpad_eligible and scratchpad_expired_snapshot:
+            sweep_expired_scratchpad_notes(
+                session_id,
+                snapshot_expired_ids=scratchpad_expired_snapshot,
+                owner_username=active_speaker.username,
+                now_utc=clock_fn(),
+            )
         yield TurnEvent("portrait", {"state": settled_emotion})
         yield TurnEvent(
             "done",

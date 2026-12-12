@@ -278,17 +278,17 @@ def test_scratchpad_end_to_end_turn_delivery_markers_timestamps_and_visibility_w
     )
     assert [e.data for e in evs2 if e.event == "done"][0]["scratchpad_debug"] == "on"
 
-    # Never in Block 1; sits cleanly in Block 3 with timestamps & distinct markers
+    # Never in Block 1; sits cleanly in Block 3 with timestamps, expiry & distinct markers
     sys_t2 = llm2.calls[0]["system_prompt"]
     b3_t2 = str(llm2.calls[0]["messages"][-1]["content"])
     assert "PRIVATE_SECRET_PICK_89_INDIGO" not in sys_t2
-    assert "=== SESSION SCRATCHPAD (PRIVATE, IN-MEMORY, THIS SESSION ONLY — 2/10 notes, max 600 chars/note) ===" in b3_t2
-    assert "[sp_1 | COMMITMENT | pick] (2026-12-06T04:00:00Z) PRIVATE_SECRET_PICK_89_INDIGO" in b3_t2
-    assert "[sp_2 | NOTE] (2026-12-06T04:00:00Z) Half a thought about pacing." in b3_t2
+    assert "=== SCRATCHPAD (PRIVATE, IN-MEMORY RAM ONLY — 2/10 notes, max 600 chars/note) ===" in b3_t2
+    assert "[sp_1 | COMMITMENT | pick] (2026-12-06T04:00:00Z; expires 2026-12-06T05:00:00Z) PRIVATE_SECRET_PICK_89_INDIGO" in b3_t2
+    assert "[sp_2 | NOTE] (2026-12-06T04:00:00Z; expires 2026-12-06T05:00:00Z) Half a thought about pacing." in b3_t2
     assert "native_thinking_debug: on (Sofia can see your internal thoughts)" in b3_t2
     assert "scratchpad_debug: on (Sofia can see your scratchpad)" in b3_t2
     assert "scratchpad_notes: 2/10" in b3_t2
-    assert b3_t2.index("SESSION SCRATCHPAD") < b3_t2.index("Next turn.")
+    assert b3_t2.index("=== SCRATCHPAD") < b3_t2.index("Next turn.")
 
     # Transition logged (never containing secret note text)
     logs = read_logs(source="companion", category="turn", logs_dir=ws["logs_dir"])
@@ -354,9 +354,10 @@ def test_scratchpad_configurable_caps_errors_near_full_and_explicit_update_times
     )
     assert upd["created_at_utc"] == "2026-12-06T04:00:00Z"
     assert upd["updated_at_utc"] == "2026-12-06T04:05:00Z"
-    rendered = render_scratchpad_for_prompt(sid, max_notes=3, max_chars_per_note=80)
+    assert upd["expires_at_utc"] == "2026-12-06T05:00:00Z"
+    rendered = render_scratchpad_for_prompt(sid, max_notes=3, max_chars_per_note=80, now_utc=t1)
     assert "[FULL" in rendered
-    assert "[sp_2 | COMMITMENT] (2026-12-06T04:00:00Z; updated 2026-12-06T04:05:00Z) Note two revised" in rendered
+    assert "[sp_2 | COMMITMENT] (2026-12-06T04:00:00Z; updated 2026-12-06T04:05:00Z; expires 2026-12-06T05:00:00Z) Note two revised" in rendered
 
     # Removing frees a slot so a new note can be added
     remove_scratchpad_note(sid, r1["note_id"], max_notes=3)
@@ -452,8 +453,8 @@ def test_scratchpad_eligibility_isolation_web_taint_and_validation_redaction(tmp
     if raw_dir.is_dir():
         all_raw = "\n".join(p.read_text(encoding="utf-8", errors="ignore") for p in raw_dir.glob("*"))
         assert "DO_NOT_LEAK_THIS_NOTE" not in all_raw
-    assert len(list_scratchpad_notes(sid_fam)) == 1
-    assert list_scratchpad_notes(sid_tr) == []
+    assert len(list_scratchpad_notes(sid_fam, owner_username="fam_user", now_utc=t0)) == 1
+    assert list_scratchpad_notes(sid_tr, owner_username="tr_user", now_utc=t0) == []
 
     # Trusted account sees manage_scratchpad too
     llm_tr = _ScriptedLLM(
@@ -636,3 +637,122 @@ def test_scratchpad_debug_cli_flag_drawer_privacy_and_config_save(
             updated_cfg = load_companion_config(ws["cfg_dir"] / "companion.json")
             assert updated_cfg.scratchpad_max_notes == 15
             assert updated_cfg.scratchpad_max_chars_per_note == 900
+
+
+def test_scratchpad_cross_session_persistence_expiry_and_snapshot_rule(tmp_path: Path) -> None:
+    """sug_18d53c5a6bf1: cross-session RAM persistence, non-renewable expiry (1h/24h clamp), & start-of-turn snapshot rule."""
+    ws = _setup_workspace(tmp_path)
+    t0 = dt.datetime(2026, 12, 9, 17, 0, 0, tzinfo=dt.timezone.utc)
+    cfg = load_models_config(ws["cfg_dir"] / "models.json")
+
+    # Add two notes directly in Session A for primary user "sofia":
+    # sp_1: default 1h (expires 18:00Z); sp_2: lifetime_hours=48 -> clamped to 24h (expires next day 17:00Z).
+    n1 = add_scratchpad_note("sess_A", "Short working note", owner_username="sofia", now_utc=t0)
+    n2 = add_scratchpad_note(
+        "sess_A",
+        "Long working note",
+        lifetime_hours=48,
+        owner_username="sofia",
+        now_utc=t0,
+    )
+    assert n1["expires_at_utc"] == "2026-12-09T18:00:00Z"
+    assert n2["lifetime_hours"] == 24.0
+    assert n2["expires_at_utc"] == "2026-12-10T17:00:00Z"
+
+    # Update NEVER extends expiry.
+    upd = update_scratchpad_note(
+        "sess_A",
+        n1["note_id"],
+        "Short working note edited",
+        owner_username="sofia",
+        now_utc=t0 + dt.timedelta(minutes=30),
+    )
+    assert upd["expires_at_utc"] == "2026-12-09T18:00:00Z"
+
+    # Session B for same owner ("sofia") sees both notes; mid-turn expiration MUST NOT delete sp_1 at turn end!
+    con = open_turns_db(ws["turns_db"])
+    try:
+        sid_b = create_session(con, owner_username="sofia", title="Session B")["session_id"]
+        create_turn(con, session_id=sid_b, role="user", status="done", content="Turn at 17:59Z", started_at=t0.timestamp() + 3540)
+        tb1 = create_turn(con, session_id=sid_b, role="assistant", status="pending", started_at=t0.timestamp() + 3541)
+        create_turn(con, session_id=sid_b, role="user", status="done", content="Turn at 18:05Z", started_at=t0.timestamp() + 3900)
+        tb2 = create_turn(con, session_id=sid_b, role="assistant", status="pending", started_at=t0.timestamp() + 3901)
+    finally:
+        con.close()
+
+    # Clock starts at 17:59:50Z (sp_1 NOT yet expired at turn start), then advances past 18:00:00Z mid-turn.
+    clock_state = {"now": dt.datetime(2026, 12, 9, 17, 59, 50, tzinfo=dt.timezone.utc)}
+
+    class _AdvancingLLM(_ScriptedLLM):
+        def stream_chat(self, *args, **kwargs):
+            clock_state["now"] = dt.datetime(2026, 12, 9, 18, 0, 10, tzinfo=dt.timezone.utc)
+            return super().stream_chat(*args, **kwargs)
+
+    llm_b1 = _AdvancingLLM(
+        [[StreamChunk("text", "<shadow>Ok.</shadow>\nopened: neutral\nMid-turn.\n<emotion>neutral | ok</emotion>"), StreamChunk("done")]]
+    )
+    list(
+        run_turn(
+            session_id=sid_b,
+            turn_id=tb1["turn_id"],
+            tier_id="cheap",
+            client=llm_b1,
+            models_cfg=cfg,
+            turns_db_path=ws["turns_db"],
+            locks_db_path=ws["locks_db"],
+            shelf_dir=ws["shelf_dir"],
+            library_dir=ws["library_dir"],
+            archive_dir=ws["archive_dir"],
+            backups_dir=ws["backups_dir"],
+            changes_dir=ws["changes_dir"],
+            drafts_dir=ws["drafts_dir"],
+            stats_dir=ws["stats_dir"],
+            logs_dir=ws["logs_dir"],
+            thinking_dir=ws["thinking_dir"],
+            changelog_path=ws["changelog_path"],
+            companion_cfg_path=ws["cfg_dir"] / "companion.json",
+            now_fn=lambda: clock_state["now"],
+        )
+    )
+    b3_b1 = str(llm_b1.calls[0]["messages"][-1]["content"])
+    assert "Short working note edited" in b3_b1
+    assert "EXPIRED 2026-12-09T18:00:00Z" not in b3_b1
+    # Snapshot rule: sp_1 expired mid-turn so it MUST still exist for the next waking turn!
+    remaining_after_b1 = list_scratchpad_notes(sid_b, owner_username="sofia", now_utc=clock_state["now"])
+    assert [n["note_id"] for n in remaining_after_b1] == ["sp_1", "sp_2"]
+    assert remaining_after_b1[0]["expired"] is True
+    assert remaining_after_b1[1]["expired"] is False
+
+    # Next waking turn at 18:05Z sees sp_1 marked EXPIRED 2026-12-09T18:00:00Z, and sweeps sp_1 at turn end while keeping sp_2!
+    t_after = dt.datetime(2026, 12, 9, 18, 5, 0, tzinfo=dt.timezone.utc)
+    llm_b2 = _ScriptedLLM(
+        [[StreamChunk("text", "<shadow>Saw expired note.</shadow>\nopened: neutral\nLetting it go.\n<emotion>neutral | clear</emotion>"), StreamChunk("done")]]
+    )
+    list(
+        run_turn(
+            session_id=sid_b,
+            turn_id=tb2["turn_id"],
+            tier_id="cheap",
+            client=llm_b2,
+            models_cfg=cfg,
+            turns_db_path=ws["turns_db"],
+            locks_db_path=ws["locks_db"],
+            shelf_dir=ws["shelf_dir"],
+            library_dir=ws["library_dir"],
+            archive_dir=ws["archive_dir"],
+            backups_dir=ws["backups_dir"],
+            changes_dir=ws["changes_dir"],
+            drafts_dir=ws["drafts_dir"],
+            stats_dir=ws["stats_dir"],
+            logs_dir=ws["logs_dir"],
+            thinking_dir=ws["thinking_dir"],
+            changelog_path=ws["changelog_path"],
+            companion_cfg_path=ws["cfg_dir"] / "companion.json",
+            now_fn=lambda: t_after,
+        )
+    )
+    b3_b2 = str(llm_b2.calls[0]["messages"][-1]["content"])
+    assert "EXPIRED 2026-12-09T18:00:00Z" in b3_b2
+    assert "Short working note edited" in b3_b2
+    remaining_after_b2 = list_scratchpad_notes(sid_b, owner_username="sofia", now_utc=t_after)
+    assert [n["note_id"] for n in remaining_after_b2] == ["sp_2"]
