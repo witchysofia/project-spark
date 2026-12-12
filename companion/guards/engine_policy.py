@@ -373,6 +373,24 @@ def _dry_run_carryover_sink(
                 f"carryover 'evidence' is {len(evidence)} chars, exceeding max "
                 f"{MAX_CARRYOVER_EVIDENCE_CHARS} chars",
             )
+        from companion.memory.carryover import (
+            MAX_CARRYOVER_RETIRES_NOTE_CHARS,
+            VALID_CARRYOVER_KINDS,
+        )
+
+        raw_kind = str(payload.get("kind") or "").strip().lower()
+        if raw_kind and raw_kind not in VALID_CARRYOVER_KINDS:
+            return (
+                False,
+                f"invalid carryover 'kind' {raw_kind!r}; expected one of {sorted(VALID_CARRYOVER_KINDS)}",
+            )
+        retires_note = " ".join(str(payload.get("retires_when_note") or "").strip().split())
+        if len(retires_note) > MAX_CARRYOVER_RETIRES_NOTE_CHARS:
+            return (
+                False,
+                f"carryover 'retires_when_note' is {len(retires_note)} chars, exceeding max "
+                f"{MAX_CARRYOVER_RETIRES_NOTE_CHARS} chars",
+            )
     if op in ("touch", "drop"):
         thought_id = str(payload.get("thought_id") or "").strip()
         if not thought_id:

@@ -297,7 +297,9 @@ _IDLE_THOUGHTS_DESTINATIONS_SUFFIX = (
     f"{MAX_CARRYOVER_TEXT_CHARS} chars—over-length notes are rejected rather than clipped; "
     f"REQUIRED `evidence` <= {MAX_CARRYOVER_EVIDENCE_CHARS} chars naming what you actually checked "
     "— e.g. a block, thread, archive search, web page, or plainly stating recent waking turns were not checked — "
-    "and whether the claim still holds; optional `source_thread_id`). "
+    "and whether the claim still holds; optional `kind`: `debt|claim|decision|test`; "
+    "optional `retires_when_note` <= 240 chars describing in plain prose when it retires; "
+    "optional `source_thread_id`). "
     f"EVICTION RULE: If the pad already has {MAX_CARRYOVER_ITEMS}/{MAX_CARRYOVER_ITEMS} items, "
     "you MUST pass `evict_id` and `evict_reason` so the displaced thought is archived with "
     "a receipt to `data/archive/carryover_archive.json` (searchable via `search_archive`).\n"
@@ -320,6 +322,7 @@ _IDLE_THOUGHTS_DESTINATIONS_SUFFIX = (
     "message automatically; unavailable on outward web-reading passes.\n\n"
     "Respond ONLY with a single valid JSON object (no `<shadow>` tags, no prose outside JSON):\n"
     '- Carryover: {"decision": "carryover", "operation": "add|touch|drop", "text": "...", '
+    '"kind": "debt|claim|decision|test", "retires_when_note": "", '
     '"evidence": "checked <block/thread/archive>; claim holds (waking turns unchecked)", '
     '"material_change": false, "thought_id": "...", "evict_id": "...", "evict_reason": "...", '
     '"source_thread_id": ""}\n'
@@ -1150,6 +1153,8 @@ def run_idle_thoughts(
                     material_change_val: bool | None = (
                         raw_mc if isinstance(raw_mc, bool) else None
                     )
+                    kind_val = str(obj.get("kind") or "").strip()
+                    retires_val = str(obj.get("retires_when_note") or "").strip()
                     sink_ok, sink_err = validate_write_sink_payload(
                         policy_engine_name,
                         "carryover",
@@ -1157,6 +1162,8 @@ def run_idle_thoughts(
                             "operation": op,
                             "text": str(obj.get("text") or ""),
                             "evidence": evidence_val,
+                            "kind": kind_val,
+                            "retires_when_note": retires_val,
                             "thought_id": str(obj.get("thought_id") or ""),
                             "evict_reason": str(obj.get("evict_reason") or ""),
                         },
@@ -1177,6 +1184,8 @@ def run_idle_thoughts(
                             thought_id=str(obj.get("thought_id") or "").strip() or None,
                             source_thread_id=str(obj.get("source_thread_id") or ""),
                             evidence=evidence_val,
+                            kind=kind_val,
+                            retires_when_note=retires_val,
                             evict_id=str(obj.get("evict_id") or "").strip() or None,
                             evict_reason=str(obj.get("evict_reason") or ""),
                             carryover_path=effective_carryover,
@@ -1189,6 +1198,8 @@ def run_idle_thoughts(
                             str(obj.get("text") or ""),
                             reason=str(obj.get("evict_reason") or "refined on carryover pad"),
                             evidence=evidence_val,
+                            kind=kind_val or None,
+                            retires_when_note=retires_val or None,
                             material_change=material_change_val,
                             carryover_path=effective_carryover,
                             archive_dir=effective_archive_dir,

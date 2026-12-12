@@ -1360,10 +1360,17 @@ def run_tune(
 
                     if is_carryover_op:
                         carry_text = str(payload.get("text") or spotlight_tension or "").strip()
+                        carry_kind = str(payload.get("kind") or "").strip()
+                        carry_retires = str(payload.get("retires_when_note") or "").strip()
                         ok_sink, sink_err = validate_write_sink_payload(
                             "tune",
                             "carryover",
-                            {"operation": "add", "text": carry_text},
+                            {
+                                "operation": "add",
+                                "text": carry_text,
+                                "kind": carry_kind,
+                                "retires_when_note": carry_retires,
+                            },
                             library_dir=library_dir,
                             shelf_dir=shelf_dir,
                         )
@@ -1374,6 +1381,8 @@ def run_tune(
                                 carry_text,
                                 thought_id=str(payload.get("thought_id") or "").strip() or None,
                                 source_thread_id=str(payload.get("source_thread_id") or ""),
+                                kind=carry_kind,
+                                retires_when_note=carry_retires,
                                 evict_id=str(payload.get("evict_id") or "").strip() or None,
                                 evict_reason=str(payload.get("evict_reason") or ""),
                                 carryover_path=effective_carryover,

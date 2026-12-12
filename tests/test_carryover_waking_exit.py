@@ -1003,3 +1003,137 @@ def test_resolve_carryover_thought_blocked_on_tainted_turn() -> None:
     )
     assert action == "block"
     assert "tainted" in reason.lower() or "blocked" in reason.lower()
+
+
+def test_carryover_kind_retires_when_note_and_stalled_pathology_metrics(tmp_path: Path) -> None:
+    """sug_75ee2df19833: closed kind enum, retires_when_note rendering, and kind/retires/stalled metrics."""
+    ws = _setup_ws(tmp_path)
+    t0 = dt.datetime(2026, 12, 12, 12, 0, 0, tzinfo=dt.timezone.utc)
+
+    with pytest.raises(ValueError, match="invalid carryover 'kind'"):
+        add_carryover_thought(
+            "Invalid kind test.",
+            kind="obligation",
+            carryover_path=ws["carryover_path"],
+            archive_dir=ws["archive_dir"],
+            now_utc=t0,
+        )
+
+    add_carryover_thought(
+        "Owe Morgana a reply on store v1.",
+        thought_id="pad_debt",
+        kind="debt",
+        retires_when_note="Retires once letter is queued in outbox.",
+        evidence="checked outbox; no reply yet",
+        carryover_path=ws["carryover_path"],
+        archive_dir=ws["archive_dir"],
+        now_utc=t0,
+    )
+    add_carryover_thought(
+        "Probe whether Portuguese cue hits clear threshold.",
+        thought_id="pad_test",
+        kind="test",
+        retires_when_note="Retires after 3-sentence Portuguese sample runs.",
+        evidence="checked cue_index",
+        carryover_path=ws["carryover_path"],
+        archive_dir=ws["archive_dir"],
+        now_utc=t0 + dt.timedelta(minutes=5),
+    )
+    add_carryover_thought(
+        "Unclassified legacy-style thought.",
+        thought_id="pad_plain",
+        carryover_path=ws["carryover_path"],
+        archive_dir=ws["archive_dir"],
+        now_utc=t0 + dt.timedelta(minutes=10),
+    )
+
+    rendered = render_carryover_pad_for_prompt(ws["carryover_path"])
+    assert "[pad_debt | debt | 2026-12-12T12:00:00Z]" in rendered
+    assert "(retires when: Retires once letter is queued in outbox.)" in rendered
+    assert "[pad_test | test | 2026-12-12T12:05:00Z]" in rendered
+    assert "[pad_plain | 2026-12-12T12:10:00Z]" in rendered
+
+    # Stall pad_debt via 2 non-material touches, then resolve it -> counts as stalled_resolutions!
+    touch_carryover_thought(
+        "pad_debt",
+        "Owe Morgana a reply on store v1.",
+        evidence="checked outbox again",
+        material_change=False,
+        carryover_path=ws["carryover_path"],
+        archive_dir=ws["archive_dir"],
+        now_utc=t0 + dt.timedelta(hours=1),
+    )
+    t_stalled = touch_carryover_thought(
+        "pad_debt",
+        "Owe Morgana a reply on store v1.",
+        evidence="still unchecked",
+        material_change=False,
+        carryover_path=ws["carryover_path"],
+        archive_dir=ws["archive_dir"],
+        now_utc=t0 + dt.timedelta(hours=2),
+    )
+    assert t_stalled["stalled"] is True
+    assert t_stalled["kind"] == "debt"
+    assert t_stalled["retires_when_note"] == "Retires once letter is queued in outbox."
+
+    resolve_carryover_thought(
+        "pad_debt",
+        outcome="dropped",
+        note="Handled directly in conversation.",
+        carryover_path=ws["carryover_path"],
+        archive_dir=ws["archive_dir"],
+        now_utc=t0 + dt.timedelta(hours=3),
+    )
+
+    # Stall pad_test too, then displace/evict it -> counts as stalled_evictions!
+    touch_carryover_thought(
+        "pad_test",
+        "Probe whether Portuguese cue hits clear threshold.",
+        material_change=False,
+        carryover_path=ws["carryover_path"],
+        archive_dir=ws["archive_dir"],
+        now_utc=t0 + dt.timedelta(hours=3, minutes=10),
+    )
+    touch_carryover_thought(
+        "pad_test",
+        "Probe whether Portuguese cue hits clear threshold.",
+        material_change=False,
+        carryover_path=ws["carryover_path"],
+        archive_dir=ws["archive_dir"],
+        now_utc=t0 + dt.timedelta(hours=3, minutes=20),
+    )
+    add_carryover_thought(
+        "New decision item filling slot 3.",
+        thought_id="pad_dec",
+        kind="decision",
+        carryover_path=ws["carryover_path"],
+        archive_dir=ws["archive_dir"],
+        now_utc=t0 + dt.timedelta(hours=4),
+    )
+    add_carryover_thought(
+        "Claim displacing stalled pad_test.",
+        thought_id="pad_claim",
+        kind="claim",
+        evict_id="pad_test",
+        evict_reason="Displaced after stalling.",
+        carryover_path=ws["carryover_path"],
+        archive_dir=ws["archive_dir"],
+        now_utc=t0 + dt.timedelta(hours=5),
+    )
+
+    metrics = summarize_carryover_metrics(
+        carryover_path=ws["carryover_path"],
+        archive_dir=ws["archive_dir"],
+        now_utc=t0 + dt.timedelta(hours=6),
+    )
+    at = metrics["all_time"]
+    assert at["terminal_events"] == 2
+    assert at["kind_filled_count"] == 2
+    assert at["kind_filled_rate"] == 1.0
+    assert at["by_kind"]["debt"] == 1
+    assert at["by_kind"]["test"] == 1
+    assert at["retires_when_note_outcomes"]["with_note"]["waking_resolutions"] == 1
+    assert at["retires_when_note_outcomes"]["with_note"]["displaced_evictions"] == 1
+    assert at["stalled_pathology"]["stalled_resolutions"] == 1
+    assert at["stalled_pathology"]["stalled_evictions"] == 1
+    assert metrics["active_kind_filled_count"] == 2

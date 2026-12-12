@@ -254,8 +254,8 @@
   <div class="section-label">Carryover Pad Thoughts ({{ carryover_items|length }}/{{ carryover_cap }})</div>
   {% for item in carryover_items %}
   <div style="font-size: 0.76rem; color: var(--text-main); border-top: 1px solid var(--border-dim); padding-top: 4px;">
-    <code>{{ item.id }}</code> <span style="color: var(--text-faint); font-size: 0.7rem;">{{ item.updated_at_utc }}</span><br>
-    {{ item.text }}
+    <code>{{ item.id }}</code>{% if item.kind %} <span class="badge">{{ item.kind }}</span>{% endif %}{% if item.stalled %} <span class="badge has-items">stalled</span>{% endif %} <span style="color: var(--text-faint); font-size: 0.7rem;">{{ item.updated_at_utc }}</span><br>
+    {{ item.text }}{% if item.retires_when_note %}<div style="font-size: 0.7rem; color: var(--text-muted); margin-top: 2px;">retires when: {{ item.retires_when_note }}</div>{% endif %}
   </div>
   {% endfor %}
 </div>

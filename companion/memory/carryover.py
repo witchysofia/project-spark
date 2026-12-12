@@ -35,9 +35,11 @@ CARRYOVER_ARCHIVE_FILENAME = "carryover_archive.json"
 MAX_CARRYOVER_ITEMS: int = 3
 MAX_CARRYOVER_TEXT_CHARS: int = 600
 MAX_CARRYOVER_EVIDENCE_CHARS: int = 240
+MAX_CARRYOVER_RETIRES_NOTE_CHARS: int = 240
 MAX_CARRYOVER_NOTE_CHARS: int = 600
 STALL_TOUCH_THRESHOLD: int = 2
 
+VALID_CARRYOVER_KINDS: frozenset[str] = frozenset({"debt", "claim", "decision", "test"})
 VALID_RESOLUTION_OUTCOMES: frozenset[str] = frozenset(
     {"done", "promoted", "dropped", "superseded"}
 )
@@ -133,10 +135,14 @@ def load_carryover_items(
         stalled = bool(item.get("stalled", False)) or (
             stall_touch_count >= STALL_TOUCH_THRESHOLD
         )
+        raw_kind = str(item.get("kind") or "").strip().lower()
+        clean_kind = raw_kind if raw_kind in VALID_CARRYOVER_KINDS else ""
         out.append(
             {
                 "id": tid,
                 "text": text,
+                "kind": clean_kind,
+                "retires_when_note": str(item.get("retires_when_note") or "").strip(),
                 "created_at_utc": str(item.get("created_at_utc") or ""),
                 "updated_at_utc": str(item.get("updated_at_utc") or ""),
                 "source_thread_id": str(item.get("source_thread_id") or ""),
@@ -173,6 +179,27 @@ def _clean_evidence(evidence: str) -> str:
         raise ValueError(
             f"carryover 'evidence' is {len(cleaned)} chars, exceeding max "
             f"{MAX_CARRYOVER_EVIDENCE_CHARS} chars"
+        )
+    return cleaned
+
+
+def _clean_kind(kind: str | None) -> str:
+    cleaned = str(kind or "").strip().lower()
+    if not cleaned:
+        return ""
+    if cleaned not in VALID_CARRYOVER_KINDS:
+        raise ValueError(
+            f"invalid carryover 'kind' {kind!r}; expected one of {sorted(VALID_CARRYOVER_KINDS)} or empty"
+        )
+    return cleaned
+
+
+def _clean_retires_when_note(note: str | None) -> str:
+    cleaned = " ".join(str(note or "").strip().split())
+    if len(cleaned) > MAX_CARRYOVER_RETIRES_NOTE_CHARS:
+        raise ValueError(
+            f"carryover 'retires_when_note' is {len(cleaned)} chars, exceeding max "
+            f"{MAX_CARRYOVER_RETIRES_NOTE_CHARS} chars"
         )
     return cleaned
 
@@ -285,6 +312,8 @@ def add_carryover_thought(
     thought_id: str | None = None,
     source_thread_id: str = "",
     evidence: str = "",
+    kind: str = "",
+    retires_when_note: str = "",
     evict_id: str | None = None,
     evict_reason: str = "",
     carryover_path: str | Path | None = None,
@@ -304,6 +333,8 @@ def add_carryover_thought(
     if len(clean_text) > MAX_CARRYOVER_TEXT_CHARS:
         raise CarryoverLengthError(clean_text, MAX_CARRYOVER_TEXT_CHARS)
     clean_evidence = _clean_evidence(evidence)
+    clean_kind = _clean_kind(kind)
+    clean_retires = _clean_retires_when_note(retires_when_note)
 
     ts_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
     if ts_dt.tzinfo is None:
@@ -356,6 +387,8 @@ def add_carryover_thought(
     new_item = {
         "id": tid,
         "text": clean_text,
+        "kind": clean_kind,
+        "retires_when_note": clean_retires,
         "created_at_utc": ts_str,
         "updated_at_utc": ts_str,
         "source_thread_id": (source_thread_id or "").strip(),
@@ -371,6 +404,8 @@ def add_carryover_thought(
         "status": "added",
         "thought_id": tid,
         "text": clean_text,
+        "kind": clean_kind,
+        "retires_when_note": clean_retires,
         "evidence": clean_evidence,
         "touch_count": 0,
         "stalled": False,
@@ -393,6 +428,8 @@ def touch_carryover_thought(
     *,
     reason: str = "refined on carryover pad",
     evidence: str = "",
+    kind: str | None = None,
+    retires_when_note: str | None = None,
     material_change: bool | None = None,
     carryover_path: str | Path | None = None,
     archive_dir: str | Path | None = None,
@@ -413,6 +450,12 @@ def touch_carryover_thought(
     if len(clean_text) > MAX_CARRYOVER_TEXT_CHARS:
         raise CarryoverLengthError(clean_text, MAX_CARRYOVER_TEXT_CHARS)
     clean_evidence = _clean_evidence(evidence)
+    clean_kind = _clean_kind(kind) if kind is not None and str(kind).strip() else None
+    clean_retires = (
+        _clean_retires_when_note(retires_when_note)
+        if retires_when_note is not None and str(retires_when_note).strip()
+        else None
+    )
 
     ts_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
     if ts_dt.tzinfo is None:
@@ -444,6 +487,10 @@ def touch_carryover_thought(
                     new_stall_count >= STALL_TOUCH_THRESHOLD
                 )
             it["text"] = clean_text
+            if clean_kind is not None:
+                it["kind"] = clean_kind
+            if clean_retires is not None:
+                it["retires_when_note"] = clean_retires
             it["updated_at_utc"] = ts_str
             it["evidence"] = eff_evidence
             it["touch_count"] = new_touch_count
@@ -467,6 +514,8 @@ def touch_carryover_thought(
         "status": "touched",
         "thought_id": target_id,
         "text": clean_text,
+        "kind": str(updated_item.get("kind") or ""),
+        "retires_when_note": str(updated_item.get("retires_when_note") or ""),
         "evidence": updated_item["evidence"],
         "touch_count": updated_item["touch_count"],
         "stall_touch_count": updated_item["stall_touch_count"],
@@ -1166,6 +1215,32 @@ def summarize_carryover_metrics(
             "idle_drops": 0,
             "touches": 0,
             "rejected_drafts": 0,
+            "by_kind": {
+                "debt": 0,
+                "claim": 0,
+                "decision": 0,
+                "test": 0,
+                "unset": 0,
+            },
+            "kind_filled_count": 0,
+            "terminal_events": 0,
+            "retires_when_note_outcomes": {
+                "with_note": {
+                    "waking_resolutions": 0,
+                    "displaced_evictions": 0,
+                    "idle_drops": 0,
+                },
+                "without_note": {
+                    "waking_resolutions": 0,
+                    "displaced_evictions": 0,
+                    "idle_drops": 0,
+                },
+            },
+            "stalled_pathology": {
+                "stalled_resolutions": 0,
+                "stalled_evictions": 0,
+                "stalled_idle_drops": 0,
+            },
         }
 
     all_time = _empty_bucket()
@@ -1180,6 +1255,10 @@ def summarize_carryover_metrics(
         rtype = str(entry.get("resolution_ref_type") or "").strip().lower()
         rid = str(entry.get("resolution_ref_id") or "").strip()
         thought_obj = entry.get("thought") if isinstance(entry.get("thought"), dict) else {}
+        item_kind_raw = str(thought_obj.get("kind") or "").strip().lower()
+        item_kind = item_kind_raw if item_kind_raw in VALID_CARRYOVER_KINDS else ""
+        has_retires_note = bool(str(thought_obj.get("retires_when_note") or "").strip())
+        was_stalled = bool(thought_obj.get("stalled", False))
         arch_str = str(entry.get("archived_at") or "")
         arch_dt = _parse_iso_utc(arch_str)
         in_30d = bool(arch_dt is not None and arch_dt >= cutoff_30d)
@@ -1201,12 +1280,20 @@ def summarize_carryover_metrics(
             for b in buckets:
                 b["total_events"] += 1
                 b["waking_resolutions"] += 1
+                b["terminal_events"] += 1
                 if outcome in b["by_resolution_outcome"]:
                     b["by_resolution_outcome"][outcome] += 1
                 ref_key = rtype or "none"
                 b["by_resolution_ref_type"][ref_key] = (
                     b["by_resolution_ref_type"].get(ref_key, 0) + 1
                 )
+                b["by_kind"][item_kind or "unset"] += 1
+                if item_kind:
+                    b["kind_filled_count"] += 1
+                r_key = "with_note" if has_retires_note else "without_note"
+                b["retires_when_note_outcomes"][r_key]["waking_resolutions"] += 1
+                if was_stalled:
+                    b["stalled_pathology"]["stalled_resolutions"] += 1
         elif eid and rep == eid:
             event_kind = "touch"
             touches_by_id[eid] = touches_by_id.get(eid, 0) + 1
@@ -1224,36 +1311,61 @@ def summarize_carryover_metrics(
             for b in buckets:
                 b["total_events"] += 1
                 b["displaced_evictions"] += 1
+                b["terminal_events"] += 1
                 if untouched:
                     b["untouched_evictions"] += 1
+                b["by_kind"][item_kind or "unset"] += 1
+                if item_kind:
+                    b["kind_filled_count"] += 1
+                r_key = "with_note" if has_retires_note else "without_note"
+                b["retires_when_note_outcomes"][r_key]["displaced_evictions"] += 1
+                if was_stalled:
+                    b["stalled_pathology"]["stalled_evictions"] += 1
         else:
             event_kind = "idle_drop"
             for b in buckets:
                 b["total_events"] += 1
                 b["idle_drops"] += 1
+                b["terminal_events"] += 1
+                b["by_kind"][item_kind or "unset"] += 1
+                if item_kind:
+                    b["kind_filled_count"] += 1
+                r_key = "with_note" if has_retires_note else "without_note"
+                b["retires_when_note_outcomes"][r_key]["idle_drops"] += 1
+                if was_stalled:
+                    b["stalled_pathology"]["stalled_idle_drops"] += 1
 
         recent_rows.append(
             {
                 "archived_at": arch_str,
                 "evicted_id": eid,
                 "event_kind": event_kind,
+                "kind": item_kind,
+                "has_retires_when_note": has_retires_note,
                 "resolution_outcome": outcome,
                 "resolution_ref_type": rtype,
                 "resolution_ref_id": rid,
                 "prior_touch_count": prior_touches,
                 "untouched_eviction": untouched,
-                "stalled": bool(thought_obj.get("stalled", False)),
+                "stalled": was_stalled,
             }
         )
+
+    for b in (all_time, last_30d):
+        term = int(b["terminal_events"])
+        b["kind_filled_rate"] = round(b["kind_filled_count"] / term, 4) if term > 0 else 0.0
 
     eff_limit = max(1, min(50, int(recent_limit or 10)))
     return {
         "active_count": len(active_items),
         "cap": MAX_CARRYOVER_ITEMS,
         "stalled_active_count": sum(1 for it in active_items if it.get("stalled")),
+        "active_kind_filled_count": sum(1 for it in active_items if str(it.get("kind") or "").strip()),
         "active_items_meta": [
             {
                 "id": it["id"],
+                "kind": str(it.get("kind") or ""),
+                "has_retires_when_note": bool(str(it.get("retires_when_note") or "").strip()),
                 "created_at_utc": it["created_at_utc"],
                 "updated_at_utc": it["updated_at_utc"],
                 "touch_count": int(it.get("touch_count") or 0),
@@ -1292,15 +1404,21 @@ def render_carryover_pad_for_prompt(
         lines.append("(empty)")
     else:
         for it in items:
-            meta_parts = [it["id"], it["updated_at_utc"]]
+            meta_parts = [it["id"]]
+            if it.get("kind"):
+                meta_parts.append(str(it["kind"]))
+            meta_parts.append(it["updated_at_utc"])
             if it.get("stalled"):
                 meta_parts.append("stalled")
             if it.get("source_thread_id"):
                 meta_parts.append(f"thread:{it['source_thread_id']}")
-            ev_suffix = (
-                f" (checked: {it['evidence']})" if str(it.get("evidence") or "").strip() else ""
-            )
-            lines.append(f"- [{' | '.join(p for p in meta_parts if p)}] {it['text']}{ev_suffix}")
+            suffixes: list[str] = []
+            if str(it.get("retires_when_note") or "").strip():
+                suffixes.append(f"(retires when: {it['retires_when_note']})")
+            if str(it.get("evidence") or "").strip():
+                suffixes.append(f"(checked: {it['evidence']})")
+            suffix_str = (" " + " ".join(suffixes)) if suffixes else ""
+            lines.append(f"- [{' | '.join(p for p in meta_parts if p)}] {it['text']}{suffix_str}")
     if recent_list:
         folded = "; ".join(_format_resolution_entry(r) for r in recent_list)
         lines.append(f"Resolved since previous turn: {folded}")
