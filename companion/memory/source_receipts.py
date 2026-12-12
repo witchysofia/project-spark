@@ -382,6 +382,82 @@ def get_receipt_metadata(
     return dict(rec) if rec is not None else None
 
 
+def get_video_frame_usage(
+    *,
+    video_id: str,
+    session_id: str = "",
+    cache_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Count recorded `capture_youtube_frame` grabs for a video (lifetime) and session (`sug_e7506b638ff8`)."""
+    clean_vid = str(video_id or "").strip()
+    clean_sid = str(session_id or "").strip()
+    store_dir = resolve_receipt_store_dir(STORE_WATCH, cache_dir=cache_dir)
+    with _RECEIPT_STORE_LOCK:
+        index = _load_index(store_dir)
+    video_count = 0
+    session_count = 0
+    video_timestamps: list[int] = []
+    for rec in (index.get("by_id") or {}).values():
+        if not isinstance(rec, dict):
+            continue
+        grabs = rec.get("frame_grabs")
+        if not isinstance(grabs, list):
+            continue
+        rec_vid = str(rec.get("video_id") or "").strip()
+        for g in grabs:
+            if not isinstance(g, dict):
+                continue
+            if clean_vid and rec_vid == clean_vid:
+                video_count += 1
+                try:
+                    video_timestamps.append(int(g.get("timestamp_seconds")))
+                except (TypeError, ValueError):
+                    pass
+            if clean_sid and str(g.get("session_id") or "").strip() == clean_sid:
+                session_count += 1
+    return {
+        "video_count": video_count,
+        "session_count": session_count,
+        "video_timestamps": video_timestamps,
+    }
+
+
+def record_watch_receipt_frame_grab(
+    *,
+    receipt_id: str,
+    timestamp_seconds: int,
+    timestamp_label: str,
+    sha256: str,
+    session_id: str = "",
+    cache_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any] | None:
+    """Append a captured still frame's SHA-256 and timestamp onto its gating `watch_receipt`."""
+    rid = str(receipt_id or "").strip()
+    if not rid:
+        return None
+    store_dir = resolve_receipt_store_dir(STORE_WATCH, cache_dir=cache_dir)
+    ts_iso = _normalize_utc(now_utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    entry = {
+        "timestamp_seconds": int(timestamp_seconds),
+        "timestamp_label": str(timestamp_label or ""),
+        "sha256": str(sha256 or ""),
+        "session_id": str(session_id or ""),
+        "captured_at_utc": ts_iso,
+    }
+    with _RECEIPT_STORE_LOCK:
+        store_dir.mkdir(parents=True, exist_ok=True)
+        index = _load_index(store_dir)
+        rec = index["by_id"].get(rid)
+        if not isinstance(rec, dict):
+            return None
+        grabs = list(rec.get("frame_grabs") or [])
+        grabs.append(entry)
+        rec["frame_grabs"] = grabs
+        _atomic_write_json(store_dir / "index.json", index)
+    return entry
+
+
 def read_receipt_window(
     *,
     receipt_id: str,

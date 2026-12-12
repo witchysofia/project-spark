@@ -2302,6 +2302,7 @@ def _make_default_tool_handlers(
                     stats_dir=stats_dir,
                     switches_dir=switches_dir,
                     logs_dir=logs_dir,
+                    cache_dir=cache_dir,
                     session_id=session_id,
                     turn_id=turn_id,
                     calls_used=direct_video_calls_used,
@@ -2322,12 +2323,14 @@ def _make_default_tool_handlers(
                     bypass_caps=browsing_caps_bypassed,
                     now_fn=now_fn,
                 )
-            if supports_vision:
+            if supports_vision and not is_workload_switched_off("video_frame", switches_dir=switches_dir):
                 schemas.append(CAPTURE_YOUTUBE_FRAME_TOOL_SCHEMA)
                 handlers["capture_youtube_frame"] = make_capture_youtube_frame_tool_handler(
                     supports_vision=True,
                     allowlist=url_allowlist,
                     switches_dir=switches_dir,
+                    stats_dir=stats_dir,
+                    cache_dir=cache_dir,
                     logs_dir=logs_dir,
                     session_id=session_id,
                     turn_id=turn_id,

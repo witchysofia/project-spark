@@ -889,17 +889,89 @@ def test_capture_youtube_frame_validation_resize_errors_and_off_switch(tmp_path:
     assert called["n"] == 0
 
     # 4. Success resizes 2000x1000 -> 1280x640 JPEG, produces valid base64 + sha256 + fenced caption
+    #    (gated to a prior watch_youtube receipt).
+    from companion.memory.source_receipts import STORE_WATCH, capture_receipt, get_receipt_metadata
+
+    cache_dir = tmp_path / "cache"
+    stats_dir = tmp_path / "stats"
+    seeded_rec = capture_receipt(
+        store_kind=STORE_WATCH,
+        url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        full_text="Prior watch summary.",
+        title="Synth Patch Demo",
+        tool="secondhand_youtube_summary",
+        extra_meta={"video_id": "dQw4w9WgXcQ", "clip_window": {"start_offset": "10s", "end_offset": "200s"}},
+        cache_dir=cache_dir,
+    )
+    rid = seeded_rec["receipt_id"]
+
+    # Missing receipt_id is refused loudly before touching the fetcher.
     al.add_urls(["https://youtu.be/dQw4w9WgXcQ"], is_direct_user_prompt=True)
-    r_ok = capture_youtube_frame(
+    r_no_rec = capture_youtube_frame(
         url="https://youtu.be/dQw4w9WgXcQ",
         timestamp="01:15",
         supports_vision=True,
         allowlist=al,
         switches_dir=sw_dir,
+        stats_dir=stats_dir,
+        cache_dir=cache_dir,
         logs_dir=tmp_path / "logs",
         frame_fetcher=_fake_fetcher,
     )
+    assert r_no_rec["ok"] is False
+    assert r_no_rec["error_code"] == "missing_receipt_id"
+    assert called["n"] == 0
+
+    # Timestamp outside receipt clip_window is refused loudly.
+    r_clip = capture_youtube_frame(
+        url="https://youtu.be/dQw4w9WgXcQ",
+        timestamp="5s",
+        receipt_id=rid,
+        supports_vision=True,
+        allowlist=al,
+        switches_dir=sw_dir,
+        stats_dir=stats_dir,
+        cache_dir=cache_dir,
+        logs_dir=tmp_path / "logs",
+        frame_fetcher=_fake_fetcher,
+    )
+    assert r_clip["ok"] is False
+    assert r_clip["error_code"] == "timestamp_outside_clip_window"
+    assert called["n"] == 0
+
+    # Dedicated video_frame.OFF kill switch halts with 0 extractor calls.
+    (sw_dir / "video_frame.OFF").write_text("paused\n", encoding="utf-8")
+    r_voff = capture_youtube_frame(
+        url="https://youtu.be/dQw4w9WgXcQ",
+        timestamp="01:15",
+        receipt_id=rid,
+        supports_vision=True,
+        allowlist=al,
+        switches_dir=sw_dir,
+        stats_dir=stats_dir,
+        cache_dir=cache_dir,
+        frame_fetcher=_fake_fetcher,
+    )
+    assert r_voff["ok"] is False
+    assert r_voff["error_code"] == "switched_off"
+    assert called["n"] == 0
+    (sw_dir / "video_frame.OFF").unlink()
+
+    r_ok = capture_youtube_frame(
+        url="https://youtu.be/dQw4w9WgXcQ",
+        timestamp="01:15",
+        receipt_id=rid,
+        supports_vision=True,
+        allowlist=al,
+        switches_dir=sw_dir,
+        stats_dir=stats_dir,
+        cache_dir=cache_dir,
+        logs_dir=tmp_path / "logs",
+        session_id="sess_vf",
+        frame_fetcher=_fake_fetcher,
+    )
     assert r_ok["ok"] is True
+    assert r_ok["receipt_id"] == rid
     assert called["n"] == 1
     assert r_ok["width"] == 1280
     assert r_ok["height"] == 640
@@ -910,20 +982,76 @@ def test_capture_youtube_frame_validation_resize_errors_and_off_switch(tmp_path:
     assert r_ok["_inline_image"]["mime_type"] == "image/jpeg"
     assert len(r_ok["_inline_image"]["data_b64"]) > 100
 
-    # 5. Timestamp out-of-range & private video errors handled gracefully
-    r_oor = capture_youtube_frame(
+    # Receipt-trail linkage recorded SHA-256 on the watch receipt; min spacing blocks 77s (<5s from 75s).
+    rec_after = get_receipt_metadata(rid, store_kind=STORE_WATCH, cache_dir=cache_dir)
+    assert rec_after is not None and len(rec_after.get("frame_grabs") or []) == 1
+    assert rec_after["frame_grabs"][0]["sha256"] == r_ok["sha256"]
+
+    r_close = capture_youtube_frame(
         url="https://youtu.be/dQw4w9WgXcQ",
-        timestamp="10:00",
+        timestamp="77s",
+        receipt_id=rid,
         supports_vision=True,
+        allowlist=al,
+        switches_dir=sw_dir,
+        stats_dir=stats_dir,
+        cache_dir=cache_dir,
+        session_id="sess_vf",
+        frame_fetcher=_fake_fetcher,
+    )
+    assert r_close["ok"] is False
+    assert r_close["error_code"] == "frame_spacing_too_close"
+
+    # Per-video lifetime cap (3): grabs 2 and 3 succeed, grab 4 is refused!
+    assert capture_youtube_frame(
+        url="https://youtu.be/dQw4w9WgXcQ", timestamp="100s", receipt_id=rid,
+        supports_vision=True, allowlist=al, switches_dir=sw_dir, stats_dir=stats_dir,
+        cache_dir=cache_dir, session_id="sess_vf", frame_fetcher=_fake_fetcher,
+    )["ok"] is True
+    assert capture_youtube_frame(
+        url="https://youtu.be/dQw4w9WgXcQ", timestamp="120s", receipt_id=rid,
+        supports_vision=True, allowlist=al, switches_dir=sw_dir, stats_dir=stats_dir,
+        cache_dir=cache_dir, session_id="sess_vf", frame_fetcher=_fake_fetcher,
+    )["ok"] is True
+    r_vcap = capture_youtube_frame(
+        url="https://youtu.be/dQw4w9WgXcQ", timestamp="140s", receipt_id=rid,
+        supports_vision=True, allowlist=al, switches_dir=sw_dir, stats_dir=stats_dir,
+        cache_dir=cache_dir, session_id="sess_vf", frame_fetcher=_fake_fetcher,
+    )
+    assert r_vcap["ok"] is False
+    assert r_vcap["error_code"] == "per_video_frame_cap"
+
+    # 5. Timestamp out-of-range & private video errors handled gracefully (using fresh receipt without clip cap)
+    seeded_wide = capture_receipt(
+        store_kind=STORE_WATCH,
+        url="https://www.youtube.com/watch?v=FnGfgb_YNE8",
+        full_text="Wide video watch.",
+        title="Wide Demo",
+        tool="secondhand_youtube_summary",
+        extra_meta={"video_id": "FnGfgb_YNE8", "clip_window": None},
+        cache_dir=cache_dir,
+    )
+    r_oor = capture_youtube_frame(
+        url="https://youtu.be/FnGfgb_YNE8",
+        timestamp="10:00",
+        receipt_id=seeded_wide["receipt_id"],
+        supports_vision=True,
+        cache_dir=cache_dir,
+        stats_dir=stats_dir,
+        switches_dir=sw_dir,
         frame_fetcher=lambda _u, _t, **_kw: (_ for _ in ()).throw(IndexError("exceeds duration")),
     )
     assert r_oor["ok"] is False
     assert r_oor["error_code"] == "timestamp_out_of_range"
 
     r_priv = capture_youtube_frame(
-        url="https://youtu.be/dQw4w9WgXcQ",
+        url="https://youtu.be/FnGfgb_YNE8",
         timestamp="10s",
+        receipt_id=seeded_wide["receipt_id"],
         supports_vision=True,
+        cache_dir=cache_dir,
+        stats_dir=stats_dir,
+        switches_dir=sw_dir,
         frame_fetcher=lambda _u, _t, **_kw: (_ for _ in ()).throw(PermissionError("private video")),
     )
     assert r_priv["ok"] is False
@@ -999,6 +1127,20 @@ def test_capture_youtube_frame_inline_vision_delivery_taint_and_chip_gating(tmp_
     finally:
         con.close()
 
+    from companion.memory.source_receipts import STORE_WATCH, capture_receipt
+
+    vision_cache_dir = tmp_path / "cache"
+    vision_receipt = capture_receipt(
+        store_kind=STORE_WATCH,
+        url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        full_text="Prior watch receipt for inline vision delivery test.",
+        title="Test Video",
+        tool="secondhand_youtube_summary",
+        extra_meta={"video_id": "dQw4w9WgXcQ", "clip_window": None},
+        cache_dir=vision_cache_dir,
+    )
+    vision_rid = vision_receipt["receipt_id"]
+
     class _VisionTurnLLM(LLMClient):
         def __init__(self) -> None:
             super().__init__()
@@ -1024,7 +1166,11 @@ def test_capture_youtube_frame_inline_vision_delivery_taint_and_chip_gating(tmp_
                         ToolCall(
                             id="cf1",
                             name="capture_youtube_frame",
-                            arguments={"url": "https://youtu.be/dQw4w9WgXcQ", "timestamp": "01:15"},
+                            arguments={
+                                "url": "https://youtu.be/dQw4w9WgXcQ",
+                                "timestamp": "01:15",
+                                "receipt_id": vision_rid,
+                            },
                         ),
                         ToolCall(
                             id="pn1",

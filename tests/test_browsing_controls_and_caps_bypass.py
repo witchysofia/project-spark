@@ -181,22 +181,28 @@ def test_browsing_caps_bypass_lifts_web_browser_and_youtube_per_turn_caps(
         mgr.close()
 
     # 3. YouTube direct watch & frame capture bypass per-turn caps when enabled.
+    yt_cache = tmp_path / "cache"
     direct_h = make_direct_watch_youtube_tool_handler(
         supports_video=True,
         allowlist=None,
         stats_dir=tmp_path / "stats",
         switches_dir=tmp_path / "switches",
         logs_dir=tmp_path / "logs",
+        cache_dir=yt_cache,
         max_calls_per_turn=1,
         bypass_caps=True,
     )
-    assert direct_h({"url": "https://youtu.be/dQw4w9WgXcQ"})["ok"] is True
+    dw1 = direct_h({"url": "https://youtu.be/dQw4w9WgXcQ"})
+    assert dw1["ok"] is True
+    assert dw1["receipt_id"]
     assert direct_h({"url": "https://youtu.be/FnGfgb_YNE8"})["ok"] is True
 
     frame_h = make_capture_youtube_frame_tool_handler(
         supports_vision=True,
         allowlist=None,
         switches_dir=tmp_path / "switches",
+        stats_dir=tmp_path / "stats",
+        cache_dir=yt_cache,
         logs_dir=tmp_path / "logs",
         max_calls_per_turn=1,
         bypass_caps=True,
@@ -206,8 +212,8 @@ def test_browsing_caps_bypass_lifts_web_browser_and_youtube_per_turn_caps(
             "duration_seconds": 60.0,
         },
     )
-    assert frame_h({"url": "https://youtu.be/dQw4w9WgXcQ", "timestamp": "1s"})["ok"] is True
-    assert frame_h({"url": "https://youtu.be/dQw4w9WgXcQ", "timestamp": "2s"})["ok"] is True
+    assert frame_h({"url": "https://youtu.be/dQw4w9WgXcQ", "timestamp": "1s", "receipt_id": dw1["receipt_id"]})["ok"] is True
+    assert frame_h({"url": "https://youtu.be/dQw4w9WgXcQ", "timestamp": "2s", "receipt_id": dw1["receipt_id"]})["ok"] is True
 
 
 def _tiny_png_bytes() -> bytes:
