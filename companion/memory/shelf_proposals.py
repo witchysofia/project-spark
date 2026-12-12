@@ -99,11 +99,14 @@ def create_shelf_proposal(
     filename: str,
     proposed_content: str,
     rationale: str,
+    protection_preserved: str = "",
     proposed_by: str | None = None,
     onboarding: bool = False,
     shelf_dir: str | Path | None = None,
     proposals_dir: str | Path | None = None,
     proposal_id: str | None = None,
+    entity_slug: str | None = None,
+    policy_path: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Create a pending Reverse Shelf Proposal awaiting the companion's review."""
@@ -114,6 +117,26 @@ def create_shelf_proposal(
     clean_rationale = (rationale or "").strip()
     if not clean_rationale:
         raise ValueError("rationale must be non-empty")
+    clean_protection = (protection_preserved or "").strip()
+
+    from companion.memory.shelf_policy import get_shelf_file_policy
+
+    policy_row = get_shelf_file_policy(
+        fname,
+        entity_slug=entity_slug,
+        policy_path=policy_path,
+    )
+    if (
+        policy_row is not None
+        and policy_row.failure_mode == "erosion"
+        and fname == "charter.md"
+        and not onboarding
+        and not clean_protection
+    ):
+        raise ValueError(
+            "erosion-tier proposal targeting charter.md requires non-empty 'protection_preserved' "
+            "naming what protection the existing wording provides and why the replacement keeps it"
+        )
     if proposed_by is None:
         try:
             from companion.config import load_companion_config
@@ -148,6 +171,9 @@ def create_shelf_proposal(
         "proposed_by": clean_by,
         "onboarding": bool(onboarding),
         "rationale": clean_rationale,
+        "protection_preserved": clean_protection,
+        "failure_mode": policy_row.failure_mode if policy_row is not None else "",
+        "scrutiny": policy_row.scrutiny if policy_row is not None else "",
         "base_content": current_content,
         "proposed_content": clean_content,
         "unified_diff": "\n".join(line["text"] for line in diff_lines),

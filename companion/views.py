@@ -2514,11 +2514,14 @@ def _shelf_drawer_context(*, notice: str = "", error: str = "") -> dict[str, Any
         if (f != "format.md" or cfg.format_shelf_enabled)
         and (f != "tryouts.md" or cfg.tryouts_draft_enabled)
     )
+    from companion.memory.shelf_policy import list_entity_shelf_policy_rows
+
     return {
         "shelf": shelf,
         "primary_display_name": cfg.primary_display_name,
         "shelf_proposals": list_shelf_proposals()[:15],
         "proposable_files": proposable,
+        "shelf_policy_rows": list_entity_shelf_policy_rows(),
         "notice": notice,
         "error": error,
     }
@@ -2533,6 +2536,16 @@ def drawer_shelf_view(request: HttpRequest) -> HttpResponse:
         "companion/partials/_drawer_shelf.html",
         _shelf_drawer_context(),
     )
+
+
+@login_required
+@require_primary_user
+@require_GET
+def house_shelf_clustering_view(request: HttpRequest) -> HttpResponse:
+    """Shared house-level shelf draft/proposal clustering view (`sug_f6dd1d51a0ca`)."""
+    from companion.memory.shelf_policy import summarize_shared_shelf_draft_clustering
+
+    return JsonResponse(summarize_shared_shelf_draft_clustering())
 
 
 def _config_drawer_context(*, notice: str = "", error: str = "") -> dict[str, Any]:

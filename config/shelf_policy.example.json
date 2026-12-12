@@ -1,0 +1,47 @@
+{
+  "rows": [
+    {
+      "entity": "default",
+      "file": "charter.md",
+      "governing_description": "Core constitutional invariants and non-negotiable relational boundaries.",
+      "failure_mode": "erosion",
+      "mode": "draft_approval"
+    },
+    {
+      "entity": "default",
+      "file": "stance.md",
+      "governing_description": "Epistemic posture and relational stance anchors.",
+      "failure_mode": "erosion",
+      "mode": "draft_approval"
+    },
+    {
+      "entity": "default",
+      "file": "voice_anchors.md",
+      "governing_description": "Voice calibration anchors and anti-drift prose guardrails.",
+      "failure_mode": "erosion",
+      "mode": "reverse_only"
+    },
+    {
+      "entity": "default",
+      "file": "tryouts.md",
+      "governing_description": "Active behavioral experiments and self-observed tryouts.",
+      "failure_mode": "loud",
+      "mode": "draft_approval"
+    },
+    {
+      "entity": "default",
+      "file": "emotions.md",
+      "governing_description": "Allowed emotional vocabulary and portrait state mappings.",
+      "failure_mode": "silent",
+      "mode": "direct"
+    },
+    {
+      "entity": "default",
+      "file": "cue_index.md",
+      "governing_description": "Fallback routing index mapping conversational cues to Tier 2 blocks.",
+      "failure_mode": "silent",
+      "mode": "soft_approval",
+      "reject_window_h": 72
+    }
+  ]
+}

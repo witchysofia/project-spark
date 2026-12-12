@@ -45,6 +45,7 @@ _NON_SECRET_CONFIG_FILES: tuple[str, ...] = (
     "permanence.json",
     "nightmares.json",
     "shared_store.json",
+    "shelf_policy.json",
 )
 _REDACTED_PATH_PREFIXES: tuple[str, ...] = (
     ".env",
@@ -236,6 +237,22 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
         return {"enabled": bool(raw.get("enabled", False))}
     if filename == "shared_store.json":
         return {"enabled": bool(raw.get("enabled", False))}
+    if filename == "shelf_policy.json":
+        rows_out: dict[str, Any] = {}
+        raw_rows = raw.get("rows")
+        if isinstance(raw_rows, list):
+            for entry in raw_rows:
+                if not isinstance(entry, dict):
+                    continue
+                ek = str(entry.get("entity") or "").strip().lower()
+                fk = str(entry.get("file") or "").strip()
+                if ek and fk:
+                    rows_out[f"{ek}:{fk}"] = {
+                        "mode": str(entry.get("mode") or ""),
+                        "failure_mode": str(entry.get("failure_mode") or ""),
+                        "reject_window_h": entry.get("reject_window_h"),
+                    }
+        return {"rows": rows_out}
     if filename == "pulse.json":
         mods = {}
         raw_mods = raw.get("modules")

@@ -934,16 +934,32 @@ def revert_change_to_backup(
     backup_path_str = str(rec.get("backup_path") or "").strip()
     before_json = str(rec.get("before_json") or "")
 
-    if block_id == "shelf:emotions":
-        from companion.memory.shelf import EMOTIONS_SHELF_FILENAME, resolve_shelf_dir
+    if block_id.startswith("shelf:"):
+        from companion.memory.shelf import resolve_shelf_dir
 
-        emo_file = resolve_shelf_dir(shelf_dir) / EMOTIONS_SHELF_FILENAME
-        if emo_file.is_file():
-            bdir = resolve_backups_dir(backups_dir) / "shelf_emotions"
+        shelf_stem = block_id.split(":", 1)[1].strip().lower()
+        shelf_fname = f"{shelf_stem}.md" if not shelf_stem.endswith(".md") else shelf_stem
+        deadline_iso = str(rec.get("reject_deadline_utc") or "").strip()
+        if deadline_iso:
+            try:
+                norm_dl = deadline_iso[:-1] + "+00:00" if deadline_iso.endswith(("Z", "z")) else deadline_iso
+                dl_dt = dt.datetime.fromisoformat(norm_dl)
+                if dl_dt.tzinfo is None:
+                    dl_dt = dl_dt.replace(tzinfo=dt.timezone.utc)
+                if ts_dt > dl_dt.astimezone(dt.timezone.utc):
+                    raise PermissionError(
+                        f"soft_approval reject window expired at {deadline_iso}"
+                    )
+            except ValueError:
+                pass
+
+        target_shelf_file = resolve_shelf_dir(shelf_dir) / shelf_fname
+        if target_shelf_file.is_file():
+            bdir = resolve_backups_dir(backups_dir) / f"shelf_{shelf_stem}"
             bdir.mkdir(parents=True, exist_ok=True)
             _atomic_write_text(
                 bdir / f"{ts_dt.strftime('%Y%m%d_%H%M%SZ')}_{change_id}_pre_revert.md",
-                emo_file.read_text(encoding="utf-8"),
+                target_shelf_file.read_text(encoding="utf-8"),
             )
         restored = (
             Path(backup_path_str).read_text(encoding="utf-8")
@@ -951,7 +967,7 @@ def revert_change_to_backup(
             else before_json
         )
         if restored.strip():
-            _atomic_write_text(emo_file, restored)
+            _atomic_write_text(target_shelf_file, restored)
             try:
                 from companion.memory.changelog import record_changelog_event, refresh_shelf_hash
 
@@ -969,9 +985,9 @@ def revert_change_to_backup(
                     )
                 )
                 record_changelog_event(
-                    event_id=f"shelf:emotions:revert:{change_id}:{ts_dt.strftime('%Y%m%d%H%M%S')}",
+                    event_id=f"shelf:{shelf_stem}:revert:{change_id}:{ts_dt.strftime('%Y%m%d%H%M%S')}",
                     source="shelf_direct",
-                    title="data/shelf/emotions.md reverted to backup",
+                    title=f"data/shelf/{shelf_fname} reverted to backup",
                     details=[
                         f"change_id: {change_id}",
                         "reverted_by: host",
@@ -981,7 +997,7 @@ def revert_change_to_backup(
                     now_utc=ts_dt,
                 )
                 refresh_shelf_hash(
-                    EMOTIONS_SHELF_FILENAME,
+                    shelf_fname,
                     restored,
                     changelog_path=eff_cl,
                 )

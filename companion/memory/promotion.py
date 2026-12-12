@@ -331,6 +331,8 @@ def validate_draft_target(
     target: str,
     *,
     tier2a_only: bool = False,
+    entity_slug: str | None = None,
+    policy_path: str | Path | None = None,
 ) -> tuple[str, str, str]:
     """Validate and classify a proposed memory update target.
 
@@ -344,19 +346,34 @@ def validate_draft_target(
     lower_cleaned = cleaned.lower()
     basename = Path(cleaned).name.lower()
 
-    if basename in NON_DRAFTABLE_SHELF_FILES or any(
-        protected in lower_cleaned for protected in NON_DRAFTABLE_SHELF_FILES
-    ):
-        raise PermissionError(
-            f"refusing automated write to protected shelf file: {target!r}"
-        )
-
     if ".." in cleaned.split("/"):
         raise PermissionError(f"path traversal refused in draft target: {target!r}")
 
-    if cleaned in ("stance", "shelf/stance.md", "data/shelf/stance.md"):
+    if basename in NON_DRAFTABLE_SHELF_FILES or lower_cleaned in (
+        "stance",
+        "shelf/stance.md",
+        "data/shelf/stance.md",
+    ) or any(protected in lower_cleaned for protected in NON_DRAFTABLE_SHELF_FILES):
+        resolved_fname = (
+            "stance.md"
+            if lower_cleaned in ("stance", "shelf/stance.md", "data/shelf/stance.md")
+            else basename
+        )
+        from companion.memory.shelf_policy import ShelfPolicyError, get_shelf_file_policy
+
+        try:
+            policy_row = get_shelf_file_policy(
+                resolved_fname,
+                entity_slug=entity_slug,
+                policy_path=policy_path,
+            )
+        except ShelfPolicyError as exc:
+            raise PermissionError(str(exc)) from exc
+        if policy_row is not None and policy_row.mode in ("draft_approval", "soft_approval"):
+            stem = Path(resolved_fname).stem
+            return "policy_shelf", stem, f"data/shelf/{resolved_fname}"
         raise PermissionError(
-            f"refusing automated write to human-authored shelf file: {target!r}"
+            f"refusing automated write to protected shelf file: {target!r}"
         )
 
     if lower_cleaned in (
@@ -618,6 +635,16 @@ def _validate_payload(
             raise ValueError(
                 f"tryouts.md content exceeds token discipline ({tok_est} > {max_tok} tokens)"
             )
+        return
+
+    if target_kind == "policy_shelf":
+        if operation != "replace_file":
+            raise ValueError(
+                f"unsupported {block_id}.md operation {operation!r}; expected 'replace_file'"
+            )
+        content = payload.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError(f"{block_id}.md replace_file requires a non-empty string 'content'")
         return
 
     if target_kind != "library":
@@ -1003,6 +1030,24 @@ def _simulate_tryouts_shelf_mutation(
     return before_md, after_md
 
 
+def _simulate_policy_shelf_mutation(
+    *,
+    filename: str,
+    operation: str,
+    payload: dict[str, Any],
+    shelf_dir: Path,
+) -> tuple[str, str]:
+    if operation != "replace_file":
+        raise ValueError(f"unsupported {filename} operation {operation!r}; expected 'replace_file'")
+    content = str(payload.get("content") or "").strip()
+    if not content:
+        raise ValueError(f"{filename} replace_file requires non-empty 'content'")
+    path = shelf_dir / filename
+    before_text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    after_text = content + "\n"
+    return before_text, after_text
+
+
 def _validate_and_prepare_draft(
     *,
     target: str,
@@ -1015,9 +1060,15 @@ def _validate_and_prepare_draft(
     enforce_tier2a_only: bool = False,
     tainted_turn: bool = False,
     simulate_library: bool = False,
+    entity_slug: str | None = None,
+    policy_path: str | Path | None = None,
 ) -> tuple[str, str, str, str]:
     """Validate draft target, Tier 2A gating, payload schema, simulation, and belief governance."""
-    target_kind, block_id, normalized_target = validate_draft_target(target)
+    target_kind, block_id, normalized_target = validate_draft_target(
+        target,
+        entity_slug=entity_slug,
+        policy_path=policy_path,
+    )
     entry_schema = DEFAULT_ENTRY_SCHEMA
     if target_kind == "library":
         entry_schema = resolve_target_entry_schema(
@@ -1028,7 +1079,7 @@ def _validate_and_prepare_draft(
     if (
         enforce_tier2a_only
         and not tainted_turn
-        and target_kind not in ("format_shelf", "tryouts_shelf")
+        and target_kind not in ("format_shelf", "tryouts_shelf", "policy_shelf")
         and block_id not in TIER2A_DRAFT_TARGETS
         and entry_schema != "belief"
     ):
@@ -1045,11 +1096,41 @@ def _validate_and_prepare_draft(
         block_id=block_id,
         entry_schema=entry_schema,
     )
+    if target_kind in ("cue_index", "format_shelf", "tryouts_shelf", "policy_shelf"):
+        shelf_fname = Path(normalized_target).name
+        from companion.memory.shelf_policy import ShelfPolicyError, get_shelf_file_policy
+
+        try:
+            p_row = get_shelf_file_policy(
+                shelf_fname,
+                entity_slug=entity_slug,
+                policy_path=policy_path,
+            )
+        except ShelfPolicyError as exc:
+            raise PermissionError(str(exc)) from exc
+        if p_row is not None:
+            if p_row.mode not in ("draft_approval", "soft_approval"):
+                raise PermissionError(
+                    f"shelf policy for ({p_row.entity}, {shelf_fname}) has mode={p_row.mode!r}; "
+                    "draft proposals are not permitted"
+                )
+            if p_row.failure_mode == "erosion" and shelf_fname == "charter.md":
+                prot = str(payload.get("protection_preserved") or "").strip()
+                if not prot:
+                    raise ValueError(
+                        "erosion-tier draft targeting charter.md requires non-empty "
+                        "payload['protection_preserved'] naming what protection the existing "
+                        "wording provides and why the replacement keeps it"
+                    )
     if target_kind == "cue_index":
-        # Dry-run against current cue_index.md so invalid drafts (e.g. new entry missing
-        # summary, or remove_cues on an unknown entry) fail immediately at draft time
-        # instead of breaking Sofia's Inspect & Decide modal later.
         _simulate_cue_index_mutation(
+            operation=operation,
+            payload=payload,
+            shelf_dir=resolve_shelf_dir(shelf_dir),
+        )
+    elif target_kind == "policy_shelf":
+        _simulate_policy_shelf_mutation(
+            filename=Path(normalized_target).name,
             operation=operation,
             payload=payload,
             shelf_dir=resolve_shelf_dir(shelf_dir),
@@ -1153,13 +1234,19 @@ def propose_memory_update(
     drafts_dir: str | Path | None = None,
     library_dir: str | Path | None = None,
     shelf_dir: str | Path | None = None,
+    backups_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
+    changelog_path: str | Path | None = None,
     draft_id: str | None = None,
     caller_source: str = "chat",
     enforce_tier2a_only: bool = False,
     tainted_turn: bool = False,
     source_urls: Sequence[str] = (),
+    entity_slug: str | None = None,
+    policy_path: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Write a candidate memory update JSON file into `data/drafts/` for human review."""
+    """Write a candidate memory update into `data/drafts/` (or apply live under `soft_approval`)."""
     target_kind, block_id, normalized_target, _ = _validate_and_prepare_draft(
         target=target,
         operation=operation,
@@ -1171,7 +1258,147 @@ def propose_memory_update(
         enforce_tier2a_only=enforce_tier2a_only,
         tainted_turn=tainted_turn,
         simulate_library=False,
+        entity_slug=entity_slug,
+        policy_path=policy_path,
     )
+
+    policy_row = None
+    if target_kind in ("cue_index", "format_shelf", "tryouts_shelf", "policy_shelf"):
+        from companion.memory.shelf_policy import get_shelf_file_policy
+
+        policy_row = get_shelf_file_policy(
+            Path(normalized_target).name,
+            entity_slug=entity_slug,
+            policy_path=policy_path,
+        )
+
+    # `soft_approval` lane (`sug_f6dd1d51a0ca`): live immediately, out-of-band backup,
+    # plain-language effect summary + diff in `data/changes/` with 1-step revert window.
+    if (
+        policy_row is not None
+        and policy_row.mode == "soft_approval"
+        and not tainted_turn
+        and target_kind in ("cue_index", "format_shelf", "tryouts_shelf", "policy_shelf")
+    ):
+        s_dir = resolve_shelf_dir(shelf_dir)
+        s_dir.mkdir(parents=True, exist_ok=True)
+        shelf_fname = Path(normalized_target).name
+        if target_kind == "cue_index":
+            before_md, after_md = _simulate_cue_index_mutation(
+                operation=operation,
+                payload=payload,
+                shelf_dir=s_dir,
+            )
+            eff_summary = (
+                f"{operation} on cue_index.md for block `{payload.get('block_id', '')}` "
+                f"(cues: {', '.join(str(c) for c in (payload.get('cues') or []))})"
+            )
+        elif target_kind == "format_shelf":
+            before_md, after_md = _simulate_format_shelf_mutation(
+                operation=operation, payload=payload, shelf_dir=s_dir
+            )
+            eff_summary = "Updated data/shelf/format.md via soft_approval"
+        elif target_kind == "tryouts_shelf":
+            before_md, after_md = _simulate_tryouts_shelf_mutation(
+                operation=operation, payload=payload, shelf_dir=s_dir
+            )
+            eff_summary = "Updated data/shelf/tryouts.md via soft_approval"
+        else:
+            before_md, after_md = _simulate_policy_shelf_mutation(
+                filename=shelf_fname, operation=operation, payload=payload, shelf_dir=s_dir
+            )
+            eff_summary = f"Updated data/shelf/{shelf_fname} via soft_approval"
+
+        ts_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+        if ts_dt.tzinfo is None:
+            ts_dt = ts_dt.replace(tzinfo=dt.timezone.utc)
+        else:
+            ts_dt = ts_dt.astimezone(dt.timezone.utc)
+        ts_iso = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        window_h = int(policy_row.reject_window_h or 72)
+        deadline_iso = (ts_dt + dt.timedelta(hours=window_h)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        cid = f"chg_soft_{uuid.uuid4().hex[:10]}"
+
+        target_file = s_dir / shelf_fname
+        backup_path: Path | None = None
+        if target_file.is_file() and before_md:
+            backup_path = _write_out_of_band_backup(
+                block_id=f"shelf_{block_id}",
+                draft_id=cid,
+                original_content=target_file.read_text(encoding="utf-8"),
+                backups_dir=backups_dir,
+                ext="md",
+            )
+        _atomic_write_text(target_file, after_md)
+
+        from companion.memory.autonomy import resolve_changes_dir
+
+        c_dir = resolve_changes_dir(changes_dir)
+        c_dir.mkdir(parents=True, exist_ok=True)
+        change_rec: dict[str, Any] = {
+            "change_id": cid,
+            "block_id": f"shelf:{block_id}",
+            "target_path": normalized_target,
+            "operation": operation,
+            "source": "soft_approval",
+            "rationale": rationale.strip(),
+            "effect_summary": eff_summary,
+            "failure_mode": policy_row.failure_mode,
+            "scrutiny": policy_row.scrutiny,
+            "reject_window_h": window_h,
+            "reject_deadline_utc": deadline_iso,
+            "backup_path": str(backup_path) if backup_path is not None else "",
+            "before_json": before_md,
+            "after_json": after_md,
+            "created_at": ts_dt.timestamp(),
+            "created_at_utc": ts_iso,
+            "review_status": "unreviewed",
+            "sofia_comment": "",
+            "reviewed_at": None,
+        }
+        _atomic_write_text(
+            c_dir / f"{cid}.json",
+            json.dumps(change_rec, indent=2, ensure_ascii=False) + "\n",
+        )
+        try:
+            from companion.memory.changelog import record_changelog_event, refresh_shelf_hash
+
+            eff_cl = (
+                Path(changelog_path)
+                if changelog_path is not None
+                else (Path(shelf_dir).parent / "changelog.json" if shelf_dir is not None else None)
+            )
+            record_changelog_event(
+                event_id=f"shelf:{block_id}:soft:{cid}",
+                source="shelf_direct",
+                title=f"{normalized_target} updated (soft_approval, {window_h}h revert window)",
+                details=[
+                    f"change_id: {cid}",
+                    f"scrutiny: {policy_row.scrutiny} (failure_mode={policy_row.failure_mode})",
+                    f"effect: {eff_summary[:200]}",
+                    f"revert_deadline_utc: {deadline_iso}",
+                ],
+                changelog_path=eff_cl,
+                now_utc=ts_dt,
+            )
+            refresh_shelf_hash(shelf_fname, after_md, changelog_path=eff_cl)
+        except Exception:
+            pass
+        return {
+            "draft_id": cid,
+            "change_id": cid,
+            "status": "applied_soft_approval",
+            "target_kind": target_kind,
+            "target_path": normalized_target,
+            "block_id": block_id,
+            "operation": operation,
+            "effect_summary": eff_summary,
+            "failure_mode": policy_row.failure_mode,
+            "scrutiny": policy_row.scrutiny,
+            "reject_window_h": window_h,
+            "reject_deadline_utc": deadline_iso,
+            "backup_path": str(backup_path) if backup_path is not None else "",
+        }
 
     did = draft_id or f"draft_{uuid.uuid4().hex[:12]}"
     if not _DRAFT_ID_RE.fullmatch(did):
@@ -1192,6 +1419,9 @@ def propose_memory_update(
         "payload": payload,
         "tainted_turn": bool(tainted_turn),
         "source_urls": cleaned_urls,
+        "failure_mode": policy_row.failure_mode if policy_row is not None else "",
+        "scrutiny": policy_row.scrutiny if policy_row is not None else "",
+        "policy_mode": policy_row.mode if policy_row is not None else "",
         "created_at": time.time(),
         "reviewed_at": None,
         "review_note": "",
@@ -1286,11 +1516,17 @@ def preview_draft_diff(
     drafts_dir: str | Path | None = None,
     library_dir: str | Path | None = None,
     shelf_dir: str | Path | None = None,
+    entity_slug: str | None = None,
+    policy_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Build exact before/after text and structured unified diff lines for a draft."""
     _, draft = _load_draft_file(draft_id, drafts_dir)
     target_path_str = str(draft.get("target_path", ""))
-    target_kind, block_id, normalized_target = validate_draft_target(target_path_str)
+    target_kind, block_id, normalized_target = validate_draft_target(
+        target_path_str,
+        entity_slug=entity_slug,
+        policy_path=policy_path,
+    )
     operation = str(draft.get("operation", ""))
     payload = draft.get("payload")
     entry_schema = (
@@ -1324,6 +1560,13 @@ def preview_draft_diff(
         )
     elif target_kind == "tryouts_shelf":
         before_json, after_json = _simulate_tryouts_shelf_mutation(
+            operation=operation,
+            payload=payload,
+            shelf_dir=resolve_shelf_dir(shelf_dir),
+        )
+    elif target_kind == "policy_shelf":
+        before_json, after_json = _simulate_policy_shelf_mutation(
+            filename=Path(normalized_target).name,
             operation=operation,
             payload=payload,
             shelf_dir=resolve_shelf_dir(shelf_dir),
@@ -1486,11 +1729,17 @@ def promote_draft(
     logs_dir: str | Path | None = None,
     embedding_client: Any = None,
     review_note: str = "",
+    entity_slug: str | None = None,
+    policy_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Promote a pending draft atomically through `ops.sqlite`, backing up the original."""
     draft_path, draft = _load_draft_file(draft_id, drafts_dir)
     target_path_str = str(draft.get("target_path", ""))
-    target_kind, block_id, normalized_target = validate_draft_target(target_path_str)
+    target_kind, block_id, normalized_target = validate_draft_target(
+        target_path_str,
+        entity_slug=entity_slug,
+        policy_path=policy_path,
+    )
     operation = str(draft.get("operation", ""))
     payload = draft.get("payload")
     entry_schema = (
@@ -1661,6 +1910,55 @@ def promote_draft(
                         changelog_path=eff_cl,
                     )
                     refresh_shelf_hash("tryouts.md", after_md, changelog_path=eff_cl)
+                except Exception:
+                    pass
+            elif target_kind == "policy_shelf":
+                s_dir = resolve_shelf_dir(shelf_dir)
+                s_dir.mkdir(parents=True, exist_ok=True)
+                shelf_fname = Path(normalized_target).name
+                before_md, after_md = _simulate_policy_shelf_mutation(
+                    filename=shelf_fname,
+                    operation=operation,
+                    payload=payload,
+                    shelf_dir=s_dir,
+                )
+                target_file = s_dir / shelf_fname
+                if target_file.is_file() and before_md:
+                    backup_path = _write_out_of_band_backup(
+                        block_id=f"shelf_{block_id}",
+                        draft_id=draft_id,
+                        original_content=target_file.read_text(encoding="utf-8"),
+                        backups_dir=backups_dir,
+                        ext="md",
+                    )
+                _atomic_write_text(target_file, after_md)
+                try:
+                    from companion.memory.changelog import record_changelog_event, refresh_shelf_hash
+
+                    eff_cl = (
+                        Path(changelog_path)
+                        if changelog_path is not None
+                        else (Path(shelf_dir).parent / "changelog.json" if shelf_dir is not None else None)
+                    )
+                    cl_details = [f"via Pending Draft ({draft_id})"]
+                    if draft.get("scrutiny"):
+                        cl_details.append(
+                            f"scrutiny: {draft['scrutiny']} (failure_mode={draft.get('failure_mode', '')})"
+                        )
+                    if draft.get("rationale"):
+                        cl_details.append(f"rationale: {str(draft['rationale'])[:180]}")
+                    if review_note.strip():
+                        cl_details.append(f"host_note: {review_note.strip()[:240]}")
+                    if backup_path is not None:
+                        cl_details.append(f"backup: {backup_path.name}")
+                    record_changelog_event(
+                        event_id=f"shelf:{block_id}:draft:{draft_id}",
+                        source="shelf_update",
+                        title=f"{normalized_target} updated (Pending Draft approved)",
+                        details=cl_details,
+                        changelog_path=eff_cl,
+                    )
+                    refresh_shelf_hash(shelf_fname, after_md, changelog_path=eff_cl)
                 except Exception:
                     pass
             else:

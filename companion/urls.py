@@ -185,6 +185,11 @@ urlpatterns = [
         name="house_correspondence",
     ),
     path(
+        "house/shelf-clustering/",
+        views.house_shelf_clustering_view,
+        name="house_shelf_clustering",
+    ),
+    path(
         "house/usage/",
         views.house_usage_dashboard_view,
         name="house_usage",

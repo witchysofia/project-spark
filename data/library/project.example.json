@@ -32,7 +32,7 @@
     },
     {
       "id": "proj-05",
-      "text": "Automated runtime writes may append private Base64 diary files in data/diary/ and candidate updates in data/drafts/, while charter.md and voice_anchors.md are hard-blocked to runtime edits.",
+      "text": "Automated runtime writes may append private Base64 diary files in data/diary/ and candidate updates in data/drafts/, while Tier 1 shelf write permissions for charter.md, stance.md, voice_anchors.md, tryouts.md, emotions.md, format.md, and cue_index.md are governed per (entity, file) by config/shelf_policy.json (hard-blocked to unapproved direct edits).",
       "evidence": "READ",
       "status": "active"
     }
