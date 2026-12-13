@@ -355,6 +355,7 @@ from companion.tools.web_search import (
 from companion.tools.youtube import (
     CAPTURE_YOUTUBE_FRAME_TOOL_SCHEMA,
     REWATCH_YOUTUBE_TOOL_SCHEMA,
+    SEARCH_YOUTUBE_TOOL_SCHEMA,
     SECONDHAND_YOUTUBE_SUMMARY_TOOL_SCHEMA,
     WATCH_YOUTUBE_TOOL_SCHEMA,
     _classify_gemini_youtube_http_error,
@@ -362,6 +363,7 @@ from companion.tools.youtube import (
     make_capture_youtube_frame_tool_handler,
     make_direct_watch_youtube_tool_handler,
     make_rewatch_youtube_tool_handler,
+    make_search_youtube_tool_handler,
     make_secondhand_youtube_summary_tool_handler,
     parse_youtube_url,
 )
@@ -2495,6 +2497,11 @@ def _make_default_tool_handlers(
         # - `watch_youtube`: direct active-chip video/audio perception (mounted ONLY when `supports_video=True`).
         # - `capture_youtube_frame`: single-frame JPEG grab (mounted ONLY when `supports_vision=True`).
         if not is_workload_switched_off("watch_youtube", switches_dir=switches_dir):
+            schemas.append(SEARCH_YOUTUBE_TOOL_SCHEMA)
+            handlers["search_youtube"] = make_search_youtube_tool_handler(
+                allowlist=url_allowlist,
+                bypass_caps=browsing_caps_bypassed,
+            )
             schemas.append(SECONDHAND_YOUTUBE_SUMMARY_TOOL_SCHEMA)
             handlers["secondhand_youtube_summary"] = make_secondhand_youtube_summary_tool_handler(
                 models_cfg=models_cfg,

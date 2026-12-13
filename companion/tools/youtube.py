@@ -28,15 +28,17 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
+from zoneinfo import ZoneInfo
 
 import httpx
 
-from companion.config import ModelsConfig
+from companion.config import ModelsConfig, get_data_dir
 from companion.guards.workload_budgets import (
     check_workload_budget,
     is_workload_switched_off,
@@ -2157,3 +2159,452 @@ def make_capture_youtube_frame_tool_handler(
         return res
 
     return _handler
+
+
+# ---------------------------------------------------------------------------
+# YouTube Search (`yt-dlp` metadata-only, zero download) & Permanence 20m/day
+# Quota + 10m Auto-Clip Engine
+# ---------------------------------------------------------------------------
+
+DEFAULT_YOUTUBE_SEARCH_MAX_RESULTS = 5
+MAX_YOUTUBE_SEARCH_RESULTS = 10
+DEFAULT_PERMANENCE_YOUTUBE_MAX_WATCH_SECONDS = 600   # 10 min per watch (auto-clipped)
+DEFAULT_PERMANENCE_YOUTUBE_DAILY_QUOTA_SECONDS = 1200  # 20 min per local day
+
+
+def _default_ytdlp_search_entries(query: str, max_results: int) -> list[dict[str, Any]]:
+    import yt_dlp  # type: ignore[import-untyped]
+
+    ydl_opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "skip_download": True,
+        "socket_timeout": 15,
+        "ignoreerrors": True,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(f"ytsearch{max_results}:{query}", download=False)
+    if not isinstance(info, dict):
+        return []
+    entries = info.get("entries")
+    if not isinstance(entries, list):
+        return []
+    return [dict(e) for e in entries if isinstance(e, dict)]
+
+
+def _default_ytdlp_probe_duration(url: str) -> int | None:
+    import yt_dlp  # type: ignore[import-untyped]
+
+    ydl_opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "extract_flat": True,
+        "skip_download": True,
+        "socket_timeout": 15,
+        "ignoreerrors": True,
+    }
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if not isinstance(info, dict):
+        return None
+    raw_dur = info.get("duration")
+    if raw_dur is None:
+        return None
+    try:
+        sec = int(round(float(raw_dur)))
+        return sec if sec > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def probe_youtube_duration_seconds(
+    url: str,
+    *,
+    duration_prober: Callable[[str], int | None] | None = None,
+) -> int | None:
+    """Best-effort metadata-only duration probe in seconds (returns None on failure)."""
+    try:
+        canonical_url, _vid = parse_youtube_url(url)
+    except ValueError:
+        return None
+    try:
+        prober = duration_prober if duration_prober is not None else _default_ytdlp_probe_duration
+        val = prober(canonical_url)
+        if val is None:
+            return None
+        ival = int(val)
+        return ival if ival > 0 else None
+    except Exception:
+        return None
+
+
+def search_youtube(
+    *,
+    query: str,
+    max_results: int = DEFAULT_YOUTUBE_SEARCH_MAX_RESULTS,
+    allowlist: UrlProvenanceAllowlist | None = None,
+    ytdlp_searcher: Callable[[str, int], list[dict[str, Any]]] | None = None,
+) -> dict[str, Any]:
+    """Metadata-only YouTube search via `yt-dlp` (`ytsearchN`, zero downloads, zero API key)."""
+    clean_q = " ".join((query or "").split()).strip()
+    if not clean_q:
+        return {"ok": False, "error": "query must be non-empty", "results": []}
+    cap = max(1, min(MAX_YOUTUBE_SEARCH_RESULTS, int(max_results or DEFAULT_YOUTUBE_SEARCH_MAX_RESULTS)))
+    try:
+        searcher = ytdlp_searcher if ytdlp_searcher is not None else _default_ytdlp_search_entries
+        raw_entries = searcher(clean_q, cap)
+    except Exception as exc:
+        return {"ok": False, "error": f"youtube search failed: {exc}", "results": []}
+
+    results: list[dict[str, Any]] = []
+    urls_to_allow: list[str] = []
+    for row in raw_entries[:cap]:
+        if not isinstance(row, dict):
+            continue
+        vid = str(row.get("id") or row.get("video_id") or "").strip()
+        raw_u = str(row.get("url") or row.get("webpage_url") or "").strip()
+        if not vid and raw_u:
+            try:
+                _cu, vid = parse_youtube_url(raw_u)
+            except ValueError:
+                vid = ""
+        if not vid:
+            continue
+        canonical_url = f"https://www.youtube.com/watch?v={vid}"
+        dur_raw = row.get("duration") if row.get("duration") is not None else row.get("duration_seconds")
+        dur_sec: int | None = None
+        if dur_raw is not None:
+            try:
+                d = int(round(float(dur_raw)))
+                if d > 0:
+                    dur_sec = d
+            except (TypeError, ValueError):
+                dur_sec = None
+        views_raw = row.get("view_count")
+        view_count: int | None = None
+        if views_raw is not None:
+            try:
+                view_count = int(views_raw)
+            except (TypeError, ValueError):
+                view_count = None
+        title = str(row.get("title") or "").strip()[:200]
+        channel = str(row.get("channel") or row.get("uploader") or "").strip()[:120]
+        results.append(
+            {
+                "video_id": vid,
+                "url": canonical_url,
+                "title": title,
+                "channel": channel,
+                "duration_seconds": dur_sec,
+                "view_count": view_count,
+            }
+        )
+        urls_to_allow.append(canonical_url)
+
+    if allowlist is not None and urls_to_allow:
+        allowlist.add_urls(urls_to_allow)
+
+    return {
+        "ok": True,
+        "query": clean_q,
+        "count": len(results),
+        "results": results,
+        "evidence": "READ",
+        "fenced_content": fence_external_data(
+            json.dumps(results, ensure_ascii=False, indent=2),
+            source="search_youtube",
+            provenance="READ",
+        ),
+    }
+
+
+SEARCH_YOUTUBE_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "search_youtube",
+    "description": (
+        "Read-only metadata search for public YouTube videos (returns video_id, url, title, "
+        "channel, duration_seconds, view_count — zero downloads). Use this to browse candidates "
+        "and check video durations BEFORE deciding whether to call `watch_youtube`."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "Concise YouTube search query.",
+            },
+            "max_results": {
+                "type": "integer",
+                "description": "Number of candidates to return (1-10, default 5).",
+            },
+        },
+        "required": ["query"],
+    },
+}
+
+
+def make_search_youtube_tool_handler(
+    *,
+    allowlist: UrlProvenanceAllowlist | None = None,
+    known_durations: dict[str, int] | None = None,
+    ytdlp_searcher: Callable[[str, int], list[dict[str, Any]]] | None = None,
+    max_calls_per_turn: int = 3,
+    bypass_caps: bool = False,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    calls_used = {"count": 0}
+    cap = max(1, int(max_calls_per_turn))
+
+    def _handler(args: dict[str, Any]) -> dict[str, Any]:
+        if not bypass_caps and calls_used["count"] >= cap:
+            return {
+                "ok": False,
+                "status": "refused",
+                "error": f"per-turn search_youtube limit ({cap}) reached",
+                "results": [],
+            }
+        calls_used["count"] += 1
+        raw_max = args.get("max_results")
+        parsed_max = DEFAULT_YOUTUBE_SEARCH_MAX_RESULTS
+        if raw_max is not None:
+            try:
+                parsed_max = int(raw_max)
+            except (TypeError, ValueError):
+                parsed_max = DEFAULT_YOUTUBE_SEARCH_MAX_RESULTS
+        out = search_youtube(
+            query=str(args.get("query") or ""),
+            max_results=parsed_max,
+            allowlist=allowlist,
+            ytdlp_searcher=ytdlp_searcher,
+        )
+        if known_durations is not None and out.get("ok"):
+            for row in out.get("results") or []:
+                vid = str(row.get("video_id") or "")
+                dur = row.get("duration_seconds")
+                if vid and isinstance(dur, int) and dur > 0:
+                    known_durations[vid] = dur
+        return out
+
+    return _handler
+
+
+def _permanence_youtube_ledger_path(stats_dir: str | Path | None = None) -> Path:
+    base = Path(stats_dir) if stats_dir is not None else (get_data_dir() / "stats")
+    return base / "permanence_youtube.json"
+
+
+def _local_date_key(now_utc: dt.datetime | None, timezone_name: str = "UTC") -> str:
+    ts = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=dt.timezone.utc)
+    else:
+        ts = ts.astimezone(dt.timezone.utc)
+    try:
+        tz = ZoneInfo(timezone_name or "UTC")
+    except Exception:
+        tz = dt.timezone.utc
+    return ts.astimezone(tz).strftime("%Y-%m-%d")
+
+
+def get_permanence_youtube_daily_usage(
+    *,
+    stats_dir: str | Path | None = None,
+    timezone_name: str = "UTC",
+    daily_quota_seconds: int = DEFAULT_PERMANENCE_YOUTUBE_DAILY_QUOTA_SECONDS,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Return today's Permanence YouTube watch seconds used & remaining."""
+    date_key = _local_date_key(now_utc, timezone_name)
+    quota = max(60, int(daily_quota_seconds))
+    path = _permanence_youtube_ledger_path(stats_dir)
+    days: dict[str, Any] = {}
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("days"), dict):
+                days = raw["days"]
+        except (OSError, ValueError):
+            days = {}
+    day_rec = days.get(date_key) if isinstance(days.get(date_key), dict) else {}
+    used = max(0, int(day_rec.get("seconds_used") or 0))
+    watches = list(day_rec.get("watches") or []) if isinstance(day_rec.get("watches"), list) else []
+    return {
+        "date": date_key,
+        "seconds_used": used,
+        "daily_quota_seconds": quota,
+        "seconds_remaining": max(0, quota - used),
+        "watches": watches,
+    }
+
+
+def record_permanence_youtube_watch_seconds(
+    *,
+    video_id: str,
+    url: str,
+    watched_seconds: int,
+    clip_window: dict[str, str] | None = None,
+    auto_clipped: bool = False,
+    stats_dir: str | Path | None = None,
+    timezone_name: str = "UTC",
+    daily_quota_seconds: int = DEFAULT_PERMANENCE_YOUTUBE_DAILY_QUOTA_SECONDS,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Atomically debit watched seconds into `data/stats/permanence_youtube.json`."""
+    ts = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=dt.timezone.utc)
+    else:
+        ts = ts.astimezone(dt.timezone.utc)
+    date_key = _local_date_key(ts, timezone_name)
+    quota = max(60, int(daily_quota_seconds))
+    path = _permanence_youtube_ledger_path(stats_dir)
+    store: dict[str, Any] = {"version": 1, "days": {}}
+    if path.is_file():
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and isinstance(raw.get("days"), dict):
+                store["days"] = dict(raw["days"])
+        except (OSError, ValueError):
+            pass
+
+    day_rec = store["days"].get(date_key)
+    if not isinstance(day_rec, dict):
+        day_rec = {"seconds_used": 0, "watches": []}
+    add_sec = max(1, int(watched_seconds))
+    day_rec["seconds_used"] = max(0, int(day_rec.get("seconds_used") or 0)) + add_sec
+    watches = list(day_rec.get("watches") or [])
+    watches.append(
+        {
+            "timestamp_utc": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "video_id": str(video_id),
+            "url": str(url),
+            "watched_seconds": add_sec,
+            "clip_window": dict(clip_window) if isinstance(clip_window, dict) and clip_window else None,
+            "auto_clipped": bool(auto_clipped),
+        }
+    )
+    day_rec["watches"] = watches
+    store["days"][date_key] = day_rec
+
+    # Keep only the most recent 30 days to stay compact.
+    if len(store["days"]) > 30:
+        for old_k in sorted(store["days"].keys())[:-30]:
+            store["days"].pop(old_k, None)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(store, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".perm_yt_", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+    used = int(day_rec["seconds_used"])
+    return {
+        "date": date_key,
+        "seconds_used": used,
+        "daily_quota_seconds": quota,
+        "seconds_remaining": max(0, quota - used),
+    }
+
+
+def compute_permanence_clip_window(
+    *,
+    start_offset: str | None = None,
+    end_offset: str | None = None,
+    video_duration_seconds: int | None = None,
+    max_watch_seconds: int = DEFAULT_PERMANENCE_YOUTUBE_MAX_WATCH_SECONDS,
+    remaining_daily_seconds: int = DEFAULT_PERMANENCE_YOUTUBE_DAILY_QUOTA_SECONDS,
+) -> dict[str, Any]:
+    """Compute bounded Permanence clip window enforcing 10m auto-clip & 20m/day quota."""
+    rem = max(0, int(remaining_daily_seconds))
+    per_watch = max(30, int(max_watch_seconds))
+    if rem <= 0:
+        return {
+            "allowed": False,
+            "error_code": "daily_quota_exhausted",
+            "error": (
+                "Daily Permanence YouTube watch quota exhausted (0s remaining today). "
+                "Try again tomorrow or explore text/reading activities instead."
+            ),
+        }
+
+    try:
+        start_parsed = parse_video_offset_seconds(start_offset, field_name="start_offset")
+        end_parsed = parse_video_offset_seconds(end_offset, field_name="end_offset")
+    except ValueError as exc:
+        return {"allowed": False, "error_code": "invalid_offset", "error": str(exc)}
+
+    start_sec = int(round(start_parsed[0])) if start_parsed is not None else 0
+    dur = int(video_duration_seconds) if (video_duration_seconds is not None and int(video_duration_seconds) > 0) else None
+    if dur is not None and start_sec >= dur:
+        return {
+            "allowed": False,
+            "error_code": "invalid_offset",
+            "error": f"start_offset ({start_sec}s) is at or past video duration ({dur}s)",
+        }
+
+    effective_cap = min(per_watch, rem)
+    auto_clipped = False
+    clip_reason = ""
+
+    if end_parsed is not None:
+        requested_end = int(round(end_parsed[0]))
+        if requested_end <= start_sec:
+            return {
+                "allowed": False,
+                "error_code": "invalid_offset",
+                "error": f"end_offset ({requested_end}s) must be greater than start_offset ({start_sec}s)",
+            }
+        if dur is not None and requested_end > dur:
+            requested_end = dur
+    elif dur is not None:
+        requested_end = dur
+    else:
+        # Unknown duration -> fail-safe auto-clip to effective_cap so credits stay strictly bounded!
+        requested_end = start_sec + effective_cap
+        auto_clipped = True
+        clip_reason = "unknown_duration_capped"
+
+    span = requested_end - start_sec
+    if span > effective_cap:
+        final_end = start_sec + effective_cap
+        auto_clipped = True
+        clip_reason = (
+            "daily_quota_remaining"
+            if rem < per_watch
+            else "per_watch_max_duration"
+        )
+    else:
+        final_end = requested_end
+
+    watched_seconds = max(1, final_end - start_sec)
+    needs_explicit_clip = (
+        auto_clipped
+        or start_parsed is not None
+        or end_parsed is not None
+        or dur is None
+    )
+    out_start = f"{start_sec}s" if needs_explicit_clip else None
+    out_end = f"{final_end}s" if needs_explicit_clip else None
+    has_more = (dur is not None and final_end < dur) or (dur is None and auto_clipped)
+    resume_from = f"{final_end}s" if has_more else None
+
+    return {
+        "allowed": True,
+        "start_offset": out_start,
+        "end_offset": out_end,
+        "start_seconds": start_sec,
+        "end_seconds": final_end,
+        "watched_seconds": watched_seconds,
+        "auto_clipped": auto_clipped,
+        "clip_reason": clip_reason,
+        "video_duration_seconds": dur,
+        "has_more_video": has_more,
+        "resume_from_offset": resume_from,
+    }

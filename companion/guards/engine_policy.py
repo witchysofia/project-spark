@@ -116,10 +116,13 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
             "outward_tech_study",
             "outward_world_window",
             "record_reading",
+            "record_watching",
             "manage_reading_queue",
             "manage_outward_topics",
             "discover_rss_feeds",
             "manage_rss_subscriptions",
+            "search_youtube",
+            "watch_youtube",
             "web_search",
             "fetch_webpage",
             "browser_list_tabs",
@@ -171,6 +174,9 @@ _CONDITIONAL_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
     "mailbox": frozenset({"mailbox_enable_outbound_mode"}),
     "permanence": frozenset(
         {
+            "search_youtube",
+            "watch_youtube",
+            "record_watching",
             "web_search",
             "fetch_webpage",
             "browser_list_tabs",
@@ -231,7 +237,7 @@ ALLOWED_WRITE_SINKS: dict[str, frozenset[str]] = {
         }
     ),
     "dream": frozenset({"memory_vectors", "dream_endorsement_queue"}),
-    "permanence": frozenset({"reading_log", "carryover"}),
+    "permanence": frozenset({"reading_log", "watching_log", "carryover"}),
     "mailbox": frozenset({"mailbox_outbox", "housemate_people_notes"}),
     "nightmares": frozenset(
         {

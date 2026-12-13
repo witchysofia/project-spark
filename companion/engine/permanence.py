@@ -65,6 +65,11 @@ from companion.memory.reading_queue import (
 )
 from companion.memory.shelf import load_shelf
 from companion.memory.stats import record_decision_event
+from companion.memory.thinking_store import pin_watching_thinking, save_ephemeral_thinking
+from companion.memory.watching_log import (
+    RECORD_WATCHING_TOOL_SCHEMA,
+    record_watching_entry,
+)
 from companion.security.untrusted import UrlProvenanceAllowlist
 from companion.tools.browser_session import (
     BROWSER_TOOL_SCHEMAS,
@@ -99,6 +104,19 @@ from companion.tools.web_search import (
     make_fetch_webpage_tool_handler,
     make_web_search_tool_handler,
 )
+from companion.tools.youtube import (
+    DEFAULT_PERMANENCE_YOUTUBE_DAILY_QUOTA_SECONDS,
+    DEFAULT_PERMANENCE_YOUTUBE_MAX_WATCH_SECONDS,
+    SEARCH_YOUTUBE_TOOL_SCHEMA,
+    WATCH_YOUTUBE_TOOL_SCHEMA,
+    compute_permanence_clip_window,
+    get_permanence_youtube_daily_usage,
+    make_search_youtube_tool_handler,
+    parse_youtube_url,
+    prepare_direct_youtube_watch,
+    probe_youtube_duration_seconds,
+    record_permanence_youtube_watch_seconds,
+)
 
 PERMANENCE_LOCK_KEY = "permanence:run"
 BROWSER_SESSION_LOCK_KEY = "browser:session"
@@ -106,6 +124,7 @@ DEFAULT_ACTIVE_START_HOUR = 9
 DEFAULT_ACTIVE_END_HOUR = 23
 MAX_PERMANENCE_TOOL_ROUNDS = 7
 MAX_LEDGER_ENTRIES_PER_CYCLE = 2
+MAX_WATCHING_ENTRIES_PER_CYCLE = 2
 
 
 @dataclass(frozen=True)
@@ -162,11 +181,15 @@ _PERMANENCE_SYSTEM_SUFFIX = (
     '`{"decision": "silence", "activity": "...", "skip_reason": "..."}`.\n'
     "2. **Read-Only Outward Posture:** Never claim sensory access you do not have (Clause V: "
     "`music_study` is strictly text-only; `visual_archive` requires a vision-capable chip).\n"
-    "3. **Unattended Provenance:** Every `record_reading` write is automatically stamped "
-    "`origin='permanence_unattended'` and `human_reviewed=false` (capped at 2 entries/cycle).\n"
+    "3. **Unattended Provenance:** Every `record_reading` / `record_watching` write is automatically stamped "
+    "`origin='permanence_unattended'` and `human_reviewed=false` (capped at 2 reading and 2 watching entries/cycle).\n"
     "4. **Read Full Text Before Recording:** When `fetch_webpage` is mounted, open article or arXiv paper "
     "bodies (`html_url` / `ar5iv_url` — `fetch_webpage` also auto-upgrades `arxiv.org/abs/<id>` to full HTML "
-    "and supports `offset` pagination) rather than recording a summary from an abstract or snippet alone.\n\n"
+    "and supports `offset` pagination) rather than recording a summary from an abstract or snippet alone.\n"
+    "5. **YouTube Direct Watch (when mounted):** Use `search_youtube` to inspect titles and durations first. "
+    "Calling `watch_youtube` temporarily hands ONE single round to your video-capable chip (with automatic "
+    "10-minute per-watch auto-clip and 20-minute daily quota), then immediately drops the video stream and "
+    "returns to your cheap chip for `record_watching`.\n\n"
     "Respond at the end with ONLY a single valid JSON object:\n"
     '- Silence: {"decision": "silence", "activity": "<activity_id|none>", "skip_reason": "honest 1-sentence reason"}\n'
     '- Completed: {"decision": "done", "activity": "<activity_id>", "note": "brief factual note"}'
@@ -263,7 +286,12 @@ def run_permanence_cycle(
     stats_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
+    thinking_dir: str | Path | None = None,
     companion_cfg_path: str | Path | None = None,
+    youtube_searcher: Callable[[str, int], list[dict[str, Any]]] | None = None,
+    youtube_duration_prober: Callable[[str], int | None] | None = None,
+    permanence_youtube_daily_quota_seconds: int = DEFAULT_PERMANENCE_YOUTUBE_DAILY_QUOTA_SECONDS,
+    permanence_youtube_max_watch_seconds: int = DEFAULT_PERMANENCE_YOUTUBE_MAX_WATCH_SECONDS,
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> PermanenceResult:
     """Execute one air-gapped Permanence Loop outward inquiry cycle."""
@@ -294,6 +322,11 @@ def run_permanence_cycle(
         Path(logs_dir)
         if logs_dir is not None
         else (base_data_dir / "logs" if base_data_dir is not None else None)
+    )
+    effective_thinking = (
+        Path(thinking_dir)
+        if thinking_dir is not None
+        else (base_data_dir / "thinking" if base_data_dir is not None else None)
     )
     effective_cache = (
         Path(cache_dir)
@@ -443,7 +476,16 @@ def run_permanence_cycle(
 
         # Assemble strictly outward-safe tools ONLY!
         url_allowlist = UrlProvenanceAllowlist()
-        recorded_ids: list[str] = []
+        recorded_reading_ids: list[str] = []
+        recorded_watching_ids: list[str] = []
+        known_video_durations: dict[str, int] = {}
+        saved_watch_traces: dict[str, dict[str, Any]] = {}
+        perm_session_id = f"permanence:{now_utc.strftime('%Y%m%d')}"
+        video_tier = cfg.get_video_tier()
+        youtube_enabled = (
+            video_tier is not None
+            and not is_workload_switched_off("watch_youtube", switches_dir=effective_switches)
+        )
         schemas: list[dict[str, Any]] = list(_OUTWARD_ACTIVITY_TOOL_SCHEMAS)
         handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "outward_feed_reading": lambda args: _wrap_feed_for_allowlist(
@@ -578,7 +620,7 @@ def run_permanence_cycle(
 
         # Forced-provenance `record_reading` capped at MAX_LEDGER_ENTRIES_PER_CYCLE = 2!
         def _handle_permanence_record_reading(args: dict[str, Any]) -> dict[str, Any]:
-            if len(recorded_ids) >= MAX_LEDGER_ENTRIES_PER_CYCLE:
+            if len(recorded_reading_ids) >= MAX_LEDGER_ENTRIES_PER_CYCLE:
                 return {
                     "status": "refused",
                     "error": (
@@ -611,17 +653,215 @@ def run_permanence_cycle(
                 return {"status": "refused", "error": str(exc)}
             claim_id = str(entry.get("entry_id") or entry.get("existing_id") or "")
             if entry.get("status") == "recorded" and claim_id:
-                recorded_ids.append(claim_id)
+                recorded_reading_ids.append(claim_id)
             return {
                 "status": str(entry.get("status") or "recorded"),
                 "claim_id": claim_id,
                 "origin": "permanence_unattended",
                 "human_reviewed": False,
-                "remaining_cycle_cap": MAX_LEDGER_ENTRIES_PER_CYCLE - len(recorded_ids),
+                "remaining_cycle_cap": MAX_LEDGER_ENTRIES_PER_CYCLE - len(recorded_reading_ids),
             }
 
         schemas.append(RECORD_READING_TOOL_SCHEMA)
         handlers["record_reading"] = _handle_permanence_record_reading
+
+        # Optional direct YouTube search + 20m/day quota + 10m auto-clip single-round video-chip handoff
+        yt_quota_summary: dict[str, Any] | None = None
+        if youtube_enabled and video_tier is not None:
+            yt_quota_summary = get_permanence_youtube_daily_usage(
+                stats_dir=effective_stats,
+                timezone_name=companion_cfg.timezone,
+                daily_quota_seconds=permanence_youtube_daily_quota_seconds,
+                now_utc=now_utc,
+            )
+            schemas.append(SEARCH_YOUTUBE_TOOL_SCHEMA)
+            handlers["search_youtube"] = make_search_youtube_tool_handler(
+                allowlist=url_allowlist,
+                known_durations=known_video_durations,
+                ytdlp_searcher=youtube_searcher,
+                max_calls_per_turn=3,
+            )
+
+            watch_calls_in_cycle = {"count": 0}
+
+            def _handle_permanence_watch_youtube(args: dict[str, Any]) -> dict[str, Any]:
+                if watch_calls_in_cycle["count"] >= MAX_WATCHING_ENTRIES_PER_CYCLE:
+                    return {
+                        "ok": False,
+                        "status": "refused",
+                        "error_code": "cycle_watch_cap",
+                        "error": (
+                            f"permanence cycle watch cap reached "
+                            f"({MAX_WATCHING_ENTRIES_PER_CYCLE} watches per cycle)"
+                        ),
+                    }
+                raw_url = str(args.get("url") or "").strip()
+                try:
+                    canonical_url, vid = parse_youtube_url(raw_url)
+                except ValueError as exc:
+                    return {"ok": False, "status": "refused", "error_code": "invalid_url", "error": str(exc)}
+
+                usage_now = get_permanence_youtube_daily_usage(
+                    stats_dir=effective_stats,
+                    timezone_name=companion_cfg.timezone,
+                    daily_quota_seconds=permanence_youtube_daily_quota_seconds,
+                    now_utc=clock_fn(),
+                )
+                dur_sec = known_video_durations.get(vid)
+                if dur_sec is None:
+                    dur_sec = probe_youtube_duration_seconds(
+                        canonical_url,
+                        duration_prober=youtube_duration_prober,
+                    )
+                    if dur_sec is not None:
+                        known_video_durations[vid] = dur_sec
+
+                clip_plan = compute_permanence_clip_window(
+                    start_offset=args.get("start_offset"),
+                    end_offset=args.get("end_offset"),
+                    video_duration_seconds=dur_sec,
+                    max_watch_seconds=permanence_youtube_max_watch_seconds,
+                    remaining_daily_seconds=usage_now["seconds_remaining"],
+                )
+                if not clip_plan.get("allowed"):
+                    return {
+                        "ok": False,
+                        "status": "refused",
+                        "error_code": str(clip_plan.get("error_code") or "quota_refused"),
+                        "error": str(clip_plan.get("error") or "watch refused"),
+                        "daily_seconds_used": usage_now["seconds_used"],
+                        "daily_quota_seconds": usage_now["daily_quota_seconds"],
+                        "daily_seconds_remaining": usage_now["seconds_remaining"],
+                    }
+
+                watch_turn_id = f"perm_watch_{_utc_now(clock_fn()).strftime('%Y%m%dT%H%M%SZ')}_{watch_calls_in_cycle['count']}"
+                prep = prepare_direct_youtube_watch(
+                    url=canonical_url,
+                    start_offset=clip_plan["start_offset"],
+                    end_offset=clip_plan["end_offset"],
+                    supports_video=True,
+                    allowlist=url_allowlist,
+                    stats_dir=effective_stats,
+                    switches_dir=effective_switches,
+                    logs_dir=effective_logs,
+                    cache_dir=effective_cache,
+                    session_id=perm_session_id,
+                    turn_id=watch_turn_id,
+                    watch_mode="direct",
+                    source_tool="watch_youtube",
+                    now_utc=clock_fn(),
+                )
+                if not prep.get("ok"):
+                    return prep
+
+                watch_calls_in_cycle["count"] += 1
+                updated_quota = record_permanence_youtube_watch_seconds(
+                    video_id=vid,
+                    url=canonical_url,
+                    watched_seconds=int(clip_plan["watched_seconds"]),
+                    clip_window=prep.get("clip_window"),
+                    auto_clipped=bool(clip_plan["auto_clipped"]),
+                    stats_dir=effective_stats,
+                    timezone_name=companion_cfg.timezone,
+                    daily_quota_seconds=permanence_youtube_daily_quota_seconds,
+                    now_utc=clock_fn(),
+                )
+                prep["auto_clipped"] = bool(clip_plan["auto_clipped"])
+                prep["clip_reason"] = str(clip_plan.get("clip_reason") or "")
+                prep["watched_seconds"] = int(clip_plan["watched_seconds"])
+                prep["video_duration_seconds"] = clip_plan.get("video_duration_seconds")
+                prep["has_more_video"] = bool(clip_plan["has_more_video"])
+                prep["resume_from_offset"] = clip_plan.get("resume_from_offset")
+                prep["daily_seconds_used"] = updated_quota["seconds_used"]
+                prep["daily_quota_seconds"] = updated_quota["daily_quota_seconds"]
+                prep["daily_seconds_remaining"] = updated_quota["seconds_remaining"]
+                prep["_perm_watch_meta"] = {
+                    "turn_id": watch_turn_id,
+                    "video_id": vid,
+                    "url": canonical_url,
+                    "clip_window": prep.get("clip_window"),
+                }
+                if clip_plan["auto_clipped"]:
+                    prep["auto_clip_notice"] = (
+                        f"Auto-clipped to {clip_plan['start_offset']}..{clip_plan['end_offset']} "
+                        f"({clip_plan['watched_seconds']}s; reason={clip_plan['clip_reason']}). "
+                        + (
+                            f"More video remains; resume from start_offset={clip_plan['resume_from_offset']} later."
+                            if clip_plan.get("resume_from_offset")
+                            else ""
+                        )
+                    ).strip()
+                return prep
+
+            schemas.append(WATCH_YOUTUBE_TOOL_SCHEMA)
+            handlers["watch_youtube"] = _handle_permanence_watch_youtube
+
+            def _handle_permanence_record_watching(args: dict[str, Any]) -> dict[str, Any]:
+                if len(recorded_watching_ids) >= MAX_WATCHING_ENTRIES_PER_CYCLE:
+                    return {
+                        "status": "refused",
+                        "error": (
+                            f"permanence cycle cap reached ({MAX_WATCHING_ENTRIES_PER_CYCLE} watching "
+                            "ledger entries per cycle)"
+                        ),
+                    }
+                try:
+                    entry = record_watching_entry(
+                        source_url=str(args.get("source_url") or ""),
+                        title=str(args.get("title") or ""),
+                        summary=str(args.get("summary") or ""),
+                        companion_take=str(args.get("companion_take") or ""),
+                        share_worthy=bool(args.get("share_worthy", False)),
+                        origin="permanence_unattended",
+                        human_reviewed=False,
+                        topic=str(args.get("topic") or "") or None,
+                        receipt_id=str(args.get("receipt_id") or "") or None,
+                        processing_mode="direct",
+                        clip_window=args.get("clip_window") if isinstance(args.get("clip_window"), dict) else None,
+                        cache_dir=effective_cache,
+                        session_id=perm_session_id,
+                        source="permanence",
+                        library_dir=library_dir,
+                        archive_dir=effective_archive,
+                        backups_dir=effective_backups,
+                        changes_dir=effective_changes,
+                        now_utc=clock_fn(),
+                    )
+                except (PermissionError, ValueError) as exc:
+                    return {"status": "refused", "error": str(exc)}
+                entry_id = str(entry.get("entry_id") or entry.get("existing_id") or "")
+                if entry.get("status") == "recorded" and entry_id:
+                    recorded_watching_ids.append(entry_id)
+                pinned_trace = False
+                try:
+                    _cu, vid = parse_youtube_url(str(args.get("source_url") or ""))
+                    trace_meta = saved_watch_traces.get(vid)
+                    if entry_id and trace_meta and trace_meta.get("turn_id"):
+                        pin_watching_thinking(
+                            entry_id,
+                            str(trace_meta["turn_id"]),
+                            watch_mode="direct",
+                            clip_window=trace_meta.get("clip_window"),
+                            thinking_dir=effective_thinking,
+                            library_dir=library_dir,
+                            archive_dir=effective_archive,
+                            now_utc=clock_fn(),
+                        )
+                        pinned_trace = True
+                except Exception:
+                    pinned_trace = False
+                return {
+                    "status": str(entry.get("status") or "recorded"),
+                    "entry_id": entry_id,
+                    "origin": "permanence_unattended",
+                    "human_reviewed": False,
+                    "processing_mode": "direct",
+                    "thinking_pinned": pinned_trace,
+                    "remaining_cycle_cap": MAX_WATCHING_ENTRIES_PER_CYCLE - len(recorded_watching_ids),
+                }
+
+            schemas.append(RECORD_WATCHING_TOOL_SCHEMA)
+            handlers["record_watching"] = _handle_permanence_record_watching
 
         schemas.append(MANAGE_READING_QUEUE_TOOL_SCHEMA)
         handlers["manage_reading_queue"] = make_manage_reading_queue_tool_handler(
@@ -684,10 +924,20 @@ def run_permanence_cycle(
         )
         queue_block = format_reading_queue_block(active_queue, max_items=8)
         queue_section = f"\n\n{queue_block}" if queue_block else ""
+        yt_line = ""
+        if yt_quota_summary is not None:
+            rem_min = yt_quota_summary["seconds_remaining"] // 60
+            tot_min = yt_quota_summary["daily_quota_seconds"] // 60
+            max_w_min = permanence_youtube_max_watch_seconds // 60
+            yt_line = (
+                f"youtube_daily_watch_remaining: {yt_quota_summary['seconds_remaining']}s "
+                f"(~{rem_min}m / {tot_min}m daily quota; videos longer than {max_w_min}m auto-clip)\n"
+            )
         user_msg = (
             f"available_activities: {avail_activities}\n"
-            f"max_reading_ledger_entries_this_cycle: {MAX_LEDGER_ENTRIES_PER_CYCLE}\n\n"
-            "=== OUTWARD-SAFE CURIOSITY SEEDS (STRICTLY NON-PRIVATE) ===\n"
+            f"max_reading_ledger_entries_this_cycle: {MAX_LEDGER_ENTRIES_PER_CYCLE}\n"
+            + yt_line
+            + "\n=== OUTWARD-SAFE CURIOSITY SEEDS (STRICTLY NON-PRIVATE) ===\n"
             + "\n".join(seed_lines)
             + queue_section
             + "\n\nExplore using your read-only outward tools if curious (or choose `silence` immediately). "
@@ -702,10 +952,16 @@ def run_permanence_cycle(
         total_ct = 0
         llm_calls = 0
         last_res: Any = None
+        pending_video_handoff = False
+        pending_video_meta: dict[str, Any] | None = None
 
         for round_idx in range(MAX_PERMANENCE_TOOL_ROUNDS + 1):
+            round_is_video = bool(pending_video_handoff and video_tier is not None)
+            active_tier = video_tier if round_is_video else tier
+            assert active_tier is not None
+            budget_workload = "watch_youtube" if round_is_video else "permanence"
             b_now = check_workload_budget(
-                "permanence",
+                budget_workload,
                 stats_dir=effective_stats,
                 switches_dir=effective_switches,
                 now_utc=clock_fn(),
@@ -713,18 +969,20 @@ def run_permanence_cycle(
             if not b_now.allowed:
                 break
             allow_tools = round_idx < MAX_PERMANENCE_TOOL_ROUNDS
-            res = llm.complete(
-                tier,
-                system_prompt=sys_prompt,
-                messages=messages,
-                tools=schemas if allow_tools else None,
-            )
+            complete_kwargs: dict[str, Any] = {
+                "system_prompt": sys_prompt,
+                "messages": messages,
+                "tools": schemas if allow_tools else None,
+            }
+            if round_is_video:
+                complete_kwargs["include_thoughts"] = True
+            res = llm.complete(active_tier, **complete_kwargs)
             from companion.memory.cache_telemetry import record_completion_cache_telemetry
 
             record_completion_cache_telemetry(
                 res,
-                operation="permanence",
-                tier=tier,
+                operation="watch_youtube" if round_is_video else "permanence",
+                tier=active_tier,
                 round_index=round_idx,
                 stats_dir=effective_stats,
                 now_utc=clock_fn(),
@@ -734,13 +992,62 @@ def run_permanence_cycle(
             total_ct += res.completion_tokens
             last_res = res
             record_workload_usage(
-                "permanence",
+                budget_workload,
                 input_tokens=res.prompt_tokens,
                 output_tokens=res.completion_tokens,
+                thinking_tokens=int(getattr(res, "thinking_tokens", 0) or 0),
                 stats_dir=effective_stats,
                 logs_dir=effective_logs,
+                switches_dir=effective_switches,
                 now_utc=clock_fn(),
             )
+
+            # Single-round direct video guarantee: immediately persist native thinking & strip
+            # transient `"videos"` from `messages`, returning the next round back to `cheap`!
+            if round_is_video:
+                watch_thought = str(getattr(res, "reasoning_content", "") or "").strip()
+                if watch_thought and pending_video_meta is not None:
+                    w_tid = str(pending_video_meta.get("turn_id") or "")
+                    w_vid = str(pending_video_meta.get("video_id") or "")
+                    if w_tid and w_vid:
+                        try:
+                            saved_path = save_ephemeral_thinking(
+                                turn_id=w_tid,
+                                session_id=perm_session_id,
+                                chip_id=active_tier.chip_id,
+                                model=res.model,
+                                turn_mode="permanence_watch",
+                                rounds=[
+                                    {
+                                        "round_index": round_idx,
+                                        "round_number": round_idx + 1,
+                                        "text": watch_thought,
+                                    }
+                                ],
+                                thinking_dir=effective_thinking,
+                                now_utc=clock_fn(),
+                            )
+                            if saved_path is not None:
+                                saved_watch_traces[w_vid] = dict(pending_video_meta)
+                        except Exception:
+                            pass
+                for _m in messages:
+                    if isinstance(_m, dict) and _m.get("videos"):
+                        _v_uris = [
+                            str(v.get("file_uri") or "")
+                            for v in _m.get("videos") or []
+                            if isinstance(v, dict)
+                        ]
+                        _m.pop("videos", None)
+                        _prev_txt = str(_m.get("content") or "").strip()
+                        _drop_note = (
+                            f"[Direct video stream ({', '.join(u for u in _v_uris if u)}) "
+                            "was viewed in the previous round and dropped from context to save tokens.]"
+                        )
+                        _m["content"] = f"{_prev_txt}\n{_drop_note}".strip()
+                pending_video_handoff = False
+                pending_video_meta = None
+
             if not res.tool_calls or not allow_tools:
                 break
 
@@ -749,11 +1056,22 @@ def run_permanence_cycle(
                     "role": "assistant",
                     "content": res.content or "",
                     "tool_calls": [
-                        {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                        {
+                            "id": tc.id,
+                            "name": tc.name,
+                            "arguments": tc.arguments,
+                            **(
+                                {"thought_signature": tc.thought_signature}
+                                if getattr(tc, "thought_signature", "")
+                                else {}
+                            ),
+                        }
                         for tc in res.tool_calls
                     ],
                 }
             )
+            round_inline_videos: list[dict[str, Any]] = []
+            round_watch_meta: dict[str, Any] | None = None
             for tc in res.tool_calls:
                 canonical = json.dumps(tc.arguments, sort_keys=True, separators=(",", ":"))
                 key = action_key(tc.name, "", canonical)
@@ -769,6 +1087,13 @@ def run_permanence_cycle(
                         if fn is not None
                         else {"status": "error", "error": f"disallowed tool {tc.name!r}"}
                     )
+                if isinstance(tool_out, dict):
+                    inline_vid = tool_out.pop("_inline_video", None)
+                    w_meta = tool_out.pop("_perm_watch_meta", None)
+                    if isinstance(inline_vid, dict) and inline_vid.get("file_uri"):
+                        round_inline_videos.append(inline_vid)
+                        if isinstance(w_meta, dict):
+                            round_watch_meta = w_meta
                 messages.append(
                     {
                         "role": "tool",
@@ -777,7 +1102,42 @@ def run_permanence_cycle(
                         "content": json.dumps(tool_out, ensure_ascii=False),
                     }
                 )
+            if round_inline_videos and video_tier is not None:
+                vid_captions = [
+                    str(v.get("caption") or "").strip()
+                    for v in round_inline_videos
+                    if str(v.get("caption") or "").strip()
+                ]
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "\n\n".join(vid_captions)
+                            if vid_captions
+                            else "Attached YouTube video stream for single-round direct perception."
+                        ),
+                        "videos": [
+                            {
+                                "file_uri": str(v["file_uri"]),
+                                **(
+                                    {"start_offset": str(v["start_offset"])}
+                                    if v.get("start_offset")
+                                    else {}
+                                ),
+                                **(
+                                    {"end_offset": str(v["end_offset"])}
+                                    if v.get("end_offset")
+                                    else {}
+                                ),
+                            }
+                            for v in round_inline_videos
+                        ],
+                    }
+                )
+                pending_video_handoff = True
+                pending_video_meta = round_watch_meta
 
+        recorded_ids = recorded_reading_ids + recorded_watching_ids
         raw_final = (last_res.content if last_res is not None else "") or ""
         tick_id = make_tick_id("permanence", now_utc=now_utc)
         staged = stage_raw_model_output(

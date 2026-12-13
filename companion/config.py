@@ -253,6 +253,17 @@ class ModelsConfig:
             raise ConfigError(f"unknown model tier: {tier_id!r}")
         return self.tiers[tier_id]
 
+    def get_video_tier(self) -> ModelTierConfig | None:
+        """Return the preferred configured tier with `supports_video=True`, or None."""
+        for preferred in ("premium", self.default_chat_tier):
+            t = self.tiers.get(preferred)
+            if t is not None and bool(getattr(t, "supports_video", False)):
+                return t
+        for t in self.tiers.values():
+            if bool(getattr(t, "supports_video", False)):
+                return t
+        return None
+
     def get_background_tier(
         self,
         job_name: str,
