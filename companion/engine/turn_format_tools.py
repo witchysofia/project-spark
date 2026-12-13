@@ -75,9 +75,11 @@ def build_turn_open_schema(allowed_emotions: Mapping[str, Any] | Sequence[str]) 
                 "claim": {
                     "description": (
                         "Either the sentinel string 'none' when your reply makes no verifiable "
-                        "record/count/superlative claim, OR a non-empty array of pointer objects: "
-                        "{kind: 'tool_call', call: <call_index from tool output>} or "
-                        "{kind: 'block', block_id: '<loaded block id>'}. Empty array [] is invalid."
+                        "record/count/superlative/clock claim, OR a non-empty array of pointer objects: "
+                        "{kind: 'tool_call', call: <call_index from tool output>}, "
+                        "{kind: 'block', block_id: '<loaded block id>'}, or "
+                        "{kind: 'runtime_clock'} (no extra fields; cites figures from <turn_context> clock). "
+                        "Empty array [] is invalid."
                     ),
                     "oneOf": [
                         {"type": "string", "enum": ["none"]},
@@ -87,7 +89,10 @@ def build_turn_open_schema(allowed_emotions: Mapping[str, Any] | Sequence[str]) 
                             "items": {
                                 "type": "object",
                                 "properties": {
-                                    "kind": {"type": "string", "enum": ["tool_call", "block"]},
+                                    "kind": {
+                                        "type": "string",
+                                        "enum": ["tool_call", "block", "runtime_clock"],
+                                    },
                                     "call": {"type": "integer"},
                                     "block_id": {"type": "string"},
                                 },
@@ -185,8 +190,10 @@ def _verify_claim_pointers(
     turn_tool_calls_audit: Sequence[dict[str, Any]],
     turn_tool_raw_outputs: Mapping[int, str],
     loaded_block_ids: set[str],
+    loaded_block_texts: Mapping[str, str] | None = None,
+    clock_text: str = "",
 ) -> list[str]:
-    """Verify `claim` pointers against turn audit & raw tool outputs (fail-open: returns mismatches)."""
+    """Verify `claim` pointers against turn audit, loaded blocks, and runtime clock (fail-open)."""
     mismatches: list[str] = []
     audit_by_idx = {
         int(a["call_index"]): a
@@ -194,6 +201,11 @@ def _verify_claim_pointers(
         if isinstance(a, dict) and a.get("call_index") is not None
     }
     loaded_low = {b.lower() for b in loaded_block_ids}
+    block_texts_low = {
+        str(k).strip().lower(): str(v)
+        for k, v in (loaded_block_texts or {}).items()
+        if str(k).strip() and str(v).strip()
+    }
     pointed_outputs: list[str] = []
 
     for p in pointers:
@@ -210,10 +222,19 @@ def _verify_claim_pointers(
             bid = str(p.get("block_id") or "").strip().lower()
             if bid not in loaded_low:
                 mismatches.append(f"block {bid!r} was not loaded in this turn")
+            else:
+                blk_txt = block_texts_low.get(bid, "")
+                if blk_txt:
+                    pointed_outputs.append(blk_txt)
+        elif kind == "runtime_clock":
+            if (clock_text or "").strip():
+                pointed_outputs.append(clock_text)
+            else:
+                mismatches.append("runtime_clock was not present in this turn's context")
 
-    # Content check (Azoth rev_fb25ea2f #4): if `checked` cites explicit quoted literals or
-    # multi-digit numbers AND we have non-empty pointed tool outputs, confirm at least one cited
-    # fragment appears in the pointed output(s).
+    # Content check (Azoth rev_fb25ea2f #4 + Morgana sug_037faf1824de): if `checked` cites explicit
+    # quoted literals or multi-digit numbers AND we have non-empty pointed outputs (tool result,
+    # loaded block text, or rendered runtime clock), confirm at least one cited fragment appears.
     if pointed_outputs and checked_text.strip():
         combined_low = "\n".join(pointed_outputs).lower()
         quoted = [m.group(1).strip().lower() for m in _QUOTED_LIT_RE.finditer(checked_text)]
@@ -221,7 +242,7 @@ def _verify_claim_pointers(
         cited_tokens = [tok for tok in (quoted + nums) if tok]
         if cited_tokens and not any(tok in combined_low for tok in cited_tokens):
             mismatches.append(
-                f"checked cited value(s) {cited_tokens[:3]} not found in pointed tool output(s)"
+                f"checked cited value(s) {cited_tokens[:3]} not found in pointed source output(s)"
             )
     return mismatches
 
@@ -307,6 +328,8 @@ class TurnFormatState:
         loaded_block_ids: set[str],
         turn_tool_calls_audit: Sequence[dict[str, Any]],
         turn_tool_raw_outputs: Mapping[int, str],
+        loaded_block_texts: Mapping[str, str] | None = None,
+        clock_text: str = "",
         emitted_visible_prose: bool = False,
     ) -> dict[str, Any]:
         self.open_attempts += 1
@@ -327,7 +350,8 @@ class TurnFormatState:
                 "retries_remaining": rem,
                 "expected_shape": (
                     "turn_open(opening_label=<slug from emotions.md>, opening_reason=<non-empty>, "
-                    "note_prospective=<1 sentence or 'none'>, claim='none' | [{kind:'tool_call', call:N}], "
+                    "note_prospective=<1 sentence or 'none'>, "
+                    "claim='none' | [{kind:'tool_call', call:N} | {kind:'block', block_id:'...'} | {kind:'runtime_clock'}], "
                     "checked=<reply sentence when claim is non-empty>)"
                 ),
             }
@@ -377,7 +401,7 @@ class TurnFormatState:
             else:
                 return _fail(
                     "claim string must be sentinel 'none'; for pointers pass a non-empty array of "
-                    "{kind: 'tool_call', call: N} or {kind: 'block', block_id: '...'}"
+                    "{kind: 'tool_call', call: N}, {kind: 'block', block_id: '...'}, or {kind: 'runtime_clock'}"
                 )
         elif isinstance(raw_claim, list):
             if len(raw_claim) == 0:
@@ -400,8 +424,12 @@ class TurnFormatState:
                     if not bid:
                         return _fail(f"claim[{idx}] with kind='block' requires non-empty 'block_id'")
                     parsed_pointers.append({"kind": "block", "block_id": bid})
+                elif k == "runtime_clock":
+                    parsed_pointers.append({"kind": "runtime_clock"})
                 else:
-                    return _fail(f"claim[{idx}].kind must be 'tool_call' or 'block', got {k!r}")
+                    return _fail(
+                        f"claim[{idx}].kind must be 'tool_call', 'block', or 'runtime_clock', got {k!r}"
+                    )
             if not checked_str:
                 return _fail(
                     "checked is required when claim pointers are provided; name the specific reply sentence sustained"
@@ -420,6 +448,8 @@ class TurnFormatState:
                 turn_tool_calls_audit=turn_tool_calls_audit,
                 turn_tool_raw_outputs=turn_tool_raw_outputs,
                 loaded_block_ids=loaded_block_ids,
+                loaded_block_texts=loaded_block_texts,
+                clock_text=clock_text,
             )
             c_status = "unverified" if mismatches else "verified"
 
@@ -519,6 +549,8 @@ class TurnFormatState:
                     ptr_bits.append(f"call:{p.get('call')}")
                 elif p.get("kind") == "block":
                     ptr_bits.append(f"block:{p.get('block_id')}")
+                elif p.get("kind") == "runtime_clock":
+                    ptr_bits.append("runtime_clock")
             ptr_str = ", ".join(ptr_bits)
             parts.append(f"claim [{self.claim_status}] ({ptr_str}): {self.claim_checked}")
         if self.note_reflective:

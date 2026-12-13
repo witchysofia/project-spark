@@ -4494,6 +4494,15 @@ def run_turn(
 
         # Deterministic pre-Round-0 Behavioral Mistake Watch (0 LLM calls, Block 3 only — zero Block 1/2 cache bust).
         loaded_block_ids: set[str] = {item.id.lower() for item in matched_cues if item.loaded}
+        loaded_block_texts: dict[str, str] = {}
+        for _cue_item in matched_cues:
+            if _cue_item.loaded and getattr(_cue_item, "block", None) is not None:
+                try:
+                    loaded_block_texts[_cue_item.id.lower()] = json.dumps(
+                        _cue_item.block.to_dict(), ensure_ascii=False
+                    )[:16_000]
+                except Exception:
+                    pass
         tool_turn_format_active = bool(
             active_speaker.is_primary and getattr(companion_cfg, "tool_turn_format_enabled", False)
         )
@@ -4528,6 +4537,8 @@ def run_turn(
                     loaded_block_ids=loaded_block_ids,
                     turn_tool_calls_audit=turn_tool_calls_audit,
                     turn_tool_raw_outputs=turn_tool_raw_outputs,
+                    loaded_block_texts=loaded_block_texts,
+                    clock_text=clock_block,
                     emitted_visible_prose=bool(turn_format_batch_flag["emitted_prose"]),
                 )
 
@@ -5227,6 +5238,12 @@ def run_turn(
                         ).strip().lower()
                         if loaded_bid:
                             loaded_block_ids.add(loaded_bid)
+                            try:
+                                loaded_block_texts[loaded_bid] = json.dumps(
+                                    raw_tool_result, ensure_ascii=False
+                                )[:16_000]
+                            except Exception:
+                                pass
                     if tool_result.get("outcome_state") == "FAILED / UNEXPECTED":
                         err_kind = str(tool_result.get("error_kind") or "semantic_refusal")
                         raw_err = str(tool_result.get("error") or tool_result.get("detail") or "")

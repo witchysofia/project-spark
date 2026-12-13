@@ -780,3 +780,194 @@ def test_repeated_omitted_turn_close_terminates_cleanly_at_3_attempts(tmp_path: 
     assert streamed == "Only streamed once."
     done_ev = [ev for ev in events if ev.event == "done"][-1]
     assert done_ev.data["emotion_source"] == "tool_unclosed"
+
+
+def test_runtime_clock_pointer_block_text_verification_and_expected_shape_hint() -> None:
+    open_s = build_turn_open_schema({"neutral": "calm", "intrigued": "curious"})
+    kind_enum = open_s["parameters"]["properties"]["claim"]["oneOf"][1]["items"]["properties"]["kind"]["enum"]
+    assert kind_enum == ["tool_call", "block", "runtime_clock"]
+
+    # 1. `_fail` expected_shape hint must list all three pointer kinds (fixes adjacent defect #1)
+    st_err = TurnFormatState()
+    bad = st_err.validate_and_apply_open(
+        {
+            "opening_label": "neutral",
+            "opening_reason": "Check",
+            "note_prospective": "none",
+            "claim": [],
+        },
+        allowed_emotions=["neutral"],
+        known_library_block_ids=frozenset({"interests"}),
+        loaded_block_ids=set(),
+        turn_tool_calls_audit=[],
+        turn_tool_raw_outputs={},
+    )
+    assert bad["ok"] is False
+    assert "tool_call" in bad["expected_shape"]
+    assert "block" in bad["expected_shape"]
+    assert "runtime_clock" in bad["expected_shape"]
+
+    # 2. runtime_clock pointer verifies against clock_text (and flags fabricated figures fail-open)
+    clock_sample = "Current time: 2026-12-13 12:00 UTC (2026-12-13 09:00 America/Sao_Paulo)"
+    st_clk_ok = TurnFormatState()
+    res_clk_ok = st_clk_ok.validate_and_apply_open(
+        {
+            "opening_label": "neutral",
+            "opening_reason": "Steady.",
+            "note_prospective": "none",
+            "claim": [{"kind": "runtime_clock"}],
+            "checked": "Today is 2026-12-13 at 12:00 UTC.",
+        },
+        allowed_emotions=["neutral"],
+        known_library_block_ids=frozenset(),
+        loaded_block_ids=set(),
+        turn_tool_calls_audit=[],
+        turn_tool_raw_outputs={},
+        clock_text=clock_sample,
+    )
+    assert res_clk_ok["ok"] is True
+    assert res_clk_ok["claim_verification"] == "verified"
+    assert "claim [verified] (runtime_clock)" in st_clk_ok.render_shadow_note()
+
+    st_clk_bad = TurnFormatState()
+    res_clk_bad = st_clk_bad.validate_and_apply_open(
+        {
+            "opening_label": "neutral",
+            "opening_reason": "Steady.",
+            "note_prospective": "none",
+            "claim": [{"kind": "runtime_clock"}],
+            "checked": "Today is 2099-07-04.",
+        },
+        allowed_emotions=["neutral"],
+        known_library_block_ids=frozenset(),
+        loaded_block_ids=set(),
+        turn_tool_calls_audit=[],
+        turn_tool_raw_outputs={},
+        clock_text=clock_sample,
+    )
+    assert res_clk_bad["ok"] is True
+    assert res_clk_bad["claim_verification"] == "unverified"
+
+    # 3. block pointer verifies content against loaded_block_texts (fixes adjacent defect #2)
+    st_blk_ok = TurnFormatState()
+    res_blk_ok = st_blk_ok.validate_and_apply_open(
+        {
+            "opening_label": "intrigued",
+            "opening_reason": "Checking interests.",
+            "note_prospective": "none",
+            "claim": [{"kind": "block", "block_id": "interests"}],
+            "checked": "My interests note mentions Vaucanson's 1739 automata.",
+        },
+        allowed_emotions=["neutral", "intrigued"],
+        known_library_block_ids=frozenset({"interests"}),
+        loaded_block_ids={"interests"},
+        loaded_block_texts={"interests": '{"id": "interests", "claims": [{"text": "Clockwork automata built in 1739 by Vaucanson"}]}'},
+        turn_tool_calls_audit=[],
+        turn_tool_raw_outputs={},
+    )
+    assert res_blk_ok["ok"] is True
+    assert res_blk_ok["claim_verification"] == "verified"
+
+    st_blk_bad = TurnFormatState()
+    res_blk_bad = st_blk_bad.validate_and_apply_open(
+        {
+            "opening_label": "intrigued",
+            "opening_reason": "Checking interests.",
+            "note_prospective": "none",
+            "claim": [{"kind": "block", "block_id": "interests"}],
+            "checked": "My interests note mentions 1984 robotics.",
+        },
+        allowed_emotions=["neutral", "intrigued"],
+        known_library_block_ids=frozenset({"interests"}),
+        loaded_block_ids={"interests"},
+        loaded_block_texts={"interests": '{"id": "interests", "claims": [{"text": "Clockwork automata built in 1739 by Vaucanson"}]}'},
+        turn_tool_calls_audit=[],
+        turn_tool_raw_outputs={},
+    )
+    assert res_blk_bad["ok"] is True
+    assert res_blk_bad["claim_verification"] == "unverified"
+
+
+def test_end_to_end_turn_open_runtime_clock_and_loaded_block_verification(tmp_path: Path) -> None:
+    env = _setup_turn(tmp_path, user_text="What date is it and what is in interests?")
+
+    class _ClockAndBlockLLM:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def stream_chat(self, _tier: Any, *, system_prompt: str, messages: list[dict[str, Any]], **_kw: Any):
+            self.step += 1
+            if self.step == 1:
+                yield StreamChunk(
+                    "done",
+                    tool_calls=(ToolCall("lb1", "load_block", {"block_id": "interests"}),),
+                    model="deepseek-chat",
+                    endpoint="x",
+                    prompt_tokens=40,
+                    completion_tokens=15,
+                )
+            elif self.step == 2:
+                yield StreamChunk(
+                    "done",
+                    tool_calls=(
+                        ToolCall(
+                            "o1",
+                            "turn_open",
+                            {
+                                "opening_label": "intrigued",
+                                "opening_reason": "Checked clock and interests.",
+                                "note_prospective": "Answer with the 2026-12-13 date and 1739 automata.",
+                                "claim": [
+                                    {"kind": "runtime_clock"},
+                                    {"kind": "block", "block_id": "interests"},
+                                ],
+                                "checked": "Today is 2026-12-13 and interests lists Vaucanson's 1739 automata.",
+                            },
+                        ),
+                    ),
+                    model="deepseek-chat",
+                    endpoint="x",
+                    prompt_tokens=50,
+                    completion_tokens=20,
+                )
+            else:
+                yield StreamChunk("text", "Today is 2026-12-13, and interests lists Vaucanson's 1739 automata.")
+                yield StreamChunk(
+                    "done",
+                    tool_calls=(
+                        ToolCall(
+                            "c1",
+                            "turn_close",
+                            {
+                                "closing_label": "happy",
+                                "closing_reason": "Verified both.",
+                                "note_reflective": "Clock and block both verified.",
+                            },
+                        ),
+                    ),
+                    model="deepseek-chat",
+                    endpoint="x",
+                    prompt_tokens=60,
+                    completion_tokens=20,
+                )
+
+    events = list(
+        run_turn(
+            session_id=env["session_id"],
+            turn_id=env["turn_id"],
+            tier_id="cheap",
+            client=_ClockAndBlockLLM(),
+            turns_db_path=env["turns_db"],
+            locks_db_path=env["locks_db"],
+            shelf_dir=env["shelf_dir"],
+            library_dir=env["lib_dir"],
+            companion_cfg_path=env["comp_cfg"],
+            backups_dir=env["data_dir"] / "backups",
+            changes_dir=env["data_dir"] / "changes",
+            stats_dir=env["data_dir"] / "stats",
+            logs_dir=env["data_dir"] / "logs",
+            now_fn=lambda: env["now"],
+        )
+    )
+    done_ev = [ev for ev in events if ev.event == "done"][-1]
+    assert "claim [verified] (runtime_clock, block:interests)" in done_ev.data["shadow_note"]
