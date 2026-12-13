@@ -128,7 +128,7 @@ def infer_emotion_salience_adjustment(
 
     src = str(emotion_source or "").strip().lower()
     emo = str(settled_emotion or "").strip().lower()
-    if src == "inline" and emo and emo != "neutral":
+    if src in ("inline", "tool_close") and emo and emo != "neutral":
         return float(INLINE_NON_NEUTRAL_EMOTION_BONUS)
     return 0.0
 

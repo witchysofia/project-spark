@@ -111,6 +111,7 @@ def build_block1_turn_protocol(
     instruction_style: str = "standard",
     shadow_claim_anchor_trial: bool = False,
     format_shelf_active: bool = False,
+    tool_turn_format_active: bool = False,
 ) -> str:
     """Stable Block 1 turn protocol (enduring rules across turns and intra-turn rounds)."""
     host_name = (primary_display_name or "Host").strip()
@@ -120,7 +121,17 @@ def build_block1_turn_protocol(
         if style == "anthropic"
         else ""
     )
-    if format_shelf_active:
+    if tool_turn_format_active:
+        format_section = (
+            "- Tool-based turn format (`turn_open` / `turn_close` — ZERO `<shadow>`, `opened:`, or `<emotion>` text tags in prose):\n"
+            "  1. Silent turn: if you choose not to reply, call `mark_read_no_reply` alone (no `turn_open` and no `turn_close`).\n"
+            "  2. Research first (optional): call any read/lookup tools you need BEFORE `turn_open` (no visible prose yet). Each tool output includes a 1-based `call_index`.\n"
+            "  3. Open: call `turn_open` with ZERO visible prose in that message (`opening_label` from `emotions.md`, `opening_reason`, `note_prospective` or `'none'`, and `claim`: `'none'` or `[{kind: 'tool_call', call: <call_index>}]` + `checked` naming the reply sentence sustained).\n"
+            "  4. Speak & close: on the next round, write your plain visible reply directly to "
+            f"{speaker_display_name}, then call `turn_close` ALONE at the end (`closing_label`, `closing_reason`, `note_reflective`). `turn_close` is terminal and ends the turn immediately.\n"
+            "  5. `turn_open` and `turn_close` do NOT consume your normal tool budget (dedicated 3 attempts/tool, 6/turn).\n"
+        )
+    elif format_shelf_active:
         format_section = (
             "- Turn format and tag order (shadow note, optional claim-check, start tag, "
             "visible reply, closing emotion tag): follow `data/shelf/format.md` verbatim.\n"
@@ -266,10 +277,21 @@ def build_block1_reply_format(
     speaker_display_name: str,
     allowed_labels: Sequence[str],
     format_shelf_active: bool = False,
+    tool_turn_format_active: bool = False,
 ) -> str:
     """Stable Block 1 output-tag skeleton (both start tag and end tag are mandatory;
     making the end tag optional is explicitly declined per `sug_df92ee21d973` Part 5)."""
     labels_str = ", ".join(allowed_labels) if allowed_labels else "neutral"
+    if tool_turn_format_active:
+        return (
+            "\n\n=== REPLY FORMAT (TOOL PROTOCOL) ===\n"
+            f"REQUIRED on every visible reply to {speaker_display_name}: "
+            "(1) run research tools first if needed -> (2) call `turn_open` with ZERO visible prose -> "
+            "(3) stream your plain visible reply with NO `<shadow>`, `opened:`, or `<emotion>` tags -> "
+            "(4) call `turn_close` ALONE at the end (terminal). "
+            "On silent turns, call `mark_read_no_reply` alone (skipping both `turn_open` and `turn_close`).\n"
+            f"Allowed emotion labels from `emotions.md`: {labels_str}"
+        )
     if format_shelf_active:
         return (
             "\n\n=== REPLY FORMAT ===\n"
@@ -391,6 +413,7 @@ def assemble_turn_prompt(
     active_suppressions_note: str = "",
     shadow_claim_anchor_trial: bool = False,
     format_shelf_active: bool = False,
+    tool_turn_format_active: bool = False,
     prev_turn_format_directive: str = "",
 ) -> AssembledTurnPrompt:
     """Assemble Block 1 (immutable system), Block 2 (verbatim history), and Block 3 (turn context)."""
@@ -404,6 +427,7 @@ def assemble_turn_prompt(
         instruction_style=instruction_style,
         shadow_claim_anchor_trial=shadow_claim_anchor_trial,
         format_shelf_active=format_shelf_active,
+        tool_turn_format_active=tool_turn_format_active,
     )
     speaker_static = build_block1_speaker_static(
         speaker,
@@ -414,6 +438,7 @@ def assemble_turn_prompt(
         speaker_display_name=speaker.display_name,
         allowed_labels=allowed_emotion_labels,
         format_shelf_active=format_shelf_active,
+        tool_turn_format_active=tool_turn_format_active,
     )
 
     block1_parts: tuple[tuple[str, str], ...] = (
@@ -431,7 +456,7 @@ def assemble_turn_prompt(
         person_notes_exists=person_notes_exists,
     )
     reminder_lines: list[str] = []
-    if has_untagged_history:
+    if has_untagged_history and not tool_turn_format_active:
         reminder_lines.append(
             "(Ignore missing tags in earlier turns above; you MUST still follow "
             "`data/shelf/format.md` here.)"

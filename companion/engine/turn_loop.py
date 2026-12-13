@@ -152,6 +152,16 @@ from companion.memory.emotion_telemetry import (
     infer_emotion_salience_adjustment,
     record_emotion_telemetry_event,
 )
+from companion.engine.turn_format_tools import (
+    TURN_FORMAT_CUTOFF_DATE,
+    TURN_FORMAT_PROTOCOL_LEGACY,
+    TURN_FORMAT_PROTOCOL_TOOL,
+    TURN_FORMAT_TOOL_NAMES,
+    TurnFormatState,
+    build_turn_close_schema,
+    build_turn_open_schema,
+    is_terminal_tool_schema,
+)
 from companion.memory.format_failures import (
     find_format_failure_for_turn,
     record_format_failure_event,
@@ -1935,12 +1945,14 @@ def _build_runtime_inventory(
                 if companion_cfg is not None
                 else shelf.format_shelf_active
             )
+            tool_fmt_on = bool(getattr(companion_cfg, "tool_turn_format_enabled", False))
             try_on = bool(getattr(companion_cfg, "tryouts_draft_enabled", False))
             rnr_on = bool(getattr(companion_cfg, "read_no_reply_enabled", False))
             typ_on = bool(getattr(companion_cfg, "typing_indicator_enabled", False))
             em_on = bool(getattr(companion_cfg, "em_dash_strip_enabled", False))
             lines.append(
                 f"opt_in_capabilities: format_shelf={'on' if fmt_on else 'off'}, "
+                f"tool_turn_format={'on' if tool_fmt_on else 'off'}, "
                 f"tryouts_draft={'on' if try_on else 'off'}, "
                 f"read_no_reply={'on' if rnr_on else 'off'}, "
                 f"typing_indicator={'on' if typ_on else 'off'}, "
@@ -4482,6 +4494,53 @@ def run_turn(
 
         # Deterministic pre-Round-0 Behavioral Mistake Watch (0 LLM calls, Block 3 only — zero Block 1/2 cache bust).
         loaded_block_ids: set[str] = {item.id.lower() for item in matched_cues if item.loaded}
+        tool_turn_format_active = bool(
+            active_speaker.is_primary and getattr(companion_cfg, "tool_turn_format_enabled", False)
+        )
+        fmt_state = TurnFormatState()
+        known_library_block_ids: frozenset[str] = frozenset()
+        turn_format_batch_flag = {"batched": False, "emitted_prose": False}
+
+        def _refresh_turn_format_schemas() -> None:
+            if not tool_turn_format_active:
+                return
+            open_s = build_turn_open_schema(allowed_emotions)
+            close_s = build_turn_close_schema(allowed_emotions)
+            tool_schemas[:] = [
+                s for s in tool_schemas if str(s.get("name") or "") not in TURN_FORMAT_TOOL_NAMES
+            ]
+            tool_schemas.extend([open_s, close_s])
+
+        if tool_turn_format_active:
+            try:
+                from companion.memory.library import list_library_blocks_safe
+
+                _all_blks, _ = list_library_blocks_safe(library_dir=library_dir, include_people=True)
+                known_library_block_ids = frozenset(b.id.lower() for b in _all_blks if getattr(b, "id", ""))
+            except Exception:
+                known_library_block_ids = frozenset()
+
+            def _handle_turn_open(args: dict[str, Any]) -> dict[str, Any]:
+                return fmt_state.validate_and_apply_open(
+                    args,
+                    allowed_emotions=allowed_emotions,
+                    known_library_block_ids=known_library_block_ids,
+                    loaded_block_ids=loaded_block_ids,
+                    turn_tool_calls_audit=turn_tool_calls_audit,
+                    turn_tool_raw_outputs=turn_tool_raw_outputs,
+                    emitted_visible_prose=bool(turn_format_batch_flag["emitted_prose"]),
+                )
+
+            def _handle_turn_close(args: dict[str, Any]) -> dict[str, Any]:
+                return fmt_state.validate_and_apply_close(
+                    args,
+                    allowed_emotions=allowed_emotions,
+                    batched_with_other_tools=bool(turn_format_batch_flag["batched"]),
+                )
+
+            handlers["turn_open"] = _handle_turn_open
+            handlers["turn_close"] = _handle_turn_close
+            _refresh_turn_format_schemas()
         surfaced_mistake_ids: set[str] = set()
         mistake_watch_block = ""
         if active_speaker.is_primary and block_filter("mistakes"):
@@ -4556,6 +4615,7 @@ def run_turn(
             history_window_trimmed_note=trim_note,
             shadow_claim_anchor_trial=companion_cfg.shadow_claim_anchor_trial,
             format_shelf_active=shelf.format_shelf_active,
+            tool_turn_format_active=tool_turn_format_active,
             prev_turn_format_directive=prev_turn_format_directive,
         )
         stable_system_prompt = assembled.system_prompt
@@ -4643,15 +4703,27 @@ def run_turn(
 
         # Allow up to `base_tool_rounds` of tool calls (+up to `max_validation_retries` bonus rounds on schema validation retries).
         round_index = 0
+        format_bonus_rounds = 0
+        awaiting_close_only = False
+        terminal_tool_exited = False
         pending_direct_video_round = False
         pending_direct_video_urls: list[str] = []
         turn_watched_targets: list[dict[str, Any]] = []
         while True:
-            max_tool_cap = base_tool_rounds + validation_bonus_rounds
+            max_tool_cap = base_tool_rounds + validation_bonus_rounds + format_bonus_rounds
             if round_index > max_tool_cap and not format_retry_active:
                 break
             allow_tools = (not format_retry_active) and (round_index < max_tool_cap)
-            is_forced_final = (not format_retry_active) and (not allow_tools and tool_rounds_executed > 0)
+            is_forced_final = (
+                (not format_retry_active)
+                and (not tool_turn_format_active or fmt_state.close_accepted or fmt_state.unclosed)
+                and (not allow_tools and tool_rounds_executed > 0)
+            )
+            suppress_visible_stream = bool(
+                tool_turn_format_active
+                and not fmt_state.unclosed
+                and (not fmt_state.open_accepted or awaiting_close_only)
+            )
             pre_round_shadow_notes = list(round_shadow_notes)
             pre_round_opened_raw = turn_opened_raw
 
@@ -4739,15 +4811,16 @@ def run_turn(
                                 elif not last_shadow_emitted:
                                     yield TurnEvent("shadow", {"shadow_note": ""})
                             elif parsed.kind == "token":
-                                if not talking_emitted:
-                                    yield TurnEvent("portrait", {"state": "talking"})
-                                    talking_emitted = True
-                                    read_no_reply_state["talking_emitted"] = True
-                                tok_ev: dict[str, Any] = {"text": parsed.text}
-                                if needs_stream_replay:
-                                    tok_ev["replay"] = True
-                                    needs_stream_replay = False
-                                yield TurnEvent("token", tok_ev)
+                                if not suppress_visible_stream:
+                                    if not talking_emitted:
+                                        yield TurnEvent("portrait", {"state": "talking"})
+                                        talking_emitted = True
+                                        read_no_reply_state["talking_emitted"] = True
+                                    tok_ev: dict[str, Any] = {"text": parsed.text}
+                                    if needs_stream_replay:
+                                        tok_ev["replay"] = True
+                                        needs_stream_replay = False
+                                    yield TurnEvent("token", tok_ev)
                     elif chunk.kind == "done":
                         round_tool_calls = chunk.tool_calls
                         round_raw_assistant_blocks = tuple(
@@ -4963,23 +5036,30 @@ def run_turn(
                             last_shadow_emitted = combined_so_far
                             yield TurnEvent("shadow", {"shadow_note": combined_so_far})
                     elif parsed.kind == "token" and parsed.text:
-                        if not talking_emitted:
-                            yield TurnEvent("portrait", {"state": "talking"})
-                            talking_emitted = True
-                            read_no_reply_state["talking_emitted"] = True
-                        tok_ev_mid: dict[str, Any] = {"text": parsed.text}
-                        if needs_stream_replay:
-                            tok_ev_mid["replay"] = True
-                            needs_stream_replay = False
-                        yield TurnEvent("token", tok_ev_mid)
+                        if not suppress_visible_stream:
+                            if not talking_emitted:
+                                yield TurnEvent("portrait", {"state": "talking"})
+                                talking_emitted = True
+                                read_no_reply_state["talking_emitted"] = True
+                            tok_ev_mid: dict[str, Any] = {"text": parsed.text}
+                            if needs_stream_replay:
+                                tok_ev_mid["replay"] = True
+                                needs_stream_replay = False
+                            yield TurnEvent("token", tok_ev_mid)
                 if round_parser.opened_emotion_raw:
                     turn_opened_raw = round_parser.opened_emotion_raw
-                if round_parser.visible_text.strip():
+                if not suppress_visible_stream and round_parser.visible_text.strip():
                     prior_rounds_visible_parts.append(round_parser.visible_text)
                 if round_parser.emotion_tags_raw:
                     prior_round_emotion_tags.extend(round_parser.emotion_tags_raw)
 
-                tool_rounds_executed += 1
+                round_is_format_only = tool_turn_format_active and all(
+                    tc.name in TURN_FORMAT_TOOL_NAMES for tc in round_tool_calls
+                )
+                if round_is_format_only:
+                    format_bonus_rounds += 1
+                else:
+                    tool_rounds_executed += 1
                 assistant_tool_msg: dict[str, Any] = {
                     "role": "assistant",
                     "content": "".join(round_text_parts),
@@ -5006,18 +5086,31 @@ def run_turn(
                 round_inline_images: list[dict[str, Any]] = []
                 round_inline_videos: list[dict[str, Any]] = []
                 emotions_updated_mid_turn = False
+                schema_by_name = {
+                    str(s.get("name") or ""): s for s in tool_schemas if isinstance(s, dict)
+                }
+                turn_format_batch_flag["batched"] = len(round_tool_calls) > 1
+                turn_format_batch_flag["emitted_prose"] = bool(round_parser.visible_text.strip())
                 for tc in round_tool_calls:
-                    raw_tool_result = _execute_tool_call(
-                        tc,
-                        handlers=handlers,
-                        seen_tools=seen_tools,
-                        turn_id=turn_id,
-                        speaker=active_speaker,
-                        taint_state=taint_state,
-                        url_allowlist=url_allowlist,
-                        security_cfg=security_cfg,
-                        drafts_dir=effective_drafts_dir,
-                    )
+                    if tool_turn_format_active and tc.name in TURN_FORMAT_TOOL_NAMES:
+                        fn_fmt = handlers.get(tc.name)
+                        raw_tool_result = (
+                            fn_fmt(tc.arguments if isinstance(tc.arguments, dict) else {})
+                            if fn_fmt is not None
+                            else {"ok": False, "status": "error", "error": f"unregistered tool {tc.name!r}"}
+                        )
+                    else:
+                        raw_tool_result = _execute_tool_call(
+                            tc,
+                            handlers=handlers,
+                            seen_tools=seen_tools,
+                            turn_id=turn_id,
+                            speaker=active_speaker,
+                            taint_state=taint_state,
+                            url_allowlist=url_allowlist,
+                            security_cfg=security_cfg,
+                            drafts_dir=effective_drafts_dir,
+                        )
                     if not (
                         isinstance(raw_tool_result, dict)
                         and raw_tool_result.get("status") == "not_replayed"
@@ -5137,66 +5230,127 @@ def run_turn(
                     if tool_result.get("outcome_state") == "FAILED / UNEXPECTED":
                         err_kind = str(tool_result.get("error_kind") or "semantic_refusal")
                         raw_err = str(tool_result.get("error") or tool_result.get("detail") or "")
-                        used_for_tool = validation_retries_used.get(tc.name, 0)
-                        if err_kind == "validation" and used_for_tool < max_validation_retries:
-                            validation_retries_used[tc.name] = used_for_tool + 1
-                            if validation_bonus_rounds < max_validation_retries:
-                                validation_bonus_rounds += 1
-                            remaining_retries = max_validation_retries - validation_retries_used[tc.name]
-                            tool_result["retry_allowed"] = True
-                            tool_result["retries_remaining"] = remaining_retries
+                        if tool_turn_format_active and tc.name in TURN_FORMAT_TOOL_NAMES:
+                            # Dedicated 3/tool, 6/turn retry budget managed by TurnFormatState
+                            # (reuses structured retry_allowed/retries_remaining/expected_shape).
                             tool_result["validator_error"] = raw_err
-                            shape_hint = get_tool_shape_hint(tc.name)
-                            if shape_hint:
-                                tool_result["expected_shape"] = shape_hint
                             log_companion_event(
-                                category="tool",
+                                category="format",
                                 level="warning",
                                 message=(
-                                    f"Tool {tc.name!r} schema validation failed "
-                                    f"(retry {validation_retries_used[tc.name]}/{max_validation_retries} allowed): {raw_err}"
+                                    f"[{turn_id}] {tc.name} validation failed "
+                                    f"(retries_remaining={tool_result.get('retries_remaining', 0)}): {raw_err}"
                                 ),
-                                detail={"turn_id": turn_id, "tool": tc.name, "error": raw_err},
+                                detail={
+                                    "turn_id": turn_id,
+                                    "tool": tc.name,
+                                    "error": raw_err,
+                                    "format_protocol": TURN_FORMAT_PROTOCOL_TOOL,
+                                    "cutoff_date": TURN_FORMAT_CUTOFF_DATE,
+                                },
                                 logs_dir=effective_logs_dir,
-                            )
-                        elif err_kind == "validation":
-                            tool_result["retry_allowed"] = False
-                            tool_tick = f"{turn_id}_tool_{tc.name}"
-                            safe_args = _scrub_sensitive_tool_args(tc.name, tc.arguments)
-                            staged_tool = stage_raw_model_output(
-                                tool_tick,
-                                raw_output=json.dumps({"tool": tc.name, "arguments": safe_args}, ensure_ascii=False),
-                                source=f"tool:{tc.name}",
-                                chip_id=tier.chip_id,
-                                model=actual_model,
-                                logs_dir=effective_logs_dir,
-                                now_utc=clock_fn(),
-                            )
-                            log_apply_failure_with_raw(
-                                staged_path=staged_tool,
-                                tick_id=tool_tick,
-                                category="tool",
-                                message=(
-                                    f"Tool {tc.name!r} exhausted validation retries "
-                                    f"({max_validation_retries}/{max_validation_retries}): {raw_err}"
-                                ),
-                                error=raw_err,
-                                raw_output=json.dumps({"tool": tc.name, "arguments": safe_args}, ensure_ascii=False),
-                                source=f"tool:{tc.name}",
-                                chip_id=tier.chip_id,
-                                model=actual_model,
-                                logs_dir=effective_logs_dir,
-                                now_utc=clock_fn(),
                             )
                         else:
-                            tool_result["retry_allowed"] = False
+                            used_for_tool = validation_retries_used.get(tc.name, 0)
+                            if err_kind == "validation" and used_for_tool < max_validation_retries:
+                                validation_retries_used[tc.name] = used_for_tool + 1
+                                if validation_bonus_rounds < max_validation_retries:
+                                    validation_bonus_rounds += 1
+                                remaining_retries = max_validation_retries - validation_retries_used[tc.name]
+                                tool_result["retry_allowed"] = True
+                                tool_result["retries_remaining"] = remaining_retries
+                                tool_result["validator_error"] = raw_err
+                                shape_hint = get_tool_shape_hint(tc.name)
+                                if shape_hint:
+                                    tool_result["expected_shape"] = shape_hint
+                                log_companion_event(
+                                    category="tool",
+                                    level="warning",
+                                    message=(
+                                        f"Tool {tc.name!r} schema validation failed "
+                                        f"(retry {validation_retries_used[tc.name]}/{max_validation_retries} allowed): {raw_err}"
+                                    ),
+                                    detail={"turn_id": turn_id, "tool": tc.name, "error": raw_err},
+                                    logs_dir=effective_logs_dir,
+                                )
+                            elif err_kind == "validation":
+                                tool_result["retry_allowed"] = False
+                                tool_tick = f"{turn_id}_tool_{tc.name}"
+                                safe_args = _scrub_sensitive_tool_args(tc.name, tc.arguments)
+                                staged_tool = stage_raw_model_output(
+                                    tool_tick,
+                                    raw_output=json.dumps({"tool": tc.name, "arguments": safe_args}, ensure_ascii=False),
+                                    source=f"tool:{tc.name}",
+                                    chip_id=tier.chip_id,
+                                    model=actual_model,
+                                    logs_dir=effective_logs_dir,
+                                    now_utc=clock_fn(),
+                                )
+                                log_apply_failure_with_raw(
+                                    staged_path=staged_tool,
+                                    tick_id=tool_tick,
+                                    category="tool",
+                                    message=(
+                                        f"Tool {tc.name!r} exhausted validation retries "
+                                        f"({max_validation_retries}/{max_validation_retries}): {raw_err}"
+                                    ),
+                                    error=raw_err,
+                                    raw_output=json.dumps({"tool": tc.name, "arguments": safe_args}, ensure_ascii=False),
+                                    source=f"tool:{tc.name}",
+                                    chip_id=tier.chip_id,
+                                    model=actual_model,
+                                    logs_dir=effective_logs_dir,
+                                    now_utc=clock_fn(),
+                                )
+                            else:
+                                tool_result["retry_allowed"] = False
+                                log_companion_event(
+                                    category="tool",
+                                    level="warning",
+                                    message=f"Tool {tc.name!r} refused ({err_kind}, no retry): {raw_err}",
+                                    detail={"turn_id": turn_id, "tool": tc.name, "error": raw_err},
+                                    logs_dir=effective_logs_dir,
+                                )
+                    if tool_turn_format_active and tc.name == "turn_open" and raw_tool_result.get("ok") is True:
+                        rendered_open_shadow = fmt_state.render_shadow_note()
+                        if rendered_open_shadow:
+                            round_shadow_notes = [rendered_open_shadow]
+                            last_shadow_emitted = rendered_open_shadow
+                            yield TurnEvent("shadow", {"shadow_note": rendered_open_shadow})
+                        if fmt_state.claim_status == "unverified":
                             log_companion_event(
-                                category="tool",
+                                category="claim_audit",
                                 level="warning",
-                                message=f"Tool {tc.name!r} refused ({err_kind}, no retry): {raw_err}",
-                                detail={"turn_id": turn_id, "tool": tc.name, "error": raw_err},
+                                message=(
+                                    f"[{turn_id}] turn_open claim marked unverified "
+                                    f"({'; '.join(fmt_state.claim_mismatches)})"
+                                ),
+                                detail={
+                                    "turn_id": turn_id,
+                                    "session_id": session_id,
+                                    "claim_status": "unverified",
+                                    "claim_pointers": fmt_state.claim_pointers,
+                                    "claim_checked": fmt_state.claim_checked,
+                                    "mismatches": fmt_state.claim_mismatches,
+                                },
                                 logs_dir=effective_logs_dir,
+                                now_utc=round_now_utc,
                             )
+                    if (
+                        tool_turn_format_active
+                        and is_terminal_tool_schema(schema_by_name.get(tc.name))
+                        and raw_tool_result.get("ok") is True
+                    ):
+                        rendered_close_shadow = fmt_state.render_shadow_note()
+                        if rendered_close_shadow:
+                            round_shadow_notes = [rendered_close_shadow]
+                            last_shadow_emitted = rendered_close_shadow
+                            yield TurnEvent("shadow", {"shadow_note": rendered_close_shadow})
+                        terminal_tool_exited = True
+                        break
+                    if tool_turn_format_active and tc.name == "turn_close" and fmt_state.unclosed:
+                        terminal_tool_exited = True
+                        break
                     messages.append(
                         {
                             "role": "tool",
@@ -5207,10 +5361,14 @@ def run_turn(
                     )
                     if tc.name == "update_emotions" and raw_tool_result.get("status") == "updated":
                         allowed_emotions = parse_emotions_shelf(shelf_dir=shelf_dir)
+                        _refresh_turn_format_schemas()
                         emotions_updated_mid_turn = True
                     if read_no_reply_state["triggered"]:
                         break
-                if read_no_reply_state["triggered"]:
+                if read_no_reply_state["triggered"] or terminal_tool_exited:
+                    if terminal_tool_exited:
+                        parser = round_parser
+                        final_round_raw_parts = round_text_parts
                     break
                 if round_inline_images and tier.supports_vision:
                     # Append AFTER every `role: "tool"` message so `tool_calls` -> `tool` stays contiguous
@@ -5324,19 +5482,78 @@ def run_turn(
                     elif not last_shadow_emitted:
                         yield TurnEvent("shadow", {"shadow_note": ""})
                 elif parsed.kind == "token":
-                    if not talking_emitted:
-                        yield TurnEvent("portrait", {"state": "talking"})
-                        talking_emitted = True
-                    tok_ev_end: dict[str, Any] = {"text": parsed.text}
-                    if needs_stream_replay:
-                        tok_ev_end["replay"] = True
-                        needs_stream_replay = False
-                    yield TurnEvent("token", tok_ev_end)
+                    if not suppress_visible_stream:
+                        if not talking_emitted:
+                            yield TurnEvent("portrait", {"state": "talking"})
+                            talking_emitted = True
+                        tok_ev_end: dict[str, Any] = {"text": parsed.text}
+                        if needs_stream_replay:
+                            tok_ev_end["replay"] = True
+                            needs_stream_replay = False
+                        yield TurnEvent("token", tok_ev_end)
 
             parser = round_parser
             if round_parser.opened_emotion_raw:
                 turn_opened_raw = round_parser.opened_emotion_raw
             final_round_raw_parts = round_text_parts
+
+            if tool_turn_format_active:
+                if fmt_state.unclosed:
+                    break
+                if not fmt_state.open_accepted:
+                    viol = fmt_state.record_pre_open_prose_violation()
+                    if viol["retry_allowed"]:
+                        format_bonus_rounds += 1
+                        messages.append({"role": "assistant", "content": "".join(round_text_parts)})
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "=== TURN FORMAT VALIDATION (PRE-OPEN PROSE REJECTED) ===\n"
+                                    f"{viol['error']} (retries_remaining={viol['retries_remaining']})"
+                                ),
+                            }
+                        )
+                        round_index += 1
+                        continue
+                    # Exhausted 3 attempts on turn_open: fail open gracefully with buffered text and mark unclosed.
+                    fmt_state.unclosed = True
+                    buffered_vis = round_parser.visible_text
+                    if buffered_vis.strip():
+                        if not talking_emitted:
+                            yield TurnEvent("portrait", {"state": "talking"})
+                            talking_emitted = True
+                        yield TurnEvent("token", {"text": buffered_vis})
+                    break
+                if not fmt_state.close_accepted:
+                    if not awaiting_close_only and round_parser.visible_text.strip():
+                        prior_rounds_visible_parts.append(round_parser.visible_text)
+                    if awaiting_close_only:
+                        miss = fmt_state.record_missing_close_violation()
+                        can_retry_close = bool(miss["retry_allowed"])
+                        rem_close = int(miss["retries_remaining"])
+                    else:
+                        rem_close = fmt_state.close_retries_remaining()
+                        can_retry_close = rem_close > 0
+                    if can_retry_close:
+                        awaiting_close_only = True
+                        format_bonus_rounds += 1
+                        messages.append({"role": "assistant", "content": "".join(round_text_parts)})
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "=== TURN CLOSE REQUIRED ===\n"
+                                    "Your visible reply has already been streamed. Call `turn_close` ALONE now "
+                                    "to record your closing emotion and reflective note (do NOT repeat your prose; "
+                                    f"retries_remaining={rem_close})."
+                                ),
+                            }
+                        )
+                        round_index += 1
+                        continue
+                    fmt_state.unclosed = True
+                break
 
             if tool_rounds_executed > 0:
                 allowed_emotions = parse_emotions_shelf(shelf_dir=shelf_dir)
@@ -5560,7 +5777,7 @@ def run_turn(
 
         if prior_rounds_visible_parts:
             all_vis = list(prior_rounds_visible_parts)
-            if parser.visible_text.strip():
+            if not awaiting_close_only and not terminal_tool_exited and parser.visible_text.strip():
                 all_vis.append(parser.visible_text)
             visible_reply = "\n\n".join(p.strip() for p in all_vis if p.strip())
         else:
@@ -5756,204 +5973,300 @@ def run_turn(
         # - `neither`: neither sample captured -> ERROR-logged raw capture + external classifier fallback.
         if tool_rounds_executed > 0:
             allowed_emotions = parse_emotions_shelf(shelf_dir=shelf_dir)
-        inline_label, inline_reason, inline_err = parser.extract_validated_emotion(
-            allowed_emotions.keys()
-        )
-        opened_label, opened_err = validate_opened_emotion(
-            turn_opened_raw,
-            allowed_emotions.keys(),
-        )
         emotion_revised = False
-        if inline_label is not None:
-            emotion_outcome = "both_present" if opened_label is not None else "end_only"
-            settled_emotion = inline_label
-            settled_emotion_reason = inline_reason
-            settled_emotion_source = "inline"
-            emotion_revised = bool(opened_label is not None and opened_label != inline_label)
-            rev_note = (
-                f"{inline_label} (started {opened_label})"
-                if emotion_revised
-                else inline_label
-            )
-            log_companion_event(
-                category="emotion",
-                level="info",
-                message=f"[{turn_id}] Turn emotion settled: {emotion_outcome} ({rev_note})",
-                detail={
-                    "turn_id": turn_id,
-                    "session_id": session_id,
-                    "chip_id": tier.chip_id,
-                    "model": actual_model,
-                    "outcome": emotion_outcome,
-                    "settled_emotion": settled_emotion,
-                    "emotion_source": settled_emotion_source,
-                    "end_emotion": inline_label,
-                    "start_emotion": opened_label or "",
-                    "start_present": opened_label is not None,
-                    "start_raw": turn_opened_raw,
-                    "start_error": opened_err if turn_opened_raw and opened_label is None else "",
-                    "revised": emotion_revised,
-                },
-                logs_dir=effective_logs_dir,
-                now_utc=last_round_now_utc,
-            )
-        elif opened_label is not None:
-            emotion_outcome = "start_only"
-            settled_emotion = opened_label
-            settled_emotion_reason = (
-                f"Start tag sample used (end tag absent/unparsed: "
-                f"{inline_err or 'missing_emotion_tag'})."
-            )
-            settled_emotion_source = "start_only"
-            raw_turn_output = "".join(final_round_raw_parts)
-            start_staged = stage_raw_model_output(
-                turn_id,
-                raw_output=raw_turn_output,
-                source="turn:emotion_start_only",
-                chip_id=tier.chip_id,
-                model=actual_model,
-                meta={
-                    "outcome": emotion_outcome,
-                    "start_emotion": opened_label,
-                    "tag_error": inline_err or "missing_emotion_tag",
-                    "session_id": session_id,
-                },
-                logs_dir=effective_logs_dir,
-                now_utc=last_round_now_utc,
-            )
-            start_retained = promote_failed_raw_output(
-                start_staged,
-                tick_id=turn_id,
-                error=inline_err or "missing_emotion_tag",
-                raw_output=raw_turn_output,
-                source="turn:emotion_start_only",
-                chip_id=tier.chip_id,
-                model=actual_model,
-                meta={
-                    "outcome": emotion_outcome,
-                    "start_emotion": opened_label,
-                    "session_id": session_id,
-                },
-                logs_dir=effective_logs_dir,
-                now_utc=last_round_now_utc,
-            )
-            log_companion_event(
-                category="emotion_format",
-                level="warning",
-                message=(
-                    f"[{turn_id}] Turn emotion end-tag miss: start_only "
-                    f"(opened={opened_label}; end={inline_err or 'missing_emotion_tag'}; "
-                    f"applied_adjustment=0.0) | raw_log={start_retained}"
-                ),
-                detail={
-                    "turn_id": turn_id,
-                    "session_id": session_id,
-                    "chip_id": tier.chip_id,
-                    "model": actual_model,
-                    "outcome": emotion_outcome,
-                    "settled_emotion": settled_emotion,
-                    "emotion_source": settled_emotion_source,
-                    "end_emotion": "",
-                    "end_error": inline_err or "missing_emotion_tag",
-                    "start_emotion": opened_label,
-                    "opened_emotion": opened_label,
-                    "applied_adjustment": 0.0,
-                    "start_present": True,
-                    "revised": False,
-                    "raw_log_path": str(start_retained),
-                },
-                logs_dir=effective_logs_dir,
-                now_utc=last_round_now_utc,
-            )
+        if tool_turn_format_active:
+            rendered_tool_shadow = fmt_state.render_shadow_note()
+            if rendered_tool_shadow:
+                round_shadow_notes = [rendered_tool_shadow]
+            opened_label = fmt_state.opening_label or None
+            opened_err = "" if opened_label else "missing_turn_open"
+            if fmt_state.close_accepted:
+                inline_label = fmt_state.closing_label
+                inline_reason = fmt_state.closing_reason
+                inline_err = ""
+                emotion_outcome = "both_present" if opened_label is not None else "end_only"
+                settled_emotion = fmt_state.closing_label
+                settled_emotion_reason = fmt_state.closing_reason
+                settled_emotion_source = "tool_close"
+                emotion_revised = bool(opened_label is not None and opened_label != settled_emotion)
+                log_companion_event(
+                    category="emotion",
+                    level="info",
+                    message=(
+                        f"[{turn_id}] Turn emotion settled via turn_close: {emotion_outcome} "
+                        f"({settled_emotion}{f' (started {opened_label})' if emotion_revised else ''})"
+                    ),
+                    detail={
+                        "turn_id": turn_id,
+                        "session_id": session_id,
+                        "chip_id": tier.chip_id,
+                        "model": actual_model,
+                        "outcome": emotion_outcome,
+                        "settled_emotion": settled_emotion,
+                        "emotion_source": settled_emotion_source,
+                        "end_emotion": settled_emotion,
+                        "start_emotion": opened_label or "",
+                        "revised": emotion_revised,
+                        "format_protocol": TURN_FORMAT_PROTOCOL_TOOL,
+                        "cutoff_date": TURN_FORMAT_CUTOFF_DATE,
+                        "claim_status": fmt_state.claim_status,
+                    },
+                    logs_dir=effective_logs_dir,
+                    now_utc=last_round_now_utc,
+                )
+            else:
+                inline_label = None
+                inline_reason = ""
+                inline_err = "turn_unclosed"
+                emotion_outcome = "start_only" if opened_label is not None else "neither"
+                settled_emotion = opened_label or "neutral"
+                settled_emotion_reason = (
+                    fmt_state.opening_reason
+                    or "Turn finished without a valid turn_close call (marked unclosed)."
+                )
+                settled_emotion_source = "tool_unclosed"
+                current_round_assertions = ["turn_unclosed"]
+                log_companion_event(
+                    category="format",
+                    level="warning",
+                    message=(
+                        f"[{turn_id}] Turn ended unclosed under tool_v1 protocol "
+                        f"(open_attempts={fmt_state.open_attempts}, close_attempts={fmt_state.close_attempts}, "
+                        f"settled={settled_emotion})"
+                    ),
+                    detail={
+                        "turn_id": turn_id,
+                        "session_id": session_id,
+                        "primary_reason": "turn_unclosed",
+                        "format_protocol": TURN_FORMAT_PROTOCOL_TOOL,
+                        "cutoff_date": TURN_FORMAT_CUTOFF_DATE,
+                        "open_accepted": fmt_state.open_accepted,
+                        "close_accepted": fmt_state.close_accepted,
+                        "open_attempts": fmt_state.open_attempts,
+                        "close_attempts": fmt_state.close_attempts,
+                    },
+                    logs_dir=effective_logs_dir,
+                    now_utc=last_round_now_utc,
+                )
+                try:
+                    record_format_failure_event(
+                        turn_id=turn_id,
+                        session_id=session_id,
+                        chip_id=tier.chip_id,
+                        model=actual_model,
+                        failed_assertions=["turn_unclosed"],
+                        primary_reason="turn_unclosed",
+                        reemit_attempted=False,
+                        reemit_succeeded=False,
+                        fallback_used=True,
+                        rescued_by_parser=False,
+                        discarded_draft_chars=0,
+                        raw_output_chars=len("".join(final_round_raw_parts)),
+                        opened_line_reclassified_chars=0,
+                        status_after="unclosed",
+                        stats_dir=effective_stats_dir,
+                        now_utc=last_round_now_utc,
+                    )
+                except Exception:
+                    pass
         else:
-            emotion_outcome = "neither"
-            raw_turn_output = "".join(final_round_raw_parts)
-            emo_staged = stage_raw_model_output(
-                turn_id,
-                raw_output=raw_turn_output,
-                source="turn:emotion_fallback",
-                chip_id=tier.chip_id,
-                model=actual_model,
-                meta={
-                    "outcome": emotion_outcome,
-                    "tag_error": inline_err or "missing_emotion_tag",
-                    "start_raw": turn_opened_raw,
-                    "start_error": opened_err,
-                    "session_id": session_id,
-                },
-                logs_dir=effective_logs_dir,
-                now_utc=clock_fn(),
+            inline_label, inline_reason, inline_err = parser.extract_validated_emotion(
+                allowed_emotions.keys()
             )
-            log_apply_failure_with_raw(
-                staged_path=emo_staged,
-                tick_id=turn_id,
-                category="emotion",
-                message=(
-                    f"Turn inline emotion tag fallback [outcome=neither] "
-                    f"(end={inline_err or 'missing'}; start={opened_err or 'missing'})"
-                ),
-                error=inline_err or "missing_emotion_tag",
-                raw_output=raw_turn_output,
-                source="turn:emotion_fallback",
-                chip_id=tier.chip_id,
-                model=actual_model,
-                meta={
-                    "outcome": emotion_outcome,
-                    "start_raw": turn_opened_raw,
-                    "start_error": opened_err,
-                    "session_id": session_id,
-                },
-                logs_dir=effective_logs_dir,
-                now_utc=clock_fn(),
+            opened_label, opened_err = validate_opened_emotion(
+                turn_opened_raw,
+                allowed_emotions.keys(),
             )
-            stance_summary = load_stance_summary(
-                shelf_dir=shelf_dir,
-                companion_cfg_path=companion_cfg_path,
-            )
-            classification = classify_emotion(
-                last_user_prompt,
-                visible_reply,
-                stance_summary=stance_summary,
-                client=llm,
-                models_cfg=cfg,
-                companion_name=shelf.companion_name,
-                speaker_display_name=active_speaker.display_name,
-                emotion_descriptions=allowed_emotions,
-                stats_dir=effective_stats_dir,
-                session_id=session_id,
-                turn_id=turn_id,
-                now_utc=clock_fn(),
-            )
-            settled_emotion = classification.emotion
-            settled_emotion_reason = f"Fallback classifier used ({inline_err or 'missing_emotion_tag'})."
-            settled_emotion_source = "fallback"
-            log_companion_event(
-                category="emotion_format",
-                level="warning",
-                message=(
-                    f"[{turn_id}] Turn emotion end-tag miss: neither "
-                    f"(fallback={settled_emotion}; end={inline_err or 'missing_emotion_tag'}; "
-                    f"applied_adjustment=0.0)"
-                ),
-                detail={
-                    "turn_id": turn_id,
-                    "session_id": session_id,
-                    "chip_id": tier.chip_id,
-                    "model": actual_model,
-                    "outcome": emotion_outcome,
-                    "settled_emotion": settled_emotion,
-                    "emotion_source": settled_emotion_source,
-                    "end_emotion": "",
-                    "end_error": inline_err or "missing_emotion_tag",
-                    "start_emotion": "",
-                    "opened_emotion": "",
-                    "applied_adjustment": 0.0,
-                    "start_present": False,
-                    "revised": False,
-                },
-                logs_dir=effective_logs_dir,
-                now_utc=last_round_now_utc,
-            )
+            if inline_label is not None:
+                emotion_outcome = "both_present" if opened_label is not None else "end_only"
+                settled_emotion = inline_label
+                settled_emotion_reason = inline_reason
+                settled_emotion_source = "inline"
+                emotion_revised = bool(opened_label is not None and opened_label != inline_label)
+                rev_note = (
+                    f"{inline_label} (started {opened_label})"
+                    if emotion_revised
+                    else inline_label
+                )
+                log_companion_event(
+                    category="emotion",
+                    level="info",
+                    message=f"[{turn_id}] Turn emotion settled: {emotion_outcome} ({rev_note})",
+                    detail={
+                        "turn_id": turn_id,
+                        "session_id": session_id,
+                        "chip_id": tier.chip_id,
+                        "model": actual_model,
+                        "outcome": emotion_outcome,
+                        "settled_emotion": settled_emotion,
+                        "emotion_source": settled_emotion_source,
+                        "end_emotion": inline_label,
+                        "start_emotion": opened_label or "",
+                        "start_present": opened_label is not None,
+                        "start_raw": turn_opened_raw,
+                        "start_error": opened_err if turn_opened_raw and opened_label is None else "",
+                        "revised": emotion_revised,
+                    },
+                    logs_dir=effective_logs_dir,
+                    now_utc=last_round_now_utc,
+                )
+            elif opened_label is not None:
+                emotion_outcome = "start_only"
+                settled_emotion = opened_label
+                settled_emotion_reason = (
+                    f"Start tag sample used (end tag absent/unparsed: "
+                    f"{inline_err or 'missing_emotion_tag'})."
+                )
+                settled_emotion_source = "start_only"
+                raw_turn_output = "".join(final_round_raw_parts)
+                start_staged = stage_raw_model_output(
+                    turn_id,
+                    raw_output=raw_turn_output,
+                    source="turn:emotion_start_only",
+                    chip_id=tier.chip_id,
+                    model=actual_model,
+                    meta={
+                        "outcome": emotion_outcome,
+                        "start_emotion": opened_label,
+                        "tag_error": inline_err or "missing_emotion_tag",
+                        "session_id": session_id,
+                    },
+                    logs_dir=effective_logs_dir,
+                    now_utc=last_round_now_utc,
+                )
+                start_retained = promote_failed_raw_output(
+                    start_staged,
+                    tick_id=turn_id,
+                    error=inline_err or "missing_emotion_tag",
+                    raw_output=raw_turn_output,
+                    source="turn:emotion_start_only",
+                    chip_id=tier.chip_id,
+                    model=actual_model,
+                    meta={
+                        "outcome": emotion_outcome,
+                        "start_emotion": opened_label,
+                        "session_id": session_id,
+                    },
+                    logs_dir=effective_logs_dir,
+                    now_utc=last_round_now_utc,
+                )
+                log_companion_event(
+                    category="emotion_format",
+                    level="warning",
+                    message=(
+                        f"[{turn_id}] Turn emotion end-tag miss: start_only "
+                        f"(opened={opened_label}; end={inline_err or 'missing_emotion_tag'}; "
+                        f"applied_adjustment=0.0) | raw_log={start_retained}"
+                    ),
+                    detail={
+                        "turn_id": turn_id,
+                        "session_id": session_id,
+                        "chip_id": tier.chip_id,
+                        "model": actual_model,
+                        "outcome": emotion_outcome,
+                        "settled_emotion": settled_emotion,
+                        "emotion_source": settled_emotion_source,
+                        "end_emotion": "",
+                        "end_error": inline_err or "missing_emotion_tag",
+                        "start_emotion": opened_label,
+                        "opened_emotion": opened_label,
+                        "applied_adjustment": 0.0,
+                        "start_present": True,
+                        "revised": False,
+                        "raw_log_path": str(start_retained),
+                    },
+                    logs_dir=effective_logs_dir,
+                    now_utc=last_round_now_utc,
+                )
+            else:
+                emotion_outcome = "neither"
+                raw_turn_output = "".join(final_round_raw_parts)
+                emo_staged = stage_raw_model_output(
+                    turn_id,
+                    raw_output=raw_turn_output,
+                    source="turn:emotion_fallback",
+                    chip_id=tier.chip_id,
+                    model=actual_model,
+                    meta={
+                        "outcome": emotion_outcome,
+                        "tag_error": inline_err or "missing_emotion_tag",
+                        "start_raw": turn_opened_raw,
+                        "start_error": opened_err,
+                        "session_id": session_id,
+                    },
+                    logs_dir=effective_logs_dir,
+                    now_utc=clock_fn(),
+                )
+                log_apply_failure_with_raw(
+                    staged_path=emo_staged,
+                    tick_id=turn_id,
+                    category="emotion",
+                    message=(
+                        f"Turn inline emotion tag fallback [outcome=neither] "
+                        f"(end={inline_err or 'missing'}; start={opened_err or 'missing'})"
+                    ),
+                    error=inline_err or "missing_emotion_tag",
+                    raw_output=raw_turn_output,
+                    source="turn:emotion_fallback",
+                    chip_id=tier.chip_id,
+                    model=actual_model,
+                    meta={
+                        "outcome": emotion_outcome,
+                        "start_raw": turn_opened_raw,
+                        "start_error": opened_err,
+                        "session_id": session_id,
+                    },
+                    logs_dir=effective_logs_dir,
+                    now_utc=clock_fn(),
+                )
+                stance_summary = load_stance_summary(
+                    shelf_dir=shelf_dir,
+                    companion_cfg_path=companion_cfg_path,
+                )
+                classification = classify_emotion(
+                    last_user_prompt,
+                    visible_reply,
+                    stance_summary=stance_summary,
+                    client=llm,
+                    models_cfg=cfg,
+                    companion_name=shelf.companion_name,
+                    speaker_display_name=active_speaker.display_name,
+                    emotion_descriptions=allowed_emotions,
+                    stats_dir=effective_stats_dir,
+                    session_id=session_id,
+                    turn_id=turn_id,
+                    now_utc=clock_fn(),
+                )
+                settled_emotion = classification.emotion
+                settled_emotion_reason = f"Fallback classifier used ({inline_err or 'missing_emotion_tag'})."
+                settled_emotion_source = "fallback"
+                log_companion_event(
+                    category="emotion_format",
+                    level="warning",
+                    message=(
+                        f"[{turn_id}] Turn emotion end-tag miss: neither "
+                        f"(fallback={settled_emotion}; end={inline_err or 'missing_emotion_tag'}; "
+                        f"applied_adjustment=0.0)"
+                    ),
+                    detail={
+                        "turn_id": turn_id,
+                        "session_id": session_id,
+                        "chip_id": tier.chip_id,
+                        "model": actual_model,
+                        "outcome": emotion_outcome,
+                        "settled_emotion": settled_emotion,
+                        "emotion_source": settled_emotion_source,
+                        "end_emotion": "",
+                        "end_error": inline_err or "missing_emotion_tag",
+                        "start_emotion": "",
+                        "opened_emotion": "",
+                        "applied_adjustment": 0.0,
+                        "start_present": False,
+                        "revised": False,
+                    },
+                    logs_dir=effective_logs_dir,
+                    now_utc=last_round_now_utc,
+                )
 
         emotion_display = format_emotion_display(
             settled_emotion,

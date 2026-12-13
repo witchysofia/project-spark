@@ -500,7 +500,7 @@ def compute_turn_salience(
     score = 0.38 if is_external else 0.50
     src = (emotion_source or "").strip().lower()
     emo = (emotion or "").strip().lower()
-    if src == "inline" and emo and emo != "neutral":
+    if src in ("inline", "tool_close") and emo and emo != "neutral":
         score += INLINE_NON_NEUTRAL_EMOTION_BONUS
 
     if used_memory_or_write_tool:
@@ -1930,7 +1930,7 @@ def _insert_embedded_stm_turn(
         is_external=False,
     )
     if (
-        emo_src == "inline"
+        emo_src in ("inline", "tool_close")
         and emo
         and emo != "neutral"
         and known_emotion_labels is not None
