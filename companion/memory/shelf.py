@@ -520,7 +520,7 @@ def update_emotions_shelf(
     b_root = Path(backups_dir) if backups_dir is not None else (get_data_dir() / "backups")
     backup_path_str = ""
     if emo_path.is_file():
-        bdir = b_root / "shelf_emotions"
+        bdir = b_root / "shelf" / "emotions"
         bdir.mkdir(parents=True, exist_ok=True)
         bpath = bdir / f"{ts_dt.strftime('%Y%m%d_%H%M%SZ')}_{cid}.md"
         _atomic_write_shelf_text(bpath, before_text)

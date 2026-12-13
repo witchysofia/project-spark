@@ -17,6 +17,7 @@ on demand via the `read_changelog` tool.
 from __future__ import annotations
 
 import datetime as dt
+import difflib
 import hashlib
 import json
 import os
@@ -139,6 +140,8 @@ def _empty_store() -> dict[str, Any]:
         "config_hashes": {},
         "config_snapshots": {},
         "shelf_hashes": {},
+        "shelf_snapshots": {},
+        "shelf_transition_seq": 0,
         "events": [],
     }
 
@@ -157,6 +160,8 @@ def _load_store(path: Path) -> dict[str, Any]:
         "config_hashes": dict(raw.get("config_hashes") or {}),
         "config_snapshots": dict(raw.get("config_snapshots") or {}),
         "shelf_hashes": dict(raw.get("shelf_hashes") or {}),
+        "shelf_snapshots": dict(raw.get("shelf_snapshots") or {}),
+        "shelf_transition_seq": int(raw.get("shelf_transition_seq") or 0),
         "events": list(raw.get("events") or []),
     }
 
@@ -646,11 +651,14 @@ def refresh_shelf_hash(
     path = resolve_changelog_path(changelog_path)
     store = _load_store(path)
     hashes = dict(store.get("shelf_hashes") or {})
+    snapshots = dict(store.get("shelf_snapshots") or {})
     digest = _hash_shelf_text(content)
-    if hashes.get(fname) == digest and path.is_file():
+    if hashes.get(fname) == digest and snapshots.get(fname) == content and path.is_file():
         return
     hashes[fname] = digest
+    snapshots[fname] = content
     store["shelf_hashes"] = hashes
+    store["shelf_snapshots"] = snapshots
     _atomic_write_json(path, store)
 
 
@@ -854,6 +862,8 @@ def sync_changelog(
     )
     if eff_shelf_dir.is_dir():
         shelf_hashes = dict(store.get("shelf_hashes") or {})
+        shelf_snapshots = dict(store.get("shelf_snapshots") or {})
+        transition_seq = int(store.get("shelf_transition_seq") or 0)
         for sname in _TRACKED_SHELF_FILES:
             spath = eff_shelf_dir / sname
             if not spath.is_file():
@@ -865,27 +875,62 @@ def sync_changelog(
             digest = _hash_shelf_text(raw_text)
             prior_hash = shelf_hashes.get(sname)
             if prior_hash is None:
+                # Baseline adoption: capture BOTH hash and snapshot so the very first change
+                # after baseline produces a real unified diff (`sug_5f52b4fb9ed1` + `rev_91decf49`).
                 shelf_hashes[sname] = digest
+                shelf_snapshots[sname] = raw_text
                 changed = True
             elif prior_hash != digest:
+                prior_snap = shelf_snapshots.get(sname)
+                details_list: list[str] = [
+                    "observed via shelf hash mismatch during sync_changelog "
+                    "(cause unattributed: could be direct disk edit, restore, migration, or interrupted write)",
+                    f"prior_sha256_prefix: {prior_hash[:12]}",
+                    f"sha256_prefix: {digest[:12]}",
+                ]
+                if isinstance(prior_snap, str):
+                    udiff = list(
+                        difflib.unified_diff(
+                            prior_snap.splitlines(),
+                            raw_text.splitlines(),
+                            fromfile=f"data/shelf/{sname} (prior)",
+                            tofile=f"data/shelf/{sname} (observed)",
+                            n=2,
+                            lineterm="",
+                        )
+                    )
+                    if udiff:
+                        max_diff_lines = 40
+                        details_list.extend(udiff[:max_diff_lines])
+                        if len(udiff) > max_diff_lines:
+                            details_list.append(
+                                f"... (+{len(udiff) - max_diff_lines} more diff lines omitted)"
+                            )
+                else:
+                    details_list.append("diff_unavailable: no prior snapshot mirrored before this edit")
+
+                transition_seq += 1
                 ev = ChangelogEvent(
-                    id=f"shelf:{Path(sname).stem}:ext:{digest[:10]}",
+                    id=f"shelf:{Path(sname).stem}:ext:{prior_hash[:6]}-{digest[:6]}-{transition_seq}",
                     timestamp_utc=now_iso,
                     source="shelf_external",
                     title=f"data/shelf/{sname} content changed without a matching logged write",
-                    details=(
-                        "observed via shelf hash mismatch during sync_changelog "
-                        "(cause unattributed: could be direct disk edit, restore, migration, or interrupted write)",
-                        f"sha256_prefix: {digest[:12]}",
-                    ),
+                    details=tuple(details_list),
                 )
                 if ev.id not in existing_ids:
                     store["events"].append(ev.to_dict())
                     existing_ids.add(ev.id)
                     added_events.append(ev)
                 shelf_hashes[sname] = digest
+                shelf_snapshots[sname] = raw_text
+                changed = True
+            elif sname not in shelf_snapshots:
+                # Backfill snapshot lazily for previously hashed baseline files so future edits have a diff.
+                shelf_snapshots[sname] = raw_text
                 changed = True
         store["shelf_hashes"] = shelf_hashes
+        store["shelf_snapshots"] = shelf_snapshots
+        store["shelf_transition_seq"] = transition_seq
 
     if changed or not path.is_file():
         _atomic_write_json(path, store)

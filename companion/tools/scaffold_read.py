@@ -47,6 +47,7 @@ ALLOWED_READ_ROOTS: tuple[str, ...] = (
     "docs/future_implementations",
     "data/library",
     "data/shelf",
+    "data/backups/shelf",
     "data/test_runs",
 )
 
@@ -54,6 +55,7 @@ ENTITY_SCOPED_READ_ROOTS: tuple[str, ...] = (
     "config",
     "data/library",
     "data/shelf",
+    "data/backups/shelf",
 )
 
 # Strictly `config` ONLY may fall back to house-root `config/` in multi-entity mode
@@ -122,6 +124,11 @@ def _matches_denied_prefix(rel_posix: str) -> bool:
     segments = low.split("/")
     if any(seg == ".git" or seg == ".env" or seg.startswith(".env.") for seg in segments):
         return True
+    # Narrow carve-out (`sug_5f52b4fb9ed1`): entity-scoped `data/backups/shelf/` is readable
+    # so residents can inspect prior shelf file backups while ALL sibling `data/backups/*`
+    # (Tier 2 snapshots, person cards, etc.) remain strictly denied.
+    if low == "data/backups/shelf" or low.startswith("data/backups/shelf/"):
+        return False
     for pref in DENIED_PATH_PREFIXES:
         p = pref.lower().rstrip("/")
         if low == p or low.startswith(p + "/"):

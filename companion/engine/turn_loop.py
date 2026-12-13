@@ -1020,6 +1020,7 @@ def _check_anchor_hashes(
     turns_con: sqlite3.Connection,
     *,
     shelf_dir: str | Path | None = None,
+    baselined_out: list[str] | None = None,
 ) -> str:
     """Hash protected identity anchors at turn start against `turns.sqlite -> meta`."""
     base_dir = resolve_shelf_dir(shelf_dir)
@@ -1035,6 +1036,8 @@ def _check_anchor_hashes(
         prior = get_meta(turns_con, meta_key)
         if prior is None:
             set_meta(turns_con, meta_key, digest)
+            if baselined_out is not None:
+                baselined_out.append(f"{filename} ({digest[:12]})")
         elif prior != digest:
             set_meta(turns_con, meta_key, digest)
             changed.append(filename)
@@ -1160,6 +1163,8 @@ def _build_runtime_inventory(
     matched_cues: Sequence[Any] = (),
     cue_telemetry: dict[str, Any] | None = None,
     vectors_db_path: str | Path | None = None,
+    anchor_baseline_adopted: Sequence[str] = (),
+    changelog_sync_error: str = "",
 ) -> str:
     """Build a `[RUNTIME INVENTORY]` snapshot (measured once at turn start in Block 3)."""
     utc_dt = (
@@ -1473,6 +1478,12 @@ def _build_runtime_inventory(
                     lines.append("maintenance_write_failures: none")
             except Exception as exc:
                 lines.append(f"maintenance_write_failures: unknown [error={type(exc).__name__}]")
+        if anchor_baseline_adopted:
+            lines.append(
+                f"anchor_baseline_adopted (first observation): {', '.join(anchor_baseline_adopted)}"
+            )
+        if changelog_sync_error:
+            lines.append(f"changelog_sync: failed [error={changelog_sync_error}]")
         try:
             eff_b_state_path = (
                 Path(browser_state_path)
@@ -3499,11 +3510,17 @@ def run_turn(
             library_dir=library_dir,
         )
 
-        anchor_notice = _check_anchor_hashes(turns_con, shelf_dir=shelf_dir)
+        anchor_baselined: list[str] = []
+        anchor_notice = _check_anchor_hashes(
+            turns_con,
+            shelf_dir=shelf_dir,
+            baselined_out=anchor_baselined,
+        )
 
         # Primary turns only: sync/read unseen measured deploy/config changelog events.
         unseen_changelog_ids: list[str] = []
         changelog_block = ""
+        changelog_sync_err = ""
         if active_speaker.is_primary:
             if turns_db_path is None or repo_dir is not None:
                 try:
@@ -3512,8 +3529,16 @@ def run_turn(
                         repo_dir=repo_dir,
                         now_utc=turn_now_utc,
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    changelog_sync_err = type(exc).__name__
+                    log_companion_event(
+                        category="changelog",
+                        level="warning",
+                        message=f"sync_changelog failed on turn start ({type(exc).__name__}): {exc}",
+                        detail={"turn_id": turn_id, "error_class": type(exc).__name__},
+                        logs_dir=effective_logs_dir,
+                        now_utc=turn_now_utc,
+                    )
             unseen_events = get_unseen_changelog_events(
                 turns_con,
                 changelog_path=effective_changelog_path,
@@ -4020,6 +4045,8 @@ def run_turn(
             matched_cues=matched_cues,
             cue_telemetry=cue_telemetry,
             vectors_db_path=effective_vectors_db_path,
+            anchor_baseline_adopted=anchor_baselined,
+            changelog_sync_error=changelog_sync_err,
         )
 
         # Log native_thinking_debug state initialization / transitions with turn_id (`sug_8de7196616dd`).

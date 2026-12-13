@@ -1705,9 +1705,13 @@ def _write_out_of_band_backup(
     backups_dir: str | Path | None,
     ext: str = "json",
 ) -> Path:
-    """Save a pristine pre-promotion backup copy strictly outside companion tools."""
+    """Save a pristine pre-promotion backup copy (shelf `.md` backups unified under `data/backups/shelf/<stem>/`)."""
     ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d_%H%M%SZ")
-    bdir = resolve_backups_dir(backups_dir) / block_id
+    if ext == "md":
+        stem = block_id[len("shelf_") :] if block_id.startswith("shelf_") else block_id
+        bdir = resolve_backups_dir(backups_dir) / "shelf" / stem
+    else:
+        bdir = resolve_backups_dir(backups_dir) / block_id
     bdir.mkdir(parents=True, exist_ok=True)
     backup_path = bdir / f"{ts}_{draft_id}.{ext}"
     _atomic_write_text(backup_path, original_content)
