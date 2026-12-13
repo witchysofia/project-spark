@@ -356,3 +356,69 @@ def test_runtime_inventory_renders_cap_state_and_maintenance_failures_primary_on
         assert "maintenance_write_failures" not in guest_inv
     finally:
         turns_con.close()
+
+
+def test_runtime_inventory_guarantees_presence_and_fails_loudly_with_class_name_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression test for `obj_284182556c5b` (Morgana's design objection)."""
+    lib_dir = materialize_starter_library(tmp_path / "library")
+    shelf_dir = materialize_starter_shelf(tmp_path / "shelf")
+    shelf = load_shelf(shelf_dir=shelf_dir)
+    turns_con = open_turns_db(tmp_path / "turns.sqlite")
+    primary = SpeakerIdentity(username="sofia", display_name="Sofia", is_primary=True)
+
+    try:
+        # 1. Clean state guarantees explicit `: none` presence on primary turns.
+        inv_clean = _build_runtime_inventory(
+            now_utc=dt.datetime(2026, 12, 13, 2, 30, tzinfo=dt.timezone.utc),
+            active_tools=[],
+            shelf=shelf,
+            chip_id="deepseek-flash",
+            model="deepseek-chat",
+            speaker=primary,
+            block_filter=lambda _: True,
+            turns_con=turns_con,
+            library_dir=lib_dir,
+            drafts_dir=tmp_path / "drafts",
+            suggestions_dir=tmp_path / "suggestions",
+            carryover_path=tmp_path / "carryover.json",
+            scheduled_knocks_path=tmp_path / "knocks.json",
+        )
+        assert "blocks_at_cap (state, not defect): none" in inv_clean
+        assert "maintenance_write_failures: none" in inv_clean
+
+        # 2. Injected exceptions emit class name ONLY — never message text or tracebacks.
+        import companion.engine.reflection as refl_mod
+        import companion.memory.library as lib_mod
+
+        def _boom_blocks(*args, **kwargs):
+            raise RuntimeError("SECRET_SMUGGLED_PAYLOAD_123")
+
+        def _boom_maint(*args, **kwargs):
+            raise ValueError("SMUGGLED_MALFORMED_RECORD_456")
+
+        monkeypatch.setattr(lib_mod, "list_library_blocks_safe", _boom_blocks)
+        monkeypatch.setattr(refl_mod, "load_block_maintenance_outcomes", _boom_maint)
+
+        inv_err = _build_runtime_inventory(
+            now_utc=dt.datetime(2026, 12, 13, 2, 31, tzinfo=dt.timezone.utc),
+            active_tools=[],
+            shelf=shelf,
+            chip_id="deepseek-flash",
+            model="deepseek-chat",
+            speaker=primary,
+            block_filter=lambda _: True,
+            turns_con=turns_con,
+            library_dir=lib_dir,
+            drafts_dir=tmp_path / "drafts",
+            suggestions_dir=tmp_path / "suggestions",
+            carryover_path=tmp_path / "carryover.json",
+            scheduled_knocks_path=tmp_path / "knocks.json",
+        )
+        assert "blocks_at_cap: unknown [error=RuntimeError]" in inv_err
+        assert "maintenance_write_failures: unknown [error=ValueError]" in inv_err
+        assert "SECRET_SMUGGLED_PAYLOAD_123" not in inv_err
+        assert "SMUGGLED_MALFORMED_RECORD_456" not in inv_err
+    finally:
+        turns_con.close()

@@ -1384,7 +1384,9 @@ def _build_runtime_inventory(
                         )
             except Exception:
                 lines.append("library_pointers: unavailable")
-        # Neutral per-block cap state + loud maintenance write failures (`sug_db0b38bd8490`)
+        # Neutral per-block cap state + loud maintenance write failures (`sug_db0b38bd8490`,
+        # `obj_284182556c5b`): guaranteed-presence lines on primary turns so absence can NEVER
+        # be misread as healthy; exceptions emit class name ONLY (zero message/traceback text).
         try:
             from companion.memory.library import is_valid_person_block_id, list_library_blocks_safe
             from companion.memory.people import MAX_ACTIVE_PERSON_CLAIMS
@@ -1418,9 +1420,13 @@ def _build_runtime_inventory(
                         at_cap_items.append(f"{blk.id} {active_n}/{s_cap}")
             if at_cap_items:
                 lines.append(f"blocks_at_cap (state, not defect): {', '.join(at_cap_items)}")
-        except Exception:
-            pass
-        if turns_con is not None:
+            else:
+                lines.append("blocks_at_cap (state, not defect): none")
+        except Exception as exc:
+            lines.append(f"blocks_at_cap: unknown [error={type(exc).__name__}]")
+        if turns_con is None:
+            lines.append("maintenance_write_failures: unavailable [no_turns_db]")
+        else:
             try:
                 from companion.engine.reflection import load_block_maintenance_outcomes
 
@@ -1463,8 +1469,10 @@ def _build_runtime_inventory(
                     fail_parts.append(f"{blk_key} ({head}{tail})")
                 if fail_parts:
                     lines.append(f"maintenance_write_failures: {'; '.join(fail_parts)}")
-            except Exception:
-                pass
+                else:
+                    lines.append("maintenance_write_failures: none")
+            except Exception as exc:
+                lines.append(f"maintenance_write_failures: unknown [error={type(exc).__name__}]")
         try:
             eff_b_state_path = (
                 Path(browser_state_path)
