@@ -222,6 +222,7 @@ from companion.memory.suggestions import (
     VALID_PARTICIPATION_PREFS,
     VALID_SUGGESTION_CLASSES,
     accept_paused_suggestion_review,
+    create_host_suggestion,
     list_house_review_entities,
     list_suggestions,
     request_suggestion_review,
@@ -2919,10 +2920,15 @@ def _suggestions_drawer_context(
         filtered_responded = [s for s in all_items if s.get("status") != "open"][:15]
 
     all_open_unfiltered = list_suggestions(status="open", include_house_shared=True)
+    open_counts_by_class = {
+        cls: sum(1 for s in all_open_unfiltered if s.get("class") == cls)
+        for cls in ("defect", "improvement", "unsure")
+    }
     return {
         "open_suggestions": filtered_open,
         "responded_suggestions": filtered_responded,
         "triage_summary": summarize_suggestion_triage(),
+        "open_counts_by_class": open_counts_by_class,
         "house_entities": list_house_review_entities(),
         "shared_open_count": sum(1 for s in all_open_unfiltered if s.get("shared_visibility")),
         "paused_for_host_count": sum(
@@ -2951,6 +2957,50 @@ def drawer_suggestions_view(request: HttpRequest) -> HttpResponse:
             pref_filter=pref_filter,
             scope_filter=scope_filter,
         ),
+    )
+
+
+@login_required
+@require_primary_user
+@require_POST
+def create_suggestion_view(request: HttpRequest) -> HttpResponse:
+    notice = ""
+    error = ""
+    title = (request.POST.get("title") or "").strip()
+    body = (request.POST.get("suggestion") or "").strip()
+    rationale = (request.POST.get("rationale") or "").strip()
+    suggestion_class = (request.POST.get("suggestion_class") or "improvement").strip().lower()
+    shared_visibility = (request.POST.get("shared_visibility") or "").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
+    request_review_from = (request.POST.get("request_review_from") or "").strip()
+    request_note = (request.POST.get("request_note") or "").strip()
+    try:
+        res = create_host_suggestion(
+            title=title,
+            suggestion=body,
+            rationale=rationale,
+            suggestion_class=suggestion_class,
+            shared_visibility=shared_visibility,
+            request_review_from=request_review_from,
+            request_note=request_note,
+        )
+        req = res.get("review_request") or {}
+        if req:
+            t_name = req.get("target_display_name") or req.get("target_slug") or request_review_from
+            notice = f"Created suggestion {res['suggestion_id']} and requested review from {t_name}."
+        else:
+            notice = f"Created suggestion {res['suggestion_id']}."
+    except (ValueError, PermissionError) as exc:
+        error = str(exc)
+
+    return render(
+        request,
+        "companion/partials/_drawer_suggestions.html",
+        _suggestions_drawer_context(notice=notice, error=error),
     )
 
 

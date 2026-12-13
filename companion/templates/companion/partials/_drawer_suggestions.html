@@ -5,12 +5,85 @@
 </div>
 
 <p style="margin: 0; font-size: 0.8rem; color: var(--text-muted);">
-  Constructive ideas crafted by residents in <code>data/suggestions/</code>,
+  Constructive ideas in <code>data/suggestions/</code> crafted by residents or by you,
   tagged by class (<code>defect</code> / <code>improvement</code> / <code>unsure</code>),
-  participation preference (<code>wants_review</code> / <code>trusts_judgment</code>),
-  and optional house <code>shared_visibility</code> or targeted review requests
+  optional house <code>shared_visibility</code>, and targeted review requests
   (append-only review notes; original text is never modified).
 </p>
+
+<details class="card" style="padding: 8px 10px; margin-top: 8px;">
+  <summary style="cursor: pointer; font-weight: 600; font-size: 0.84rem;">
+    + New Suggestion (by you)
+  </summary>
+  <form
+    method="post"
+    action="{% room_url 'create_suggestion' %}"
+    hx-post="{% room_url 'create_suggestion' %}"
+    hx-target="#drawer-content"
+    hx-swap="innerHTML"
+    style="display: flex; flex-direction: column; gap: 6px; margin-top: 8px;"
+  >
+    {% csrf_token %}
+    <div style="display: flex; flex-wrap: wrap; gap: 6px; align-items: center;">
+      <input
+        type="text"
+        name="title"
+        class="composer-input"
+        style="flex: 1; min-width: 180px;"
+        maxlength="140"
+        placeholder="Short title for your suggestion..."
+        required
+      />
+      <select name="suggestion_class" class="tier-select" aria-label="Suggestion class">
+        <option value="improvement" selected>improvement</option>
+        <option value="defect">defect</option>
+        <option value="unsure">unsure</option>
+      </select>
+    </div>
+    <textarea
+      name="suggestion"
+      class="composer-input"
+      rows="3"
+      placeholder="Describe your idea, defect, or question clearly..."
+      required
+    ></textarea>
+    <textarea
+      name="rationale"
+      class="composer-input"
+      rows="2"
+      placeholder="Optional rationale (why this matters or what it affects)..."
+    ></textarea>
+    <div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 0.8rem;">
+      <label style="display: inline-flex; align-items: center; gap: 5px; cursor: pointer;">
+        <input type="checkbox" name="shared_visibility" value="true" />
+        <span>Share with all residents (<code>shared_visibility</code>)</span>
+      </label>
+      <div style="display: inline-flex; align-items: center; gap: 6px;">
+        <label for="create-sug-review-target" style="color: var(--text-muted);">
+          Request review from:
+        </label>
+        <select id="create-sug-review-target" name="request_review_from" class="tier-select">
+          <option value="">(None right now)</option>
+          {% for ent in house_entities %}
+          <option value="{{ ent.slug }}">{{ ent.display_name }} ({{ ent.slug }})</option>
+          {% endfor %}
+        </select>
+      </div>
+    </div>
+    <input
+      type="text"
+      name="request_note"
+      class="composer-input"
+      maxlength="1000"
+      placeholder="Optional review request note (only used if a resident is selected above)..."
+    />
+    <div class="card-actions">
+      <button type="submit" class="btn btn-primary btn-small">
+        Create Suggestion
+      </button>
+    </div>
+  </form>
+</details>
 
 {% if triage_summary %}
 <div class="card" style="padding: 8px 10px; font-size: 0.78rem;">
@@ -22,6 +95,9 @@
     {% endif %}
     {% if triage_summary.overall_preference_held_rate is not None %}
       <span class="badge">pref held: {% widthratio triage_summary.overall_preference_held_rate 1 100 %}%</span>
+    {% endif %}
+    {% if triage_summary.host_authored_count %}
+      <span class="badge">host: {{ triage_summary.host_authored_count }}</span>
     {% endif %}
     {% if triage_summary.legacy_unclassified_count %}
       <span class="badge">legacy: {{ triage_summary.legacy_unclassified_count }}</span>
@@ -41,21 +117,21 @@
       hx-get="{% room_url 'drawer_suggestions' %}?class=defect"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
-    >Defect ({{ triage_summary.by_class.defect.open }})</button>
+    >Defect ({{ open_counts_by_class.defect|default:0 }})</button>
     <button
       type="button"
       class="btn btn-small {% if active_class_filter == 'improvement' %}btn-primary{% endif %}"
       hx-get="{% room_url 'drawer_suggestions' %}?class=improvement"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
-    >Improvement ({{ triage_summary.by_class.improvement.open }})</button>
+    >Improvement ({{ open_counts_by_class.improvement|default:0 }})</button>
     <button
       type="button"
       class="btn btn-small {% if active_class_filter == 'unsure' %}btn-primary{% endif %}"
       hx-get="{% room_url 'drawer_suggestions' %}?class=unsure"
       hx-target="#drawer-content"
       hx-swap="innerHTML"
-    >Unsure ({{ triage_summary.by_class.unsure.open }})</button>
+    >Unsure ({{ open_counts_by_class.unsure|default:0 }})</button>
     <button
       type="button"
       class="btn btn-small {% if active_pref_filter == 'wants_review' %}btn-primary{% endif %}"
@@ -102,6 +178,9 @@
       <span>{{ sug.title }} ({{ sug.created_at_utc }})</span>
       {% if sug.author_display_name %}
         <span class="badge">by {{ sug.author_display_name }}</span>
+      {% endif %}
+      {% if sug.author_kind == 'host' %}
+        <span class="badge has-items">host</span>
       {% endif %}
       {% if sug.shared_visibility %}
         <span class="badge has-items" title="Visible to every resident in the house">shared</span>
@@ -308,6 +387,9 @@
       <span>{{ sug.title }} [{{ sug.status }}]</span>
       {% if sug.author_display_name %}
         <span class="badge">by {{ sug.author_display_name }}</span>
+      {% endif %}
+      {% if sug.author_kind == 'host' %}
+        <span class="badge has-items">host</span>
       {% endif %}
       {% if sug.shared_visibility %}
         <span class="badge has-items">shared</span>

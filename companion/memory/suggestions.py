@@ -493,14 +493,24 @@ def normalize_suggestion_record(
 
     # Cross-entity visibility & review metadata (safe defaults for legacy records)
     data["shared_visibility"] = bool(data.get("shared_visibility", False))
-    fallback_eid = str((owner_meta or {}).get("entity_id") or "").strip()
-    fallback_slug = str((owner_meta or {}).get("slug") or "").strip()
-    fallback_disp = str((owner_meta or {}).get("display_name") or fallback_slug).strip()
-    data["author_entity_id"] = str(data.get("author_entity_id") or fallback_eid).strip()
-    data["author_slug"] = str(data.get("author_slug") or fallback_slug).strip()
-    data["author_display_name"] = str(
-        data.get("author_display_name") or fallback_disp or data["author_slug"]
-    ).strip()
+    raw_author_kind = str(data.get("author_kind") or "entity").strip().lower()
+    author_kind = "host" if raw_author_kind == "host" else "entity"
+    data["author_kind"] = author_kind
+    if author_kind == "host":
+        data["author_entity_id"] = ""
+        data["author_slug"] = str(data.get("author_slug") or "primary_host").strip()
+        data["author_display_name"] = str(
+            data.get("author_display_name") or "Host"
+        ).strip()
+    else:
+        fallback_eid = str((owner_meta or {}).get("entity_id") or "").strip()
+        fallback_slug = str((owner_meta or {}).get("slug") or "").strip()
+        fallback_disp = str((owner_meta or {}).get("display_name") or fallback_slug).strip()
+        data["author_entity_id"] = str(data.get("author_entity_id") or fallback_eid).strip()
+        data["author_slug"] = str(data.get("author_slug") or fallback_slug).strip()
+        data["author_display_name"] = str(
+            data.get("author_display_name") or fallback_disp or data["author_slug"]
+        ).strip()
 
     raw_notes = data.get("review_notes")
     norm_notes: list[dict[str, Any]] = []
@@ -779,6 +789,7 @@ def file_suggestion(
         "participation_preference": clean_pref,
         "triage_reason": clean_triage_reason,
         "shared_visibility": bool(shared_visibility),
+        "author_kind": "entity",
         "author_entity_id": str(author_meta["entity_id"]),
         "author_slug": str(author_meta["slug"]),
         "author_display_name": str(author_meta["display_name"]),
@@ -807,6 +818,130 @@ def file_suggestion(
         if suggestions_dir is not None
         else Path(author_meta["suggestions_dir"])
     )
+    with _SUGGESTION_IO_LOCK:
+        out_dir.mkdir(parents=True, exist_ok=True)
+        _atomic_write_text(
+            out_dir / f"{sid}.json",
+            json.dumps(record, indent=2, ensure_ascii=False) + "\n",
+        )
+    return normalize_suggestion_record(record)
+
+
+def create_host_suggestion(
+    *,
+    title: str,
+    suggestion: str,
+    rationale: str = "",
+    suggestion_class: str = "improvement",
+    shared_visibility: bool = False,
+    request_review_from: str = "",
+    request_note: str = "",
+    author_display_name: str = "",
+    suggestions_dir: str | Path | None = None,
+    base_dir: str | Path | None = None,
+    companion_cfg: Any = None,
+    suggestion_id: str | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Create a constructive suggestion authored by the primary human host."""
+    clean_title = (title or "").strip()
+    if not clean_title:
+        raise ValueError("suggestion 'title' must be a non-empty string")
+    clean_suggestion = (suggestion or "").strip()
+    if not clean_suggestion:
+        raise ValueError("suggestion text must be a non-empty string")
+    clean_rationale = (rationale or "").strip()
+    clean_class = str(suggestion_class or "improvement").strip().lower()
+    if clean_class not in VALID_SUGGESTION_CLASSES:
+        raise ValueError(
+            f"invalid class {clean_class!r}; expected one of {sorted(VALID_SUGGESTION_CLASSES)}"
+        )
+    clean_req_note = _clean_multiline(
+        request_note, max_chars=MAX_REQUEST_NOTE_CHARS, field_name="request_note"
+    )
+
+    sid = suggestion_id or f"sug_{uuid.uuid4().hex[:12]}"
+    if not _SUGGESTION_ID_RE.fullmatch(sid):
+        raise ValueError(f"invalid suggestion_id: {sid!r}")
+
+    primary_uname, primary_dname = _resolve_primary_host_info(companion_cfg=companion_cfg)
+    host_slug = primary_uname or "primary_host"
+    host_disp = str(author_display_name or "").strip() or primary_dname or "Host"
+
+    now_dt = _now_utc_dt(now_utc)
+    ts_iso = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    initial_request: dict[str, Any] | None = None
+    initial_notes: list[dict[str, Any]] = []
+    clean_target = str(request_review_from or "").strip()
+    if clean_target:
+        resolved = _resolve_review_target(
+            clean_target,
+            allow_host=False,
+            base_dir=base_dir,
+            suggestions_dir=suggestions_dir,
+            companion_cfg=companion_cfg,
+        )
+        initial_request = {
+            "target_kind": resolved["target_kind"],
+            "target_entity_id": resolved["target_entity_id"],
+            "target_slug": resolved["target_slug"],
+            "target_display_name": resolved["target_display_name"],
+            "requested_by_kind": "host",
+            "requested_by_entity_id": "",
+            "requested_by_slug": host_slug,
+            "requested_by_display_name": host_disp,
+            "request_note": clean_req_note,
+            "requested_at_utc": ts_iso,
+            "round_number": 0,
+        }
+        if clean_req_note:
+            initial_notes.append(
+                {
+                    "note_id": f"rev_{uuid.uuid4().hex[:8]}",
+                    "kind": "review_request",
+                    "author_kind": "host",
+                    "author_slug": host_slug,
+                    "author_entity_id": "",
+                    "author_display_name": host_disp,
+                    "note": clean_req_note,
+                    "created_at_utc": ts_iso,
+                    "round_number": 0,
+                    "next_review_target": resolved["target_slug"],
+                    "next_review_target_display": resolved["target_display_name"],
+                }
+            )
+
+    record: dict[str, Any] = {
+        "suggestion_id": sid,
+        "status": "open",
+        "title": clean_title,
+        "suggestion": clean_suggestion,
+        "rationale": clean_rationale,
+        "class": clean_class,
+        "participation_preference": "",
+        "triage_reason": "",
+        "shared_visibility": bool(shared_visibility),
+        "author_kind": "host",
+        "author_entity_id": "",
+        "author_slug": host_slug,
+        "author_display_name": host_disp,
+        "created_at": now_dt.timestamp(),
+        "created_at_utc": ts_iso,
+        "sofia_response": "",
+        "responded_at": None,
+        "responded_at_utc": None,
+        "preference_held": None,
+        "outcome_note": "",
+        "review_notes": initial_notes,
+        "review_request": initial_request,
+        "review_rounds_used": 0,
+        "review_paused_for_host": False,
+        "web_tainted": False,
+        "taint_sources": [],
+    }
+
+    out_dir = resolve_suggestions_dir(suggestions_dir)
     with _SUGGESTION_IO_LOCK:
         out_dir.mkdir(parents=True, exist_ok=True)
         _atomic_write_text(
@@ -871,11 +1006,14 @@ def list_suggestions(
                 continue
 
             is_mine = (
-                path.parent.resolve() == Path(viewer_meta["suggestions_dir"]).resolve()
-                or _entity_identity_matches(
-                    viewer_meta=viewer_meta,
-                    entity_id=str(data.get("author_entity_id") or ""),
-                    slug=str(data.get("author_slug") or ""),
+                data.get("author_kind") != "host"
+                and (
+                    path.parent.resolve() == Path(viewer_meta["suggestions_dir"]).resolve()
+                    or _entity_identity_matches(
+                        viewer_meta=viewer_meta,
+                        entity_id=str(data.get("author_entity_id") or ""),
+                        slug=str(data.get("author_slug") or ""),
+                    )
                 )
             )
             awaiting_me = _is_awaiting_review_by_viewer(data, viewer_meta=viewer_meta)
@@ -1582,11 +1720,15 @@ def summarize_suggestion_triage(
 
     classified_total = 0
     legacy_unclassified = 0
+    host_authored_count = 0
     overall_wants_review = 0
     overall_held_true = 0
     overall_held_false = 0
 
     for item in items:
+        if item.get("author_kind") == "host":
+            host_authored_count += 1
+            continue
         cls = item["class"]
         pref = item["participation_preference"]
         held = item["preference_held"]
@@ -1631,6 +1773,7 @@ def summarize_suggestion_triage(
         "total_suggestions": len(items),
         "classified_count": classified_total,
         "legacy_unclassified_count": legacy_unclassified,
+        "host_authored_count": host_authored_count,
         "overall_wants_review_rate": (
             round(overall_wants_review / classified_total, 4)
             if classified_total > 0
