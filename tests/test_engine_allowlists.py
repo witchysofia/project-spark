@@ -366,7 +366,11 @@ def test_exact_engine_tool_and_write_sink_allowlists_with_precommit_dryrun(
     # 1. Exact tool allowlist mounted on the engine's LLM call (independent of trigger!).
     assert len(client.mounted_tool_sets) >= 1
     mounted = client.mounted_tool_sets[0]
-    assert mounted == set(ALLOWED_TOOLS[engine_key])
+    expected_tools = set(ALLOWED_TOOLS[engine_key])
+    if engine_key == "reach_out":
+        # Shared store is disabled by default in isolated tests, so store_read/store_write stay unmounted.
+        expected_tools -= {"store_read", "store_write"}
+    assert mounted == expected_tools
     assert mounted.isdisjoint(INTERACTIVE_HOUSE_WRITE_TOOLS)
 
     # 2. Policy guard strictly rejects mounting any interactive house write tool on this engine.

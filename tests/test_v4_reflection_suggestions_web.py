@@ -1195,7 +1195,7 @@ class TestCueIndexNewBlocksSecondHandPeopleAndMenuStatus:
         original_cue_md = (shelf_dir / "cue_index.md").read_text(encoding="utf-8")
         promote_draft(cue_draft_id, drafts_dir=drafts_dir, shelf_dir=shelf_dir, backups_dir=backups_dir)
 
-        cue_backups = list((backups_dir / "cue_index").glob(f"*_{cue_draft_id}.md"))
+        cue_backups = list((backups_dir / "shelf" / "cue_index").glob(f"*_{cue_draft_id}.md"))
         assert len(cue_backups) == 1
         assert cue_backups[0].read_text(encoding="utf-8") == original_cue_md
 

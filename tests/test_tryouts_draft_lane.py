@@ -138,7 +138,7 @@ class TestTryoutsPendingDraftLane:
             assert promoted["status"] == "promoted"
             assert tryouts_path.read_text(encoding="utf-8") == new_text
 
-            backup_files = list((backups_dir / "tryouts").glob("*.md"))
+            backup_files = list((backups_dir / "shelf" / "tryouts").glob("*.md"))
             assert len(backup_files) == 1
             assert "Old criterion" in backup_files[0].read_text(encoding="utf-8")
 
