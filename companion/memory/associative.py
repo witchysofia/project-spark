@@ -376,6 +376,9 @@ def compute_topic_warmth_context(
     )
 
 
+DEFAULT_CANDIDATE_TRACE_TOP_N = 10
+
+
 @dataclass(frozen=True)
 class AssociativeRecallResult:
     """Structured output of pre-turn associative recall (shadow or active)."""
@@ -394,6 +397,7 @@ class AssociativeRecallResult:
     token_trimmed_count: int = 0
     dropped_count: int = 0
     query_vector: tuple[float, ...] = ()
+    candidate_trace: dict[str, Any] = field(default_factory=dict)
 
     @property
     def recalled_stm_ids(self) -> tuple[str, ...]:
@@ -658,6 +662,7 @@ def log_associative_shadow_event(
         "dropped_count": int(result.dropped_count),
         "gating_summary": dict(result.gating_summary),
         "flat_arm_comparison": dict(result.flat_arm_comparison),
+        "candidate_trace": dict(result.candidate_trace),
         "stm_recalled": [_compact_item(x) for x in result.stm_items],
         "ltm_recalled": [_compact_item(x) for x in result.ltm_items],
         "mistakes_recalled": [_compact_item(x) for x in result.mistake_items],
@@ -1316,6 +1321,7 @@ def recall_associative_memories(
         flat_stm: list[dict[str, Any]] = []
         gated_stm: list[dict[str, Any]] = []
         stm_gate_meta: dict[str, tuple[str, float]] = {}
+        stm_trace_candidates: list[dict[str, Any]] = []
 
         for row in visible_stm:
             src_turn = str(row.get("source_turn_id") or "")
@@ -1325,12 +1331,27 @@ def recall_associative_memories(
             if not rvec or len(rvec) != len(query_vec):
                 continue
             cos = cosine_similarity_unit(query_vec, rvec)
+            rid = str(row.get("id") or "")
+            src_kind = str(row.get("source_kind") or "turn").lower()
             if cos < min_cosine:
+                stm_trace_candidates.append(
+                    {
+                        "id": rid,
+                        "turn_id": src_turn,
+                        "kind": src_kind,
+                        "block_id": "",
+                        "cosine": round(float(cos), 4),
+                        "bio_score": None,
+                        "gate_tier": "below_min_cosine",
+                        "required_cosine": round(float(min_cosine), 4),
+                        "passed_min_cosine": False,
+                        "passed_gate_tier": False,
+                    }
+                )
                 continue
             created_at = float(row.get("created_at") or now_epoch)
             age_days = max(0.0, (now_epoch - created_at) / 86400.0)
             salience = float(row.get("salience") or 0.50)
-            src_kind = str(row.get("source_kind") or "turn").lower()
             owner = str(row.get("owner_scope") or "").strip().lower()
             bucket = "external" if src_kind == "external" else "stm_personal"
             bio = compute_bio_score(
@@ -1352,6 +1373,20 @@ def recall_associative_memories(
                 g_row = dict(enriched)
                 g_row["gate_tier"] = "flat"
                 gated_stm.append(g_row)
+                stm_trace_candidates.append(
+                    {
+                        "id": rid,
+                        "turn_id": src_turn,
+                        "kind": src_kind,
+                        "block_id": "",
+                        "cosine": round(float(cos), 4),
+                        "bio_score": round(float(bio), 4),
+                        "gate_tier": "flat",
+                        "required_cosine": round(float(min_cosine), 4),
+                        "passed_min_cosine": True,
+                        "passed_gate_tier": True,
+                    }
+                )
                 continue
 
             row_sess = str(row.get("source_session_id") or row.get("session_id") or "").strip()
@@ -1367,8 +1402,23 @@ def recall_associative_memories(
             else:
                 req_cos, gate_tier = cold_min_cosine, "cold_stm"
 
-            stm_gate_meta[str(row.get("id") or "")] = (gate_tier, req_cos)
-            if cos >= req_cos:
+            stm_gate_meta[rid] = (gate_tier, req_cos)
+            passed_gate = cos >= req_cos
+            stm_trace_candidates.append(
+                {
+                    "id": rid,
+                    "turn_id": src_turn,
+                    "kind": src_kind,
+                    "block_id": "",
+                    "cosine": round(float(cos), 4),
+                    "bio_score": round(float(bio), 4),
+                    "gate_tier": gate_tier,
+                    "required_cosine": round(float(req_cos), 4),
+                    "passed_min_cosine": True,
+                    "passed_gate_tier": passed_gate,
+                }
+            )
+            if passed_gate:
                 g_row = dict(enriched)
                 g_row["gate_tier"] = gate_tier
                 g_row["required_cosine"] = req_cos
@@ -1378,6 +1428,7 @@ def recall_associative_memories(
         gated_ltm: list[dict[str, Any]] = []
         scored_mistakes: list[dict[str, Any]] = []
         ltm_gate_meta: dict[str, tuple[str, float]] = {}
+        ltm_trace_candidates: list[dict[str, Any]] = []
 
         for row in visible_ltm:
             kind = str(row.get("kind") or "").strip().lower()
@@ -1390,7 +1441,21 @@ def recall_associative_memories(
             if not rvec or len(rvec) != len(query_vec):
                 continue
             cos = cosine_similarity_unit(query_vec, rvec)
+            rid = str(row.get("id") or "")
             if cos < min_cosine:
+                ltm_trace_candidates.append(
+                    {
+                        "id": rid,
+                        "kind": kind or str(row.get("source_kind") or "library"),
+                        "block_id": bid,
+                        "cosine": round(float(cos), 4),
+                        "bio_score": None,
+                        "gate_tier": "below_min_cosine",
+                        "required_cosine": round(float(min_cosine), 4),
+                        "passed_min_cosine": False,
+                        "passed_gate_tier": False,
+                    }
+                )
                 continue
             created_at = float(row.get("created_at") or now_epoch)
             age_days = max(0.0, (now_epoch - created_at) / 86400.0)
@@ -1422,6 +1487,19 @@ def recall_associative_memories(
                 m_row = dict(enriched)
                 m_row["gate_tier"] = "mistake_always"
                 scored_mistakes.append(m_row)
+                ltm_trace_candidates.append(
+                    {
+                        "id": rid,
+                        "kind": kind or "mistake_pointer",
+                        "block_id": bid,
+                        "cosine": round(float(cos), 4),
+                        "bio_score": round(float(bio), 4),
+                        "gate_tier": "mistake_always",
+                        "required_cosine": round(float(min_cosine), 4),
+                        "passed_min_cosine": True,
+                        "passed_gate_tier": True,
+                    }
+                )
                 continue
 
             flat_ltm.append(enriched)
@@ -1429,6 +1507,19 @@ def recall_associative_memories(
                 g_row = dict(enriched)
                 g_row["gate_tier"] = "flat"
                 gated_ltm.append(g_row)
+                ltm_trace_candidates.append(
+                    {
+                        "id": rid,
+                        "kind": kind or src_kind,
+                        "block_id": bid,
+                        "cosine": round(float(cos), 4),
+                        "bio_score": round(float(bio), 4),
+                        "gate_tier": "flat",
+                        "required_cosine": round(float(min_cosine), 4),
+                        "passed_min_cosine": True,
+                        "passed_gate_tier": True,
+                    }
+                )
                 continue
 
             b_state = eff_warmth.block_state(bid)
@@ -1468,8 +1559,22 @@ def recall_associative_memories(
             else:
                 req_cos, gate_tier = min_cosine, "durable_base"
 
-            ltm_gate_meta[str(row.get("id") or "")] = (gate_tier, req_cos)
-            if cos >= req_cos:
+            ltm_gate_meta[rid] = (gate_tier, req_cos)
+            passed_gate = cos >= req_cos
+            ltm_trace_candidates.append(
+                {
+                    "id": rid,
+                    "kind": kind or src_kind,
+                    "block_id": bid,
+                    "cosine": round(float(cos), 4),
+                    "bio_score": round(float(bio * bio_mult), 4),
+                    "gate_tier": gate_tier,
+                    "required_cosine": round(float(req_cos), 4),
+                    "passed_min_cosine": True,
+                    "passed_gate_tier": passed_gate,
+                }
+            )
+            if passed_gate:
                 g_row = dict(enriched)
                 g_row["bio_score"] = bio * bio_mult
                 g_row["gate_tier"] = gate_tier
@@ -1535,6 +1640,11 @@ def recall_associative_memories(
     finally:
         vcon.close()
 
+    pre_budget_stm_ids = {str(x.get("id") or "") for x in selected_stm if x.get("id")}
+    pre_budget_ltm_ids = {
+        str(x.get("id") or "") for x in (list(selected_ltm) + list(selected_mistakes)) if x.get("id")
+    }
+
     # Enforce per-class rendered-line token sub-budgets (30% mistakes / 40% LTM / 30% STM + rollover).
     (
         selected_mistakes,
@@ -1565,6 +1675,63 @@ def recall_associative_memories(
     # Counterfactual flat-arm comparison: what would flat min_cosine have selected that adaptive gating suppressed?
     gated_stm_ids = {str(x.get("id") or "") for x in selected_stm}
     gated_ltm_ids = {str(x.get("id") or "") for x in selected_ltm}
+    final_ltm_all_ids = gated_ltm_ids | {str(x.get("id") or "") for x in selected_mistakes}
+
+    def _finalize_trace(
+        rows: list[dict[str, Any]],
+        *,
+        final_ids: set[str],
+        pre_budget_ids: set[str],
+        top_n: int = DEFAULT_CANDIDATE_TRACE_TOP_N,
+    ) -> list[dict[str, Any]]:
+        ordered = sorted(rows, key=lambda r: (-float(r.get("cosine", 0.0)), str(r.get("id") or "")))
+        out_rows: list[dict[str, Any]] = []
+        for r in ordered[:top_n]:
+            rid = str(r.get("id") or "")
+            if rid in final_ids:
+                sel = True
+                reason = "selected"
+            elif rid in pre_budget_ids:
+                sel = False
+                reason = "token_dropped"
+            elif not r.get("passed_min_cosine"):
+                sel = False
+                reason = "below_min_cosine"
+            elif not r.get("passed_gate_tier"):
+                sel = False
+                reason = "below_gate_tier"
+            else:
+                sel = False
+                reason = "lost_bio_rank"
+            entry: dict[str, Any] = {
+                "id": rid,
+                "kind": str(r.get("kind") or ""),
+                "block_id": str(r.get("block_id") or ""),
+                "cosine": r.get("cosine"),
+                "bio_score": r.get("bio_score"),
+                "gate_tier": str(r.get("gate_tier") or ""),
+                "required_cosine": r.get("required_cosine"),
+                "selected": sel,
+                "drop_reason": reason,
+            }
+            if r.get("turn_id"):
+                entry["turn_id"] = str(r["turn_id"])
+            out_rows.append(entry)
+        return out_rows
+
+    candidate_trace: dict[str, Any] = {
+        "top_n": DEFAULT_CANDIDATE_TRACE_TOP_N,
+        "stm": _finalize_trace(
+            stm_trace_candidates,
+            final_ids=gated_stm_ids,
+            pre_budget_ids=pre_budget_stm_ids,
+        ),
+        "ltm": _finalize_trace(
+            ltm_trace_candidates,
+            final_ids=final_ltm_all_ids,
+            pre_budget_ids=pre_budget_ltm_ids,
+        ),
+    }
     suppressed_by_gate: list[dict[str, Any]] = []
     for row in flat_selected_stm:
         rid = str(row.get("id") or "")
@@ -1645,6 +1812,7 @@ def recall_associative_memories(
         token_trimmed_count=token_trimmed_count,
         dropped_count=dropped_count,
         query_vector=tuple(query_vec),
+        candidate_trace=candidate_trace,
     )
     try:
         log_associative_shadow_event(

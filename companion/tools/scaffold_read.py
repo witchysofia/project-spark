@@ -1510,6 +1510,11 @@ def read_telemetry_summary(
                 "token_trimmed_count": int(ev.get("token_trimmed_count") or 0),
                 "dropped_count": int(ev.get("dropped_count") or 0),
                 "suppressed_by_gate": suppressed_meta,
+                "candidate_trace": (
+                    ev.get("candidate_trace")
+                    if isinstance(ev.get("candidate_trace"), dict)
+                    else {}
+                ),
                 "error": str(ev.get("error") or ""),
             }
 
