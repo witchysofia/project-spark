@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -343,8 +344,11 @@ def _invoke_tool_free_llm(
         except TypeError:
             kwargs.pop("reasoning_effort", None)
             res = client.complete(tier, **kwargs)
+        raw_body = getattr(res, "content", None)
+        if raw_body is None:
+            raw_body = getattr(res, "text", "")
         return (
-            str(res.text or ""),
+            str(raw_body or ""),
             int(res.prompt_tokens or 0),
             int(res.completion_tokens or 0),
             int(getattr(res, "thinking_tokens", 0) or 0),
