@@ -224,7 +224,7 @@
         hx-post="{% room_url 'post_message' active_session.session_id %}"
         hx-target="#chat-stream"
         hx-swap="beforeend"
-        hx-on::after-request="if(event.detail.successful){ this.reset(); if(window.clearComposerAttachments){ window.clearComposerAttachments(); } document.getElementById('composer-tier').value = document.getElementById('tier-select').value; if(window.syncComposerMode){ window.syncComposerMode(); } } if(window.onComposerAfterRequest){ window.onComposerAfterRequest(Boolean(event.detail && event.detail.successful)); }"
+        hx-on::after-request="if(event.detail.successful){ var savedTier = document.getElementById('tier-select').value; this.reset(); if(window.clearComposerAttachments){ window.clearComposerAttachments(); } document.getElementById('tier-select').value = savedTier; document.getElementById('composer-tier').value = savedTier; if(window.syncComposerMode){ window.syncComposerMode(); } } if(window.onComposerAfterRequest){ window.onComposerAfterRequest(Boolean(event.detail && event.detail.successful)); }"
       >
         {% csrf_token %}
         <input type="hidden" id="composer-tier" name="tier" value="{{ selected_tier }}">
