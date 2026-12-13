@@ -126,7 +126,8 @@ class TestOptInShelfAndFailClosed:
         fmt_file = bundle.get_file(FORMAT_SHELF_FILENAME)
         assert fmt_file is not None
         assert "=== SHELF: format.md ===" in bundle.rendered_text
-        assert "## Assembled Shape" in fmt_file.content
+        assert "# Turn Format" in fmt_file.content
+        assert "turn_open" in fmt_file.content
 
         assembled = assemble_turn_prompt(
             shelf_text=bundle.rendered_text,
