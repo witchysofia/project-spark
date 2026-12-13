@@ -118,6 +118,8 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
             "record_reading",
             "manage_reading_queue",
             "manage_outward_topics",
+            "discover_rss_feeds",
+            "manage_rss_subscriptions",
             "web_search",
             "fetch_webpage",
             "browser_list_tabs",

@@ -76,10 +76,14 @@ from companion.tools.browser_session import (
     peek_live_browser_manager,
 )
 from companion.tools.outward_activities import (
+    DISCOVER_RSS_FEEDS_TOOL_SCHEMA,
     MANAGE_OUTWARD_TOPICS_TOOL_SCHEMA,
+    MANAGE_RSS_SUBSCRIPTIONS_TOOL_SCHEMA,
     OUTWARD_ACTIVITY_REGISTRY,
     collect_outward_safe_seeds,
+    make_discover_rss_feeds_tool_handler,
     make_manage_outward_topics_tool_handler,
+    make_manage_rss_subscriptions_tool_handler,
     run_feed_reading_activity,
     run_music_study_activity,
     run_serial_reading_activity,
@@ -249,6 +253,7 @@ def run_permanence_cycle(
     mailbox_dir: str | Path | None = None,
     outward_topics_path: str | Path | None = None,
     reading_queue_path: str | Path | None = None,
+    feed_subscriptions_path: str | Path | None = None,
     feeds_cfg_path: str | Path | None = None,
     browser_cfg_path: str | Path | None = None,
     browser_backend: Any = None,
@@ -332,6 +337,11 @@ def run_permanence_cycle(
         Path(outward_topics_path)
         if outward_topics_path is not None
         else (base_data_dir / "outward_topics.json" if base_data_dir is not None else None)
+    )
+    effective_feed_subscriptions = (
+        Path(feed_subscriptions_path)
+        if feed_subscriptions_path is not None
+        else (base_data_dir / "feed_subscriptions.json" if base_data_dir is not None else None)
     )
 
     companion_cfg = load_companion_config(companion_cfg_path)
@@ -439,6 +449,8 @@ def run_permanence_cycle(
             "outward_feed_reading": lambda args: _wrap_feed_for_allowlist(
                 run_feed_reading_activity(
                     feeds_cfg_path=feeds_cfg_path,
+                    feed_subscriptions_path=effective_feed_subscriptions,
+                    data_dir=base_data_dir,
                     library_dir=library_dir,
                     outward_topics_path=effective_outward_topics,
                     cache_dir=effective_cache,
@@ -624,6 +636,19 @@ def run_permanence_cycle(
         handlers["manage_outward_topics"] = make_manage_outward_topics_tool_handler(
             outward_topics_path=effective_outward_topics,
             data_dir=base_data_dir,
+            now_fn=clock_fn,
+        )
+        schemas.append(DISCOVER_RSS_FEEDS_TOOL_SCHEMA)
+        handlers["discover_rss_feeds"] = make_discover_rss_feeds_tool_handler(
+            web_search_cfg=ws_cfg,
+            http_client=http_client,
+        )
+        schemas.append(MANAGE_RSS_SUBSCRIPTIONS_TOOL_SCHEMA)
+        handlers["manage_rss_subscriptions"] = make_manage_rss_subscriptions_tool_handler(
+            feed_subscriptions_path=effective_feed_subscriptions,
+            data_dir=base_data_dir,
+            feeds_cfg_path=feeds_cfg_path,
+            http_client=http_client,
             now_fn=clock_fn,
         )
         active_queue = list_active_reading_queue(

@@ -32,6 +32,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -53,6 +54,7 @@ DEFAULT_DEAD_FEED_RETIRE_DAYS = 60
 FRISTON_REDUNDANCY_COSINE = 0.85
 FRISTON_TRIGGER_STREAK = 3
 FRISTON_MAX_BACKOFF_DAYS = 7
+MAX_RESIDENT_FEED_SUBSCRIPTIONS = 20
 
 APPROVED_SERIAL_HOSTS: frozenset[str] = frozenset(
     {
@@ -848,9 +850,556 @@ def update_feed_yield_backoff(
     return entry
 
 
+_FEED_LINK_TYPES: frozenset[str] = frozenset(
+    {
+        "application/rss+xml",
+        "application/atom+xml",
+        "application/rdf+xml",
+        "application/xml",
+        "text/xml",
+    }
+)
+
+
+class _FeedLinkParser(HTMLParser):
+    """Extract `<link rel="alternate" type="application/rss+xml|atom+xml" href="...">`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.links: list[dict[str, str]] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "link":
+            return
+        attr_map = {k.lower(): (v or "").strip() for k, v in attrs}
+        rel_tokens = {tok.lower() for tok in attr_map.get("rel", "").split()}
+        if "alternate" not in rel_tokens:
+            return
+        ctype = attr_map.get("type", "").split(";")[0].strip().lower()
+        href = attr_map.get("href", "").strip()
+        if ctype in _FEED_LINK_TYPES and href:
+            self.links.append(
+                {
+                    "href": href,
+                    "type": ctype,
+                    "title": attr_map.get("title", "").strip()[:180],
+                }
+            )
+
+
+def _normalize_feed_url(url: str) -> str:
+    raw = (url or "").strip()
+    try:
+        parsed = urlparse(raw)
+        scheme = (parsed.scheme or "https").lower()
+        netloc = (parsed.netloc or "").lower()
+        path = (parsed.path or "").rstrip("/")
+        query = f"?{parsed.query}" if parsed.query else ""
+        return f"{scheme}://{netloc}{path}{query}"
+    except Exception:
+        return raw.rstrip("/").lower()
+
+
+def _resolve_feed_subscriptions_path(
+    feed_subscriptions_path: str | Path | None = None,
+    *,
+    data_dir: str | Path | None = None,
+) -> Path:
+    if feed_subscriptions_path is not None:
+        return Path(feed_subscriptions_path)
+    if data_dir is not None:
+        return Path(data_dir) / "feed_subscriptions.json"
+    return get_data_dir() / "feed_subscriptions.json"
+
+
+def load_resident_feed_subscriptions(
+    *,
+    feed_subscriptions_path: str | Path | None = None,
+    data_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    path = _resolve_feed_subscriptions_path(feed_subscriptions_path, data_dir=data_dir)
+    if not path.is_file():
+        return {"version": 1, "subscriptions": [], "muted_house_feeds": []}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"version": 1, "subscriptions": [], "muted_house_feeds": []}
+    if not isinstance(raw, dict):
+        return {"version": 1, "subscriptions": [], "muted_house_feeds": []}
+    subs = [dict(r) for r in (raw.get("subscriptions") or []) if isinstance(r, dict)]
+    muted = [str(m).strip() for m in (raw.get("muted_house_feeds") or []) if str(m).strip()]
+    return {"version": 1, "subscriptions": subs, "muted_house_feeds": muted}
+
+
+def _probe_single_feed_url(
+    url: str,
+    *,
+    http_client: httpx.Client | None = None,
+    fallback_title: str = "",
+) -> dict[str, Any]:
+    """Fail-closed SSRF-checked probe of a candidate RSS/Atom URL."""
+    final_url, status, ctype, raw_bytes = ssrf_safe_http_get(
+        url,
+        headers={"Accept": "application/rss+xml, application/atom+xml, application/xml, text/xml"},
+        http_client=http_client,
+    )
+    if status != 200:
+        raise ValueError(f"feed returned HTTP {status}")
+    if not _is_valid_feed_mime(ctype, raw_bytes):
+        raise ValueError(f"URL is not a valid RSS/Atom XML feed (content-type={ctype!r})")
+    parsed = parse_feed_xml(raw_bytes, feed_id="probe", feed_url=final_url)
+    if not parsed:
+        raise ValueError("feed XML parsed 0 items")
+    feed_title = fallback_title
+    try:
+        root = ET.fromstring(raw_bytes)
+        for el in root.iter():
+            tag_name = el.tag.rsplit("}", 1)[-1].lower()
+            if tag_name == "title" and (el.text or "").strip():
+                feed_title = (el.text or "").strip()[:180]
+                break
+    except Exception:
+        pass
+    return {
+        "feed_url": final_url,
+        "title": feed_title or final_url,
+        "item_count": len(parsed),
+        "sample_titles": [str(it.get("title") or "")[:140] for it in parsed[:3]],
+    }
+
+
+def _discover_feeds_from_site_url(
+    site_url: str,
+    *,
+    http_client: httpx.Client | None = None,
+    max_candidates: int = 3,
+) -> list[dict[str, Any]]:
+    final_url, status, ctype, raw_bytes = ssrf_safe_http_get(
+        site_url,
+        headers={
+            "Accept": (
+                "application/rss+xml, application/atom+xml, application/xml, "
+                "text/xml, text/html;q=0.9"
+            )
+        },
+        http_client=http_client,
+    )
+    if status != 200:
+        return []
+    # Direct feed URL
+    if _is_valid_feed_mime(ctype, raw_bytes):
+        try:
+            parsed = parse_feed_xml(raw_bytes, feed_id="probe", feed_url=final_url)
+            if parsed:
+                title = final_url
+                try:
+                    root = ET.fromstring(raw_bytes)
+                    for el in root.iter():
+                        if el.tag.rsplit("}", 1)[-1].lower() == "title" and (el.text or "").strip():
+                            title = (el.text or "").strip()[:180]
+                            break
+                except Exception:
+                    pass
+                return [
+                    {
+                        "feed_url": final_url,
+                        "title": title,
+                        "item_count": len(parsed),
+                        "sample_titles": [str(it.get("title") or "")[:140] for it in parsed[:3]],
+                        "discovered_from": final_url,
+                    }
+                ]
+        except Exception:
+            return []
+
+    # Parse HTML `<link rel="alternate">` tags
+    html_text = raw_bytes.decode("utf-8", errors="replace")
+    parser = _FeedLinkParser()
+    try:
+        parser.feed(html_text)
+    except Exception:
+        pass
+    discovered: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for link in parser.links:
+        if len(discovered) >= max(1, int(max_candidates)):
+            break
+        abs_url = urljoin(final_url, link["href"])
+        norm = _normalize_feed_url(abs_url)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        try:
+            probed = _probe_single_feed_url(
+                abs_url,
+                http_client=http_client,
+                fallback_title=link.get("title") or "",
+            )
+            probed["discovered_from"] = final_url
+            discovered.append(probed)
+        except Exception:
+            continue
+    return discovered
+
+
+def discover_rss_feeds(
+    *,
+    query_or_url: str,
+    web_search_cfg: Any = None,
+    http_client: httpx.Client | None = None,
+    max_candidates: int = 3,
+) -> dict[str, Any]:
+    """Discover and validate RSS/Atom feeds from a site/feed URL or web search query."""
+    target = (query_or_url or "").strip()
+    if not target:
+        return {"ok": False, "error": "query_or_url must be non-empty", "feeds": []}
+    cap = max(1, min(5, int(max_candidates)))
+    discovered: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    if target.lower().startswith(("http://", "https://")):
+        try:
+            found = _discover_feeds_from_site_url(
+                target,
+                http_client=http_client,
+                max_candidates=cap,
+            )
+        except (ValueError, PermissionError, httpx.HTTPError) as exc:
+            return {"ok": False, "error": str(exc), "feeds": []}
+        for row in found:
+            norm = _normalize_feed_url(str(row.get("feed_url") or ""))
+            if norm not in seen:
+                seen.add(norm)
+                discovered.append(row)
+    else:
+        if web_search_cfg is None or not getattr(web_search_cfg, "enabled", False):
+            return {
+                "ok": False,
+                "error": (
+                    "keyword RSS search requires web_search enabled in config/web_search.json; "
+                    "pass a direct http(s):// website or feed URL instead"
+                ),
+                "feeds": [],
+            }
+        from companion.tools.web_search import run_web_search
+
+        ws_res = run_web_search(
+            f"{target} rss OR atom feed",
+            cfg=web_search_cfg,
+            http_client=http_client,
+            max_results=cap,
+        )
+        for row in (ws_res.get("results") or [])[:cap]:
+            site_url = str(row.get("url") or "").strip() if isinstance(row, dict) else ""
+            if not site_url:
+                continue
+            try:
+                found = _discover_feeds_from_site_url(
+                    site_url,
+                    http_client=http_client,
+                    max_candidates=2,
+                )
+            except Exception:
+                continue
+            for f in found:
+                norm = _normalize_feed_url(str(f.get("feed_url") or ""))
+                if norm not in seen:
+                    seen.add(norm)
+                    discovered.append(f)
+                if len(discovered) >= cap:
+                    break
+            if len(discovered) >= cap:
+                break
+
+    return {
+        "ok": True,
+        "query_or_url": target,
+        "count": len(discovered),
+        "feeds": discovered,
+        "fenced_content": fence_external_data(
+            json.dumps(discovered, ensure_ascii=False, indent=2),
+            source="discover_rss_feeds",
+            url=target if target.lower().startswith(("http://", "https://")) else "",
+        ),
+    }
+
+
+def subscribe_rss_feed(
+    *,
+    feed_url: str,
+    title: str = "",
+    tags: list[str] | None = None,
+    feed_subscriptions_path: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    http_client: httpx.Client | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Fail-closed subscribe: validates SSRF + XML + >=1 parsed item before saving."""
+    raw_url = (feed_url or "").strip()
+    if not raw_url:
+        return {"ok": False, "status": "refused", "error": "feed_url is required"}
+    try:
+        probed = _probe_single_feed_url(raw_url, http_client=http_client, fallback_title=title.strip())
+    except (ValueError, PermissionError, httpx.HTTPError, ET.ParseError) as exc:
+        return {"ok": False, "status": "refused", "error": f"feed validation failed: {exc}"}
+
+    path = _resolve_feed_subscriptions_path(feed_subscriptions_path, data_dir=data_dir)
+    store = load_resident_feed_subscriptions(feed_subscriptions_path=path)
+    subs: list[dict[str, Any]] = store["subscriptions"]
+    canonical_url = probed["feed_url"]
+    norm_u = _normalize_feed_url(canonical_url)
+
+    for row in subs:
+        if _normalize_feed_url(str(row.get("url") or "")) == norm_u:
+            return {"ok": True, "status": "already_subscribed", "subscription": dict(row)}
+
+    if len(subs) >= MAX_RESIDENT_FEED_SUBSCRIPTIONS:
+        return {
+            "ok": False,
+            "status": "refused",
+            "error": (
+                f"RSS subscription cap reached ({len(subs)}/{MAX_RESIDENT_FEED_SUBSCRIPTIONS}); "
+                "unsubscribe from an older feed before adding another"
+            ),
+        }
+
+    clean_tags = [str(t).strip()[:40] for t in (tags or []) if str(t).strip()][:8]
+    entry = {
+        "id": f"sub_{uuid.uuid4().hex[:8]}",
+        "url": canonical_url,
+        "name": (title.strip() or probed["title"])[:180],
+        "tags": clean_tags,
+        "enabled": True,
+        "added_at_utc": _utc_iso(now_utc),
+    }
+    subs.append(entry)
+    # If this URL was previously muted, unmute it on explicit re-subscribe.
+    store["muted_house_feeds"] = [
+        m for m in store.get("muted_house_feeds") or [] if m.strip().lower() != norm_u
+    ]
+    _atomic_write_json(path, store)
+    return {
+        "ok": True,
+        "status": "subscribed",
+        "subscription": dict(entry),
+        "verified_item_count": probed["item_count"],
+        "active_count": len(subs),
+        "cap": MAX_RESIDENT_FEED_SUBSCRIPTIONS,
+    }
+
+
+def unsubscribe_rss_feed(
+    *,
+    feed_id_or_url: str,
+    reason: str = "",
+    feed_subscriptions_path: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    feeds_cfg_path: str | Path | None = None,
+) -> dict[str, Any]:
+    target = (feed_id_or_url or "").strip()
+    if not target:
+        return {"ok": False, "status": "error", "error": "feed_id_or_url is required"}
+    target_norm = _normalize_feed_url(target) if target.lower().startswith(("http://", "https://")) else target.lower()
+
+    path = _resolve_feed_subscriptions_path(feed_subscriptions_path, data_dir=data_dir)
+    store = load_resident_feed_subscriptions(feed_subscriptions_path=path)
+    subs: list[dict[str, Any]] = store["subscriptions"]
+    kept: list[dict[str, Any]] = []
+    removed: dict[str, Any] | None = None
+    for row in subs:
+        rid = str(row.get("id") or "").strip().lower()
+        rurl = _normalize_feed_url(str(row.get("url") or ""))
+        if rid == target_norm or rurl == target_norm:
+            removed = row
+            continue
+        kept.append(row)
+
+    if removed is not None:
+        store["subscriptions"] = kept
+        _atomic_write_json(path, store)
+        return {
+            "ok": True,
+            "status": "unsubscribed",
+            "removed": dict(removed),
+            "reason": reason.strip()[:200],
+        }
+
+    # Check if it matches a house curated feed -> mute per-entity without editing house config!
+    house_cfg = load_curated_feeds_config(feeds_cfg_path)
+    for hf in house_cfg.get("feeds") or []:
+        if not isinstance(hf, dict):
+            continue
+        hid = str(hf.get("id") or "").strip()
+        hurl = _normalize_feed_url(str(hf.get("url") or ""))
+        if hid.lower() == target_norm or hurl == target_norm:
+            muted = list(store.get("muted_house_feeds") or [])
+            if hid not in muted:
+                muted.append(hid)
+            store["muted_house_feeds"] = muted
+            _atomic_write_json(path, store)
+            return {
+                "ok": True,
+                "status": "muted_house_feed",
+                "feed_id": hid,
+                "reason": reason.strip()[:200],
+            }
+
+    return {
+        "ok": False,
+        "status": "not_found",
+        "error": f"feed {target!r} not found in resident subscriptions or curated feeds",
+    }
+
+
+DISCOVER_RSS_FEEDS_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "discover_rss_feeds",
+    "description": (
+        "Read-only tool to discover and validate RSS/Atom feeds from a public website/feed URL "
+        "(scans HTML `<link rel=\"alternate\">` tags) or from a keyword query (when web_search is enabled). "
+        "Verifies each candidate parses valid RSS/Atom XML with >=1 item before returning it."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "query_or_url": {
+                "type": "string",
+                "description": "Public http(s):// website or feed URL, or a topic keyword query.",
+            },
+            "max_candidates": {
+                "type": "integer",
+                "description": "Maximum candidate feeds to probe (1-5, default 3).",
+            },
+        },
+        "required": ["query_or_url"],
+    },
+}
+
+
+MANAGE_RSS_SUBSCRIPTIONS_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "manage_rss_subscriptions",
+    "description": (
+        "Manage your personal RSS/Atom feed subscriptions (`data/feed_subscriptions.json`, cap 20). "
+        "Subscribed feeds are merged into `outward_feed_reading` and inherit Friston yield backoff. "
+        "`subscribe` fails closed if the URL is not valid RSS/Atom XML with >=1 item."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["list", "subscribe", "unsubscribe"],
+                "description": "Operation to perform.",
+            },
+            "feed_url": {
+                "type": "string",
+                "description": "Public RSS/Atom feed URL (required for `subscribe`).",
+            },
+            "title": {
+                "type": "string",
+                "description": "Optional custom feed name (for `subscribe`).",
+            },
+            "tags": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "Optional topic tags (for `subscribe`).",
+            },
+            "feed_id_or_url": {
+                "type": "string",
+                "description": "Subscription ID, house feed ID, or URL (required for `unsubscribe`).",
+            },
+            "reason": {
+                "type": "string",
+                "description": "Optional reason for unsubscribing.",
+            },
+        },
+        "required": ["action"],
+    },
+}
+
+
+def make_discover_rss_feeds_tool_handler(
+    *,
+    web_search_cfg: Any = None,
+    http_client: httpx.Client | None = None,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    def _handler(args: dict[str, Any]) -> dict[str, Any]:
+        raw_max = args.get("max_candidates")
+        max_c = int(raw_max) if raw_max is not None else 3
+        return discover_rss_feeds(
+            query_or_url=str(args.get("query_or_url") or ""),
+            web_search_cfg=web_search_cfg,
+            http_client=http_client,
+            max_candidates=max_c,
+        )
+
+    return _handler
+
+
+def make_manage_rss_subscriptions_tool_handler(
+    *,
+    feed_subscriptions_path: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    feeds_cfg_path: str | Path | None = None,
+    http_client: httpx.Client | None = None,
+    now_fn: Callable[[], dt.datetime] | None = None,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    clock = now_fn if now_fn is not None else (lambda: dt.datetime.now(dt.timezone.utc))
+
+    def _handler(args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "").strip().lower()
+        if action == "list":
+            store = load_resident_feed_subscriptions(
+                feed_subscriptions_path=feed_subscriptions_path,
+                data_dir=data_dir,
+            )
+            house = load_curated_feeds_config(feeds_cfg_path)
+            return {
+                "ok": True,
+                "action": "list",
+                "subscriptions": store["subscriptions"],
+                "active_count": len(store["subscriptions"]),
+                "cap": MAX_RESIDENT_FEED_SUBSCRIPTIONS,
+                "muted_house_feeds": store["muted_house_feeds"],
+                "house_curated_feeds": [
+                    {"id": str(f.get("id") or ""), "name": str(f.get("name") or ""), "url": str(f.get("url") or "")}
+                    for f in (house.get("feeds") or [])
+                    if isinstance(f, dict) and f.get("enabled", True)
+                ],
+            }
+        if action == "subscribe":
+            raw_tags = args.get("tags")
+            tags = [str(t) for t in raw_tags] if isinstance(raw_tags, list) else None
+            return subscribe_rss_feed(
+                feed_url=str(args.get("feed_url") or ""),
+                title=str(args.get("title") or ""),
+                tags=tags,
+                feed_subscriptions_path=feed_subscriptions_path,
+                data_dir=data_dir,
+                http_client=http_client,
+                now_utc=clock(),
+            )
+        if action == "unsubscribe":
+            return unsubscribe_rss_feed(
+                feed_id_or_url=str(args.get("feed_id_or_url") or args.get("feed_url") or ""),
+                reason=str(args.get("reason") or ""),
+                feed_subscriptions_path=feed_subscriptions_path,
+                data_dir=data_dir,
+                feeds_cfg_path=feeds_cfg_path,
+            )
+        return {
+            "ok": False,
+            "status": "error",
+            "error": f"unsupported action {action!r}; expected list|subscribe|unsubscribe",
+        }
+
+    return _handler
+
+
 def run_feed_reading_activity(
     *,
     feeds_cfg_path: str | Path | None = None,
+    feed_subscriptions_path: str | Path | None = None,
+    data_dir: str | Path | None = None,
     library_dir: str | Path | None = None,
     outward_topics_path: str | Path | None = None,
     cache_dir: str | Path | None = None,
@@ -858,7 +1407,7 @@ def run_feed_reading_activity(
     max_total_items: int = 8,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Fetch curated RSS/Atom feeds with GWT-3 outward-safe ranking + `>= 3` serendipity slots."""
+    """Fetch curated + resident-subscribed RSS/Atom feeds with GWT-3 ranking + `>= 3` serendipity slots."""
     now_dt = _utc_now(now_utc)
     cfg = load_curated_feeds_config(feeds_cfg_path)
     retire_days = int(cfg["dead_feed_retire_after_days"])
@@ -870,14 +1419,45 @@ def run_feed_reading_activity(
     seeds = collect_outward_safe_seeds(
         library_dir=library_dir,
         outward_topics_path=outward_topics_path,
+        data_dir=data_dir,
     )
     seed_texts = [s["text"] for s in seeds]
+
+    # Merge house curated feeds with per-entity resident subscriptions & mutes.
+    sub_store = load_resident_feed_subscriptions(
+        feed_subscriptions_path=feed_subscriptions_path,
+        data_dir=data_dir,
+    )
+    muted_keys = {str(m).strip().lower() for m in (sub_store.get("muted_house_feeds") or []) if str(m).strip()}
+    merged_feeds: list[dict[str, Any]] = []
+    seen_feed_urls: set[str] = set()
+    for feed in cfg["feeds"]:
+        if not isinstance(feed, dict) or not feed.get("enabled", True):
+            continue
+        fid = str(feed.get("id") or "feed").strip()
+        url = str(feed.get("url") or "").strip()
+        norm_u = _normalize_feed_url(url)
+        if fid.lower() in muted_keys or norm_u in muted_keys:
+            continue
+        if norm_u in seen_feed_urls:
+            continue
+        seen_feed_urls.add(norm_u)
+        merged_feeds.append(feed)
+    for sub in sub_store.get("subscriptions") or []:
+        if not isinstance(sub, dict) or not sub.get("enabled", True):
+            continue
+        url = str(sub.get("url") or "").strip()
+        norm_u = _normalize_feed_url(url)
+        if not url or norm_u in seen_feed_urls:
+            continue
+        seen_feed_urls.add(norm_u)
+        merged_feeds.append(sub)
 
     fresh_items: list[dict[str, Any]] = []
     skipped_feeds: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
 
-    for feed in cfg["feeds"]:
+    for feed in merged_feeds:
         if not isinstance(feed, dict) or not feed.get("enabled", True):
             continue
         fid = str(feed.get("id") or "feed").strip()
