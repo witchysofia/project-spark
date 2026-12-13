@@ -1069,6 +1069,16 @@ def annotate_tool_result(
         if cnt == 0:
             out["outcome_state"] = "RAN BUT FOUND NOTHING / NO-OP"
             out["result_line"] = f"RAN BUT FOUND NOTHING / NO-OP: {tool_name} returned 0 items"
+        elif tool_name == "browser_history" and (
+            out.get("visited_count") is not None or out.get("restored_count") is not None
+        ):
+            v_n = int(out.get("visited_count") or 0)
+            r_n = int(out.get("restored_count") or 0)
+            out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
+            out["result_line"] = (
+                f"SUCCEEDED (READ-ONLY): browser_history returned {cnt} item(s) "
+                f"({v_n} visited, {r_n} restored)"
+            )
         else:
             out["outcome_state"] = "SUCCEEDED (READ-ONLY)"
             out["result_line"] = f"SUCCEEDED (READ-ONLY): {tool_name} returned {cnt} item(s)"

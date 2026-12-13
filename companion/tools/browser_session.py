@@ -327,10 +327,10 @@ class BrowserBackend(Protocol):
     def start(self) -> None: ...
     def stop(self) -> None: ...
     def list_tabs(self) -> list[dict[str, Any]]: ...
-    def new_tab(self, url: str = "") -> dict[str, Any]: ...
+    def new_tab(self, url: str = "", *, origin: str = "navigate") -> dict[str, Any]: ...
     def switch_tab(self, tab_id: str) -> dict[str, Any]: ...
     def close_tab(self, tab_id: str) -> dict[str, Any]: ...
-    def navigate(self, url: str) -> dict[str, Any]: ...
+    def navigate(self, url: str, *, origin: str = "navigate") -> dict[str, Any]: ...
     def read_page(self) -> dict[str, Any]: ...
     def scroll(self, direction: str = "down", amount: int = 800) -> dict[str, Any]: ...
     def find_in_page(self, query: str) -> dict[str, Any]: ...
@@ -417,7 +417,13 @@ class FakeBrowserBackend:
             for t in self._tabs.values()
         ]
 
-    def new_tab(self, url: str = "", *, max_open_tabs_override: int | None = None) -> dict[str, Any]:
+    def new_tab(
+        self,
+        url: str = "",
+        *,
+        max_open_tabs_override: int | None = None,
+        origin: str = "navigate",
+    ) -> dict[str, Any]:
         if not self._running:
             self._running = True
         tab_cap = int(max_open_tabs_override) if max_open_tabs_override is not None else self._max_open_tabs
@@ -428,7 +434,7 @@ class FakeBrowserBackend:
         self._tabs[tid] = _FakeTab(tab_id=tid)
         self._active_tab_id = tid
         if url:
-            return self.navigate(url)
+            return self.navigate(url, origin=origin)
         return {"tab_id": tid, "url": "about:blank", "title": "New Tab", "status_code": 200}
 
     def switch_tab(self, tab_id: str) -> dict[str, Any]:
@@ -446,7 +452,7 @@ class FakeBrowserBackend:
             self._active_tab_id = next(iter(self._tabs.keys()), "")
         return {"closed_tab_id": tab_id, "remaining_tabs": len(self._tabs)}
 
-    def navigate(self, url: str) -> dict[str, Any]:
+    def navigate(self, url: str, *, origin: str = "navigate") -> dict[str, Any]:
         tab = self._active_tab()
         spec = self._pages.get(url) or {
             "title": f"Page {url}",
@@ -464,11 +470,15 @@ class FakeBrowserBackend:
         tab.hidden_stripped_chars = int(spec.get("hidden_stripped_chars", 0))
         tab.links = list(spec.get("links") or [])
         tab.scroll_y = 0
+        now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        eff_origin = "restore" if str(origin or "").strip().lower() == "restore" else "navigate"
         self._history.append(
             {
                 "url": tab.url,
                 "title": tab.title,
-                "visited_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "origin": eff_origin,
+                "visited_at_utc": None if eff_origin == "restore" else now_iso,
+                "restored_at_utc": now_iso if eff_origin == "restore" else None,
             }
         )
         return {
@@ -644,7 +654,13 @@ class PlaywrightBrowserBackend:
             )
         return out
 
-    def new_tab(self, url: str = "", *, max_open_tabs_override: int | None = None) -> dict[str, Any]:
+    def new_tab(
+        self,
+        url: str = "",
+        *,
+        max_open_tabs_override: int | None = None,
+        origin: str = "navigate",
+    ) -> dict[str, Any]:
         if not self.is_running:
             self.start()
         tab_cap = int(max_open_tabs_override) if max_open_tabs_override is not None else self._cfg.max_open_tabs
@@ -656,7 +672,7 @@ class PlaywrightBrowserBackend:
         self._tabs[tid] = page
         self._active_tab_id = tid
         if url:
-            return self.navigate(url)
+            return self.navigate(url, origin=origin)
         return {"tab_id": tid, "url": str(page.url or "about:blank"), "title": "", "status_code": 200}
 
     def switch_tab(self, tab_id: str) -> dict[str, Any]:
@@ -677,18 +693,22 @@ class PlaywrightBrowserBackend:
             self._active_tab_id = next(iter(self._tabs.keys()), "")
         return {"closed_tab_id": tab_id, "remaining_tabs": len(self._tabs)}
 
-    def navigate(self, url: str) -> dict[str, Any]:
+    def navigate(self, url: str, *, origin: str = "navigate") -> dict[str, Any]:
         page = self._active_page()
         resp = page.goto(url, wait_until="domcontentloaded", timeout=self._cfg.navigation_timeout_ms)
         status = int(resp.status) if resp is not None else 200
         self._last_status[self._active_tab_id] = status
         final_url = str(page.url or url)
         title = str(page.title() or "")
+        now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        eff_origin = "restore" if str(origin or "").strip().lower() == "restore" else "navigate"
         self._history.append(
             {
                 "url": final_url,
                 "title": title,
-                "visited_at_utc": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "origin": eff_origin,
+                "visited_at_utc": None if eff_origin == "restore" else now_iso,
+                "restored_at_utc": now_iso if eff_origin == "restore" else None,
             }
         )
         return {"tab_id": self._active_tab_id, "url": final_url, "title": title, "status_code": status}
@@ -1230,9 +1250,9 @@ class BrowserSessionManager:
                 if lease is not None:
                     continue
                 if idx == 0 and current_tabs:
-                    r = self._worker.submit(lambda b, u=clean_url: b.navigate(u))
+                    r = self._worker.submit(lambda b, u=clean_url: b.navigate(u, origin="restore"))
                 else:
-                    r = self._worker.submit(lambda b, u=clean_url: b.new_tab(u))
+                    r = self._worker.submit(lambda b, u=clean_url: b.new_tab(u, origin="restore"))
                 if isinstance(r, dict) and r.get("tab_id"):
                     tid = str(r["tab_id"]).strip()
                     self._restored_tab_urls[tid] = str(r.get("url") or clean_url)
@@ -1738,9 +1758,23 @@ class BrowserSessionManager:
         self._require_enabled()
         self._touch()
         if not self._worker.has_live_thread:
-            return {"ok": True, "history": [], "count": 0}
+            return {
+                "ok": True,
+                "history": [],
+                "count": 0,
+                "visited_count": 0,
+                "restored_count": 0,
+            }
         items = self._worker.submit(lambda b: b.history(limit=limit))
-        return {"ok": True, "history": items, "count": len(items)}
+        restored_n = sum(1 for it in items if str(it.get("origin") or "") == "restore")
+        visited_n = len(items) - restored_n
+        return {
+            "ok": True,
+            "history": items,
+            "count": len(items),
+            "visited_count": visited_n,
+            "restored_count": restored_n,
+        }
 
     def read_page(
         self,
