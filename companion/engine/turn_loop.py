@@ -4535,6 +4535,8 @@ def run_turn(
         format_reemit_succeeded = False
         format_retry_active = False
         needs_stream_replay = False
+        prior_rounds_visible_parts: list[str] = []
+        prior_round_emotion_tags: list[str] = []
         format_discarded_chars = 0
         reclassified_chars_total = 0
         initial_failed_assertions: list[str] = []
@@ -4861,8 +4863,22 @@ def run_turn(
                         if combined_so_far != last_shadow_emitted:
                             last_shadow_emitted = combined_so_far
                             yield TurnEvent("shadow", {"shadow_note": combined_so_far})
+                    elif parsed.kind == "token" and parsed.text:
+                        if not talking_emitted:
+                            yield TurnEvent("portrait", {"state": "talking"})
+                            talking_emitted = True
+                            read_no_reply_state["talking_emitted"] = True
+                        tok_ev_mid: dict[str, Any] = {"text": parsed.text}
+                        if needs_stream_replay:
+                            tok_ev_mid["replay"] = True
+                            needs_stream_replay = False
+                        yield TurnEvent("token", tok_ev_mid)
                 if round_parser.opened_emotion_raw:
                     turn_opened_raw = round_parser.opened_emotion_raw
+                if round_parser.visible_text.strip():
+                    prior_rounds_visible_parts.append(round_parser.visible_text)
+                if round_parser.emotion_tags_raw:
+                    prior_round_emotion_tags.extend(round_parser.emotion_tags_raw)
 
                 tool_rounds_executed += 1
                 assistant_tool_msg: dict[str, Any] = {
@@ -5220,6 +5236,20 @@ def run_turn(
                 allowed_emotions=allowed_emotions,
                 effective_opened_raw=turn_opened_raw,
             )
+            # sug_9f5f52dd3886: If visible prose was ALREADY streamed in an earlier tool-calling round
+            # and the final round ended cleanly with no additional text, do NOT misclassify as
+            # `empty_visible_reply` (nor trigger a re-emit that discards the streamed prose!).
+            has_prior_visible = bool(prior_rounds_visible_parts)
+            if has_prior_visible and not round_parser.visible_text.strip():
+                assertions = [a for a in assertions if a != "empty_visible_reply"]
+                if prior_round_emotion_tags and not round_parser.emotion_tags_raw:
+                    round_parser.emotion_tags_raw = list(prior_round_emotion_tags)
+                    assertions, r_inline_err, r_opened_err = _evaluate_turn_format_assertions(
+                        round_parser,
+                        allowed_emotions=allowed_emotions,
+                        effective_opened_raw=turn_opened_raw,
+                    )
+                    assertions = [a for a in assertions if a != "empty_visible_reply"]
             reclassified_chars_total += int(
                 getattr(round_parser, "opened_line_reclassified_chars", 0) or 0
             )
@@ -5271,6 +5301,8 @@ def run_turn(
                 )
                 round_shadow_notes = list(pre_round_shadow_notes)
                 turn_opened_raw = pre_round_opened_raw
+                prior_rounds_visible_parts.clear()
+                prior_round_emotion_tags.clear()
                 messages.append({"role": "assistant", "content": raw_discarded})
                 messages.append(
                     {
@@ -5417,7 +5449,13 @@ def run_turn(
             )
             return
 
-        visible_reply = parser.visible_text
+        if prior_rounds_visible_parts:
+            all_vis = list(prior_rounds_visible_parts)
+            if parser.visible_text.strip():
+                all_vis.append(parser.visible_text)
+            visible_reply = "\n\n".join(p.strip() for p in all_vis if p.strip())
+        else:
+            visible_reply = parser.visible_text
         raw_final_output = "".join(final_round_raw_parts)
         empty_visible_fallback = not visible_reply.strip()
         if empty_visible_fallback:

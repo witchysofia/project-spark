@@ -1728,9 +1728,10 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
         # Idempotent replay if the turn is already completed or errored on disk.
         if turn_row["status"] == "error":
             if turn_row["content"]:
+                yield format_sse_event("replay_reset", "1")
                 yield format_sse_event(
                     "token",
-                    f'<span data-replay="1">{_format_token_chunk_html(turn_row["content"])}</span>',
+                    _format_token_chunk_html(turn_row["content"]),
                 )
             portrait_html = _render_portrait_partial(
                 "neutral",
@@ -1771,9 +1772,10 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                     from companion.engine.em_dash import maybe_strip_em_dashes
 
                     replay_text = maybe_strip_em_dashes(replay_text, enabled=True)
+                yield format_sse_event("replay_reset", "1")
                 yield format_sse_event(
                     "token",
-                    f'<span data-replay="1">{_format_token_chunk_html(replay_text)}</span>',
+                    _format_token_chunk_html(replay_text),
                 )
             portrait_html = _render_portrait_partial(
                 settled,
@@ -2065,7 +2067,7 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                 elif ev.event == "token":
                     chunk_html = _format_token_chunk_html(ev.data["text"])
                     if ev.data.get("replay"):
-                        chunk_html = f'<span data-replay="1">{chunk_html}</span>'
+                        yield format_sse_event("replay_reset", "1")
                     yield format_sse_event("token", chunk_html)
                 elif ev.event == "done":
                     if ev.data.get("status") == "read_no_reply":
@@ -2151,9 +2153,10 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
 
                             stripped_final, strip_stats = strip_em_dashes(final_content)
                             if int(strip_stats.get("stripped_count") or 0) > 0:
+                                yield format_sse_event("replay_reset", "1")
                                 yield format_sse_event(
                                     "token",
-                                    f'<span data-replay="1">{_format_token_chunk_html(stripped_final)}</span>',
+                                    _format_token_chunk_html(stripped_final),
                                 )
                     done_tool_calls = ev.data.get("tool_calls") or []
                     if done_tool_calls:

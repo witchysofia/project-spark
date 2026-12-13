@@ -726,21 +726,34 @@
           activeStreamingArticle = turnArticle;
         }
 
+        function resetTypewriterController(c) {
+          c.queue = "";
+          c.renderedText = "";
+          c.lastMdRenderMs = 0;
+          c.mdStreamFailed = false;
+          c.mdRenderDeferred = false;
+          if (c.timerId !== null) {
+            window.clearTimeout(c.timerId);
+            c.timerId = null;
+          }
+          clearControllerMdTimer(c);
+          if (c.bodyEl) c.bodyEl.textContent = "";
+        }
+
+        if (swapType === "replay_reset") {
+          ev.preventDefault();
+          resetTypewriterController(ctrl);
+          return;
+        }
+
         if (swapType === "token") {
           ev.preventDefault();
           var rawToken = String(sseEvent.data || "");
+          // Defensive fallback in case any legacy `<span data-replay="1">...</span>` arrives:
+          // reset buffer AND strip the wrapper before textarea HTML-entity decoding.
           if (rawToken.indexOf('data-replay="1"') !== -1) {
-            ctrl.queue = "";
-            ctrl.renderedText = "";
-            ctrl.lastMdRenderMs = 0;
-            ctrl.mdStreamFailed = false;
-            ctrl.mdRenderDeferred = false;
-            if (ctrl.timerId !== null) {
-              window.clearTimeout(ctrl.timerId);
-              ctrl.timerId = null;
-            }
-            clearControllerMdTimer(ctrl);
-            if (ctrl.bodyEl) ctrl.bodyEl.textContent = "";
+            resetTypewriterController(ctrl);
+            rawToken = rawToken.replace(/^<span\s+data-replay="1">([\s\S]*)<\/span>$/i, "$1");
           }
           var textChunk = decodeTokenHtmlToText(rawToken);
           if (textChunk) {

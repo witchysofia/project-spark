@@ -324,9 +324,9 @@ class TestTwoStepPostAndSseFlow:
         replay_resp = client.get(f"/turns/{assistant_turn_id}/stream/")
         replay_wire = b"".join(replay_resp.streaming_content).decode("utf-8")
         replay_frames = _parse_sse_frames(replay_wire)
-        assert [name for name, _ in replay_frames] == ["shadow", "token", "portrait", "emotion", "done"]
-        assert "Still awake." in replay_frames[1][1]
-        assert 'data-portrait-state="smug"' in replay_frames[2][1]
+        assert [name for name, _ in replay_frames] == ["shadow", "replay_reset", "token", "portrait", "emotion", "done"]
+        assert replay_frames[2][1] == "Still awake."
+        assert 'data-portrait-state="smug"' in replay_frames[3][1]
         assert fake_llm.stream_call_count == 1
         assert fake_llm.complete_call_count == 1
 
