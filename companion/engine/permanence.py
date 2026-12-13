@@ -57,6 +57,12 @@ from companion.memory.reading_log import (
     RECORD_READING_TOOL_SCHEMA,
     record_reading_entry,
 )
+from companion.memory.reading_queue import (
+    MANAGE_READING_QUEUE_TOOL_SCHEMA,
+    format_reading_queue_block,
+    list_active_reading_queue,
+    make_manage_reading_queue_tool_handler,
+)
 from companion.memory.shelf import load_shelf
 from companion.memory.stats import record_decision_event
 from companion.security.untrusted import UrlProvenanceAllowlist
@@ -240,6 +246,7 @@ def run_permanence_cycle(
     cache_dir: str | Path | None = None,
     mailbox_dir: str | Path | None = None,
     outward_topics_path: str | Path | None = None,
+    reading_queue_path: str | Path | None = None,
     feeds_cfg_path: str | Path | None = None,
     browser_cfg_path: str | Path | None = None,
     browser_backend: Any = None,
@@ -313,6 +320,11 @@ def run_permanence_cycle(
     )
     effective_browser_bookmarks = (
         base_data_dir / "browser_bookmarks.json" if base_data_dir is not None else None
+    )
+    effective_reading_queue = (
+        Path(reading_queue_path)
+        if reading_queue_path is not None
+        else (base_data_dir / "reading_queue.json" if base_data_dir is not None else None)
     )
 
     companion_cfg = load_companion_config(companion_cfg_path)
@@ -592,6 +604,23 @@ def run_permanence_cycle(
         schemas.append(RECORD_READING_TOOL_SCHEMA)
         handlers["record_reading"] = _handle_permanence_record_reading
 
+        schemas.append(MANAGE_READING_QUEUE_TOOL_SCHEMA)
+        handlers["manage_reading_queue"] = make_manage_reading_queue_tool_handler(
+            reading_queue_path=effective_reading_queue,
+            data_dir=base_data_dir,
+            added_by="permanence",
+            url_allowlist=url_allowlist,
+            resolve_dns=False,
+            now_fn=clock_fn,
+        )
+        active_queue = list_active_reading_queue(
+            reading_queue_path=effective_reading_queue,
+            data_dir=base_data_dir,
+            limit=8,
+        )
+        if active_queue:
+            url_allowlist.add_urls([str(r["url"]) for r in active_queue if r.get("url")])
+
         # HARD V9 §5.4 ENGINE ALLOWLIST ASSERTION BEFORE ANY LLM CALL!
         assert_engine_tool_allowlist("permanence", [s["name"] for s in schemas])
         assert_engine_tool_allowlist("permanence", list(handlers.keys()))
@@ -614,12 +643,16 @@ def run_permanence_cycle(
         avail_activities = ", ".join(
             sorted(k for k in OUTWARD_ACTIVITY_REGISTRY.keys() if k != "mailbox")
         )
+        queue_block = format_reading_queue_block(active_queue, max_items=8)
+        queue_section = f"\n\n{queue_block}" if queue_block else ""
         user_msg = (
             f"available_activities: {avail_activities}\n"
             f"max_reading_ledger_entries_this_cycle: {MAX_LEDGER_ENTRIES_PER_CYCLE}\n\n"
             "=== OUTWARD-SAFE CURIOSITY SEEDS (STRICTLY NON-PRIVATE) ===\n"
             + "\n".join(seed_lines)
+            + queue_section
             + "\n\nExplore using your read-only outward tools if curious (or choose `silence` immediately). "
+            "Use `manage_reading_queue` to park long papers/articles or save your `cursor_offset` across cycles. "
             "Finish with a single valid JSON object."
         )
 

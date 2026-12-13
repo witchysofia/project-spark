@@ -210,6 +210,11 @@ from companion.memory.reading_log import (
     make_read_reading_source_tool_handler,
     make_record_reading_tool_handler,
 )
+from companion.memory.reading_queue import (
+    MANAGE_READING_QUEUE_TOOL_SCHEMA,
+    list_active_reading_queue,
+    make_manage_reading_queue_tool_handler,
+)
 from companion.memory.watching_log import (
     READ_WATCHING_SOURCE_TOOL_SCHEMA,
     RECORD_WATCHING_TOOL_SCHEMA,
@@ -2708,6 +2713,20 @@ def _make_default_tool_handlers(
                 turn_taint=turn_taint,
                 now_fn=now_fn,
             )
+
+        # Outward Read-Later Queue — PRIMARY ONLY (never exposed to guests).
+        _rq_base_dir = infer_data_dir_from_turns_db(turns_db_path)
+        _rq_active = list_active_reading_queue(data_dir=_rq_base_dir, limit=25)
+        if _rq_active and url_allowlist is not None:
+            url_allowlist.add_urls([str(r["url"]) for r in _rq_active if r.get("url")])
+        schemas.append(MANAGE_READING_QUEUE_TOOL_SCHEMA)
+        handlers["manage_reading_queue"] = make_manage_reading_queue_tool_handler(
+            data_dir=_rq_base_dir,
+            added_by="waking_chat",
+            url_allowlist=url_allowlist,
+            resolve_dns=False,
+            now_fn=now_fn,
+        )
 
         # Peer Mailbox (4 tools) — PRIMARY ONLY, gated by `mailbox.OFF`.
         # Security invariant (A0-5a): URLs inside mailbox letters are NEVER added
