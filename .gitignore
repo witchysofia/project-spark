@@ -269,6 +269,9 @@ data/browser_profile/
 data/browser_state.json
 data/browser_bookmarks.json
 data/reading_shelf.json
+data/reading_queue.json
+data/outward_topics.json
+data/feed_subscriptions.json
 data/feed_cursors.json
 data/cache/reading_shelf/
 data/mailbox/

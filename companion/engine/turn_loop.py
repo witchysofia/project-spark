@@ -1565,6 +1565,70 @@ def _build_runtime_inventory(
                     lines.append("maintenance_write_failures: none")
             except Exception as exc:
                 lines.append(f"maintenance_write_failures: unknown [error={type(exc).__name__}]")
+        # Guaranteed-presence primary-only Permanence outward awareness & loud failure lines
+        # (per `obj_284182556c5b`: `: none` when clean, `unknown [error=<ClassName>]` on error).
+        try:
+            _unrev_reading: list[tuple[str, str]] = []
+            _unrev_watching: list[tuple[str, str]] = []
+            for _blk_name, _bucket in (("reading_log", _unrev_reading), ("watching_log", _unrev_watching)):
+                _blk_obj = load_library_block(_blk_name, library_dir=library_dir)
+                if _blk_obj is None:
+                    continue
+                for _cl in _blk_obj.claims:
+                    if str(_cl.status or "active").lower() != "active":
+                        continue
+                    if (
+                        str(getattr(_cl, "origin", "") or "").strip().lower() == "permanence_unattended"
+                        and getattr(_cl, "human_reviewed", True) is False
+                    ):
+                        _ts = str(getattr(_cl, "timestamp_utc", "") or _cl.date or "")
+                        _title = str(getattr(_cl, "title", "") or _cl.text or "")[:80]
+                        _bucket.append((_ts, _title))
+            _perm_data_dir: Path | None = None
+            if stats_dir is not None:
+                _perm_data_dir = Path(stats_dir).parent
+            elif library_dir is not None and Path(library_dir).name == "library":
+                _perm_data_dir = Path(library_dir).parent
+            elif browser_state_dir is not None:
+                _perm_data_dir = Path(browser_state_dir)
+            _rq_items = list_active_reading_queue(data_dir=_perm_data_dir, limit=25)
+            _rq_count = len(_rq_items)
+            if _unrev_reading or _unrev_watching or _rq_count > 0:
+                _combined = sorted(_unrev_reading + _unrev_watching, key=lambda p: p[0], reverse=True)
+                _newest = [f'"{t}"' for _ts, t in _combined[:2] if t]
+                _newest_part = f" [newest: {', '.join(_newest)}]" if _newest else ""
+                lines.append(
+                    f"permanence_unreviewed: reading={len(_unrev_reading)}, "
+                    f"watching={len(_unrev_watching)}, queued={_rq_count}{_newest_part}"
+                )
+            else:
+                lines.append("permanence_unreviewed: none")
+        except Exception as exc:
+            lines.append(f"permanence_unreviewed: unknown [error={type(exc).__name__}]")
+        try:
+            from companion.engine.permanence import load_permanence_last_cycle
+
+            _perm_last = load_permanence_last_cycle(stats_dir=stats_dir)
+            if _perm_last is None or str(_perm_last.get("status") or "ok").strip().lower() == "ok":
+                lines.append("permanence_last_failure: none")
+            else:
+                _pst = str(_perm_last.get("status") or "error").strip()
+                _pbits: list[str] = [_pst]
+                _pfr = str(_perm_last.get("finish_reason") or "").strip()
+                if _pfr:
+                    _pbits.append(f"finish_reason={_pfr}")
+                _pec = str(_perm_last.get("error_class") or "").strip()
+                if _pec:
+                    _pbits.append(f"error_class={_pec}")
+                _pts = str(_perm_last.get("timestamp_utc") or "").strip()
+                if _pts:
+                    _pbits.append(f"at {_pts}")
+                _ptick = str(_perm_last.get("tick_id") or "").strip()
+                if _ptick:
+                    _pbits.append(f"tick={_ptick}")
+                lines.append(f"permanence_last_failure: {' '.join(_pbits)}")
+        except Exception as exc:
+            lines.append(f"permanence_last_failure: unknown [error={type(exc).__name__}]")
         if anchor_baseline_adopted:
             lines.append(
                 f"anchor_baseline_adopted (first observation): {', '.join(anchor_baseline_adopted)}"

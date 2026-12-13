@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import os
+import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +33,7 @@ from zoneinfo import ZoneInfo
 
 from companion.config import (
     ModelsConfig,
+    get_data_dir,
     infer_data_dir_from_turns_db,
     load_companion_config,
     load_models_config,
@@ -51,7 +54,7 @@ from companion.guards.workload_budgets import (
     is_workload_switched_off,
     record_workload_usage,
 )
-from companion.llm.client import LLMClient
+from companion.llm.client import LLMClient, is_truncated_finish_reason
 from companion.logging_store import log_companion_event
 from companion.memory.reading_log import (
     RECORD_READING_TOOL_SCHEMA,
@@ -125,6 +128,44 @@ DEFAULT_ACTIVE_END_HOUR = 23
 MAX_PERMANENCE_TOOL_ROUNDS = 7
 MAX_LEDGER_ENTRIES_PER_CYCLE = 2
 MAX_WATCHING_ENTRIES_PER_CYCLE = 2
+PERMANENCE_LAST_CYCLE_FILENAME = "permanence_last_cycle.json"
+
+
+def _permanence_last_cycle_path(stats_dir: str | Path | None = None) -> Path:
+    base = Path(stats_dir) if stats_dir is not None else (get_data_dir() / "stats")
+    return base / PERMANENCE_LAST_CYCLE_FILENAME
+
+
+def _save_permanence_last_cycle(
+    payload: dict[str, Any],
+    *,
+    stats_dir: str | Path | None = None,
+) -> None:
+    path = _permanence_last_cycle_path(stats_dir)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".perm_cycle_", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def load_permanence_last_cycle(*, stats_dir: str | Path | None = None) -> dict[str, Any] | None:
+    """Read last Permanence cycle status/failure record; raises on corrupt JSON for loud diagnostics."""
+    path = _permanence_last_cycle_path(stats_dir)
+    if not path.is_file():
+        return None
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("permanence_last_cycle.json root must be a JSON object")
+    return raw
 
 
 @dataclass(frozen=True)
@@ -1164,22 +1205,51 @@ def run_permanence_cycle(
             now_utc=now_utc,
         )
 
-        obj = _extract_json_object(raw_final) or {}
+        parsed_obj = _extract_json_object(raw_final)
+        obj = parsed_obj or {}
         decision = str(obj.get("decision") or ("done" if recorded_ids else "silence")).strip().lower()
         activity = str(obj.get("activity") or "none").strip().lower()
         skip_reason = str(obj.get("skip_reason") or "").strip()
+        final_finish_reason = getattr(last_res, "finish_reason", None)
+        cycle_status = "ok"
+        if is_truncated_finish_reason(final_finish_reason):
+            cycle_status = "truncated"
+        elif parsed_obj is None and raw_final.strip():
+            cycle_status = "parse_error"
+
+        try:
+            _save_permanence_last_cycle(
+                {
+                    "status": cycle_status,
+                    "timestamp_utc": _utc_now(clock_fn()).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "activity": activity,
+                    "recorded_ids": list(recorded_ids),
+                    "finish_reason": str(final_finish_reason or ""),
+                    "error_class": "",
+                    "tick_id": tick_id,
+                },
+                stats_dir=effective_stats,
+            )
+        except Exception:
+            pass
 
         final_reason = "recorded" if recorded_ids else ("silence" if decision == "silence" else "silence")
         if not recorded_ids and not skip_reason:
             skip_reason = str(obj.get("note") or "Nothing warranted a reading ledger entry this cycle.").strip()
 
+        offered_actions = ["record_reading"] + (["record_watching"] if youtube_enabled else [])
+        chosen_actions: list[str] = []
+        if recorded_reading_ids:
+            chosen_actions.append("record_reading")
+        if recorded_watching_ids:
+            chosen_actions.append("record_watching")
         record_decision_event(
             kind="permanence",
             trigger=trigger,
             chip_id=tier.chip_id,
             model=tier.model,
-            offered_actions=["record_reading"],
-            chosen_actions=["record_reading"] if recorded_ids else [],
+            offered_actions=offered_actions,
+            chosen_actions=chosen_actions,
             reason=final_reason,
             skip_reason=skip_reason if not recorded_ids else "",
             llm_calls=llm_calls,
@@ -1217,6 +1287,23 @@ def run_permanence_cycle(
             prompt_tokens=total_pt,
             completion_tokens=total_ct,
         )
+    except Exception as exc:
+        try:
+            _save_permanence_last_cycle(
+                {
+                    "status": "error",
+                    "timestamp_utc": _utc_now(clock_fn()).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    "activity": "unknown",
+                    "recorded_ids": [],
+                    "finish_reason": "",
+                    "error_class": type(exc).__name__,
+                    "tick_id": make_tick_id("permanence", now_utc=now_utc),
+                },
+                stats_dir=effective_stats,
+            )
+        except Exception:
+            pass
+        raise
     finally:
         if browser_mgr is not None:
             if browser_uses_live_registry:
