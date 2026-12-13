@@ -570,6 +570,44 @@ def _resolve_tryouts_max_tokens() -> int:
         return MAX_TRYOUTS_SHELF_TOKENS
 
 
+MAX_BLOCK_SUMMARY_CHARS = 600
+
+
+def _validate_block_meta_payload(payload: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Validate `update_block_meta` payload (`summary` and/or `summary_reviewed_on`)."""
+    allowed_keys = {"summary", "summary_reviewed_on"}
+    unknown = sorted(set(payload.keys()) - allowed_keys)
+    if unknown:
+        raise ValueError(
+            f"update_block_meta payload contains unsupported key(s) {unknown}; "
+            "expected 'summary' and/or 'summary_reviewed_on'"
+        )
+    has_summary = "summary" in payload and payload.get("summary") is not None
+    has_reviewed = "summary_reviewed_on" in payload and payload.get("summary_reviewed_on") is not None
+    if not has_summary and not has_reviewed:
+        raise ValueError(
+            "update_block_meta payload requires a non-empty 'summary' and/or 'summary_reviewed_on'"
+        )
+    clean_summary: str | None = None
+    if has_summary:
+        raw_sum = payload.get("summary")
+        if not isinstance(raw_sum, str) or not raw_sum.strip():
+            raise ValueError("update_block_meta 'summary' must be a non-empty string")
+        clean_summary = " ".join(raw_sum.split()).strip()
+        if len(clean_summary) > MAX_BLOCK_SUMMARY_CHARS:
+            raise ValueError(
+                f"update_block_meta 'summary' is {len(clean_summary)} chars, exceeding max "
+                f"{MAX_BLOCK_SUMMARY_CHARS} chars"
+            )
+    clean_reviewed: str | None = None
+    if has_reviewed:
+        clean_reviewed = _validate_iso_date_field(
+            payload.get("summary_reviewed_on"),
+            field_name="update_block_meta 'summary_reviewed_on'",
+        )
+    return clean_summary, clean_reviewed
+
+
 def _validate_payload(
     target_kind: str,
     operation: str,
@@ -659,6 +697,10 @@ def _validate_payload(
 
     if operation == "update_cues":
         _clean_block_cues_list(payload.get("cues"))
+        return
+
+    if operation == "update_block_meta":
+        _validate_block_meta_payload(payload)
         return
 
     if entry_schema == "belief":
@@ -870,6 +912,17 @@ def _simulate_library_mutation(
             )
     elif operation == "update_cues":
         raw_after["cues"] = _clean_block_cues_list(payload.get("cues"))
+    elif operation == "update_block_meta":
+        if block is None:
+            raise KeyError(
+                f"library block {block_id!r} not found; cannot run 'update_block_meta' on a non-existent block"
+            )
+        new_summary, reviewed_on = _validate_block_meta_payload(payload)
+        if new_summary is not None:
+            raw_after["summary"] = new_summary
+        raw_after["summary_reviewed_on"] = (
+            reviewed_on or dt.datetime.now(dt.timezone.utc).date().isoformat()
+        )
     elif operation == "archive_claim":
         claim_id = payload["claim_id"].strip()
         remaining: list[dict[str, Any]] = []
@@ -1257,10 +1310,15 @@ def propose_memory_update(
         caller_source=caller_source,
         enforce_tier2a_only=enforce_tier2a_only,
         tainted_turn=tainted_turn,
-        simulate_library=False,
+        simulate_library=(operation == "update_block_meta"),
         entity_slug=entity_slug,
         policy_path=policy_path,
     )
+    previous_summary_val: str | None = None
+    if target_kind == "library" and operation == "update_block_meta":
+        existing_meta_blk = load_library_block(block_id, library_dir=library_dir)
+        if existing_meta_blk is not None:
+            previous_summary_val = existing_meta_blk.summary
 
     policy_row = None
     if target_kind in ("cue_index", "format_shelf", "tryouts_shelf", "policy_shelf"):
@@ -1429,6 +1487,8 @@ def propose_memory_update(
         "companion_response": "",
         "history": [],
     }
+    if previous_summary_val is not None:
+        record["previous_summary"] = previous_summary_val
 
     out_dir = resolve_drafts_dir(drafts_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1810,6 +1870,13 @@ def promote_draft(
                         else (Path(shelf_dir).parent / "changelog.json" if shelf_dir is not None else None)
                     )
                     cl_details = [f"via Pending Draft ({draft_id})", f"operation: {operation}"]
+                    if operation == "update_block_meta":
+                        if prev_summary_promoted is not None:
+                            cl_details.append(f"previous_summary: {prev_summary_promoted}")
+                        if new_summary_promoted is not None:
+                            cl_details.append(f"new_summary: {new_summary_promoted}")
+                        if summary_reviewed_promoted:
+                            cl_details.append(f"summary_reviewed_on: {summary_reviewed_promoted}")
                     if draft.get("rationale"):
                         cl_details.append(f"rationale: {str(draft['rationale'])[:180]}")
                     if review_note.strip():
@@ -1988,12 +2055,23 @@ def promote_draft(
             else:
                 lib_dir = resolve_library_dir(library_dir)
                 lib_dir.mkdir(parents=True, exist_ok=True)
-                before_json, after_json, _, archived_claim = _simulate_library_mutation(
+                before_json, after_json, after_dict, archived_claim = _simulate_library_mutation(
                     block_id=block_id,
                     operation=operation,
                     payload=payload,
                     library_dir=lib_dir,
                 )
+                prev_summary_promoted: str | None = None
+                new_summary_promoted: str | None = None
+                summary_reviewed_promoted: str | None = None
+                if operation == "update_block_meta":
+                    try:
+                        prev_raw = json.loads(before_json) if before_json else {}
+                        prev_summary_promoted = str(prev_raw.get("summary") or "")
+                    except ValueError:
+                        prev_summary_promoted = ""
+                    new_summary_promoted = str(after_dict.get("summary") or "")
+                    summary_reviewed_promoted = str(after_dict.get("summary_reviewed_on") or "")
 
                 target_file = lib_dir / f"{block_id}.json"
                 if target_file.is_file() and before_json:
@@ -2025,6 +2103,13 @@ def promote_draft(
                         else (Path(library_dir).parent / "changelog.json" if library_dir is not None else None)
                     )
                     cl_details = [f"via Pending Draft ({draft_id})", f"operation: {operation}"]
+                    if operation == "update_block_meta":
+                        if prev_summary_promoted is not None:
+                            cl_details.append(f"previous_summary: {prev_summary_promoted}")
+                        if new_summary_promoted is not None:
+                            cl_details.append(f"new_summary: {new_summary_promoted}")
+                        if summary_reviewed_promoted:
+                            cl_details.append(f"summary_reviewed_on: {summary_reviewed_promoted}")
                     if draft.get("rationale"):
                         cl_details.append(f"rationale: {str(draft['rationale'])[:180]}")
                     if review_note.strip():
@@ -2122,6 +2207,13 @@ def promote_draft(
                     out["evicted_text"] = str(archived_claim.get("text") or "")
             if backup_path is not None:
                 out["backup_path"] = str(backup_path)
+            if operation == "update_block_meta" and target_kind == "library":
+                if prev_summary_promoted is not None:
+                    out["previous_summary"] = prev_summary_promoted
+                if new_summary_promoted is not None:
+                    out["new_summary"] = new_summary_promoted
+                if summary_reviewed_promoted:
+                    out["summary_reviewed_on"] = summary_reviewed_promoted
             return out
 
         return run_operation(
@@ -2281,8 +2373,8 @@ PROPOSE_MEMORY_UPDATE_TOOL_SCHEMA: dict[str, Any] = {
     "description": (
         "Draft a proposed memory update into data/drafts/ for the host's explicit "
         "approval. May target existing or new `data/library/<block_id>.json` files "
-        "(using upsert_claim/correct_claim/archive_claim/update_cues; for belief-schema blocks like "
-        "`data/library/beliefs.json`, use upsert_claim/add_reaffirmation/archive_claim/update_cues with "
+        "(using upsert_claim/correct_claim/archive_claim/update_cues/update_block_meta; for belief-schema blocks like "
+        "`data/library/beliefs.json`, use upsert_claim/add_reaffirmation/archive_claim/update_cues/update_block_meta with "
         "`chosen_on`, `commits_to`, `abandonment_condition` and NO `evidence` field) OR "
         "`data/shelf/cue_index.md` (using upsert_cue_entry/remove_cues to add or point cues "
         "at blocks including `people/<slug>`), `data/shelf/format.md` (using `replace_file` "
@@ -2310,6 +2402,7 @@ PROPOSE_MEMORY_UPDATE_TOOL_SCHEMA: dict[str, Any] = {
                     "correct_claim",
                     "archive_claim",
                     "update_cues",
+                    "update_block_meta",
                     "upsert_cue_entry",
                     "remove_cues",
                     "replace_file",
@@ -2321,6 +2414,8 @@ PROPOSE_MEMORY_UPDATE_TOOL_SCHEMA: dict[str, Any] = {
                     "Operation-specific JSON payload. For belief `upsert_claim`: "
                     "{claim: {id, text, chosen_on, commits_to, abandonment_condition, reaffirmed_on?, topic?}} "
                     "(NO `evidence` field). For `add_reaffirmation`: {claim_id, date}. "
+                    "For `update_block_meta`: {summary: '...', summary_reviewed_on?: 'YYYY-MM-DD'} "
+                    "(updates a library block's header summary and stamps summary_reviewed_on; preserves previous_summary verbatim in receipt). "
                     "For cue_index `upsert_cue_entry`: {block_id, summary (required for new entries), "
                     "cues: [...], replace_cues?}; for `remove_cues`: {block_id, cues: [...]}."
                 ),
@@ -2360,13 +2455,16 @@ def make_propose_memory_tool_handler(
                 tainted_turn=is_tainted,
                 source_urls=urls,
             )
-            return {
+            receipt_out: dict[str, Any] = {
                 "status": "drafted",
                 "draft_id": draft["draft_id"],
                 "target_path": draft["target_path"],
                 "tainted_turn": bool(draft.get("tainted_turn", False)),
                 "awaiting_human_approval": True,
             }
+            if "previous_summary" in draft:
+                receipt_out["previous_summary"] = draft["previous_summary"]
+            return receipt_out
         except (PermissionError, ValueError, KeyError) as exc:
             from companion.engine.tool_ergonomics import classify_tool_error
 

@@ -2024,7 +2024,9 @@ def _execute_library_draft_action(
         '- correct_claim: {"operation": "correct_claim", "payload": {"claim_id": "<existing-id>", '
         '"correction_text": "...", "authoritative": true}, "rationale": "..."}\n'
         '- archive_claim: {"operation": "archive_claim", "payload": {"claim_id": "<existing-id>", '
-        '"reason": "..."}, "rationale": "..."}'
+        '"reason": "..."}, "rationale": "..."}\n'
+        '- update_block_meta: {"operation": "update_block_meta", "payload": {"summary": "...", '
+        '"summary_reviewed_on": "' + today_iso + '"}, "rationale": "..."}'
         + (
             '\n- close_thread: {"operation": "close_thread", "payload": {"thread_id": "<existing-id>", '
             '"resolution": "resolved|dead|superseded", "reason": "..."}, "rationale": "..."}'

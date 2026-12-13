@@ -285,12 +285,15 @@ class LibraryBlock:
     entry_schema: str = DEFAULT_ENTRY_SCHEMA
     rules: tuple[str, ...] = ()
     cues: tuple[str, ...] | None = None
+    summary_reviewed_on: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "id": self.id,
             "summary": self.summary,
         }
+        if self.summary_reviewed_on is not None:
+            out["summary_reviewed_on"] = self.summary_reviewed_on
         if self.entry_schema != DEFAULT_ENTRY_SCHEMA:
             out["entry_schema"] = self.entry_schema
         if self.rules:
@@ -419,6 +422,14 @@ def parse_library_block(
     summary = raw.get("summary")
     if not isinstance(summary, str) or not summary.strip():
         raise LibraryValidationError(f"block {block_id!r} must have a non-empty summary")
+
+    raw_summary_reviewed_on = raw.get("summary_reviewed_on")
+    summary_reviewed_on: str | None = None
+    if raw_summary_reviewed_on is not None and str(raw_summary_reviewed_on).strip():
+        summary_reviewed_on = _parse_iso_date(
+            raw_summary_reviewed_on,
+            label=f"block {block_id!r} 'summary_reviewed_on'",
+        )
 
     raw_schema = raw.get("entry_schema", DEFAULT_ENTRY_SCHEMA)
     if not isinstance(raw_schema, str) or raw_schema.strip().lower() not in VALID_ENTRY_SCHEMAS:
@@ -1075,6 +1086,7 @@ def parse_library_block(
         entry_schema=entry_schema,
         rules=rules_tuple,
         cues=cues_tuple,
+        summary_reviewed_on=summary_reviewed_on,
     )
 
 
@@ -1314,6 +1326,41 @@ def _append_structured_claim_details(lines: list[str], claim: Claim) -> None:
         lines.append(f"  Supersedes position: {claim.supersedes_position_id}")
 
 
+def _claim_effective_iso_date(claim: Claim) -> str | None:
+    """Return YYYY-MM-DD date for an active claim if available, else None."""
+    for raw in (claim.date, claim.chosen_on, (claim.timestamp_utc or "")[:10]):
+        s = str(raw or "").strip()
+        if len(s) == 10:
+            try:
+                return _parse_iso_date(s, label="claim date")
+            except LibraryValidationError:
+                continue
+    return None
+
+
+def compute_summary_freshness(block: LibraryBlock) -> dict[str, Any]:
+    """Mechanical count of active dated claims postdating `block.summary_reviewed_on` (`sug_d12715f7859f`)."""
+    active = [c for c in block.claims if c.status == "active" and c.correction is None]
+    dated: list[tuple[str, str]] = []
+    for c in active:
+        d = _claim_effective_iso_date(c)
+        if d is not None:
+            dated.append((d, c.id))
+    dated.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    latest_date = dated[0][0] if dated else None
+    if block.summary_reviewed_on:
+        postdating = [cid for d, cid in dated if d > block.summary_reviewed_on]
+    else:
+        postdating = [cid for _, cid in dated]
+    return {
+        "summary_reviewed_on": block.summary_reviewed_on,
+        "dated_active_count": len(dated),
+        "latest_active_date": latest_date,
+        "postdating_count": len(postdating),
+        "postdating_claim_ids": tuple(postdating),
+    }
+
+
 def render_block_for_context(block: LibraryBlock) -> str:
     """Render a Tier 2 block for LLM context with inline corrections or belief commitments.
 
@@ -1326,6 +1373,26 @@ def render_block_for_context(block: LibraryBlock) -> str:
         f"LIBRARY BLOCK: {block.id}",
         f"Summary: {block.summary}",
     ]
+    freshness = compute_summary_freshness(block)
+    rev_on = freshness["summary_reviewed_on"]
+    post_ids: tuple[str, ...] = freshness["postdating_claim_ids"]
+    if rev_on:
+        if post_ids:
+            shown = ", ".join(post_ids[:8])
+            more = f", +{len(post_ids) - 8} more" if len(post_ids) > 8 else ""
+            lines.append(
+                f"Summary reviewed on: {rev_on} "
+                f"({len(post_ids)} active claim(s) postdate it: {shown}{more})"
+            )
+        else:
+            lines.append(f"Summary reviewed on: {rev_on} (0 active claims postdate it)")
+    elif post_ids:
+        shown = ", ".join(post_ids[:8])
+        more = f", +{len(post_ids) - 8} more" if len(post_ids) > 8 else ""
+        lines.append(
+            f"Summary reviewed on: unrecorded "
+            f"({len(post_ids)} active dated claim(s), latest {freshness['latest_active_date']}: {shown}{more})"
+        )
     if block.entry_schema != DEFAULT_ENTRY_SCHEMA:
         lines.append(f"Entry schema: {block.entry_schema}")
     if block.rules:

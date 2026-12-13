@@ -520,6 +520,26 @@ def _prepare_autonomous_library_change(
             "before": prev_cues,
             "after": cleaned_cues,
         }
+    elif op == "update_block_meta":
+        if existing_block is None:
+            raise KeyError(
+                f"library block {norm_block!r} not found; cannot run 'update_block_meta' on a non-existent block"
+            )
+        from companion.memory.promotion import _validate_block_meta_payload
+
+        prev_summary = str(raw_after.get("summary") or "")
+        new_summary, reviewed_on = _validate_block_meta_payload(payload)
+        if new_summary is not None:
+            raw_after["summary"] = new_summary
+        effective_reviewed_on = reviewed_on or ts_dt.date().isoformat()
+        raw_after["summary_reviewed_on"] = effective_reviewed_on
+        diff_summary = {
+            "action": "update_block_meta",
+            "claim_id": "summary",
+            "before": prev_summary,
+            "after": raw_after["summary"],
+            "summary_reviewed_on": effective_reviewed_on,
+        }
     elif op == "archive_claim":
         claim_id = str(payload.get("claim_id") or "").strip()
         if not claim_id:
@@ -538,7 +558,7 @@ def _prepare_autonomous_library_change(
     else:
         raise ValueError(
             f"unsupported library operation {op!r}; "
-            "expected 'add_claim', 'upsert_claim', 'correct_claim', 'archive_claim', or 'update_cues'"
+            "expected 'add_claim', 'upsert_claim', 'correct_claim', 'archive_claim', 'update_cues', or 'update_block_meta'"
         )
 
     raw_after["claims"] = claims
@@ -719,6 +739,10 @@ def apply_autonomous_library_change(
         "backup_path": backup_path_val,
         "diff": diff_summary,
     }
+    if op == "update_block_meta":
+        out["previous_summary"] = str(diff_summary.get("before") or "")
+        out["new_summary"] = str(diff_summary.get("after") or "")
+        out["summary_reviewed_on"] = str(diff_summary.get("summary_reviewed_on") or "")
     if evicted_info is not None:
         out["evicted"] = evicted_info
         out["evicted_id"] = evicted_info["evicted_id"]

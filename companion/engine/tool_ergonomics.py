@@ -37,7 +37,8 @@ COMPLEX_TOOL_HELP: dict[str, str] = {
         '`payload={"claim": {"id": "...", "text": "...", "chosen_on": "YYYY-MM-DD", "commits_to": "...", "abandonment_condition": "..."}}` '
         '(and FORBIDS `evidence`); `add_reaffirmation` takes `payload={"claim_id": "bel-01", "date": "YYYY-MM-DD"}`.\n'
         '  For `cue_index.md` `upsert_cue_entry`: `payload={"block_id": "<id>", "summary": "...", "cues": ["..."]}`.\n'
-        '  For per-block JSON cues on any library block (`update_cues`): `payload={"cues": ["phrase1", "phrase2"]}` (pass `[]` to explicitly disable cue routing).'
+        '  For per-block JSON cues on any library block (`update_cues`): `payload={"cues": ["phrase1", "phrase2"]}` (pass `[]` to explicitly disable cue routing).\n'
+        '  For block header metadata (`update_block_meta`): `payload={"summary": "...", "summary_reviewed_on": "YYYY-MM-DD"}` (stamps `summary_reviewed_on` to today if omitted and preserves previous summary verbatim in receipt).'
     ),
     "manage_threads": (
         "- `manage_threads`: pass `action` (`list|open_thread|append_thread|touch_thread|close_thread`).\n"
