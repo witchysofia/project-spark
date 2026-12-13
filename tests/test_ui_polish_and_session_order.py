@@ -468,7 +468,7 @@ class TestUiRefinementV2:
             composer_html = page_html.split('<form', 1)[1]
             assert 'class="composer-toolbar"' in composer_html
             assert 'id="tier-select"' in composer_html
-            assert 'id="mode-toggle"' in composer_html
+            assert 'id="mode-select"' in composer_html
 
     def test_turn_keeps_shadow_on_top_and_emotion_on_bottom(
         self, isolated_ui_env: dict[str, Any]

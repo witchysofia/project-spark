@@ -302,6 +302,7 @@ def test_chat_page_renders_config_driven_chat_deep_max_toggle(
         resp = client.get("/", follow=True)
         assert resp.status_code == 200
         html = resp.content.decode("utf-8")
+        assert '<select' in html and 'id="mode-select"' in html
         assert 'data-mode="chat"' in html
         assert 'data-mode="deep"' in html
         assert 'data-mode="max"' in html

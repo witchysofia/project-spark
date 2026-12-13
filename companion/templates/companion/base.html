@@ -950,10 +950,12 @@
         var tierSelect = document.getElementById("tier-select");
         var composerTier = document.getElementById("composer-tier");
         var tierVisionHint = document.getElementById("tier-vision-hint");
-        var modeToggle = document.getElementById("mode-toggle");
+        var modeSelect = document.getElementById("mode-select");
         var composerMode = document.getElementById("composer-mode");
         var modeHint = document.getElementById("mode-hint");
-        var rawInitMode = composerMode ? String(composerMode.value || "").trim().toLowerCase() : "chat";
+        var rawInitMode = modeSelect
+          ? String(modeSelect.value || "").trim().toLowerCase()
+          : (composerMode ? String(composerMode.value || "").trim().toLowerCase() : "chat");
         var selectedMode = (rawInitMode === "deep" || rawInitMode === "max") ? rawInitMode : "chat";
         var chatForm = document.getElementById("composer-form");
         var chatInput = document.getElementById("chat-input");
@@ -1171,32 +1173,27 @@
         }
 
         function syncModeUiState() {
+          if (modeSelect) {
+            modeSelect.value = selectedMode;
+          }
           if (composerMode) {
             composerMode.value = selectedMode;
           }
-          if (modeToggle) {
-            var btns = modeToggle.querySelectorAll(".mode-btn[data-mode]");
-            for (var i = 0; i < btns.length; i++) {
-              var isAct = btns[i].getAttribute("data-mode") === selectedMode;
-              btns[i].classList.toggle("is-active", isAct);
-              btns[i].setAttribute("aria-pressed", isAct ? "true" : "false");
-            }
-          }
           if (modeHint) {
-            var activeBtn = modeToggle
-              ? modeToggle.querySelector('.mode-btn[data-mode="' + selectedMode + '"]')
+            var activeOpt = (modeSelect && modeSelect.selectedIndex >= 0)
+              ? modeSelect.options[modeSelect.selectedIndex]
               : null;
             var baseTok = getSelectedTierMaxTokens();
-            var tokMult = activeBtn && activeBtn.getAttribute("data-tok-mult")
-              ? parseFloat(activeBtn.getAttribute("data-tok-mult"))
+            var tokMult = activeOpt && activeOpt.getAttribute("data-tok-mult")
+              ? parseFloat(activeOpt.getAttribute("data-tok-mult"))
               : (selectedMode === "chat" ? 1 : 2);
-            var tokOverrideRaw = activeBtn ? activeBtn.getAttribute("data-tok-override") : null;
+            var tokOverrideRaw = activeOpt ? activeOpt.getAttribute("data-tok-override") : null;
             var tokOverride = tokOverrideRaw ? parseInt(tokOverrideRaw, 10) : 0;
-            var effRounds = activeBtn && activeBtn.getAttribute("data-tool-rounds")
-              ? parseInt(activeBtn.getAttribute("data-tool-rounds"), 10)
+            var effRounds = activeOpt && activeOpt.getAttribute("data-tool-rounds")
+              ? parseInt(activeOpt.getAttribute("data-tool-rounds"), 10)
               : (selectedMode === "max" ? 16 : (selectedMode === "deep" ? 8 : 4));
-            var effRetries = activeBtn && activeBtn.getAttribute("data-retries")
-              ? parseInt(activeBtn.getAttribute("data-retries"), 10)
+            var effRetries = activeOpt && activeOpt.getAttribute("data-retries")
+              ? parseInt(activeOpt.getAttribute("data-retries"), 10)
               : (selectedMode === "max" ? 4 : (selectedMode === "deep" ? 2 : 1));
             var effTok = tokOverride > 0
               ? tokOverride
@@ -1209,11 +1206,9 @@
 
         window.syncComposerMode = syncModeUiState;
 
-        if (modeToggle) {
-          modeToggle.addEventListener("click", function (ev) {
-            var btn = ev.target && ev.target.closest ? ev.target.closest(".mode-btn[data-mode]") : null;
-            if (!btn) return;
-            var cand = String(btn.getAttribute("data-mode") || "").trim().toLowerCase();
+        if (modeSelect) {
+          modeSelect.addEventListener("change", function () {
+            var cand = String(modeSelect.value || "").trim().toLowerCase();
             selectedMode = (cand === "deep" || cand === "max") ? cand : "chat";
             syncModeUiState();
           });

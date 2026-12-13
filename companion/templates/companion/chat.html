@@ -224,7 +224,7 @@
         hx-post="{% room_url 'post_message' active_session.session_id %}"
         hx-target="#chat-stream"
         hx-swap="beforeend"
-        hx-on::after-request="if(event.detail.successful){ var savedTier = document.getElementById('tier-select').value; this.reset(); if(window.clearComposerAttachments){ window.clearComposerAttachments(); } document.getElementById('tier-select').value = savedTier; document.getElementById('composer-tier').value = savedTier; if(window.syncComposerMode){ window.syncComposerMode(); } } if(window.onComposerAfterRequest){ window.onComposerAfterRequest(Boolean(event.detail && event.detail.successful)); }"
+        hx-on::after-request="if(event.detail.successful){ var savedTier = document.getElementById('tier-select').value; var modeEl = document.getElementById('mode-select'); var savedMode = modeEl ? modeEl.value : 'chat'; this.reset(); if(window.clearComposerAttachments){ window.clearComposerAttachments(); } document.getElementById('tier-select').value = savedTier; document.getElementById('composer-tier').value = savedTier; if(modeEl){ modeEl.value = savedMode; } document.getElementById('composer-mode').value = savedMode; if(window.syncComposerMode){ window.syncComposerMode(); } } if(window.onComposerAfterRequest){ window.onComposerAfterRequest(Boolean(event.detail && event.detail.successful)); }"
       >
         {% csrf_token %}
         <input type="hidden" id="composer-tier" name="tier" value="{{ selected_tier }}">
@@ -250,56 +250,31 @@
               </optgroup>
               {% endfor %}
             </select>
-            <div
-              id="mode-toggle"
-              class="mode-toggle composer-mode-toggle"
-              role="group"
+            <select
+              id="mode-select"
+              class="tier-select composer-mode-select"
+              name="mode_picker"
               aria-label="Turn mode"
               data-chat-tool-rounds="{{ chat_tool_rounds|default:4 }}"
               data-deep-tool-rounds="{{ deep_tool_rounds|default:8 }}"
               data-max-tool-rounds="{{ max_tool_rounds|default:16 }}"
             >
               {% for m in turn_modes %}
-              <button
-                type="button"
-                class="mode-btn{% if selected_mode == m.id %} is-active{% endif %}"
+              <option
+                value="{{ m.id }}"
                 data-mode="{{ m.id }}"
                 data-tool-rounds="{{ m.max_tool_rounds }}"
                 data-retries="{{ m.validation_retries_per_tool }}"
                 data-tok-mult="{{ m.max_tokens_multiplier }}"
                 {% if m.max_tokens_override %}data-tok-override="{{ m.max_tokens_override }}"{% endif %}
-                aria-pressed="{% if selected_mode == m.id %}true{% else %}false{% endif %}"
-              >{{ m.label }}</button>
+                {% if selected_mode == m.id %}selected{% endif %}
+              >{{ m.label }}</option>
               {% empty %}
-              <button
-                type="button"
-                class="mode-btn{% if selected_mode != 'deep' and selected_mode != 'max' %} is-active{% endif %}"
-                data-mode="chat"
-                data-tool-rounds="4"
-                data-retries="1"
-                data-tok-mult="1"
-                aria-pressed="{% if selected_mode != 'deep' and selected_mode != 'max' %}true{% else %}false{% endif %}"
-              >Chat</button>
-              <button
-                type="button"
-                class="mode-btn{% if selected_mode == 'deep' %} is-active{% endif %}"
-                data-mode="deep"
-                data-tool-rounds="8"
-                data-retries="2"
-                data-tok-mult="2"
-                aria-pressed="{% if selected_mode == 'deep' %}true{% else %}false{% endif %}"
-              >Deep (2&times;)</button>
-              <button
-                type="button"
-                class="mode-btn{% if selected_mode == 'max' %} is-active{% endif %}"
-                data-mode="max"
-                data-tool-rounds="16"
-                data-retries="4"
-                data-tok-mult="2"
-                aria-pressed="{% if selected_mode == 'max' %}true{% else %}false{% endif %}"
-              >Max</button>
+              <option value="chat" data-mode="chat" data-tool-rounds="4" data-retries="1" data-tok-mult="1" {% if selected_mode != 'deep' and selected_mode != 'max' %}selected{% endif %}>Chat</option>
+              <option value="deep" data-mode="deep" data-tool-rounds="8" data-retries="2" data-tok-mult="2" {% if selected_mode == 'deep' %}selected{% endif %}>Deep (2&times;)</option>
+              <option value="max" data-mode="max" data-tool-rounds="16" data-retries="4" data-tok-mult="2" {% if selected_mode == 'max' %}selected{% endif %}>Max</option>
               {% endfor %}
-            </div>
+            </select>
           </div>
           <div class="composer-toolbar-meta">
             <span id="tier-vision-hint" class="tier-vision-hint composer-hint" aria-live="polite"></span>

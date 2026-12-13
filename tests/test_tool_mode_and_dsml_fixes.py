@@ -437,7 +437,7 @@ class TestChatVsDeepMode:
                 resp = client.get("/", follow=True)
                 assert resp.status_code == 200
                 html = resp.content.decode("utf-8")
-                assert 'id="mode-toggle"' in html
+                assert 'id="mode-select"' in html
                 assert 'data-mode="chat"' in html
                 assert 'data-mode="deep"' in html
                 assert 'id="composer-mode"' in html
