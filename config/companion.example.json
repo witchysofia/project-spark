@@ -26,6 +26,7 @@
   "typewriter_enabled": true,
   "mobile_sticky_portrait": false,
   "format_shelf_enabled": false,
+  "tool_turn_format_enabled": false,
   "tryouts_draft_enabled": false,
   "em_dash_strip_enabled": false,
   "read_no_reply_enabled": false,

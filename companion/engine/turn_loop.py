@@ -1952,11 +1952,11 @@ def _build_runtime_inventory(
             em_on = bool(getattr(companion_cfg, "em_dash_strip_enabled", False))
             lines.append(
                 f"opt_in_capabilities: format_shelf={'on' if fmt_on else 'off'}, "
-                f"tool_turn_format={'on' if tool_fmt_on else 'off'}, "
                 f"tryouts_draft={'on' if try_on else 'off'}, "
                 f"read_no_reply={'on' if rnr_on else 'off'}, "
                 f"typing_indicator={'on' if typ_on else 'off'}, "
-                f"em_dash_strip={'on' if em_on else 'off'}"
+                f"em_dash_strip={'on' if em_on else 'off'}, "
+                f"tool_turn_format={'on' if tool_fmt_on else 'off'}"
             )
             if rnr_on:
                 try:

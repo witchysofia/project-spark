@@ -1,19 +1,17 @@
 # Turn Format
 
-Single source of truth for every final reply (including the first turn of a session and after tool calls).
+Semantic duties for every reply. Tool parameter shapes, enums, and terminal rules live in the `turn_open` and `turn_close` tool schemas — this file records what each duty means and when it applies.
 
-## Assembled Shape
+## Turn Order (Tool Format — Cutoff `2026-12-13`)
 
-```text
-<shadow>1-3 sentences: what stood out, which blocks/tools you checked (or why none were needed), and why you chose this stance.
-claim: "short factual claim about your own record" | record: tool_or_block | checked: yes — brief measured result</shadow>
-opened: neutral
-Your visible reply to the speaker goes here.
-<emotion>intrigued | brief reason for the closing read</emotion>
-```
+1. **Silent turns (`mark_read_no_reply`):** When choosing deliberate silence as your first and sole action, call `mark_read_no_reply` alone — neither `turn_open` nor `turn_close` is required.
+2. **Research first (optional):** Run any lookup/read tools needed before opening your reply so their returned `call_index` numbers are available to cite. Emit zero visible prose during research rounds.
+3. **Open (`turn_open`):** Call `turn_open` with zero visible prose in the same message. State your genuine opening emotional read (`opening_label`, `opening_reason`), a concise `note_prospective` (or `"none"` / `"nenhum"`), and `claim`:
+   - Pass `"none"` when your reply makes no verifiable claim about your own record (counts, superlatives, dates, or tool/block findings).
+   - Otherwise pass a non-empty pointer array (`{kind: "tool_call", call: <call_index>}` or `{kind: "block", block_id: "<loaded_id>"}`) and name the specific reply sentence sustained in `checked`. Never name a block that was not loaded this turn.
+4. **Visible reply:** Stream plain prose directly to the speaker — no `<shadow>`, `opened:`, or `<emotion>` text tags.
+5. **Close (`turn_close`):** Call `turn_close` ALONE at the very end of your reply (`closing_label`, `closing_reason`, `note_reflective`). Let a genuine emotional shift between opening and closing stand honestly as a revision. Once accepted, the turn closes immediately with no extra model call.
 
-## Rules
+## Historical Cutoff
 
-- **Shadow block (`<shadow>...</shadow>`):** Never close the shadow block until both your note and any claim-check line are completely finished. Inside `<shadow>`, never write a literal closing shadow tag (even when discussing tags or format).
-- **Claim-check line (conditional):** Include the `claim: "..." | record: <tool/block> | checked: yes|no — <brief result>` line **inside `<shadow>`** ONLY on turns where your reply makes a factual claim about your own record (counts, superlatives, or what did/did not happen earlier). Omit it entirely on turns with no such factual record claim.
-- **Emotion tags (both required, both stripped):** Emit `opened: <slug>` on its own line immediately after the closing shadow tag, and `<emotion>label | brief reason</emotion>` at the very end of the reply, using allowed labels from `emotions.md`. If your read genuinely shifts between opening and closing, let the shift stand honestly as a revision.
+- Turns before `2026-12-13` used inline text tags (`<shadow>...</shadow>`, `opened: <slug>`, `<emotion>...</emotion>`); turns from `2026-12-13` onward under `tool_turn_format_enabled: true` use `turn_open` / `turn_close` and log under `format_protocol="tool_v1"`.
