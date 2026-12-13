@@ -971,3 +971,115 @@ def test_end_to_end_turn_open_runtime_clock_and_loaded_block_verification(tmp_pa
     )
     done_ev = [ev for ev in events if ev.event == "done"][-1]
     assert "claim [verified] (runtime_clock, block:interests)" in done_ev.data["shadow_note"]
+
+
+def test_turn_open_and_turn_close_stay_callable_after_all_research_rounds_exhausted(tmp_path: Path) -> None:
+    """Regression test for Azoth's live bug: exhausting all 4 chat research rounds must NOT send
+    tool_choice='none' before turn_open/turn_close (which caused DeepSeek to emit raw DSML text!)."""
+    env = _setup_turn(tmp_path, user_text="Do 4 research lookups then answer cleanly.")
+    seen_tool_choices: list[Any] = []
+    seen_notices: list[str] = []
+
+    class _FourResearchThenOpenCloseLLM:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def stream_chat(
+            self,
+            _tier: Any,
+            *,
+            system_prompt: str,
+            messages: list[dict[str, Any]],
+            tools: Any = None,
+            tool_choice: Any = None,
+            **_kw: Any,
+        ):
+            self.step += 1
+            seen_tool_choices.append((self.step, bool(tools), tool_choice))
+            for m in messages:
+                if isinstance(m, dict) and "RESEARCH TOOL BUDGET REACHED" in str(m.get("content") or ""):
+                    seen_notices.append(str(m["content"]))
+            if self.step <= 4:
+                # Exhaust all 4 research tool rounds in `chat` mode
+                yield StreamChunk(
+                    "done",
+                    tool_calls=(ToolCall(f"r{self.step}", "load_block", {"block_id": "interests"}),),
+                    model="deepseek-chat",
+                    endpoint="x",
+                    prompt_tokens=40,
+                    completion_tokens=15,
+                )
+            elif self.step == 5:
+                # Even AFTER 4 research rounds, turn_open MUST be callable (tool_choice != "none")!
+                assert tool_choice != "none"
+                yield StreamChunk(
+                    "done",
+                    tool_calls=(
+                        ToolCall(
+                            "o1",
+                            "turn_open",
+                            {
+                                "opening_label": "intrigued",
+                                "opening_reason": "Finished all 4 research lookups.",
+                                "note_prospective": "Summarize interests after 4 lookups.",
+                                "claim": [{"kind": "tool_call", "call": 1}],
+                                "checked": "Interests cites Vaucanson's 1739 automata.",
+                            },
+                        ),
+                    ),
+                    model="deepseek-chat",
+                    endpoint="x",
+                    prompt_tokens=50,
+                    completion_tokens=20,
+                )
+            elif self.step == 6:
+                assert tool_choice != "none"
+                yield StreamChunk("text", "After checking everything, Vaucanson built automata in 1739.")
+                yield StreamChunk(
+                    "done",
+                    tool_calls=(
+                        ToolCall(
+                            "c1",
+                            "turn_close",
+                            {
+                                "closing_label": "happy",
+                                "closing_reason": "Answered cleanly after full research budget.",
+                                "note_reflective": "Closed properly without DSML leak.",
+                            },
+                        ),
+                    ),
+                    model="deepseek-chat",
+                    endpoint="x",
+                    prompt_tokens=60,
+                    completion_tokens=20,
+                )
+            else:
+                raise AssertionError("terminal turn_close must exit immediately!")
+
+    llm = _FourResearchThenOpenCloseLLM()
+    events = list(
+        run_turn(
+            session_id=env["session_id"],
+            turn_id=env["turn_id"],
+            tier_id="cheap",
+            turn_mode="chat",
+            client=llm,
+            turns_db_path=env["turns_db"],
+            locks_db_path=env["locks_db"],
+            shelf_dir=env["shelf_dir"],
+            library_dir=env["lib_dir"],
+            companion_cfg_path=env["comp_cfg"],
+            backups_dir=env["data_dir"] / "backups",
+            changes_dir=env["data_dir"] / "changes",
+            stats_dir=env["data_dir"] / "stats",
+            logs_dir=env["data_dir"] / "logs",
+            now_fn=lambda: env["now"],
+        )
+    )
+    assert llm.step == 6
+    assert all(tc != "none" for _, _, tc in seen_tool_choices)
+    assert len(seen_notices) >= 1
+    done_ev = [ev for ev in events if ev.event == "done"][-1]
+    assert done_ev.data["emotion"] == "happy"
+    assert done_ev.data["emotion_source"] == "tool_close"
+    assert "Vaucanson built automata in 1739" in done_ev.data["content"]

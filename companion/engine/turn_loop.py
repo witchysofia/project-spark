@@ -4722,19 +4722,33 @@ def run_turn(
         format_bonus_rounds = 0
         awaiting_close_only = False
         terminal_tool_exited = False
+        research_budget_notice_sent = False
         pending_direct_video_round = False
         pending_direct_video_urls: list[str] = []
         turn_watched_targets: list[dict[str, Any]] = []
         while True:
-            max_tool_cap = base_tool_rounds + validation_bonus_rounds + format_bonus_rounds
-            if round_index > max_tool_cap and not format_retry_active:
-                break
-            allow_tools = (not format_retry_active) and (round_index < max_tool_cap)
-            is_forced_final = (
-                (not format_retry_active)
-                and (not tool_turn_format_active or fmt_state.close_accepted or fmt_state.unclosed)
-                and (not allow_tools and tool_rounds_executed > 0)
+            research_budget_cap = base_tool_rounds + validation_bonus_rounds
+            research_budget_exhausted = bool(
+                tool_turn_format_active and tool_rounds_executed >= research_budget_cap
             )
+            if tool_turn_format_active and not fmt_state.close_accepted and not fmt_state.unclosed:
+                # Format tools (`turn_open` / `turn_close`) MUST stay callable even after all
+                # research tool rounds are spent; never send `tool_choice="none"` before closing!
+                max_tool_cap = research_budget_cap + fmt_state.max_attempts_per_turn + 6
+                if round_index > max_tool_cap:
+                    fmt_state.unclosed = True
+                    break
+                allow_tools = round_index < max_tool_cap
+                is_forced_final = False
+            else:
+                max_tool_cap = research_budget_cap + format_bonus_rounds
+                if round_index > max_tool_cap and not format_retry_active:
+                    break
+                allow_tools = (not format_retry_active) and (round_index < max_tool_cap)
+                is_forced_final = (
+                    (not format_retry_active)
+                    and (not allow_tools and tool_rounds_executed > 0)
+                )
             suppress_visible_stream = bool(
                 tool_turn_format_active
                 and not fmt_state.unclosed
@@ -4743,7 +4757,22 @@ def run_turn(
             pre_round_shadow_notes = list(round_shadow_notes)
             pre_round_opened_raw = turn_opened_raw
 
-            if is_forced_final:
+            if research_budget_exhausted and not research_budget_notice_sent and not fmt_state.close_accepted:
+                research_budget_notice_sent = True
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "=== RESEARCH TOOL BUDGET REACHED ===\n"
+                            f"You have used all {research_budget_cap} research tool round(s) allowed for this turn. "
+                            "Do NOT call any further research or write tools. `turn_open` and `turn_close` remain "
+                            "active: call `turn_open` now (if not yet open) with ZERO visible prose, then stream "
+                            f"your reply to {active_speaker.display_name} using what you already verified, and "
+                            "finish by calling `turn_close` alone."
+                        ),
+                    }
+                )
+            elif is_forced_final:
                 final_round_notice = (
                     "=== TOOL BUDGET REACHED (FINAL REPLY ROUND) ===\n"
                     f"You have used all {max_tool_cap} tool round(s) allowed for this turn. "
@@ -5115,6 +5144,17 @@ def run_turn(
                             if fn_fmt is not None
                             else {"ok": False, "status": "error", "error": f"unregistered tool {tc.name!r}"}
                         )
+                    elif tool_turn_format_active and research_budget_exhausted:
+                        raw_tool_result = {
+                            "ok": False,
+                            "status": "refused",
+                            "error_kind": "semantic_refusal",
+                            "error": (
+                                f"Research tool budget ({research_budget_cap} round(s)) reached for this turn. "
+                                "Do not call further research/write tools — call `turn_open` (if not yet open), "
+                                "write your visible reply, and finish with `turn_close`."
+                            ),
+                        }
                     else:
                         raw_tool_result = _execute_tool_call(
                             tc,
