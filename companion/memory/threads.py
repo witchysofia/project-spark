@@ -155,12 +155,14 @@ def touch_thread(
         raise ValueError(f"evidence must be one of {sorted(VALID_EVIDENCE)}")
     target_user = validate_thread_user(user if user is not None else existing.user)
 
+    prior_date = existing.date or ""
+    effective_date = (date or existing.date or ts_dt.date().isoformat()).strip()
     claim: dict[str, Any] = {
         "id": tid,
         "text": clean_text,
         "evidence": ev,
         "status": "active",
-        "date": (date or ts_dt.date().isoformat()).strip(),
+        "date": effective_date,
         "user": target_user,
     }
     if source_refs is not None:
@@ -170,7 +172,7 @@ def touch_thread(
     elif existing.source_refs:
         claim["source_refs"] = list(existing.source_refs)
 
-    return apply_autonomous_library_change(
+    receipt = apply_autonomous_library_change(
         block_id="threads",
         operation="upsert_claim",
         payload={"claim": claim},
@@ -183,6 +185,94 @@ def touch_thread(
         changes_dir=changes_dir,
         now_utc=ts_dt,
     )
+    receipt["thread_id"] = tid
+    receipt["previous_date"] = prior_date
+    receipt["date"] = effective_date
+    receipt["previous_text_length"] = len(existing.text)
+    receipt["text_length"] = len(clean_text)
+    return receipt
+
+
+def append_thread(
+    *,
+    thread_id: str,
+    text: str,
+    separator: str = "\n\n",
+    user: str | None = None,
+    evidence: str | None = None,
+    date: str | None = None,
+    source_refs: Sequence[str] | None = None,
+    rationale: str = "",
+    source: str = "chat",
+    library_dir: str | Path | None = None,
+    archive_dir: str | Path | None = None,
+    backups_dir: str | Path | None = None,
+    changes_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Append text onto an existing active thread in place without retyping or losing its opening date."""
+    tid = (thread_id or "").strip()
+    clean_addition = (text or "").strip()
+    if not tid:
+        raise ValueError("append_thread requires 'thread_id'")
+    if not clean_addition:
+        raise ValueError("append_thread requires non-empty 'text'")
+
+    blk = load_library_block("threads", library_dir=library_dir)
+    existing = next((c for c in (blk.claims if blk else ()) if c.id == tid), None)
+    if existing is None:
+        raise KeyError(f"thread {tid!r} not found in threads.json")
+
+    ts_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+    ev = (evidence or existing.evidence).strip().upper()
+    if ev not in VALID_EVIDENCE:
+        raise ValueError(f"evidence must be one of {sorted(VALID_EVIDENCE)}")
+    target_user = validate_thread_user(user if user is not None else existing.user)
+
+    prior_text = existing.text.rstrip()
+    prior_date = existing.date or ""
+    effective_date = (date or existing.date or ts_dt.date().isoformat()).strip()
+    combined_text = f"{prior_text}{separator}{clean_addition}" if prior_text else clean_addition
+
+    claim: dict[str, Any] = {
+        "id": tid,
+        "text": combined_text,
+        "evidence": ev,
+        "status": "active",
+        "date": effective_date,
+        "user": target_user,
+    }
+    if source_refs is not None:
+        cleaned_refs = [str(r).strip() for r in source_refs if str(r).strip()]
+        merged_refs = list(existing.source_refs)
+        for ref in cleaned_refs:
+            if ref not in merged_refs:
+                merged_refs.append(ref)
+        if merged_refs:
+            claim["source_refs"] = merged_refs
+    elif existing.source_refs:
+        claim["source_refs"] = list(existing.source_refs)
+
+    receipt = apply_autonomous_library_change(
+        block_id="threads",
+        operation="upsert_claim",
+        payload={"claim": claim},
+        rationale=(rationale or f"Appended note to open thread {tid}.").strip(),
+        source=source,
+        allow_replace=True,
+        library_dir=library_dir,
+        archive_dir=archive_dir,
+        backups_dir=backups_dir,
+        changes_dir=changes_dir,
+        now_utc=ts_dt,
+    )
+    receipt["thread_id"] = tid
+    receipt["appended"] = True
+    receipt["previous_date"] = prior_date
+    receipt["date"] = effective_date
+    receipt["previous_text_length"] = len(existing.text)
+    receipt["text_length"] = len(combined_text)
+    return receipt
 
 
 def close_thread(
@@ -233,8 +323,10 @@ MANAGE_THREADS_TOOL_SCHEMA: dict[str, Any] = {
     "description": (
         "Manage your own active open threads in `data/library/threads.json` directly "
         "(backed up automatically and visible in the host's Recent Changes feed). "
-        "Supports `list`, `open_thread`, `touch_thread`, and `close_thread` "
-        "(with `resolution`: 'resolved'|'dead'|'superseded' and a `reason`). "
+        "Supports `list`, `open_thread`, `append_thread` (additive: concatenates onto existing "
+        "thread text without retyping and preserves its opening date; survives 15/15 cap), "
+        "`touch_thread` (full-text replacement while preserving existing date when omitted), and "
+        "`close_thread` (with `resolution`: 'resolved'|'dead'|'superseded' and a `reason`). "
         "Close dead or settled threads cleanly so they never accumulate as stale pretext for outreach."
     ),
     "parameters": {
@@ -242,7 +334,7 @@ MANAGE_THREADS_TOOL_SCHEMA: dict[str, Any] = {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["list", "open_thread", "touch_thread", "close_thread"],
+                "enum": ["list", "open_thread", "append_thread", "touch_thread", "close_thread"],
                 "description": "Thread management operation to perform.",
             },
             "thread_id": {
@@ -251,7 +343,10 @@ MANAGE_THREADS_TOOL_SCHEMA: dict[str, Any] = {
             },
             "text": {
                 "type": "string",
-                "description": "Thread description (for open_thread or touch_thread).",
+                "description": (
+                    "Thread description (for open_thread), text to append (for append_thread), "
+                    "or full replacement text (for touch_thread)."
+                ),
             },
             "user": {
                 "type": "string",
@@ -345,6 +440,31 @@ def make_manage_threads_tool_handler(
                     user=target_user,
                     evidence=str(args.get("evidence") or "MEASURED"),
                     source_refs=args.get("source_refs") or (),
+                    rationale=str(args.get("reason") or ""),
+                    source="chat",
+                    library_dir=library_dir,
+                    archive_dir=archive_dir,
+                    backups_dir=backups_dir,
+                    changes_dir=changes_dir,
+                    now_utc=now_utc,
+                )
+            if action == "append_thread":
+                tid = str(args.get("thread_id") or "")
+                raw_user = args.get("user")
+                if is_guest_only:
+                    if raw_user is not None and normalize_username(str(raw_user)) != speaker.username:
+                        raise PermissionError(
+                            f"guest sessions may only modify threads belonging to @{speaker.username}"
+                        )
+                    _ensure_guest_owns_thread(tid.strip())
+                return append_thread(
+                    thread_id=tid,
+                    text=str(args.get("text") or ""),
+                    user=raw_user,
+                    evidence=str(args.get("evidence")) if args.get("evidence") else None,
+                    source_refs=args.get("source_refs")
+                    if isinstance(args.get("source_refs"), list)
+                    else None,
                     rationale=str(args.get("reason") or ""),
                     source="chat",
                     library_dir=library_dir,

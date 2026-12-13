@@ -452,12 +452,12 @@ def validate_write_sink_payload(
         rationale = str(payload.get("rationale") or f"{clean_engine} {clean_sink} update").strip()
         allow_replace = bool(payload.get("allow_replace", False))
 
-        # Support high-level thread helpers (`open_thread`, `touch_thread`, `close_thread`).
-        if clean_sink == "threads" and operation in ("open_thread", "touch_thread", "close_thread"):
+        # Support high-level thread helpers (`open_thread`, `append_thread`, `touch_thread`, `close_thread`).
+        if clean_sink == "threads" and operation in ("open_thread", "append_thread", "touch_thread", "close_thread"):
             tid = str(inner_payload.get("thread_id") or payload.get("thread_id") or "").strip()
             if not tid:
                 return False, f"{operation} requires 'thread_id'"
-            if operation in ("open_thread", "touch_thread"):
+            if operation in ("open_thread", "append_thread", "touch_thread"):
                 txt = str(inner_payload.get("text") or payload.get("text") or "").strip()
                 if not txt:
                     return False, f"{operation} requires non-empty 'text'"

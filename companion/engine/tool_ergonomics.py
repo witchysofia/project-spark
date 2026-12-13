@@ -40,8 +40,10 @@ COMPLEX_TOOL_HELP: dict[str, str] = {
         '  For per-block JSON cues on any library block (`update_cues`): `payload={"cues": ["phrase1", "phrase2"]}` (pass `[]` to explicitly disable cue routing).'
     ),
     "manage_threads": (
-        "- `manage_threads`: pass `action` (`list|open_thread|touch_thread|close_thread`).\n"
-        '  `open_thread`/`touch_thread` require `thread_id` + `text` (and accept optional `user`: `<existing-username>|any`, default primary host); '
+        "- `manage_threads`: pass `action` (`list|open_thread|append_thread|touch_thread|close_thread`).\n"
+        '  `open_thread` opens a new thread (`thread_id` + `text`, optional `user`); '
+        '`append_thread` appends `text` onto an existing thread without retyping and preserves its opening date; '
+        '`touch_thread` replaces full `text` (preserving existing date when omitted); '
         '`close_thread` requires `thread_id`, `resolution` (`resolved|dead|superseded`), and `reason`.'
     ),
     "review_shelf_proposal": (
@@ -196,6 +198,13 @@ def _write_summary(tool_name: str, result: dict[str, Any]) -> str:
     if tool_name == "propose_memory_update":
         return f"queued draft {result.get('draft_id', '')} for {result.get('target_path', '')}".strip()
     if tool_name == "manage_threads":
+        if result.get("appended"):
+            return (
+                f"appended to thread {result.get('thread_id', '')} in threads.json "
+                f"(date={result.get('date', '')}, prev_date={result.get('previous_date', '')}, "
+                f"len={result.get('previous_text_length', 0)}->{result.get('text_length', 0)}, "
+                f"change_id={result.get('change_id', '')})"
+            ).strip()
         return f"updated threads.json (change_id={result.get('change_id', '')})".strip()
     if tool_name == "manage_mistakes":
         return f"updated mistakes.json (change_id={result.get('change_id', '')})".strip()
@@ -383,7 +392,7 @@ def annotate_tool_result(
 
     if tool_name == "manage_threads":
         action = str((args or {}).get("action") or "").strip().lower()
-        if action in ("open_thread", "touch_thread", "close_thread"):
+        if action in ("open_thread", "append_thread", "touch_thread", "close_thread"):
             out["outcome_state"] = "SUCCEEDED AND WROTE"
             out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
         else:

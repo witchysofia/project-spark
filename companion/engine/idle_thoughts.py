@@ -97,7 +97,13 @@ from companion.memory.promotion import MAX_ACTIVE_THREADS
 from companion.memory.router import load_block, search_archive
 from companion.memory.shelf import load_shelf
 from companion.memory.stats import record_decision_event
-from companion.memory.threads import close_thread, derive_thread_id, open_thread, touch_thread
+from companion.memory.threads import (
+    append_thread,
+    close_thread,
+    derive_thread_id,
+    open_thread,
+    touch_thread,
+)
 from companion.security.untrusted import (
     SecurityConfig,
     UrlProvenanceAllowlist,
@@ -310,8 +316,9 @@ _IDLE_THOUGHTS_DESTINATIONS_SUFFIX = (
     "   - `drop`: retire a finished pad item to `carryover_archive.json` (`thought_id`, `evict_reason`).\n"
     "2. **Direction-shaped (`\"decision\": \"thread\"`)** -> updates `data/library/threads.json` "
     f"directly (capped at {MAX_ACTIVE_THREADS} active threads; backed up automatically and "
-    "visible in the host's Recent Changes feed) via `operation`: `open_thread|touch_thread|"
+    "visible in the host's Recent Changes feed) via `operation`: `open_thread|append_thread|touch_thread|"
     "close_thread|upsert_claim|correct_claim|archive_claim`, `payload`: {...}, `rationale`: \"...\". "
+    "Prefer `append_thread` when adding a note to an existing thread without rewriting it. "
     "If graduating an item off the Carryover Pad, include `evict_carryover_id` and `evict_reason`.\n"
     "3. **Not at all (`\"decision\": \"silence\"`)** -> first-class result when nothing genuinely "
     "pulls at your attention right now. Nothing touches the shelf; only your 1-sentence "
@@ -326,7 +333,7 @@ _IDLE_THOUGHTS_DESTINATIONS_SUFFIX = (
     '"evidence": "checked <block/thread/archive>; claim holds (waking turns unchecked)", '
     '"material_change": false, "thought_id": "...", "evict_id": "...", "evict_reason": "...", '
     '"source_thread_id": ""}\n'
-    '- Thread: {"decision": "thread", "operation": "open_thread|touch_thread|close_thread|upsert_claim|correct_claim|archive_claim", '
+    '- Thread: {"decision": "thread", "operation": "open_thread|append_thread|touch_thread|close_thread|upsert_claim|correct_claim|archive_claim", '
     '"payload": {...}, "rationale": "...", "evict_carryover_id": "", "evict_reason": ""}\n'
     '- Schedule knock (inward only): {"decision": "schedule_knock", "target_time_iso": "", '
     '"in_duration": "2h", "rationale": "...", "anchor_thread_id": ""}\n'
@@ -1305,7 +1312,7 @@ def run_idle_thoughts(
                         if not raw_tid and thread_text:
                             raw_tid = derive_thread_id(thread_text)
                         validate_payload["thread_id"] = raw_tid
-                    elif op == "touch_thread":
+                    elif op in ("append_thread", "touch_thread"):
                         validate_payload["thread_id"] = str(validate_payload.get("thread_id") or validate_payload.get("id") or "").strip()
                     elif op == "close_thread":
                         validate_payload["thread_id"] = str(validate_payload.get("thread_id") or validate_payload.get("claim_id") or "").strip()
@@ -1348,13 +1355,30 @@ def run_idle_thoughts(
                             changes_dir=effective_changes_dir,
                             now_utc=now_utc,
                         )
+                    elif op == "append_thread":
+                        raw_date = str(payload.get("date") or "").strip() or None
+                        applied = append_thread(
+                            thread_id=str(payload.get("thread_id") or payload.get("id") or ""),
+                            text=str(payload.get("text") or ""),
+                            user=payload.get("user"),
+                            evidence=str(payload.get("evidence")) if payload.get("evidence") else None,
+                            date=raw_date,
+                            rationale=rationale,
+                            source="idle_thoughts",
+                            library_dir=library_dir,
+                            archive_dir=effective_archive_dir,
+                            backups_dir=effective_backups_dir,
+                            changes_dir=effective_changes_dir,
+                            now_utc=now_utc,
+                        )
                     elif op == "touch_thread":
+                        raw_date = str(payload.get("date") or "").strip() or None
                         applied = touch_thread(
                             thread_id=str(payload.get("thread_id") or payload.get("id") or ""),
                             text=str(payload.get("text") or ""),
                             user=payload.get("user"),
                             evidence=str(payload.get("evidence")) if payload.get("evidence") else None,
-                            date=str(payload.get("date") or today_iso),
+                            date=raw_date,
                             rationale=rationale,
                             source="idle_thoughts",
                             library_dir=library_dir,
