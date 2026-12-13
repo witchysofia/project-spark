@@ -27,6 +27,7 @@ import json
 import math
 import os
 import re
+import tempfile
 import uuid
 import xml.etree.ElementTree as ET
 from collections.abc import Callable
@@ -95,6 +96,10 @@ def _utc_now(now_utc: dt.datetime | None = None) -> dt.datetime:
 
 def _format_utc(ts: dt.datetime) -> str:
     return ts.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _utc_iso(now_utc: dt.datetime | None = None) -> str:
+    return _format_utc(_utc_now(now_utc))
 
 
 def _parse_utc(raw: str) -> dt.datetime | None:
@@ -173,18 +178,322 @@ def ssrf_safe_http_get(
 
 
 # ---------------------------------------------------------------------------
-# GWT-3 Outward-Safe Seed Collector (STRICTLY ZERO `threads.json`!)
+# GWT-3 Outward-Safe Seed Collector & Outward Topic Parking (ZERO `threads.json`!)
 # ---------------------------------------------------------------------------
+
+MAX_OUTWARD_TOPICS = 30
+
+
+def _resolve_outward_topics_path(
+    outward_topics_path: str | Path | None = None,
+    *,
+    data_dir: str | Path | None = None,
+) -> Path:
+    if outward_topics_path is not None:
+        return Path(outward_topics_path)
+    if data_dir is not None:
+        return Path(data_dir) / "outward_topics.json"
+    return get_data_dir() / "outward_topics.json"
+
+
+def _load_outward_topics_store(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {"version": 1, "topics": [], "seed_exploration_history": {}}
+    try:
+        raw_t = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"version": 1, "topics": [], "seed_exploration_history": {}}
+    raw_items = raw_t.get("topics") if isinstance(raw_t, dict) else raw_t
+    history = (
+        dict(raw_t.get("seed_exploration_history") or {})
+        if isinstance(raw_t, dict) and isinstance(raw_t.get("seed_exploration_history"), dict)
+        else {}
+    )
+    normalized: list[dict[str, Any]] = []
+    if isinstance(raw_items, list):
+        for idx, item in enumerate(raw_items):
+            if isinstance(item, str) and item.strip():
+                normalized.append(
+                    {
+                        "id": f"topic_{idx}",
+                        "text": item.strip(),
+                        "topic": "",
+                        "rationale": "",
+                        "status": "active",
+                        "added_at_utc": "",
+                        "last_explored_at_utc": "",
+                        "explore_count": 0,
+                    }
+                )
+            elif isinstance(item, dict) and str(item.get("text") or "").strip():
+                normalized.append(
+                    {
+                        "id": str(item.get("id") or f"topic_{idx}"),
+                        "text": str(item.get("text") or "").strip(),
+                        "topic": str(item.get("topic") or "").strip(),
+                        "rationale": str(item.get("rationale") or "").strip(),
+                        "status": str(item.get("status") or "active").strip().lower(),
+                        "added_at_utc": str(item.get("added_at_utc") or ""),
+                        "last_explored_at_utc": str(item.get("last_explored_at_utc") or ""),
+                        "explore_count": int(item.get("explore_count") or 0),
+                    }
+                )
+    return {"version": 1, "topics": normalized, "seed_exploration_history": history}
+
+
+def _save_outward_topics_store(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".outward_topics_", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def list_outward_topics(
+    *,
+    outward_topics_path: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    include_retired: bool = False,
+) -> list[dict[str, Any]]:
+    path = _resolve_outward_topics_path(outward_topics_path, data_dir=data_dir)
+    topics = _load_outward_topics_store(path)["topics"]
+    if include_retired:
+        return list(topics)
+    return [t for t in topics if str(t.get("status") or "active") != "retired"]
+
+
+def add_outward_topic(
+    *,
+    text: str,
+    topic: str = "",
+    rationale: str = "",
+    outward_topics_path: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    clean_text = (text or "").strip()[:280]
+    if not clean_text:
+        return {"ok": False, "status": "error", "error": "text must be non-empty"}
+    path = _resolve_outward_topics_path(outward_topics_path, data_dir=data_dir)
+    store = _load_outward_topics_store(path)
+    topics: list[dict[str, Any]] = store["topics"]
+    norm = " ".join(clean_text.lower().split())
+    for row in topics:
+        if str(row.get("status") or "active") != "retired" and " ".join(
+            str(row.get("text") or "").lower().split()
+        ) == norm:
+            return {"ok": True, "status": "already_exists", "item": dict(row)}
+    active_count = sum(1 for r in topics if str(r.get("status") or "active") != "retired")
+    if active_count >= MAX_OUTWARD_TOPICS:
+        return {
+            "ok": False,
+            "status": "refused",
+            "error": (
+                f"outward topics cap reached ({active_count}/{MAX_OUTWARD_TOPICS} active topics); "
+                "retire an older topic before adding another"
+            ),
+        }
+    now_s = _utc_iso(now_utc)
+    entry = {
+        "id": f"ot_{uuid.uuid4().hex[:8]}",
+        "text": clean_text,
+        "topic": (topic or "").strip()[:80],
+        "rationale": (rationale or "").strip()[:300],
+        "status": "active",
+        "added_at_utc": now_s,
+        "last_explored_at_utc": "",
+        "explore_count": 0,
+    }
+    topics.append(entry)
+    _save_outward_topics_store(path, store)
+    return {
+        "ok": True,
+        "status": "added",
+        "item": dict(entry),
+        "active_count": active_count + 1,
+        "cap": MAX_OUTWARD_TOPICS,
+    }
+
+
+def retire_outward_topic(
+    *,
+    topic_id: str,
+    reason: str = "",
+    outward_topics_path: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    tid = (topic_id or "").strip()
+    if not tid:
+        return {"ok": False, "status": "error", "error": "topic_id is required"}
+    path = _resolve_outward_topics_path(outward_topics_path, data_dir=data_dir)
+    store = _load_outward_topics_store(path)
+    for row in store["topics"]:
+        if str(row.get("id") or "") == tid:
+            row["status"] = "retired"
+            if reason.strip():
+                row["retire_reason"] = reason.strip()[:240]
+            row["retired_at_utc"] = _utc_iso(now_utc)
+            _save_outward_topics_store(path, store)
+            return {"ok": True, "status": "retired", "item": dict(row)}
+    return {"ok": False, "status": "not_found", "error": f"outward topic {tid!r} not found"}
+
+
+def mark_outward_topic_explored(
+    *,
+    topic_id: str,
+    outward_topics_path: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    tid = (topic_id or "").strip()
+    if not tid:
+        return {"ok": False, "status": "error", "error": "topic_id is required"}
+    path = _resolve_outward_topics_path(outward_topics_path, data_dir=data_dir)
+    store = _load_outward_topics_store(path)
+    now_s = _utc_iso(now_utc)
+    for row in store["topics"]:
+        if str(row.get("id") or "") == tid:
+            row["last_explored_at_utc"] = now_s
+            row["explore_count"] = int(row.get("explore_count") or 0) + 1
+            _save_outward_topics_store(path, store)
+            return {"ok": True, "status": "marked_explored", "item": dict(row)}
+    # Also support recording exploration timestamps for `interests` seed IDs.
+    history = store.setdefault("seed_exploration_history", {})
+    prev = history.get(tid) if isinstance(history.get(tid), dict) else {}
+    rec = {
+        "last_explored_at_utc": now_s,
+        "explore_count": int(prev.get("explore_count") or 0) + 1,
+    }
+    history[tid] = rec
+    _save_outward_topics_store(path, store)
+    return {"ok": True, "status": "marked_explored", "seed_id": tid, **rec}
+
+
+MANAGE_OUTWARD_TOPICS_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "manage_outward_topics",
+    "description": (
+        "Manage your outward curiosity parking lot (`data/outward_topics.json`, cap 30 active topics). "
+        "Park newly sparked non-private topics/questions to explore in future Permanence cycles, "
+        "mark a seed explored to rotate freshness, retire finished topics, or list parked topics "
+        "(useful in waking turns when considering what merits promotion into `interests.json`)."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["list", "add", "retire", "mark_explored"],
+                "description": "Operation to perform.",
+            },
+            "text": {
+                "type": "string",
+                "description": "Outward-only topic or question to park (for `add`; NEVER private host info).",
+            },
+            "topic": {
+                "type": "string",
+                "description": "Optional short category tag (for `add`).",
+            },
+            "rationale": {
+                "type": "string",
+                "description": "Optional brief note on what sparked the curiosity (for `add`).",
+            },
+            "topic_id": {
+                "type": "string",
+                "description": "Topic/seed ID (`ot_...` or seed id; required for `retire` and `mark_explored`).",
+            },
+            "reason": {
+                "type": "string",
+                "description": "Optional reason for retiring a topic (for `retire`).",
+            },
+            "include_retired": {
+                "type": "boolean",
+                "description": "If true on `list`, include retired topics too.",
+            },
+        },
+        "required": ["action"],
+    },
+}
+
+
+def make_manage_outward_topics_tool_handler(
+    *,
+    outward_topics_path: str | Path | None = None,
+    data_dir: str | Path | None = None,
+    now_fn: Callable[[], dt.datetime] | None = None,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    clock = now_fn if now_fn is not None else (lambda: dt.datetime.now(dt.timezone.utc))
+
+    def _handler(args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "").strip().lower()
+        if action == "list":
+            items = list_outward_topics(
+                outward_topics_path=outward_topics_path,
+                data_dir=data_dir,
+                include_retired=bool(args.get("include_retired", False)),
+            )
+            active_count = sum(1 for r in items if str(r.get("status") or "active") != "retired")
+            return {
+                "ok": True,
+                "action": "list",
+                "active_count": active_count,
+                "cap": MAX_OUTWARD_TOPICS,
+                "items": items,
+            }
+        if action == "add":
+            return add_outward_topic(
+                text=str(args.get("text") or ""),
+                topic=str(args.get("topic") or ""),
+                rationale=str(args.get("rationale") or ""),
+                outward_topics_path=outward_topics_path,
+                data_dir=data_dir,
+                now_utc=clock(),
+            )
+        if action == "retire":
+            return retire_outward_topic(
+                topic_id=str(args.get("topic_id") or ""),
+                reason=str(args.get("reason") or ""),
+                outward_topics_path=outward_topics_path,
+                data_dir=data_dir,
+                now_utc=clock(),
+            )
+        if action == "mark_explored":
+            return mark_outward_topic_explored(
+                topic_id=str(args.get("topic_id") or ""),
+                outward_topics_path=outward_topics_path,
+                data_dir=data_dir,
+                now_utc=clock(),
+            )
+        return {
+            "ok": False,
+            "status": "error",
+            "error": f"unsupported action {action!r}; expected list|add|retire|mark_explored",
+        }
+
+    return _handler
 
 
 def collect_outward_safe_seeds(
     *,
     library_dir: str | Path | None = None,
     outward_topics_path: str | Path | None = None,
+    data_dir: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """Collect outward-safe curiosity seeds ONLY from `interests.json` (`outward_safe: true`)
-    and `data/outward_topics.json`. NEVER reads `threads.json` or private blocks."""
+    and `data/outward_topics.json`, sorted least-recently-explored first.
+    NEVER reads `threads.json` or private blocks."""
     seeds: list[dict[str, Any]] = []
+    topics_file = _resolve_outward_topics_path(outward_topics_path, data_dir=data_dir)
+    store = _load_outward_topics_store(topics_file)
+    history: dict[str, Any] = store.get("seed_exploration_history") or {}
 
     interests_path = resolve_library_dir(library_dir) / "interests.json"
     if interests_path.is_file():
@@ -200,50 +509,48 @@ def collect_outward_safe_seeds(
                     if c.get("outward_safe") is True:
                         text = str(c.get("text") or "").strip()
                         if text:
+                            sid = str(c.get("id") or "")
+                            hist = history.get(sid) if isinstance(history.get(sid), dict) else {}
                             seeds.append(
                                 {
-                                    "seed_id": str(c.get("id") or ""),
+                                    "seed_id": sid,
                                     "source": "interests",
                                     "topic": str(c.get("topic") or "").strip(),
                                     "text": text,
+                                    "last_explored_at_utc": str(hist.get("last_explored_at_utc") or ""),
+                                    "explore_count": int(hist.get("explore_count") or 0),
                                 }
                             )
         except (OSError, ValueError):
             pass
 
-    topics_file = (
-        Path(outward_topics_path)
-        if outward_topics_path is not None
-        else (get_data_dir() / "outward_topics.json")
-    )
-    if topics_file.is_file():
-        try:
-            raw_t = json.loads(topics_file.read_text(encoding="utf-8"))
-            items = raw_t.get("topics") if isinstance(raw_t, dict) else raw_t
-            if isinstance(items, list):
-                for idx, item in enumerate(items):
-                    if isinstance(item, str) and item.strip():
-                        seeds.append(
-                            {
-                                "seed_id": f"topic_{idx}",
-                                "source": "outward_topics",
-                                "topic": "",
-                                "text": item.strip(),
-                            }
-                        )
-                    elif isinstance(item, dict) and str(item.get("text") or "").strip():
-                        seeds.append(
-                            {
-                                "seed_id": str(item.get("id") or f"topic_{idx}"),
-                                "source": "outward_topics",
-                                "topic": str(item.get("topic") or "").strip(),
-                                "text": str(item.get("text") or "").strip(),
-                            }
-                        )
-        except (OSError, ValueError):
-            pass
+    for item in store["topics"]:
+        if str(item.get("status") or "active") == "retired":
+            continue
+        text = str(item.get("text") or "").strip()
+        if not text:
+            continue
+        seeds.append(
+            {
+                "seed_id": str(item.get("id") or ""),
+                "source": "outward_topics",
+                "topic": str(item.get("topic") or "").strip(),
+                "text": text,
+                "last_explored_at_utc": str(item.get("last_explored_at_utc") or ""),
+                "explore_count": int(item.get("explore_count") or 0),
+            }
+        )
 
-    return seeds
+    # Rotate least-recently-explored seeds to the front (never-explored first, stable tie-break).
+    indexed = list(enumerate(seeds))
+    indexed.sort(
+        key=lambda pair: (
+            str(pair[1].get("last_explored_at_utc") or ""),
+            int(pair[1].get("explore_count") or 0),
+            pair[0],
+        )
+    )
+    return [pair[1] for pair in indexed]
 
 
 # ---------------------------------------------------------------------------

@@ -76,8 +76,10 @@ from companion.tools.browser_session import (
     peek_live_browser_manager,
 )
 from companion.tools.outward_activities import (
+    MANAGE_OUTWARD_TOPICS_TOOL_SCHEMA,
     OUTWARD_ACTIVITY_REGISTRY,
     collect_outward_safe_seeds,
+    make_manage_outward_topics_tool_handler,
     run_feed_reading_activity,
     run_music_study_activity,
     run_serial_reading_activity,
@@ -326,6 +328,11 @@ def run_permanence_cycle(
         if reading_queue_path is not None
         else (base_data_dir / "reading_queue.json" if base_data_dir is not None else None)
     )
+    effective_outward_topics = (
+        Path(outward_topics_path)
+        if outward_topics_path is not None
+        else (base_data_dir / "outward_topics.json" if base_data_dir is not None else None)
+    )
 
     companion_cfg = load_companion_config(companion_cfg_path)
     in_hours, local_hour = is_within_active_hours(
@@ -433,7 +440,7 @@ def run_permanence_cycle(
                 run_feed_reading_activity(
                     feeds_cfg_path=feeds_cfg_path,
                     library_dir=library_dir,
-                    outward_topics_path=outward_topics_path,
+                    outward_topics_path=effective_outward_topics,
                     cache_dir=effective_cache,
                     http_client=http_client,
                     max_total_items=int(args.get("max_total_items") or 8),
@@ -613,6 +620,12 @@ def run_permanence_cycle(
             resolve_dns=False,
             now_fn=clock_fn,
         )
+        schemas.append(MANAGE_OUTWARD_TOPICS_TOOL_SCHEMA)
+        handlers["manage_outward_topics"] = make_manage_outward_topics_tool_handler(
+            outward_topics_path=effective_outward_topics,
+            data_dir=base_data_dir,
+            now_fn=clock_fn,
+        )
         active_queue = list_active_reading_queue(
             reading_queue_path=effective_reading_queue,
             data_dir=base_data_dir,
@@ -628,7 +641,8 @@ def run_permanence_cycle(
         # Build outward-safe seeds ONLY (ZERO threads.json, ZERO private blocks!).
         seeds = collect_outward_safe_seeds(
             library_dir=library_dir,
-            outward_topics_path=outward_topics_path,
+            outward_topics_path=effective_outward_topics,
+            data_dir=base_data_dir,
         )
         seed_lines = (
             [f"- [{s['source']}:{s['seed_id']}] {s['text'][:180]}" for s in seeds[:12]]

@@ -215,6 +215,10 @@ from companion.memory.reading_queue import (
     list_active_reading_queue,
     make_manage_reading_queue_tool_handler,
 )
+from companion.tools.outward_activities import (
+    MANAGE_OUTWARD_TOPICS_TOOL_SCHEMA,
+    make_manage_outward_topics_tool_handler,
+)
 from companion.memory.watching_log import (
     READ_WATCHING_SOURCE_TOOL_SCHEMA,
     RECORD_WATCHING_TOOL_SCHEMA,
@@ -2725,6 +2729,11 @@ def _make_default_tool_handlers(
             added_by="waking_chat",
             url_allowlist=url_allowlist,
             resolve_dns=False,
+            now_fn=now_fn,
+        )
+        schemas.append(MANAGE_OUTWARD_TOPICS_TOOL_SCHEMA)
+        handlers["manage_outward_topics"] = make_manage_outward_topics_tool_handler(
+            data_dir=_rq_base_dir,
             now_fn=now_fn,
         )
 

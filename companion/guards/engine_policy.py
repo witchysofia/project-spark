@@ -117,6 +117,7 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
             "outward_world_window",
             "record_reading",
             "manage_reading_queue",
+            "manage_outward_topics",
             "web_search",
             "fetch_webpage",
             "browser_list_tabs",
