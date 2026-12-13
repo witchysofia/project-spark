@@ -1074,7 +1074,6 @@ def _run_permanence_pulse_module(
     switches_dir: str | Path | None = None,
     **_extra: Any,
 ) -> tuple[str, str, bool]:
-    _ = diary_dir
     from companion.engine.permanence import run_permanence_cycle
 
     res = run_permanence_cycle(
@@ -1091,6 +1090,7 @@ def _run_permanence_pulse_module(
         archive_dir=archive_dir,
         backups_dir=backups_dir,
         changes_dir=changes_dir,
+        diary_dir=diary_dir,
         stats_dir=stats_dir,
         logs_dir=logs_dir,
         switches_dir=switches_dir,

@@ -73,6 +73,25 @@ ENGINE_SHARED_SURFACE_OPT_IN: dict[str, frozenset[str]] = {
     "reach_out": frozenset({"store_write"}),
 }
 
+# Read-only memory context-enrichment tools unlocked in Permanence `read_only` mode
+# (default when `outbound.json` is disabled; unlocked via `permanence_enter_read_only`
+# when outbound is enabled, which irreversibly locks all `PERMANENCE_OUTBOUND_TOOLS`).
+PERMANENCE_CONTEXT_TOOLS: frozenset[str] = frozenset(
+    {
+        "load_block",
+        "search_archive",
+        "list_sessions",
+        "read_session_turns",
+        "read_diary",
+        "recall_memories",
+    }
+)
+
+# Future outbound posting tools for Permanence (e.g., Bluesky); empty until wired.
+# Hard-locked and unmounted whenever Permanence is in `read_only` mode.
+PERMANENCE_OUTBOUND_TOOLS: frozenset[str] = frozenset()
+
+
 ALLOWED_TOOLS: dict[str, frozenset[str]] = {
     # LIVE-H1 split: inward reads private memory with ZERO web tools;
     # outward reads web with ZERO private diary/library/archive tools.
@@ -125,6 +144,13 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
             "watch_youtube",
             "web_search",
             "fetch_webpage",
+            "permanence_enter_read_only",
+            "load_block",
+            "search_archive",
+            "list_sessions",
+            "read_session_turns",
+            "read_diary",
+            "recall_memories",
             "browser_list_tabs",
             "browser_new_tab",
             "browser_switch_tab",
@@ -174,6 +200,13 @@ _CONDITIONAL_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
     "mailbox": frozenset({"mailbox_enable_outbound_mode"}),
     "permanence": frozenset(
         {
+            "permanence_enter_read_only",
+            "load_block",
+            "search_archive",
+            "list_sessions",
+            "read_session_turns",
+            "read_diary",
+            "recall_memories",
             "search_youtube",
             "watch_youtube",
             "record_watching",

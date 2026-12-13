@@ -31,8 +31,10 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from companion.auth import default_primary_speaker
 from companion.config import (
     ModelsConfig,
+    get_config_dir,
     get_data_dir,
     infer_data_dir_from_turns_db,
     load_companion_config,
@@ -44,11 +46,19 @@ from companion.engine.reflection import _extract_json_object
 from companion.guards.db import (
     arm_once,
     finish,
+    get_session_turns_window,
     has_active_lock_prefix,
+    list_sessions_with_counts,
     open_locks_db,
+    open_turns_db,
 )
 from companion.guards.dedupe import action_key, claim_once
-from companion.guards.engine_policy import assert_engine_tool_allowlist
+from companion.guards.engine_policy import (
+    PERMANENCE_CONTEXT_TOOLS,
+    PERMANENCE_OUTBOUND_TOOLS,
+    assert_engine_tool_allowlist,
+)
+from companion.guards.killswitch import outbound_enabled
 from companion.guards.workload_budgets import (
     check_workload_budget,
     is_workload_switched_off,
@@ -56,6 +66,9 @@ from companion.guards.workload_budgets import (
 )
 from companion.llm.client import LLMClient, is_truncated_finish_reason
 from companion.logging_store import log_companion_event
+from companion.memory.associative import recall_associative_memories, resolve_recall_mode
+from companion.memory.diary import READ_DIARY_TOOL_SCHEMA, make_read_diary_tool_handler
+from companion.memory.library import list_library_blocks_safe
 from companion.memory.reading_log import (
     RECORD_READING_TOOL_SCHEMA,
     record_reading_entry,
@@ -65,6 +78,14 @@ from companion.memory.reading_queue import (
     format_reading_queue_block,
     list_active_reading_queue,
     make_manage_reading_queue_tool_handler,
+)
+from companion.memory.router import (
+    LIST_SESSIONS_TOOL_SCHEMA,
+    READ_SESSION_TURNS_TOOL_SCHEMA,
+    list_sessions_for_tool,
+    load_block,
+    read_session_turns_for_tool,
+    search_archive,
 )
 from companion.memory.shelf import load_shelf
 from companion.memory.stats import record_decision_event
@@ -126,6 +147,9 @@ BROWSER_SESSION_LOCK_KEY = "browser:session"
 DEFAULT_ACTIVE_START_HOUR = 9
 DEFAULT_ACTIVE_END_HOUR = 23
 MAX_PERMANENCE_TOOL_ROUNDS = 7
+MAX_PERMANENCE_OUTWARD_ROUNDS = MAX_PERMANENCE_TOOL_ROUNDS
+MAX_PERMANENCE_CONTEXT_ROUNDS = 3
+MAX_PERMANENCE_CONTEXT_CALLS = 6
 MAX_LEDGER_ENTRIES_PER_CYCLE = 2
 MAX_WATCHING_ENTRIES_PER_CYCLE = 2
 PERMANENCE_LAST_CYCLE_FILENAME = "permanence_last_cycle.json"
@@ -181,6 +205,8 @@ class PermanenceResult:
     endpoint: str
     prompt_tokens: int
     completion_tokens: int
+    permanence_mode: str = "read_only"
+    context_calls_used: int = 0
 
 
 def _utc_now(now_utc: dt.datetime | None = None) -> dt.datetime:
@@ -212,10 +238,7 @@ def is_within_active_hours(
     return (h >= s or h < e), h
 
 
-_PERMANENCE_SYSTEM_SUFFIX = (
-    "\n\n=== PERMANENCE LOOP (AUTONOMOUS OUTWARD INQUIRY — STRICT AIR-GAP) ===\n"
-    "This is a quiet, outward-directed inquiry cycle. You are NOT answering the primary host and you have "
-    "NO access to private chat transcripts, diary, `human.json`, `people/*`, or `threads.json`.\n"
+_PERMANENCE_COMMON_RULES = (
     "Hard Rules:\n"
     "1. **The Silence Rule:** You have ZERO obligation to find an article, form an opinion, or "
     "write a reading-log entry. If nothing genuinely catches your interest, return "
@@ -235,6 +258,183 @@ _PERMANENCE_SYSTEM_SUFFIX = (
     '- Silence: {"decision": "silence", "activity": "<activity_id|none>", "skip_reason": "honest 1-sentence reason"}\n'
     '- Completed: {"decision": "done", "activity": "<activity_id>", "note": "brief factual note"}'
 )
+
+
+def _build_permanence_system_suffix(
+    *,
+    starts_read_only: bool,
+    max_context_calls: int,
+    max_context_rounds: int,
+) -> str:
+    if starts_read_only:
+        header = (
+            "\n\n=== PERMANENCE LOOP (AUTONOMOUS OUTWARD INQUIRY — READ-ONLY MODE) ===\n"
+            "This is a quiet, self-directed free-time cycle. Outbound posting is disabled, so this session "
+            "starts in **read-only mode** automatically (zero house-write or outbound-posting tools).\n"
+            f"You have read-only context-enrichment tools (`load_block`, `search_archive`, `list_sessions`, "
+            f"`read_session_turns`, `read_diary`, `recall_memories`) with their own separate budget "
+            f"(up to {max_context_calls} calls / {max_context_rounds} pure-context rounds) that NEVER reduces "
+            f"your {MAX_PERMANENCE_OUTWARD_ROUNDS} outward inquiry rounds.\n"
+        )
+    else:
+        header = (
+            "\n\n=== PERMANENCE LOOP (AUTONOMOUS OUTWARD INQUIRY — OUTBOUND MODE) ===\n"
+            "This cycle starts in **outbound mode** (strictly air-gapped from private memory while outbound "
+            "posting tools are active). If you want private memory context to decide what to explore, call "
+            "`permanence_enter_read_only` (0-round cost): it irreversibly locks all outbound posting tools "
+            f"for this cycle and unlocks read-only memory context tools (up to {max_context_calls} calls / "
+            f"{max_context_rounds} pure-context rounds separate from your {MAX_PERMANENCE_OUTWARD_ROUNDS} outward rounds).\n"
+        )
+    return header + _PERMANENCE_COMMON_RULES
+
+
+_PERMANENCE_ENTER_READ_ONLY_SCHEMA: dict[str, Any] = {
+    "name": "permanence_enter_read_only",
+    "description": (
+        "Switch this Permanence cycle irreversibly into `read_only` mode (costs 0 rounds). "
+        "Locks and unmounts all outbound posting tools for the rest of the cycle, unlocks "
+        "read-only memory context-enrichment tools (`load_block`, `search_archive`, `list_sessions`, "
+        "`read_session_turns`, `read_diary`, `recall_memories`), and returns available library block IDs "
+        "plus a compact summary of recent sessions."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "reason": {
+                "type": "string",
+                "description": "Optional brief reason for switching to read-only context mode.",
+            },
+        },
+    },
+}
+
+_PERMANENCE_CONTEXT_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "name": "load_block",
+        "description": (
+            "Read a Tier 2 library JSON block by ID (e.g. 'threads', 'interests', 'positions', "
+            "'human', 'wants', 'questions', 'reading_log', 'watching_log', 'people/<name>'). Read-only."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "block_id": {
+                    "type": "string",
+                    "description": "Tier 2 library block ID or 'people/<slug>'.",
+                },
+            },
+            "required": ["block_id"],
+        },
+    },
+    {
+        "name": "search_archive",
+        "description": "Read-only full-text search across past conversation turns and archive files.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Short keyword or phrase to search for.",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+    LIST_SESSIONS_TOOL_SCHEMA,
+    READ_SESSION_TURNS_TOOL_SCHEMA,
+    READ_DIARY_TOOL_SCHEMA,
+    {
+        "name": "recall_memories",
+        "description": (
+            "Read-only semantic associative recall over your past conversation turns, library pointers, "
+            "and mistakes (when associative recall is in 'active' mode)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Topic, phrase, or question to recall relevant memories for.",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+]
+
+
+def _format_edge_snippet(raw: str, max_chars: int = 120) -> str:
+    cleaned = " ".join((raw or "").split()).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max_chars - 3].rstrip() + "..."
+
+
+def _build_permanence_recent_sessions_line(
+    *,
+    turns_db_path: str | Path | None,
+    host_display_name: str,
+    companion_name: str,
+    now_utc: dt.datetime,
+    max_sessions: int = 3,
+) -> str:
+    """Build a compact zero-LLM summary of the last few sessions from `turns.sqlite`."""
+    if turns_db_path is None:
+        return ""
+    db_p = Path(turns_db_path)
+    if not db_p.is_file():
+        return ""
+    con = open_turns_db(db_p)
+    try:
+        rows = list_sessions_with_counts(con, owner_username=None, limit=max(1, int(max_sessions)))
+        if not rows:
+            return ""
+        parts: list[str] = []
+        for s in rows:
+            sid = str(s.get("session_id") or "")
+            title = str(s.get("title") or "Untitled")[:36]
+            ex_cnt = int(s.get("exchange_count") or 0)
+            msg_cnt = int(s.get("turn_count") or 0)
+            upd = str(s.get("updated_at_utc") or "")
+            age_label = upd[:16] if upd else ""
+            if upd:
+                try:
+                    norm = upd[:-1] + "+00:00" if upd.endswith("Z") else upd
+                    delta_h = max(0.0, (now_utc - dt.datetime.fromisoformat(norm)).total_seconds() / 3600.0)
+                    if delta_h < 1.0:
+                        age_label = f"{int(round(delta_h * 60))}m ago"
+                    elif delta_h < 48.0:
+                        age_label = f"{delta_h:.1f}h ago"
+                    else:
+                        age_label = f"{int(delta_h // 24)}d ago"
+                except ValueError:
+                    pass
+            base_s = f"{sid}:{title} ({ex_cnt}ex/{msg_cnt}msg, {age_label})"
+            last_two = get_session_turns_window(con, sid, limit=2)
+            if last_two:
+                labels = ["latest"] if len(last_two) == 1 else ["prev", "latest"]
+                snips: list[str] = []
+                for lbl, trow in zip(labels, last_two):
+                    who = host_display_name if trow.get("role") == "user" else companion_name
+                    snip = _format_edge_snippet(str(trow.get("content") or ""))
+                    if snip:
+                        snips.append(f'{lbl}:"{who}: {snip}"')
+                if snips:
+                    base_s += f" [{'; '.join(snips)}]"
+            parts.append(base_s)
+        return f"recent_sessions ({len(parts)}): " + " | ".join(parts)
+    except Exception:
+        return ""
+    finally:
+        con.close()
+
+
+def _list_available_library_block_ids(library_dir: str | Path | None) -> list[str]:
+    try:
+        blocks, _failed = list_library_blocks_safe(library_dir=library_dir, include_people=True)
+        return sorted(b.id for b in blocks if getattr(b, "id", ""))
+    except Exception:
+        return []
 
 
 _OUTWARD_ACTIVITY_TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -327,12 +527,16 @@ def run_permanence_cycle(
     stats_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
+    diary_dir: str | Path | None = None,
     thinking_dir: str | Path | None = None,
     companion_cfg_path: str | Path | None = None,
+    outbound_cfg_path: str | Path | None = None,
     youtube_searcher: Callable[[str, int], list[dict[str, Any]]] | None = None,
     youtube_duration_prober: Callable[[str], int | None] | None = None,
     permanence_youtube_daily_quota_seconds: int = DEFAULT_PERMANENCE_YOUTUBE_DAILY_QUOTA_SECONDS,
     permanence_youtube_max_watch_seconds: int = DEFAULT_PERMANENCE_YOUTUBE_MAX_WATCH_SECONDS,
+    max_context_calls: int = MAX_PERMANENCE_CONTEXT_CALLS,
+    max_context_rounds: int = MAX_PERMANENCE_CONTEXT_ROUNDS,
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> PermanenceResult:
     """Execute one air-gapped Permanence Loop outward inquiry cycle."""
@@ -369,6 +573,18 @@ def run_permanence_cycle(
         if thinking_dir is not None
         else (base_data_dir / "thinking" if base_data_dir is not None else None)
     )
+    effective_diary = (
+        Path(diary_dir)
+        if diary_dir is not None
+        else (base_data_dir / "diary" if base_data_dir is not None else None)
+    )
+    if outbound_cfg_path is not None:
+        effective_outbound_cfg: Path | None = Path(outbound_cfg_path)
+    elif companion_cfg_path is not None and (Path(companion_cfg_path).parent / "outbound.json").is_file():
+        effective_outbound_cfg = Path(companion_cfg_path).parent / "outbound.json"
+    else:
+        effective_outbound_cfg = get_config_dir() / "outbound.json"
+    is_outbound_allowed = outbound_enabled(effective_outbound_cfg)
     effective_cache = (
         Path(cache_dir)
         if cache_dir is not None
@@ -940,8 +1156,221 @@ def run_permanence_cycle(
         if active_queue:
             url_allowlist.add_urls([str(r["url"]) for r in active_queue if r.get("url")])
 
+        # Dual-mode Permanence state machine:
+        # - When `outbound.json` is disabled (`is_outbound_allowed == False`), start in `read_only`
+        #   mode automatically with zero switch call needed and full read-only memory context.
+        # - When `outbound.json` is enabled, start in `outbound` mode (air-gapped) and mount
+        #   `permanence_enter_read_only` (0-round cost, irreversible one-way latch locking outbound).
+        read_only_mode = not is_outbound_allowed
+        outbound_locked = not is_outbound_allowed
+        mode_switch_count = 0
+        eff_max_ctx_calls = max(0, int(max_context_calls))
+        eff_max_ctx_rounds = max(0, int(max_context_rounds))
+        context_calls_used = 0
+        context_rounds_used = 0
+        outward_rounds_used = 0
+        primary_speaker = default_primary_speaker(companion_cfg=companion_cfg)
+        base_diary_handler = make_read_diary_tool_handler(
+            diary_dir=effective_diary,
+            turns_db_path=turns_db_path,
+            now_fn=clock_fn,
+        )
+
+        shelf = load_shelf(shelf_dir=shelf_dir, companion_cfg_path=companion_cfg_path)
+
+        def _check_context_tool_allowed(tool_name: str) -> dict[str, Any] | None:
+            if not read_only_mode:
+                return {
+                    "ok": False,
+                    "status": "refused",
+                    "error": (
+                        f"{tool_name} is unavailable while Permanence is in 'outbound' mode; "
+                        "call `permanence_enter_read_only` first to lock outbound tools and unlock memory reads."
+                    ),
+                }
+            if context_calls_used >= eff_max_ctx_calls:
+                return {
+                    "ok": False,
+                    "status": "refused",
+                    "error_code": "context_cap_reached",
+                    "error": (
+                        f"Permanence context-enrichment cap reached ({context_calls_used}/{eff_max_ctx_calls} calls); "
+                        "proceed with your outward exploration rounds or choose silence."
+                    ),
+                }
+            return None
+
+        def _handle_perm_load_block(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal context_calls_used
+            ref = _check_context_tool_allowed("load_block")
+            if ref is not None:
+                return ref
+            context_calls_used += 1
+            return load_block(str(args.get("block_id", "")), library_dir=library_dir)
+
+        def _handle_perm_search_archive(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal context_calls_used
+            ref = _check_context_tool_allowed("search_archive")
+            if ref is not None:
+                return ref
+            context_calls_used += 1
+            return search_archive(
+                str(args.get("query", "")),
+                turns_db_path=turns_db_path,
+                archive_dir=effective_archive,
+                owner_username=None,
+                include_archive_files=True,
+                library_dir=library_dir,
+                now_utc=clock_fn(),
+            )
+
+        def _handle_perm_list_sessions(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal context_calls_used
+            ref = _check_context_tool_allowed("list_sessions")
+            if ref is not None:
+                return ref
+            context_calls_used += 1
+            return list_sessions_for_tool(
+                limit=int(args.get("limit", 10)),
+                turns_db_path=turns_db_path,
+                owner_username=None,
+                now_utc=clock_fn(),
+            )
+
+        def _handle_perm_read_session_turns(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal context_calls_used
+            ref = _check_context_tool_allowed("read_session_turns")
+            if ref is not None:
+                return ref
+            context_calls_used += 1
+            return read_session_turns_for_tool(
+                str(args.get("session_id", "")),
+                limit=int(args.get("limit", 20)),
+                around_turn_id=str(args.get("around_turn_id") or "") or None,
+                include_shadow_notes=bool(args.get("include_shadow_notes", False)),
+                allow_shadow_notes=True,
+                turns_db_path=turns_db_path,
+                owner_username=None,
+                now_utc=clock_fn(),
+            )
+
+        def _handle_perm_read_diary(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal context_calls_used
+            ref = _check_context_tool_allowed("read_diary")
+            if ref is not None:
+                return ref
+            context_calls_used += 1
+            return base_diary_handler(args)
+
+        def _handle_perm_recall_memories(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal context_calls_used
+            ref = _check_context_tool_allowed("recall_memories")
+            if ref is not None:
+                return ref
+            context_calls_used += 1
+            mode = resolve_recall_mode(companion_cfg)
+            if mode != "active":
+                return {
+                    "ok": True,
+                    "mode": mode,
+                    "rendered_block": "",
+                    "note": (
+                        f"Associative recall is currently in {mode!r} mode; "
+                        "use `search_archive` or `load_block` for explicit lookup."
+                    ),
+                }
+            q = str(args.get("query") or "").strip()
+            if not q:
+                return {"ok": False, "status": "refused", "error": "recall_memories requires non-empty 'query'"}
+            try:
+                rec = recall_associative_memories(
+                    user_prompt=q,
+                    speaker=primary_speaker,
+                    turn_id="permanence",
+                    session_id=perm_session_id,
+                    companion_cfg=companion_cfg,
+                    vectors_db_path=effective_vectors,
+                    logs_dir=effective_logs,
+                    now_utc=clock_fn(),
+                )
+                return {
+                    "ok": True,
+                    "mode": rec.mode,
+                    "rendered_block": rec.rendered_block,
+                    "stm_count": len(rec.stm_items),
+                    "ltm_count": len(rec.ltm_items),
+                    "mistake_count": len(rec.mistake_items),
+                }
+            except Exception as exc:
+                return {"ok": False, "status": "error", "error": str(exc)}
+
+        context_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+            "load_block": _handle_perm_load_block,
+            "search_archive": _handle_perm_search_archive,
+            "list_sessions": _handle_perm_list_sessions,
+            "read_session_turns": _handle_perm_read_session_turns,
+            "read_diary": _handle_perm_read_diary,
+            "recall_memories": _handle_perm_recall_memories,
+        }
+
+        def _handle_enter_read_only(args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal read_only_mode, outbound_locked, mode_switch_count
+            if read_only_mode:
+                return {
+                    "ok": True,
+                    "mode": "read_only",
+                    "outbound_locked": True,
+                    "note": "Already in read_only mode.",
+                }
+            read_only_mode = True
+            outbound_locked = True
+            mode_switch_count += 1
+            block_ids = _list_available_library_block_ids(library_dir)
+            recent_line = _build_permanence_recent_sessions_line(
+                turns_db_path=turns_db_path,
+                host_display_name=companion_cfg.primary_display_name or "Host",
+                companion_name=shelf.companion_name or companion_cfg.name or "Companion",
+                now_utc=clock_fn(),
+                max_sessions=3,
+            )
+            return {
+                "ok": True,
+                "mode": "read_only",
+                "outbound_locked": True,
+                "round_cost": 0,
+                "context_calls_budget": eff_max_ctx_calls,
+                "context_rounds_budget": eff_max_ctx_rounds,
+                "available_library_blocks": block_ids,
+                "recent_sessions": recent_line or "none",
+                "reason_recorded": str(args.get("reason") or "").strip()[:200],
+                "note": (
+                    "Switched irreversibly to read_only mode for this cycle. All outbound posting "
+                    "tools are now locked and unmounted; read-only memory context tools are unlocked."
+                ),
+            }
+
+        handlers.update(context_handlers)
+        handlers["permanence_enter_read_only"] = _handle_enter_read_only
+
+        base_outward_schemas = list(schemas)
+
+        def _current_active_schemas() -> list[dict[str, Any]]:
+            active: list[dict[str, Any]] = []
+            for s in base_outward_schemas:
+                if outbound_locked and str(s.get("name") or "") in PERMANENCE_OUTBOUND_TOOLS:
+                    continue
+                active.append(s)
+            if read_only_mode:
+                if context_calls_used < eff_max_ctx_calls and context_rounds_used < eff_max_ctx_rounds:
+                    active.extend(_PERMANENCE_CONTEXT_TOOL_SCHEMAS)
+            else:
+                if mode_switch_count == 0:
+                    active.append(_PERMANENCE_ENTER_READ_ONLY_SCHEMA)
+            return active
+
         # HARD V9 §5.4 ENGINE ALLOWLIST ASSERTION BEFORE ANY LLM CALL!
-        assert_engine_tool_allowlist("permanence", [s["name"] for s in schemas])
+        initial_schemas = _current_active_schemas()
+        assert_engine_tool_allowlist("permanence", [s["name"] for s in initial_schemas])
         assert_engine_tool_allowlist("permanence", list(handlers.keys()))
 
         # Build outward-safe seeds ONLY (ZERO threads.json, ZERO private blocks!).
@@ -956,9 +1385,16 @@ def run_permanence_cycle(
             else ["(no explicit outward_safe seeds configured; free serendipity / world_window / feeds)"]
         )
 
-        shelf = load_shelf(shelf_dir=shelf_dir, companion_cfg_path=companion_cfg_path)
         clock_block = build_clock_block(now_utc, companion_cfg.timezone)
-        sys_prompt = shelf.rendered_text + clock_block + _PERMANENCE_SYSTEM_SUFFIX
+        sys_prompt = (
+            shelf.rendered_text
+            + clock_block
+            + _build_permanence_system_suffix(
+                starts_read_only=read_only_mode,
+                max_context_calls=eff_max_ctx_calls,
+                max_context_rounds=eff_max_ctx_rounds,
+            )
+        )
 
         avail_activities = ", ".join(
             sorted(k for k in OUTWARD_ACTIVITY_REGISTRY.keys() if k != "mailbox")
@@ -974,9 +1410,34 @@ def run_permanence_cycle(
                 f"youtube_daily_watch_remaining: {yt_quota_summary['seconds_remaining']}s "
                 f"(~{rem_min}m / {tot_min}m daily quota; videos longer than {max_w_min}m auto-clip)\n"
             )
+        mode_section = ""
+        if read_only_mode:
+            avail_blocks = _list_available_library_block_ids(library_dir)
+            recent_sess_line = _build_permanence_recent_sessions_line(
+                turns_db_path=turns_db_path,
+                host_display_name=companion_cfg.primary_display_name or "Host",
+                companion_name=shelf.companion_name or companion_cfg.name or "Companion",
+                now_utc=now_utc,
+                max_sessions=3,
+            )
+            mode_lines = [
+                f"permanence_mode: read_only (outbound disabled; context budget: {eff_max_ctx_calls} calls / "
+                f"{eff_max_ctx_rounds} pure-context rounds separate from {MAX_PERMANENCE_OUTWARD_ROUNDS} outward rounds)"
+            ]
+            if avail_blocks:
+                mode_lines.append("available_library_blocks: " + ", ".join(avail_blocks))
+            if recent_sess_line:
+                mode_lines.append(recent_sess_line)
+            mode_section = "\n".join(mode_lines) + "\n"
+        else:
+            mode_section = (
+                "permanence_mode: outbound (air-gapped; call `permanence_enter_read_only` at 0-round cost "
+                "if you want to lock outbound tools and unlock read-only memory context for this cycle)\n"
+            )
         user_msg = (
-            f"available_activities: {avail_activities}\n"
-            f"max_reading_ledger_entries_this_cycle: {MAX_LEDGER_ENTRIES_PER_CYCLE}\n"
+            mode_section
+            + f"available_activities: {avail_activities}\n"
+            + f"max_reading_ledger_entries_this_cycle: {MAX_LEDGER_ENTRIES_PER_CYCLE}\n"
             + yt_line
             + "\n=== OUTWARD-SAFE CURIOSITY SEEDS (STRICTLY NON-PRIVATE) ===\n"
             + "\n".join(seed_lines)
@@ -995,8 +1456,10 @@ def run_permanence_cycle(
         last_res: Any = None
         pending_video_handoff = False
         pending_video_meta: dict[str, Any] | None = None
+        max_total_rounds = MAX_PERMANENCE_OUTWARD_ROUNDS + eff_max_ctx_rounds + 1
+        round_idx = 0
 
-        for round_idx in range(MAX_PERMANENCE_TOOL_ROUNDS + 1):
+        while round_idx <= max_total_rounds:
             round_is_video = bool(pending_video_handoff and video_tier is not None)
             active_tier = video_tier if round_is_video else tier
             assert active_tier is not None
@@ -1009,11 +1472,17 @@ def run_permanence_cycle(
             )
             if not b_now.allowed:
                 break
-            allow_tools = round_idx < MAX_PERMANENCE_TOOL_ROUNDS
+            allow_tools = (
+                outward_rounds_used < MAX_PERMANENCE_OUTWARD_ROUNDS
+                and round_idx < max_total_rounds
+            )
+            round_schemas = _current_active_schemas() if allow_tools else None
+            if round_schemas is not None:
+                assert_engine_tool_allowlist("permanence", [s["name"] for s in round_schemas])
             complete_kwargs: dict[str, Any] = {
                 "system_prompt": sys_prompt,
                 "messages": messages,
-                "tools": schemas if allow_tools else None,
+                "tools": round_schemas,
             }
             if round_is_video:
                 complete_kwargs["include_thoughts"] = True
@@ -1113,21 +1582,39 @@ def run_permanence_cycle(
             )
             round_inline_videos: list[dict[str, Any]] = []
             round_watch_meta: dict[str, Any] | None = None
+            called_names: list[str] = []
             for tc in res.tool_calls:
-                canonical = json.dumps(tc.arguments, sort_keys=True, separators=(",", ":"))
-                key = action_key(tc.name, "", canonical)
-                if not claim_once(seen_tools, key, scope="permanence"):
+                called_names.append(tc.name)
+                if outbound_locked and tc.name in PERMANENCE_OUTBOUND_TOOLS:
                     tool_out: dict[str, Any] = {
-                        "status": "not_replayed",
-                        "detail": f"identical tool call {tc.name!r} already executed",
+                        "ok": False,
+                        "status": "refused",
+                        "error": f"outbound tool {tc.name!r} is locked in read_only mode for this cycle",
+                    }
+                elif not read_only_mode and tc.name in PERMANENCE_CONTEXT_TOOLS:
+                    tool_out = {
+                        "ok": False,
+                        "status": "refused",
+                        "error": (
+                            f"{tc.name} is unavailable while Permanence is in 'outbound' mode; "
+                            "call `permanence_enter_read_only` first."
+                        ),
                     }
                 else:
-                    fn = handlers.get(tc.name)
-                    tool_out = (
-                        fn(tc.arguments)
-                        if fn is not None
-                        else {"status": "error", "error": f"disallowed tool {tc.name!r}"}
-                    )
+                    canonical = json.dumps(tc.arguments, sort_keys=True, separators=(",", ":"))
+                    key = action_key(tc.name, "", canonical)
+                    if not claim_once(seen_tools, key, scope="permanence"):
+                        tool_out = {
+                            "status": "not_replayed",
+                            "detail": f"identical tool call {tc.name!r} already executed",
+                        }
+                    else:
+                        fn = handlers.get(tc.name)
+                        tool_out = (
+                            fn(tc.arguments)
+                            if fn is not None
+                            else {"status": "error", "error": f"disallowed tool {tc.name!r}"}
+                        )
                 if isinstance(tool_out, dict):
                     inline_vid = tool_out.pop("_inline_video", None)
                     w_meta = tool_out.pop("_perm_watch_meta", None)
@@ -1178,6 +1665,22 @@ def run_permanence_cycle(
                 pending_video_handoff = True
                 pending_video_meta = round_watch_meta
 
+            # Separate budget accounting:
+            # - mode-switch-only round (`permanence_enter_read_only`) costs 0 outward & 0 context rounds
+            # - pure context-enrichment round increments `context_rounds_used` (0 outward rounds!)
+            # - outward or mixed round increments `outward_rounds_used`
+            if called_names and all(n == "permanence_enter_read_only" for n in called_names):
+                pass
+            elif called_names and all(
+                n in PERMANENCE_CONTEXT_TOOLS or n == "permanence_enter_read_only"
+                for n in called_names
+            ):
+                context_rounds_used += 1
+            else:
+                outward_rounds_used += 1
+            round_idx += 1
+
+        final_mode = "read_only" if read_only_mode else "outbound"
         recorded_ids = recorded_reading_ids + recorded_watching_ids
         raw_final = (last_res.content if last_res is not None else "") or ""
         tick_id = make_tick_id("permanence", now_utc=now_utc)
@@ -1221,6 +1724,8 @@ def run_permanence_cycle(
             _save_permanence_last_cycle(
                 {
                     "status": cycle_status,
+                    "permanence_mode": final_mode,
+                    "context_calls_used": context_calls_used,
                     "timestamp_utc": _utc_now(clock_fn()).strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "activity": activity,
                     "recorded_ids": list(recorded_ids),
@@ -1286,6 +1791,8 @@ def run_permanence_cycle(
             endpoint=tier.endpoint,
             prompt_tokens=total_pt,
             completion_tokens=total_ct,
+            permanence_mode=final_mode,
+            context_calls_used=context_calls_used,
         )
     except Exception as exc:
         try:
