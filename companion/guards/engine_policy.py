@@ -58,9 +58,20 @@ INTERACTIVE_HOUSE_WRITE_TOOLS: frozenset[str] = frozenset(
         "self_reflect",
         "manage_scratchpad",
         "resolve_carryover_thought",
-        "store_write",
     }
 )
+
+# Tier 2 append-only shared resident surfaces (`sug_a8daa2e5ab82`): blocked by default for ALL
+# non-interactive engines unless explicitly listed in `ENGINE_SHARED_SURFACE_OPT_IN`.
+APPEND_ONLY_SHARED_SURFACE_TOOLS: frozenset[str] = frozenset({"store_write"})
+
+# SCOPE LIMIT (`sug_a8daa2e5ab82`, Azoth + Morgana `rev_c379ab12`):
+# This opt-in is strictly one append-only shared surface (`store_write`) on one named engine
+# (`reach_out`). It is NOT precedent for granting non-interactive engines write access to
+# house memory (`update_person_notes`, `manage_threads`, `propose_memory_update`, etc.).
+ENGINE_SHARED_SURFACE_OPT_IN: dict[str, frozenset[str]] = {
+    "reach_out": frozenset({"store_write"}),
+}
 
 ALLOWED_TOOLS: dict[str, frozenset[str]] = {
     # LIVE-H1 split: inward reads private memory with ZERO web tools;
@@ -89,6 +100,8 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
             "search_archive",
             "list_sessions",
             "read_session_turns",
+            "store_read",
+            "store_write",
         }
     ),
     "dreamcycle": frozenset({"read_diary", "load_block", "search_archive"}),
@@ -150,6 +163,7 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
 # based on config/web_search.json and config/browser.json.
 _CONDITIONAL_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
     "self_reflection": frozenset({"mailbox_list", "mailbox_open_letter"}),
+    "reach_out": frozenset({"store_read", "store_write"}),
     "mailbox": frozenset({"mailbox_enable_outbound_mode"}),
     "permanence": frozenset(
         {
@@ -256,7 +270,18 @@ def assert_engine_tool_allowlist(
     if forbidden_house:
         raise PermissionError(
             f"engine {clean_engine!r} attempted to mount interactive house write tool(s) "
-            f"{forbidden_house}; non-interactive engines may NEVER mount house write tools"
+            f"{forbidden_house} blocked by INTERACTIVE_HOUSE_WRITE_TOOLS; non-interactive "
+            "engines may NEVER mount house write tools"
+        )
+
+    shared_surface_mounted = actual & APPEND_ONLY_SHARED_SURFACE_TOOLS
+    opted_in_shared = ENGINE_SHARED_SURFACE_OPT_IN.get(clean_engine, frozenset())
+    forbidden_shared = sorted(shared_surface_mounted - opted_in_shared)
+    if forbidden_shared:
+        raise PermissionError(
+            f"engine {clean_engine!r} attempted to mount append-only shared surface tool(s) "
+            f"{forbidden_shared} blocked by APPEND_ONLY_SHARED_SURFACE_TOOLS; engine "
+            f"{clean_engine!r} is not listed in ENGINE_SHARED_SURFACE_OPT_IN"
         )
 
     optional = _CONDITIONAL_OPTIONAL_TOOLS.get(clean_engine, frozenset())

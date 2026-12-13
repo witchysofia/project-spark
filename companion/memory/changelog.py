@@ -237,7 +237,10 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
     if filename == "outbound.json":
         return {"enabled": bool(raw.get("enabled", False))}
     if filename == "shared_store.json":
-        return {"enabled": bool(raw.get("enabled", False))}
+        return {
+            "enabled": bool(raw.get("enabled", False)),
+            "enabled_since_utc": str(raw.get("enabled_since_utc") or "").strip(),
+        }
     if filename == "shelf_policy.json":
         rows_out: dict[str, Any] = {}
         raw_rows = raw.get("rows")

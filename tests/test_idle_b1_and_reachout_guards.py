@@ -433,7 +433,9 @@ def test_idle_thoughts_and_reachout_off_switches_and_budgets_burn_zero_calls(tmp
         now_fn=lambda: t0,
     )
     assert r_ro.ran is True
-    assert set(c_ro.calls[0]["tool_names"]) == ALLOWED_TOOLS["reach_out"]
+    assert set(c_ro.calls[0]["tool_names"]) == (
+        ALLOWED_TOOLS["reach_out"] - {"store_read", "store_write"}
+    )
     assert not (ws["data_dir"] / "db" / "stats").exists()
 
     # Exhaust reach_out daily input cap -> soft-halts with 0 LLM calls.

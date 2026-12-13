@@ -59,6 +59,44 @@ TAINT_STAMP_TOOLS: frozenset[str] = frozenset(
     }
 )
 
+# Tools that ingest untrusted external/web content and therefore taint a turn (`sug_a8daa2e5ab82`).
+# Non-interactive engines mounting an append-only shared surface (e.g., `reach_out` + `store_write`)
+# assert zero intersection with this set at build time so `web_tainted=false` is enforced, not assumed.
+TAINT_TRIGGER_TOOLS: frozenset[str] = frozenset(
+    {
+        "web_search",
+        "fetch_webpage",
+        "watch_youtube",
+        "rewatch_youtube",
+        "secondhand_youtube_summary",
+        "capture_youtube_frame",
+        "outward_feed_reading",
+        "outward_serial_reading",
+        "outward_visual_archive",
+        "outward_music_study",
+        "outward_tech_study",
+        "outward_world_window",
+        "browser_navigate",
+        "browser_search",
+        "browser_open_link",
+        "browser_read_page",
+        "browser_screenshot",
+        "browser_find_in_page",
+        "browser_scroll",
+    }
+)
+
+
+def assert_no_taint_trigger_tools(engine_name: str, mounted_tools: Sequence[str]) -> None:
+    """Fail-closed build-time assertion that `mounted_tools` contains zero web-taint trigger tools."""
+    actual = frozenset(str(t).strip() for t in mounted_tools if str(t).strip())
+    overlap = sorted(actual & TAINT_TRIGGER_TOOLS)
+    if overlap:
+        raise PermissionError(
+            f"engine {engine_name!r} cannot mount append-only shared store lane alongside "
+            f"TAINT_TRIGGER_TOOLS {overlap}; taint-free guarantee failed at build time"
+        )
+
 _VALID_TAINT_POLICIES: frozenset[str] = frozenset({"block", "allow"})
 
 # Exact narrowed strip set:

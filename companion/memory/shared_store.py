@@ -51,7 +51,9 @@ _SHARED_STORE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         seen_ids_json TEXT,
         seen_ids_capture_status TEXT NOT NULL DEFAULT 'ok',
         web_tainted INTEGER NOT NULL DEFAULT 0,
-        taint_sources_json TEXT NOT NULL DEFAULT '[]'
+        taint_sources_json TEXT NOT NULL DEFAULT '[]',
+        write_lane TEXT NOT NULL DEFAULT 'primary_session',
+        seen_ids_scope TEXT NOT NULL DEFAULT 'primary_turn'
     )
     """,
     """
@@ -65,10 +67,17 @@ _SHARED_STORE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_shared_store_entries_ts ON entries (timestamp_utc)",
 )
 
+VALID_SHARED_STORE_ACCESS_MODES: dict[str, tuple[str, str]] = {
+    # access_mode -> (write_lane, seen_ids_scope)
+    "primary_session": ("primary_session", "primary_turn"),
+    "engine_lane:reach_out": ("reach_out", "reach_out_run"),
+}
+
 
 @dataclass(frozen=True)
 class SharedStoreConfig:
     enabled: bool = False
+    enabled_since_utc: str = ""
 
 
 def resolve_shared_store_config_path(cfg_path: str | Path | None = None) -> Path:
@@ -101,16 +110,34 @@ def load_shared_store_config(cfg_path: str | Path | None = None) -> SharedStoreC
         return SharedStoreConfig(enabled=False)
     if not isinstance(raw, dict):
         return SharedStoreConfig(enabled=False)
-    return SharedStoreConfig(enabled=bool(raw.get("enabled", False)))
+    return SharedStoreConfig(
+        enabled=bool(raw.get("enabled", False)),
+        enabled_since_utc=str(raw.get("enabled_since_utc") or "").strip(),
+    )
 
 
 def open_shared_store_db(db_path: str | Path | None = None) -> sqlite3.Connection:
     path = resolve_shared_store_db_path(db_path)
-    return _open_guarded_db(
+    con = _open_guarded_db(
         path,
         frozenset({"entries", "reader_cursors"}),
         _SHARED_STORE_SCHEMA_STATEMENTS,
     )
+    cols = {str(r[1]) for r in con.execute("PRAGMA table_info(entries)").fetchall()}
+    migrated = False
+    if "write_lane" not in cols:
+        con.execute(
+            "ALTER TABLE entries ADD COLUMN write_lane TEXT NOT NULL DEFAULT 'primary_session'"
+        )
+        migrated = True
+    if "seen_ids_scope" not in cols:
+        con.execute(
+            "ALTER TABLE entries ADD COLUMN seen_ids_scope TEXT NOT NULL DEFAULT 'primary_turn'"
+        )
+        migrated = True
+    if migrated:
+        con.commit()
+    return con
 
 
 def _utc_now(now_utc: dt.datetime | None = None) -> dt.datetime:
@@ -158,6 +185,8 @@ def store_write(
     author: str | None = None,
     seen_ids: Sequence[str] | None = (),
     seen_ids_capture_status: str = "ok",
+    seen_ids_scope: str = "primary_turn",
+    write_lane: str = "primary_session",
     web_tainted: bool = False,
     taint_sources: Sequence[str] = (),
     db_path: str | Path | None = None,
@@ -195,14 +224,17 @@ def store_write(
     sources_json = json.dumps(clean_sources, ensure_ascii=False)
     tainted_int = 1 if web_tainted else 0
 
+    clean_lane = str(write_lane or "primary_session").strip() or "primary_session"
+    clean_scope = str(seen_ids_scope or "primary_turn").strip() or "primary_turn"
+
     con = open_shared_store_db(db_path)
     try:
         con.execute("BEGIN IMMEDIATE")
         con.execute(
             "INSERT INTO entries "
             "(entry_id, author, timestamp_utc, body, seen_ids_json, seen_ids_capture_status, "
-            " web_tainted, taint_sources_json) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            " web_tainted, taint_sources_json, write_lane, seen_ids_scope) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 entry_id,
                 eff_author,
@@ -212,6 +244,8 @@ def store_write(
                 cap_status,
                 tainted_int,
                 sources_json,
+                clean_lane,
+                clean_scope,
             ),
         )
         con.commit()
@@ -226,6 +260,8 @@ def store_write(
         "entry_id": entry_id,
         "author": eff_author,
         "timestamp_utc": ts_iso,
+        "write_lane": clean_lane,
+        "seen_ids_scope": clean_scope,
         "web_tainted": bool(web_tainted),
         "taint_sources": clean_sources,
         "seen_ids_capture_status": cap_status,
@@ -312,6 +348,20 @@ def store_read(
     }
 
 
+def _parse_utc_iso_or_none(raw: str) -> dt.datetime | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        norm = s[:-1] + "+00:00" if s.endswith(("Z", "z")) else s
+        parsed = dt.datetime.fromisoformat(norm)
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.astimezone(dt.timezone.utc)
+    except ValueError:
+        return None
+
+
 def evaluate_shared_store(
     *,
     db_path: str | Path | None = None,
@@ -322,13 +372,29 @@ def evaluate_shared_store(
     cfg = load_shared_store_config(cfg_path)
     path = resolve_shared_store_db_path(db_path)
     now_dt = _utc_now(now_utc)
+    enabled_since = cfg.enabled_since_utc
+    enabled_since_dt = _parse_utc_iso_or_none(enabled_since)
+
     if not path.is_file():
+        win_start = enabled_since if enabled_since else NO_START_TIMESTAMP_LITERAL
+        win_end = (
+            (enabled_since_dt + dt.timedelta(days=28)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if enabled_since_dt is not None
+            else NO_START_TIMESTAMP_LITERAL
+        )
         return {
             "enabled": cfg.enabled,
+            "enabled_since_utc": enabled_since or NO_START_TIMESTAMP_LITERAL,
             "db_exists": False,
             "total_entries": 0,
             "by_author": {},
+            "by_lane": {},
+            "azoth_by_lane": {},
+            "by_seen_ids_scope": {},
             "start_at": NO_START_TIMESTAMP_LITERAL,
+            "first_entry_utc": NO_START_TIMESTAMP_LITERAL,
+            "window_start_utc": win_start,
+            "window_end_utc": win_end,
             "elapsed_seconds": None,
             "elapsed_days": None,
             "azoth_entry_count": 0,
@@ -346,6 +412,19 @@ def evaluate_shared_store(
             "SELECT author, COUNT(*) AS cnt FROM entries GROUP BY author ORDER BY author ASC"
         ).fetchall()
         by_author = {str(r["author"]): int(r["cnt"]) for r in author_rows}
+        lane_rows = con.execute(
+            "SELECT write_lane, COUNT(*) AS cnt FROM entries GROUP BY write_lane ORDER BY write_lane ASC"
+        ).fetchall()
+        by_lane = {str(r["write_lane"]): int(r["cnt"]) for r in lane_rows}
+        az_lane_rows = con.execute(
+            "SELECT write_lane, COUNT(*) AS cnt FROM entries WHERE author = 'azoth' "
+            "GROUP BY write_lane ORDER BY write_lane ASC"
+        ).fetchall()
+        azoth_by_lane = {str(r["write_lane"]): int(r["cnt"]) for r in az_lane_rows}
+        scope_rows = con.execute(
+            "SELECT seen_ids_scope, COUNT(*) AS cnt FROM entries GROUP BY seen_ids_scope ORDER BY seen_ids_scope ASC"
+        ).fetchall()
+        by_seen_ids_scope = {str(r["seen_ids_scope"]): int(r["cnt"]) for r in scope_rows}
         tainted_entries = int(
             con.execute("SELECT COUNT(*) FROM entries WHERE web_tainted != 0").fetchone()[0]
         )
@@ -357,26 +436,39 @@ def evaluate_shared_store(
     finally:
         con.close()
 
+    first_entry_dt = _parse_utc_iso_or_none(min_ts)
+    window_anchor_dt = first_entry_dt if first_entry_dt is not None else enabled_since_dt
+    window_start_str = (
+        min_ts
+        if min_ts
+        else (enabled_since if enabled_since else NO_START_TIMESTAMP_LITERAL)
+    )
+    window_end_str = (
+        (window_anchor_dt + dt.timedelta(days=28)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        if window_anchor_dt is not None
+        else NO_START_TIMESTAMP_LITERAL
+    )
+
     elapsed_seconds: float | None = None
     elapsed_days: float | None = None
-    if min_ts:
-        try:
-            norm = min_ts[:-1] + "+00:00" if min_ts.endswith(("Z", "z")) else min_ts
-            start_dt = dt.datetime.fromisoformat(norm)
-            if start_dt.tzinfo is None:
-                start_dt = start_dt.replace(tzinfo=dt.timezone.utc)
-            elapsed_seconds = max(0.0, (now_dt - start_dt.astimezone(dt.timezone.utc)).total_seconds())
-            elapsed_days = round(elapsed_seconds / 86400.0, 2)
-        except ValueError:
-            pass
+    if first_entry_dt is not None:
+        elapsed_seconds = max(0.0, (now_dt - first_entry_dt).total_seconds())
+        elapsed_days = round(elapsed_seconds / 86400.0, 2)
 
     azoth_cnt = int(by_author.get("azoth", 0))
     return {
         "enabled": cfg.enabled,
+        "enabled_since_utc": enabled_since or NO_START_TIMESTAMP_LITERAL,
         "db_exists": True,
         "total_entries": total,
         "by_author": by_author,
+        "by_lane": by_lane,
+        "azoth_by_lane": azoth_by_lane,
+        "by_seen_ids_scope": by_seen_ids_scope,
         "start_at": min_ts if min_ts else NO_START_TIMESTAMP_LITERAL,
+        "first_entry_utc": min_ts if min_ts else NO_START_TIMESTAMP_LITERAL,
+        "window_start_utc": window_start_str,
+        "window_end_utc": window_end_str,
         "elapsed_seconds": elapsed_seconds,
         "elapsed_days": elapsed_days,
         "azoth_entry_count": azoth_cnt,
@@ -429,6 +521,7 @@ STORE_READ_TOOL_SCHEMA: dict[str, Any] = {
 def make_shared_store_tool_handlers(
     *,
     is_primary: bool = True,
+    access_mode: str | None = None,
     author: str | None = None,
     tracker: StoreSeenTracker | None = None,
     turn_taint: Any | None = None,
@@ -436,14 +529,29 @@ def make_shared_store_tool_handlers(
     cfg_path: str | Path | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> dict[str, Callable[[dict[str, Any]], dict[str, Any]]]:
-    """Build primary-only `store_read` and `store_write` handlers sharing a per-turn `StoreSeenTracker`."""
+    """Build `store_read` and `store_write` handlers gated by explicit `access_mode` (`sug_a8daa2e5ab82`).
+
+    Supported `access_mode` values:
+    - `"primary_session"` (default when `is_primary=True`) -> `write_lane="primary_session"`, `seen_ids_scope="primary_turn"`
+    - `"engine_lane:reach_out"` -> `write_lane="reach_out"`, `seen_ids_scope="reach_out_run"`
+    - Any other mode (or `is_primary=False` when `access_mode` is omitted) -> refused truthfully naming the mode.
+    """
     eff_tracker = tracker if tracker is not None else StoreSeenTracker()
+    eff_mode = (
+        str(access_mode).strip()
+        if access_mode is not None
+        else ("primary_session" if is_primary else "non_primary_session")
+    )
+    lane_pair = VALID_SHARED_STORE_ACCESS_MODES.get(eff_mode)
 
     def _read_handler(args: dict[str, Any]) -> dict[str, Any]:
-        if not is_primary:
+        if lane_pair is None:
             return {
                 "status": "refused",
-                "error": "store_read is restricted to primary-host sessions",
+                "error": (
+                    f"store_read is not permitted for access_mode={eff_mode!r}; "
+                    f"allowed modes: {sorted(VALID_SHARED_STORE_ACCESS_MODES)}"
+                ),
                 "error_kind": "semantic_refusal",
             }
         now_utc = now_fn() if now_fn is not None else None
@@ -467,12 +575,16 @@ def make_shared_store_tool_handlers(
             return {"status": "error", "error": str(exc), "error_kind": "transient"}
 
     def _write_handler(args: dict[str, Any]) -> dict[str, Any]:
-        if not is_primary:
+        if lane_pair is None:
             return {
                 "status": "refused",
-                "error": "store_write is restricted to primary-host sessions",
+                "error": (
+                    f"store_write is not permitted for access_mode={eff_mode!r}; "
+                    f"allowed modes: {sorted(VALID_SHARED_STORE_ACCESS_MODES)}"
+                ),
                 "error_kind": "semantic_refusal",
             }
+        write_lane, seen_scope = lane_pair
         now_utc = now_fn() if now_fn is not None else None
         tainted_now = bool(getattr(turn_taint, "web_tainted", False)) if turn_taint is not None else False
         taint_urls = list(getattr(turn_taint, "taint_sources", ()) or ()) if turn_taint is not None else []
@@ -483,6 +595,8 @@ def make_shared_store_tool_handlers(
                 author=author,
                 seen_ids=seen_ids,
                 seen_ids_capture_status=cap_status,
+                seen_ids_scope=seen_scope,
+                write_lane=write_lane,
                 web_tainted=tainted_now,
                 taint_sources=taint_urls,
                 db_path=db_path,

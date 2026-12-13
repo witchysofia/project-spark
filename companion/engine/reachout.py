@@ -746,6 +746,32 @@ def _run_reachout_completion(
         ),
     }
 
+    # Append-only Shared Resident Store lane (`sug_a8daa2e5ab82`):
+    # mounted only when `config/shared_store.json` has `enabled=true`, with a fresh per-run
+    # `StoreSeenTracker` (`seen_ids_scope="reach_out_run"`) and a build-time assertion that
+    # `reach_out` mounts zero `TAINT_TRIGGER_TOOLS` so `web_tainted=false` is enforced, not assumed.
+    from companion.memory.shared_store import (
+        STORE_READ_TOOL_SCHEMA,
+        STORE_WRITE_TOOL_SCHEMA,
+        StoreSeenTracker,
+        load_shared_store_config,
+        make_shared_store_tool_handlers,
+    )
+    from companion.security.untrusted import assert_no_taint_trigger_tools
+
+    if load_shared_store_config().enabled:
+        assert_no_taint_trigger_tools("reach_out", [str(s["name"]) for s in schemas])
+        assert_no_taint_trigger_tools("reach_out", list(handlers.keys()))
+        reachout_store_tracker = StoreSeenTracker()
+        store_handlers = make_shared_store_tool_handlers(
+            access_mode="engine_lane:reach_out",
+            tracker=reachout_store_tracker,
+            turn_taint=None,
+            now_fn=now_fn,
+        )
+        schemas.extend([STORE_READ_TOOL_SCHEMA, STORE_WRITE_TOOL_SCHEMA])
+        handlers.update(store_handlers)
+
     # Exact-match engine tool allowlist enforcement regardless of trigger (Invariant #3).
     assert_engine_tool_allowlist("reach_out", [str(s["name"]) for s in schemas])
     assert_engine_tool_allowlist("reach_out", list(handlers.keys()))
