@@ -1,0 +1,26 @@
+{
+  "default_mode": "chat",
+  "modes": {
+    "chat": {
+      "label": "Chat",
+      "max_tokens_multiplier": 1,
+      "max_tool_rounds": 4,
+      "validation_retries_per_tool": 1,
+      "reasoning_effort": "low"
+    },
+    "deep": {
+      "label": "Deep (2x)",
+      "max_tokens_multiplier": 2,
+      "max_tool_rounds": 8,
+      "validation_retries_per_tool": 2,
+      "reasoning_effort": "high"
+    },
+    "max": {
+      "label": "Max",
+      "max_tokens_multiplier": 2,
+      "max_tool_rounds": 16,
+      "validation_retries_per_tool": 4,
+      "reasoning_effort": "high"
+    }
+  }
+}

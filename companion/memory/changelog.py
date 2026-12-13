@@ -47,6 +47,7 @@ _NON_SECRET_CONFIG_FILES: tuple[str, ...] = (
     "nightmares.json",
     "shared_store.json",
     "shelf_policy.json",
+    "turn_modes.json",
 )
 _REDACTED_PATH_PREFIXES: tuple[str, ...] = (
     ".env",
@@ -246,6 +247,25 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
         return {
             "enabled": bool(raw.get("enabled", False)),
             "enabled_since_utc": str(raw.get("enabled_since_utc") or "").strip(),
+        }
+    if filename == "turn_modes.json":
+        raw_modes = raw.get("modes")
+        modes_out: dict[str, Any] = {}
+        if isinstance(raw_modes, dict):
+            for mk, entry in sorted(raw_modes.items()):
+                if not isinstance(entry, dict):
+                    continue
+                modes_out[str(mk).strip().lower()] = {
+                    "label": entry.get("label"),
+                    "max_tokens_multiplier": entry.get("max_tokens_multiplier"),
+                    "max_tokens_override": entry.get("max_tokens_override"),
+                    "max_tool_rounds": entry.get("max_tool_rounds"),
+                    "validation_retries_per_tool": entry.get("validation_retries_per_tool"),
+                    "reasoning_effort": entry.get("reasoning_effort"),
+                }
+        return {
+            "default_mode": raw.get("default_mode", "chat"),
+            "modes": modes_out,
         }
     if filename == "shelf_policy.json":
         rows_out: dict[str, Any] = {}

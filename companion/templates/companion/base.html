@@ -953,7 +953,8 @@
         var modeToggle = document.getElementById("mode-toggle");
         var composerMode = document.getElementById("composer-mode");
         var modeHint = document.getElementById("mode-hint");
-        var selectedMode = (composerMode && composerMode.value === "deep") ? "deep" : "chat";
+        var rawInitMode = composerMode ? String(composerMode.value || "").trim().toLowerCase() : "chat";
+        var selectedMode = (rawInitMode === "deep" || rawInitMode === "max") ? rawInitMode : "chat";
         var chatForm = document.getElementById("composer-form");
         var chatInput = document.getElementById("chat-input");
         if (chatInput) {
@@ -1182,15 +1183,27 @@
             }
           }
           if (modeHint) {
+            var activeBtn = modeToggle
+              ? modeToggle.querySelector('.mode-btn[data-mode="' + selectedMode + '"]')
+              : null;
             var baseTok = getSelectedTierMaxTokens();
-            var mult = selectedMode === "deep" ? 2 : 1;
-            var chatRounds = modeToggle ? parseInt(modeToggle.getAttribute("data-chat-tool-rounds") || "4", 10) : 4;
-            var deepRounds = modeToggle ? parseInt(modeToggle.getAttribute("data-deep-tool-rounds") || "8", 10) : 8;
-            var effRounds = selectedMode === "deep" ? deepRounds : chatRounds;
-            var effTok = baseTok > 0 ? baseTok * mult : 0;
-            var retryLabel = mult === 2 ? "2 retries" : "1 retry";
+            var tokMult = activeBtn && activeBtn.getAttribute("data-tok-mult")
+              ? parseFloat(activeBtn.getAttribute("data-tok-mult"))
+              : (selectedMode === "chat" ? 1 : 2);
+            var tokOverrideRaw = activeBtn ? activeBtn.getAttribute("data-tok-override") : null;
+            var tokOverride = tokOverrideRaw ? parseInt(tokOverrideRaw, 10) : 0;
+            var effRounds = activeBtn && activeBtn.getAttribute("data-tool-rounds")
+              ? parseInt(activeBtn.getAttribute("data-tool-rounds"), 10)
+              : (selectedMode === "max" ? 16 : (selectedMode === "deep" ? 8 : 4));
+            var effRetries = activeBtn && activeBtn.getAttribute("data-retries")
+              ? parseInt(activeBtn.getAttribute("data-retries"), 10)
+              : (selectedMode === "max" ? 4 : (selectedMode === "deep" ? 2 : 1));
+            var effTok = tokOverride > 0
+              ? tokOverride
+              : (baseTok > 0 ? Math.max(1, Math.round(baseTok * tokMult)) : 0);
+            var retryLabel = effRetries + (effRetries === 1 ? " retry" : " retries");
             modeHint.textContent = (effTok > 0 ? effTok + " tok · " : "") + effRounds + " tool rounds · " + retryLabel;
-            modeHint.classList.toggle("is-deep", selectedMode === "deep");
+            modeHint.classList.toggle("is-deep", selectedMode !== "chat");
           }
         }
 
@@ -1200,7 +1213,8 @@
           modeToggle.addEventListener("click", function (ev) {
             var btn = ev.target && ev.target.closest ? ev.target.closest(".mode-btn[data-mode]") : null;
             if (!btn) return;
-            selectedMode = btn.getAttribute("data-mode") === "deep" ? "deep" : "chat";
+            var cand = String(btn.getAttribute("data-mode") || "").trim().toLowerCase();
+            selectedMode = (cand === "deep" || cand === "max") ? cand : "chat";
             syncModeUiState();
           });
         }

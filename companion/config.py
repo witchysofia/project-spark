@@ -828,3 +828,194 @@ def load_models_config(cfg_path: str | Path | None = None) -> ModelsConfig:
         tiers=tiers,
         embeddings=embeddings_cfg,
     )
+
+
+TURN_MODE_ORDER: tuple[str, ...] = ("chat", "deep", "max")
+VALID_TURN_MODE_NAMES: frozenset[str] = frozenset(TURN_MODE_ORDER)
+VALID_REASONING_EFFORTS: frozenset[str] = frozenset({"low", "medium", "high"})
+
+
+@dataclass(frozen=True)
+class TurnModeProfile:
+    mode_id: str
+    label: str
+    max_tokens_multiplier: float
+    max_tool_rounds: int
+    validation_retries_per_tool: int
+    reasoning_effort: str = "low"
+    max_tokens_override: int | None = None
+
+    def resolve_max_tokens(self, tier_max_tokens: int) -> int:
+        if self.max_tokens_override is not None:
+            return int(self.max_tokens_override)
+        return max(1, int(round(int(tier_max_tokens) * float(self.max_tokens_multiplier))))
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "id": self.mode_id,
+            "label": self.label,
+            "max_tokens_multiplier": (
+                int(self.max_tokens_multiplier)
+                if float(self.max_tokens_multiplier).is_integer()
+                else self.max_tokens_multiplier
+            ),
+            "max_tool_rounds": self.max_tool_rounds,
+            "validation_retries_per_tool": self.validation_retries_per_tool,
+            "reasoning_effort": self.reasoning_effort,
+        }
+        if self.max_tokens_override is not None:
+            out["max_tokens_override"] = self.max_tokens_override
+        return out
+
+
+DEFAULT_TURN_MODES: dict[str, TurnModeProfile] = {
+    "chat": TurnModeProfile(
+        mode_id="chat",
+        label="Chat",
+        max_tokens_multiplier=1.0,
+        max_tool_rounds=4,
+        validation_retries_per_tool=1,
+        reasoning_effort="low",
+    ),
+    "deep": TurnModeProfile(
+        mode_id="deep",
+        label="Deep (2x)",
+        max_tokens_multiplier=2.0,
+        max_tool_rounds=8,
+        validation_retries_per_tool=2,
+        reasoning_effort="high",
+    ),
+    "max": TurnModeProfile(
+        mode_id="max",
+        label="Max",
+        max_tokens_multiplier=2.0,
+        max_tool_rounds=16,
+        validation_retries_per_tool=4,
+        reasoning_effort="high",
+    ),
+}
+
+
+@dataclass(frozen=True)
+class TurnModesConfig:
+    default_mode: str
+    modes: dict[str, TurnModeProfile]
+
+    def get_mode(self, mode_id: str | None = None) -> TurnModeProfile:
+        key = str(mode_id or "").strip().lower()
+        if key in self.modes:
+            return self.modes[key]
+        if self.default_mode in self.modes:
+            return self.modes[self.default_mode]
+        return DEFAULT_TURN_MODES["chat"]
+
+    def ordered_profiles(self) -> list[TurnModeProfile]:
+        out: list[TurnModeProfile] = []
+        for mid in TURN_MODE_ORDER:
+            if mid in self.modes:
+                out.append(self.modes[mid])
+        for mid, prof in self.modes.items():
+            if mid not in TURN_MODE_ORDER:
+                out.append(prof)
+        return out
+
+
+def _resolve_turn_modes_path(cfg_path: str | Path | None = None) -> Path | None:
+    if cfg_path is not None:
+        return Path(cfg_path)
+    entity_cand = get_config_dir() / "turn_modes.json"
+    if entity_cand.is_file():
+        return entity_cand
+    house_cand = get_base_dir() / "config" / "turn_modes.json"
+    if house_cand.is_file():
+        return house_cand
+    return None
+
+
+def load_turn_modes_config(cfg_path: str | Path | None = None) -> TurnModesConfig:
+    """Load `config/turn_modes.json` (per-entity override -> house config -> built-in defaults)."""
+    path = _resolve_turn_modes_path(cfg_path)
+    if path is None:
+        return TurnModesConfig(default_mode="chat", modes=dict(DEFAULT_TURN_MODES))
+
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"failed to load turn modes config {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError(f"turn_modes.json must be a JSON object: {path}")
+
+    raw_modes = raw.get("modes")
+    if not isinstance(raw_modes, dict):
+        raise ConfigError(f"turn_modes.json 'modes' must be a JSON object: {path}")
+
+    parsed: dict[str, TurnModeProfile] = dict(DEFAULT_TURN_MODES)
+    for raw_key, entry in raw_modes.items():
+        mid = str(raw_key or "").strip().lower()
+        if mid not in VALID_TURN_MODE_NAMES:
+            raise ConfigError(
+                f"turn_modes.json unsupported mode {raw_key!r}; expected one of {sorted(VALID_TURN_MODE_NAMES)}"
+            )
+        if not isinstance(entry, dict):
+            raise ConfigError(f"turn_modes.json mode {mid!r} must be a JSON object")
+        base = DEFAULT_TURN_MODES[mid]
+
+        label_raw = entry.get("label", base.label)
+        if not isinstance(label_raw, str) or not label_raw.strip():
+            raise ConfigError(f"turn_modes.json mode {mid!r} 'label' must be a non-empty string")
+
+        mult_raw = entry.get("max_tokens_multiplier", base.max_tokens_multiplier)
+        if (
+            isinstance(mult_raw, bool)
+            or not isinstance(mult_raw, (int, float))
+            or float(mult_raw) <= 0.0
+        ):
+            raise ConfigError(
+                f"turn_modes.json mode {mid!r} 'max_tokens_multiplier' must be a positive number"
+            )
+
+        override_raw = entry.get("max_tokens_override", None)
+        override_val: int | None = None
+        if override_raw is not None:
+            if isinstance(override_raw, bool) or not isinstance(override_raw, int) or override_raw < 1:
+                raise ConfigError(
+                    f"turn_modes.json mode {mid!r} 'max_tokens_override' must be a positive integer or null"
+                )
+            override_val = override_raw
+
+        rounds_raw = entry.get("max_tool_rounds", base.max_tool_rounds)
+        if isinstance(rounds_raw, bool) or not isinstance(rounds_raw, int) or rounds_raw < 0:
+            raise ConfigError(
+                f"turn_modes.json mode {mid!r} 'max_tool_rounds' must be a non-negative integer"
+            )
+
+        retries_raw = entry.get("validation_retries_per_tool", base.validation_retries_per_tool)
+        if isinstance(retries_raw, bool) or not isinstance(retries_raw, int) or retries_raw < 0:
+            raise ConfigError(
+                f"turn_modes.json mode {mid!r} 'validation_retries_per_tool' must be a non-negative integer"
+            )
+
+        effort_raw = str(entry.get("reasoning_effort", base.reasoning_effort) or "").strip().lower()
+        if effort_raw not in VALID_REASONING_EFFORTS:
+            raise ConfigError(
+                f"turn_modes.json mode {mid!r} 'reasoning_effort' must be one of "
+                f"{sorted(VALID_REASONING_EFFORTS)} (got {effort_raw!r})"
+            )
+
+        parsed[mid] = TurnModeProfile(
+            mode_id=mid,
+            label=label_raw.strip(),
+            max_tokens_multiplier=float(mult_raw),
+            max_tool_rounds=rounds_raw,
+            validation_retries_per_tool=retries_raw,
+            reasoning_effort=effort_raw,
+            max_tokens_override=override_val,
+        )
+
+    default_mode = str(raw.get("default_mode", "chat") or "chat").strip().lower()
+    if default_mode not in parsed:
+        raise ConfigError(
+            f"turn_modes.json 'default_mode' {default_mode!r} must be one of {sorted(parsed)}"
+        )
+
+    return TurnModesConfig(default_mode=default_mode, modes=parsed)

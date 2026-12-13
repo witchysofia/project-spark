@@ -45,9 +45,12 @@ from companion.auth import (
 from companion.guest_access import GUEST_ALLOWED_BLOCKS_BASE
 from companion.config import (
     ModelsConfig,
+    TurnModesConfig,
+    VALID_TURN_MODE_NAMES,
     infer_data_dir_from_turns_db,
     load_companion_config,
     load_models_config,
+    load_turn_modes_config,
 )
 from companion.engine.clock import build_clock_block, format_dual_timestamp
 from companion.engine.em_dash import measure_em_dashes, strip_em_dashes
@@ -380,7 +383,7 @@ from companion.tools.youtube import (
 
 MAX_TOOL_ROUNDS = 4
 DEFAULT_VALIDATION_RETRIES_PER_TOOL = 1
-VALID_TURN_MODES: frozenset[str] = frozenset({"chat", "deep"})
+VALID_TURN_MODES: frozenset[str] = VALID_TURN_MODE_NAMES
 RECENT_HISTORY_LIMIT = BASE_HISTORY_TURN_WINDOW
 STEPPED_EVICTION_CHUNK = DEFAULT_STEPPED_EVICTION_CHUNK
 HISTORY_PROMPT_HEADROOM_TOKENS = 2048
@@ -567,9 +570,9 @@ _DSML_LEAK_RE = re.compile(
 
 
 def resolve_turn_mode(raw: object) -> str:
-    """Normalize per-turn mode to `'chat'` (1x limits) or `'deep'` (2x limits)."""
+    """Normalize per-turn mode to one of `'chat'`, `'deep'`, or `'max'` (defaults to `'chat'`)."""
     cleaned = str(raw or "").strip().lower()
-    return "deep" if cleaned == "deep" else "chat"
+    return cleaned if cleaned in VALID_TURN_MODES else "chat"
 
 
 def _callable_supports_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
@@ -3515,6 +3518,7 @@ def run_turn(
     turn_id: str,
     tier_id: str | None = None,
     turn_mode: str = "chat",
+    turn_modes_cfg: TurnModesConfig | None = None,
     speaker: SpeakerIdentity | None = None,
     client: LLMClient | None = None,
     models_cfg: ModelsConfig | None = None,
@@ -3571,10 +3575,11 @@ def run_turn(
     selected_tier_id = resolve_chat_tier(tier_id or cfg.default_chat_tier)
     tier = cfg.get_tier(selected_tier_id)
     effective_mode = resolve_turn_mode(turn_mode)
-    mode_multiplier = 2 if effective_mode == "deep" else 1
-    effective_max_tokens = tier.max_tokens * mode_multiplier
-    base_tool_rounds = MAX_TOOL_ROUNDS * mode_multiplier
-    max_validation_retries = DEFAULT_VALIDATION_RETRIES_PER_TOOL * mode_multiplier
+    modes_cfg = turn_modes_cfg if turn_modes_cfg is not None else load_turn_modes_config()
+    mode_profile = modes_cfg.get_mode(effective_mode)
+    effective_max_tokens = mode_profile.resolve_max_tokens(tier.max_tokens)
+    base_tool_rounds = mode_profile.max_tool_rounds
+    max_validation_retries = mode_profile.validation_retries_per_tool
     llm = client if client is not None else LLMClient()
     clock_fn = now_fn if now_fn is not None else (lambda: dt.datetime.now(dt.timezone.utc))
 
@@ -4699,7 +4704,7 @@ def run_turn(
             if getattr(tier, "send_prompt_cache_key", False)
             else None
         )
-        turn_reasoning_effort = "high" if effective_mode == "deep" else "low"
+        turn_reasoning_effort = mode_profile.reasoning_effort
         overflow_retried = False
         format_reemit_attempted = False
         format_reemit_succeeded = False

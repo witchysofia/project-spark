@@ -85,6 +85,7 @@ from companion.config import (
     get_static_dir,
     load_companion_config,
     load_models_config,
+    load_turn_modes_config,
 )
 try:
     from companion.engine.tune import run_tune
@@ -720,6 +721,12 @@ def _base_sidebar_context(
         for tier_id in allowed_tiers
     ]
 
+    turn_modes_cfg = load_turn_modes_config()
+    ordered_turn_modes = [p.to_dict() for p in turn_modes_cfg.ordered_profiles()]
+    chat_profile = turn_modes_cfg.get_mode("chat")
+    deep_profile = turn_modes_cfg.get_mode("deep")
+    max_profile = turn_modes_cfg.get_mode("max")
+    default_selected_mode = resolve_turn_mode(turn_modes_cfg.default_mode)
     context: dict[str, Any] = {
         "companion_name": companion_cfg.effective_name,
         "portrait_scale": companion_cfg.portrait_scale,
@@ -734,9 +741,11 @@ def _base_sidebar_context(
         "active_session": active_session,
         "sessions": sessions,
         "selected_tier": selected_tier,
-        "selected_mode": "chat",
-        "chat_tool_rounds": MAX_TOOL_ROUNDS,
-        "deep_tool_rounds": MAX_TOOL_ROUNDS * 2,
+        "selected_mode": default_selected_mode,
+        "turn_modes": ordered_turn_modes,
+        "chat_tool_rounds": chat_profile.max_tool_rounds,
+        "deep_tool_rounds": deep_profile.max_tool_rounds,
+        "max_tool_rounds": max_profile.max_tool_rounds,
         "tiers": allowed_tiers,
         "tier_groups": tier_groups,
         "outbound_is_enabled": outbound_enabled(),

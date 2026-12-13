@@ -257,19 +257,48 @@
               aria-label="Turn mode"
               data-chat-tool-rounds="{{ chat_tool_rounds|default:4 }}"
               data-deep-tool-rounds="{{ deep_tool_rounds|default:8 }}"
+              data-max-tool-rounds="{{ max_tool_rounds|default:16 }}"
             >
+              {% for m in turn_modes %}
               <button
                 type="button"
-                class="mode-btn{% if selected_mode != 'deep' %} is-active{% endif %}"
+                class="mode-btn{% if selected_mode == m.id %} is-active{% endif %}"
+                data-mode="{{ m.id }}"
+                data-tool-rounds="{{ m.max_tool_rounds }}"
+                data-retries="{{ m.validation_retries_per_tool }}"
+                data-tok-mult="{{ m.max_tokens_multiplier }}"
+                {% if m.max_tokens_override %}data-tok-override="{{ m.max_tokens_override }}"{% endif %}
+                aria-pressed="{% if selected_mode == m.id %}true{% else %}false{% endif %}"
+              >{{ m.label }}</button>
+              {% empty %}
+              <button
+                type="button"
+                class="mode-btn{% if selected_mode != 'deep' and selected_mode != 'max' %} is-active{% endif %}"
                 data-mode="chat"
-                aria-pressed="{% if selected_mode != 'deep' %}true{% else %}false{% endif %}"
+                data-tool-rounds="4"
+                data-retries="1"
+                data-tok-mult="1"
+                aria-pressed="{% if selected_mode != 'deep' and selected_mode != 'max' %}true{% else %}false{% endif %}"
               >Chat</button>
               <button
                 type="button"
                 class="mode-btn{% if selected_mode == 'deep' %} is-active{% endif %}"
                 data-mode="deep"
+                data-tool-rounds="8"
+                data-retries="2"
+                data-tok-mult="2"
                 aria-pressed="{% if selected_mode == 'deep' %}true{% else %}false{% endif %}"
               >Deep (2&times;)</button>
+              <button
+                type="button"
+                class="mode-btn{% if selected_mode == 'max' %} is-active{% endif %}"
+                data-mode="max"
+                data-tool-rounds="16"
+                data-retries="4"
+                data-tok-mult="2"
+                aria-pressed="{% if selected_mode == 'max' %}true{% else %}false{% endif %}"
+              >Max</button>
+              {% endfor %}
             </div>
           </div>
           <div class="composer-toolbar-meta">
