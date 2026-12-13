@@ -368,14 +368,90 @@ SCRATCHPAD_DEBUG_META_KEY = "scratchpad_debug_state"
 
 
 def _scrub_sensitive_tool_args(tool_name: str, args: dict[str, Any] | None) -> dict[str, Any]:
-    """Ensure private ephemeral scratchpad prose never leaks into raw failure logs."""
+    """Ensure private ephemeral scratchpad and diary prose never leaks into logs or UI tool logs."""
     cleaned = dict(args or {})
     if tool_name == "manage_scratchpad":
         if "text" in cleaned:
             cleaned["text"] = "[REDACTED_SCRATCHPAD]"
         if "label" in cleaned:
             cleaned["label"] = "[REDACTED_SCRATCHPAD]"
+    elif tool_name in ("read_diary", "consider_diary"):
+        for k in list(cleaned.keys()):
+            if k not in ("date", "dates", "action", "mode", "limit", "recent", "count"):
+                cleaned[k] = "[REDACTED_DIARY]"
     return cleaned
+
+
+_SAFE_TOOL_ARG_SUMMARY_KEYS: tuple[str, ...] = (
+    "action",
+    "operation",
+    "block_id",
+    "path",
+    "start_line",
+    "end_line",
+    "target",
+    "thread_id",
+    "mistake_id",
+    "suggestion_id",
+    "draft_id",
+    "proposal_id",
+    "knock_id",
+    "thought_id",
+    "stream",
+    "session_id",
+    "username",
+    "query",
+    "url",
+    "date",
+    "status",
+    "limit",
+    "mode",
+)
+
+
+def _summarize_tool_call_for_log(
+    tool_name: str,
+    args: dict[str, Any] | None,
+    tool_result: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Build a compact, strictly redacted per-turn tool call log entry (`sug_f88c4111c42f`)."""
+    tname = str(tool_name or "").strip()
+    safe_args = _scrub_sensitive_tool_args(tname, args if isinstance(args, dict) else {})
+    parts: list[str] = []
+    for key in _SAFE_TOOL_ARG_SUMMARY_KEYS:
+        if key not in safe_args:
+            continue
+        val = safe_args[key]
+        if val is None or val == "":
+            continue
+        if isinstance(val, (str, int, float, bool)):
+            val_s = " ".join(str(val).split()).strip()
+            if len(val_s) > 48:
+                val_s = val_s[:45] + "..."
+            parts.append(f"{key}={val_s}")
+        if len(parts) >= 4:
+            break
+    args_summary = ", ".join(parts)
+    if len(args_summary) > 140:
+        args_summary = args_summary[:137] + "..."
+
+    res = tool_result if isinstance(tool_result, dict) else {}
+    outcome_state = str(res.get("outcome_state") or "").strip()
+    status = str(res.get("status") or ("ok" if res.get("ok") is True else "")).strip()
+    err = ""
+    if outcome_state == "FAILED / UNEXPECTED" or status in ("error", "refused"):
+        raw_err = str(res.get("error") or res.get("detail") or "").strip()
+        if tname in ("read_diary", "consider_diary", "manage_scratchpad"):
+            raw_err = str(res.get("error_kind") or status or "refused")
+        err = " ".join(raw_err.split())[:160]
+
+    return {
+        "name": tname,
+        "args_summary": args_summary,
+        "outcome_state": outcome_state,
+        "status": status,
+        "error": err,
+    }
 
 _DSML_LEAK_RE = re.compile(
     r"<[|｜]{1,2}DSML[|｜]{1,2}.*(?:</[|｜]{1,2}DSML[|｜]{1,2}[^>]*>|$)",
@@ -3902,6 +3978,7 @@ def run_turn(
 
         seen_tools: dict[tuple[str, str], bool] = {}
         executed_tool_calls_log: list[tuple[str, dict[str, Any]]] = []
+        turn_tool_calls_audit: list[dict[str, Any]] = []
         total_prompt_tokens = 0
         total_completion_tokens = 0
         actual_model = tier.model
@@ -4820,6 +4897,13 @@ def run_turn(
                             taint_state.mark_tainted("security_audit")
                     tool_result = annotate_tool_result(tc.name, tc.arguments, raw_tool_result)
                     round_annotated_results.append({**tool_result, "tool_name": tc.name})
+                    turn_tool_calls_audit.append(
+                        _summarize_tool_call_for_log(
+                            tc.name,
+                            tc.arguments if isinstance(tc.arguments, dict) else {},
+                            tool_result,
+                        )
+                    )
                     if tc.name == "load_block" and raw_tool_result.get("found") is True:
                         loaded_bid = str(
                             raw_tool_result.get("block_id") or tc.arguments.get("block_id") or ""
@@ -5734,6 +5818,7 @@ def run_turn(
             typing_char_count=measured_typing_count,
             typing_checked_at_utc=measured_typing_ts,
             taint_sources=list(taint_state.taint_sources) if taint_state is not None else None,
+            tool_calls=turn_tool_calls_audit,
             chip_id=tier.chip_id,
             model=actual_model,
             endpoint=actual_endpoint,
@@ -5940,6 +6025,7 @@ def run_turn(
                 "prompt_tokens": completed["prompt_tokens"],
                 "completion_tokens": completed["completion_tokens"],
                 "shadow_note": completed["shadow_note"],
+                "tool_calls": list(turn_tool_calls_audit),
                 "content": completed["content"],
                 "tool_rounds": tool_rounds_executed,
                 "turn_mode": effective_mode,

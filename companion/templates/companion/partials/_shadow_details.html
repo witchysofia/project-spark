@@ -13,5 +13,18 @@
       endpoint: {{ endpoint }}
     </div>
     {% endif %}
+    {% if tool_calls %}
+    <details class="tool-calls-details">
+      <summary>Tool calls ({{ tool_calls|length }})</summary>
+      <ol class="tool-calls-list">
+        {% for tc in tool_calls %}
+        <li class="tool-call-item{% if tc.outcome_state == 'FAILED / UNEXPECTED' %} is-failed{% endif %}">
+          <code>{{ tc.name }}</code>{% if tc.args_summary %} <span class="tool-call-args">({{ tc.args_summary }})</span>{% endif %}
+          &mdash; <span class="tool-call-outcome">{{ tc.outcome_state|default:tc.status }}</span>{% if tc.error %}: <span class="tool-call-error">{{ tc.error }}</span>{% endif %}
+        </li>
+        {% endfor %}
+      </ol>
+    </details>
+    {% endif %}
   </div>
 </details>

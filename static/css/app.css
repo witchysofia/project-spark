@@ -841,6 +841,44 @@ body {
   color: var(--text-muted);
 }
 
+.tool-calls-details {
+  margin-top: 6px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid #2c243d;
+}
+
+.tool-calls-details > summary {
+  font-family: var(--font-mono);
+  font-size: 0.71rem;
+  color: var(--text-faint);
+}
+
+.tool-calls-list {
+  margin: 5px 0 2px;
+  padding-left: 18px;
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  line-height: 1.4;
+}
+
+.tool-call-item {
+  margin-bottom: 2px;
+}
+
+.tool-call-item.is-failed {
+  color: #e5989b;
+}
+
+.tool-call-args {
+  opacity: 0.8;
+}
+
+.tool-call-outcome {
+  opacity: 0.9;
+}
+
 .emotion-details {
   margin-top: 8px;
   margin-bottom: 0;

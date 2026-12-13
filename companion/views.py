@@ -141,6 +141,7 @@ from companion.guards.db import (
     list_session_turns,
     list_sessions,
     open_turns_db,
+    parse_tool_calls_json,
     set_meta,
     update_session_title,
 )
@@ -814,6 +815,7 @@ def _render_shadow_partial(
     chip_id: str,
     model: str,
     endpoint: str = "",
+    tool_calls: Sequence[dict[str, Any]] = (),
 ) -> str:
     return render_to_string(
         "companion/partials/_shadow_details.html",
@@ -822,6 +824,7 @@ def _render_shadow_partial(
             "chip_id": chip_id,
             "model": model,
             "endpoint": endpoint,
+            "tool_calls": list(tool_calls),
         },
     )
 
@@ -1156,6 +1159,7 @@ def _enrich_turns_for_template(turns: list[dict[str, Any]]) -> list[dict[str, An
         else:
             t["initiative"] = None
         t["attachments"] = parse_attachments_json(t.get("attachments_json"))
+        t["tool_calls"] = parse_tool_calls_json(t.get("tool_calls_json"))
         t["emotion_display"] = (
             format_emotion_display(
                 t.get("emotion") or "",
@@ -1758,6 +1762,7 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                 chip_id=turn_row["chip_id"] or "",
                 model=turn_row["model"] or "",
                 endpoint=turn_row["endpoint"] or "",
+                tool_calls=parse_tool_calls_json(turn_row.get("tool_calls_json")),
             )
             yield format_sse_event("shadow", shadow_html)
             if turn_row["content"]:
@@ -2150,6 +2155,16 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                                     "token",
                                     f'<span data-replay="1">{_format_token_chunk_html(stripped_final)}</span>',
                                 )
+                    done_tool_calls = ev.data.get("tool_calls") or []
+                    if done_tool_calls:
+                        final_shadow_html = _render_shadow_partial(
+                            shadow_note=ev.data.get("shadow_note", ""),
+                            chip_id=ev.data.get("chip_id", tier_cfg.chip_id),
+                            model=ev.data.get("model", tier_cfg.model),
+                            endpoint=ev.data.get("endpoint", tier_cfg.endpoint),
+                            tool_calls=done_tool_calls,
+                        )
+                        yield format_sse_event("shadow", final_shadow_html)
                     emotion_html = _render_emotion_partial(
                         emotion=ev.data.get("emotion", "neutral"),
                         emotion_reasoning=ev.data.get("emotion_reasoning", ""),

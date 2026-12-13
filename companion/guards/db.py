@@ -86,6 +86,7 @@ _TURNS_SCHEMA_STATEMENTS: tuple[str, ...] = (
         typing_char_count        INTEGER,
         typing_checked_at_utc    TEXT NOT NULL DEFAULT '',
         taint_sources_json       TEXT,
+        tool_calls_json          TEXT NOT NULL DEFAULT '',
         FOREIGN KEY (session_id) REFERENCES sessions(session_id)
     )
     """,
@@ -332,6 +333,8 @@ def _migrate_turns_schema(con: sqlite3.Connection) -> None:
             # distinct from recorded clean turns ("[]") and tainted turns ('["url", ...]').
             # Auditability only — never treated as cross-turn enforcement.
             con.execute("ALTER TABLE turns ADD COLUMN taint_sources_json TEXT")
+        if "tool_calls_json" not in turn_cols:
+            con.execute("ALTER TABLE turns ADD COLUMN tool_calls_json TEXT NOT NULL DEFAULT ''")
 
         # Backfill missing speaker & created_at_utc on existing rows cleanly.
         missing_rows = con.execute(
@@ -848,6 +851,22 @@ def parse_turn_taint_sources(raw: Any) -> list[str] | None:
     return [str(x).strip() for x in parsed if str(x).strip()]
 
 
+def parse_tool_calls_json(raw: Any) -> list[dict[str, Any]]:
+    """Decode `turns.tool_calls_json` into a safe list of redacted tool call dicts (`sug_f88c4111c42f`)."""
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict)]
+    s = str(raw or "").strip()
+    if not s:
+        return []
+    try:
+        parsed = json.loads(s)
+        if isinstance(parsed, list):
+            return [item for item in parsed if isinstance(item, dict)]
+    except ValueError:
+        pass
+    return []
+
+
 def complete_turn(
     con: sqlite3.Connection,
     turn_id: str,
@@ -864,6 +883,7 @@ def complete_turn(
     typing_char_count: int | None = None,
     typing_checked_at_utc: str = "",
     taint_sources: Sequence[str] | None = None,
+    tool_calls: Sequence[dict[str, Any]] | None = None,
     chip_id: str,
     model: str,
     endpoint: str,
@@ -881,6 +901,11 @@ def complete_turn(
             ensure_ascii=False,
         )
     )
+    tool_calls_json = (
+        json.dumps([dict(item) for item in tool_calls if isinstance(item, dict)], ensure_ascii=False)
+        if tool_calls
+        else ""
+    )
     con.execute("BEGIN IMMEDIATE")
     try:
         row = con.execute(
@@ -894,6 +919,7 @@ def complete_turn(
             "emotion_reasoning = ?, emotion_source = ?, opened_emotion = ?, "
             "silence_kind = ?, silence_reason = ?, "
             "typing_char_count = ?, typing_checked_at_utc = ?, taint_sources_json = ?, "
+            "tool_calls_json = ?, "
             "chip_id = ?, model = ?, endpoint = ?, "
             "prompt_tokens = ?, completion_tokens = ?, finished_at = ? "
             "WHERE turn_id = ?",
@@ -910,6 +936,7 @@ def complete_turn(
                 tc_val,
                 str(typing_checked_at_utc or "").strip(),
                 taint_json,
+                tool_calls_json,
                 chip_id,
                 model,
                 endpoint,

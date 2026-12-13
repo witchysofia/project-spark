@@ -75,7 +75,7 @@
         </span>
       </div>
     </header>
-    {% include "companion/partials/_shadow_details.html" with shadow_note=turn.shadow_note chip_id=turn.chip_id model=turn.model endpoint=turn.endpoint %}
+    {% include "companion/partials/_shadow_details.html" with shadow_note=turn.shadow_note chip_id=turn.chip_id model=turn.model endpoint=turn.endpoint tool_calls=turn.tool_calls %}
     {% if turn.initiative and turn.initiative.citations %}
     <details class="shadow-details citations-details">
       <summary>Cited Sources ({{ turn.initiative.grounds_type }} &middot; {{ turn.initiative.citations|length }})</summary>
