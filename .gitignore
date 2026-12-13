@@ -229,6 +229,7 @@ config/model_rates.json
 config/shared_store.json
 config/shelf_policy.json
 data/store/*.sqlite*
+data/test_runs/*.json
 data/shelf/*.md
 !data/shelf/*.example.md
 !data/shelf/.gitkeep

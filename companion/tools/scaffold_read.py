@@ -47,6 +47,7 @@ ALLOWED_READ_ROOTS: tuple[str, ...] = (
     "docs/future_implementations",
     "data/library",
     "data/shelf",
+    "data/test_runs",
 )
 
 ENTITY_SCOPED_READ_ROOTS: tuple[str, ...] = (
@@ -659,7 +660,7 @@ def read_scaffold_span(
         now_utc=now_utc,
     )
 
-    return {
+    result_payload: dict[str, Any] = {
         "ok": True,
         "evidence": "MEASURED",
         "path": canonical_rel,
@@ -675,6 +676,23 @@ def read_scaffold_span(
         "symbols_in_span": symbols_in_span,
         "content": "\n".join(numbered),
     }
+    if canonical_rel == "data/test_runs/latest.json":
+        try:
+            from companion.testing.artifact import evaluate_artifact_freshness
+
+            parsed_art = json.loads(text)
+            if isinstance(parsed_art, dict):
+                result_payload["test_artifact_freshness"] = evaluate_artifact_freshness(
+                    parsed_art,
+                    repo_dir=repo_root,
+                )
+        except Exception as exc:
+            result_payload["test_artifact_freshness"] = {
+                "fresh": False,
+                "status": "parse_error",
+                "notice": f"STALE/UNREADABLE: failed to verify artifact ({type(exc).__name__}).",
+            }
+    return result_payload
 
 
 def lookup_scaffold_symbol(
