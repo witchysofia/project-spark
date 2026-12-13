@@ -420,28 +420,102 @@ _SAFE_TOOL_ARG_SUMMARY_KEYS: tuple[str, ...] = (
 )
 
 
+_SAFE_TOOL_RETURN_ID_KEYS: tuple[str, ...] = (
+    "entry_id",
+    "existing_id",
+    "letter_id",
+    "receipt_id",
+    "suggestion_id",
+    "draft_id",
+    "thread_id",
+    "objection_id",
+    "knock_id",
+    "item_id",
+    "claim_id",
+    "proposal_id",
+    "block_id",
+)
+
+
+def _classify_tool_outcome_class(
+    *,
+    outcome_state: str,
+    status: str,
+    res: dict[str, Any],
+) -> str:
+    """Distinguish 3 tool outcome classes (`sug_a769303e6ebc`): `failed`, `empty`, `ok`."""
+    if outcome_state == "FAILED / UNEXPECTED" or status in ("error", "refused") or res.get("ok") is False:
+        return "failed"
+    if res.get("found") is False:
+        return "empty"
+    for count_key in ("count", "returned", "matched_count", "total_matches"):
+        if count_key in res and isinstance(res[count_key], int) and res[count_key] == 0:
+            return "empty"
+    for list_key in ("matches", "results", "sessions", "entries", "items", "drafts", "suggestions", "objections", "letters"):
+        if list_key in res and isinstance(res[list_key], list) and len(res[list_key]) == 0:
+            return "empty"
+    return "ok"
+
+
+def _extract_safe_return_ids(tool_name: str, res: dict[str, Any]) -> dict[str, str]:
+    """Extract compact return IDs from a tool output without leaking private prose."""
+    if tool_name in ("read_diary", "consider_diary", "manage_scratchpad"):
+        return {}
+    found: dict[str, str] = {}
+    for key in _SAFE_TOOL_RETURN_ID_KEYS:
+        val = res.get(key)
+        if isinstance(val, str) and val.strip():
+            found[key] = " ".join(val.split()).strip()[:64]
+            if len(found) >= 3:
+                return found
+    for nested_key in ("item", "subscription", "entry", "letter"):
+        sub = res.get(nested_key)
+        if isinstance(sub, dict):
+            for id_k in ("item_id", "entry_id", "letter_id", "id"):
+                val = sub.get(id_k)
+                if isinstance(val, str) and val.strip() and id_k not in found:
+                    found[id_k] = " ".join(val.split()).strip()[:64]
+                    if len(found) >= 3:
+                        return found
+    return found
+
+
 def _summarize_tool_call_for_log(
     tool_name: str,
     args: dict[str, Any] | None,
     tool_result: dict[str, Any] | None,
+    *,
+    call_index: int | None = None,
 ) -> dict[str, Any]:
-    """Build a compact, strictly redacted per-turn tool call log entry (`sug_f88c4111c42f`)."""
+    """Build a compact, strictly redacted per-turn tool call log entry (`sug_f88c4111c42f`, `sug_a769303e6ebc`)."""
     tname = str(tool_name or "").strip()
-    safe_args = _scrub_sensitive_tool_args(tname, args if isinstance(args, dict) else {})
+    raw_args = args if isinstance(args, dict) else {}
+    safe_args = _scrub_sensitive_tool_args(tname, raw_args)
     parts: list[str] = []
-    for key in _SAFE_TOOL_ARG_SUMMARY_KEYS:
-        if key not in safe_args:
-            continue
-        val = safe_args[key]
-        if val is None or val == "":
-            continue
-        if isinstance(val, (str, int, float, bool)):
-            val_s = " ".join(str(val).split()).strip()
-            if len(val_s) > 48:
-                val_s = val_s[:45] + "..."
-            parts.append(f"{key}={val_s}")
-        if len(parts) >= 4:
-            break
+    # Morgana point #5: suppress duplicated note/reason prose on `turn_open` / `turn_close`
+    # inside the nested shadow collapsible tool list — show compact emotion label only.
+    if tname == "turn_open":
+        lbl = str(raw_args.get("opening_label") or "").strip()
+        if lbl:
+            parts.append(f"label={lbl[:32]}")
+    elif tname == "turn_close":
+        lbl = str(raw_args.get("closing_label") or "").strip()
+        if lbl:
+            parts.append(f"label={lbl[:32]}")
+    else:
+        for key in _SAFE_TOOL_ARG_SUMMARY_KEYS:
+            if key not in safe_args:
+                continue
+            val = safe_args[key]
+            if val is None or val == "":
+                continue
+            if isinstance(val, (str, int, float, bool)):
+                val_s = " ".join(str(val).split()).strip()
+                if len(val_s) > 48:
+                    val_s = val_s[:45] + "..."
+                parts.append(f"{key}={val_s}")
+            if len(parts) >= 4:
+                break
     args_summary = ", ".join(parts)
     if len(args_summary) > 140:
         args_summary = args_summary[:137] + "..."
@@ -449,20 +523,32 @@ def _summarize_tool_call_for_log(
     res = tool_result if isinstance(tool_result, dict) else {}
     outcome_state = str(res.get("outcome_state") or "").strip()
     status = str(res.get("status") or ("ok" if res.get("ok") is True else "")).strip()
+    outcome_class = _classify_tool_outcome_class(
+        outcome_state=outcome_state,
+        status=status,
+        res=res,
+    )
+    return_ids = _extract_safe_return_ids(tname, res)
     err = ""
-    if outcome_state == "FAILED / UNEXPECTED" or status in ("error", "refused"):
+    if outcome_class == "failed":
         raw_err = str(res.get("error") or res.get("detail") or "").strip()
         if tname in ("read_diary", "consider_diary", "manage_scratchpad"):
             raw_err = str(res.get("error_kind") or status or "refused")
         err = " ".join(raw_err.split())[:160]
 
-    return {
+    entry: dict[str, Any] = {
         "name": tname,
         "args_summary": args_summary,
         "outcome_state": outcome_state,
+        "outcome_class": outcome_class,
         "status": status,
         "error": err,
     }
+    if call_index is not None:
+        entry["call_index"] = int(call_index)
+    if return_ids:
+        entry["return_ids"] = return_ids
+    return entry
 
 _DSML_LEAK_RE = re.compile(
     r"<[|｜]{1,2}DSML[|｜]{1,2}.*(?:</[|｜]{1,2}DSML[|｜]{1,2}[^>]*>|$)",
@@ -1342,6 +1428,13 @@ def _build_runtime_inventory(
                     for item in matched_cues
                     if getattr(item, "match_arm", "deterministic") in ("semantic", "both")
                 )
+                loaded_names = sorted(
+                    {
+                        str(getattr(item, "block_id", "") or "").strip()
+                        for item in matched_cues
+                        if getattr(item, "loaded", False) and str(getattr(item, "block_id", "") or "").strip()
+                    }
+                )
                 loaded_n = sum(1 for item in matched_cues if getattr(item, "loaded", False))
                 hinted_n = max(0, len(matched_cues) - loaded_n)
                 t_info = cue_telemetry or {}
@@ -1387,9 +1480,14 @@ def _build_runtime_inventory(
                     else:
                         match_str = f"invoked=1 [det=0, sem=0{sem_detail}]; matched=0"
                 else:
+                    loaded_part = (
+                        f"loaded={loaded_n} [{', '.join(loaded_names)}]"
+                        if loaded_names
+                        else f"loaded={loaded_n}"
+                    )
                     match_str = (
                         f"invoked={invoked_flag} "
-                        f"[det={det_n}, sem={sem_n}; loaded={loaded_n}, hinted={hinted_n}{sem_detail}]; "
+                        f"[det={det_n}, sem={sem_n}; {loaded_part}, hinted={hinted_n}{sem_detail}]; "
                         f"matched={len(matched_cues)}"
                     )
                 if cue_load_result.status == "error":
@@ -4078,6 +4176,7 @@ def run_turn(
         seen_tools: dict[tuple[str, str], bool] = {}
         executed_tool_calls_log: list[tuple[str, dict[str, Any]]] = []
         turn_tool_calls_audit: list[dict[str, Any]] = []
+        turn_tool_raw_outputs: dict[int, str] = {}
         total_prompt_tokens = 0
         total_completion_tokens = 0
         actual_model = tier.model
@@ -5011,12 +5110,22 @@ def run_turn(
                         ):
                             taint_state.mark_tainted("security_audit")
                     tool_result = annotate_tool_result(tc.name, tc.arguments, raw_tool_result)
+                    call_idx = len(turn_tool_calls_audit) + 1
+                    tool_result["call_index"] = call_idx
+                    if tc.name not in ("read_diary", "consider_diary", "manage_scratchpad"):
+                        try:
+                            turn_tool_raw_outputs[call_idx] = json.dumps(
+                                raw_tool_result, ensure_ascii=False
+                            )[:16_000]
+                        except Exception:
+                            turn_tool_raw_outputs[call_idx] = ""
                     round_annotated_results.append({**tool_result, "tool_name": tc.name})
                     turn_tool_calls_audit.append(
                         _summarize_tool_call_for_log(
                             tc.name,
                             tc.arguments if isinstance(tc.arguments, dict) else {},
                             tool_result,
+                            call_index=call_idx,
                         )
                     )
                     if tc.name == "load_block" and raw_tool_result.get("found") is True:
