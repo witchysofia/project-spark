@@ -190,6 +190,8 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
     "nightmares": frozenset(
         {"load_block", "search_archive", "list_sessions", "read_session_turns"}
     ),
+    # Build 1 offline audit probe harness: strictly tool-free (zero live reads or writes).
+    "audit_probe": frozenset(),
 }
 
 # Permanence conditionally mounts web_search/fetch_webpage and browser_*

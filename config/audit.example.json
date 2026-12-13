@@ -1,0 +1,13 @@
+{
+  "included_shelf_files": [
+    "charter.md",
+    "stance.md",
+    "voice_anchors.md",
+    "emotions.md"
+  ],
+  "include_carryover_text": false,
+  "include_threads_text": false,
+  "held_out_print_prompt_on_retire": true,
+  "daily_probe_call_cap": 120,
+  "monthly_probe_call_cap": 1500
+}

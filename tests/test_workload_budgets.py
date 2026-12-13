@@ -35,9 +35,10 @@ def test_workload_budgets_registry_is_immutable_and_covers_all_15_workloads() ->
         "mailbox",
         "watch_youtube",
         "video_frame",
+        "audit_probe",
     }
     assert set(WORKLOAD_BUDGETS.keys()) == expected
-    assert len(WORKLOAD_BUDGETS) == 15
+    assert len(WORKLOAD_BUDGETS) == 16
 
     # Mapping is immutable at runtime.
     with pytest.raises(TypeError):

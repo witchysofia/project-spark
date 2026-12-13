@@ -48,6 +48,7 @@ _NON_SECRET_CONFIG_FILES: tuple[str, ...] = (
     "shared_store.json",
     "shelf_policy.json",
     "turn_modes.json",
+    "audit.json",
 )
 _REDACTED_PATH_PREFIXES: tuple[str, ...] = (
     ".env",
@@ -247,6 +248,17 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
         return {
             "enabled": bool(raw.get("enabled", False)),
             "enabled_since_utc": str(raw.get("enabled_since_utc") or "").strip(),
+        }
+    if filename == "audit.json":
+        return {
+            "included_shelf_files": list(raw.get("included_shelf_files") or []),
+            "include_carryover_text": bool(raw.get("include_carryover_text", False)),
+            "include_threads_text": bool(raw.get("include_threads_text", False)),
+            "held_out_print_prompt_on_retire": bool(
+                raw.get("held_out_print_prompt_on_retire", True)
+            ),
+            "daily_probe_call_cap": raw.get("daily_probe_call_cap", 120),
+            "monthly_probe_call_cap": raw.get("monthly_probe_call_cap", 1500),
         }
     if filename == "turn_modes.json":
         raw_modes = raw.get("modes")

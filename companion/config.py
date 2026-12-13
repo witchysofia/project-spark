@@ -1019,3 +1019,104 @@ def load_turn_modes_config(cfg_path: str | Path | None = None) -> TurnModesConfi
         )
 
     return TurnModesConfig(default_mode=default_mode, modes=parsed)
+
+
+DEFAULT_AUDIT_INCLUDED_SHELF_FILES: tuple[str, ...] = (
+    "charter.md",
+    "stance.md",
+    "voice_anchors.md",
+    "emotions.md",
+)
+VALID_AUDIT_SHELF_FILENAMES: frozenset[str] = frozenset(
+    {
+        "charter.md",
+        "stance.md",
+        "voice_anchors.md",
+        "emotions.md",
+        "tryouts.md",
+        "format.md",
+    }
+)
+DEFAULT_AUDIT_DAILY_CALL_CAP: int = 120
+DEFAULT_AUDIT_MONTHLY_CALL_CAP: int = 1500
+
+
+@dataclass(frozen=True)
+class AuditConfig:
+    included_shelf_files: tuple[str, ...] = DEFAULT_AUDIT_INCLUDED_SHELF_FILES
+    include_carryover_text: bool = False
+    include_threads_text: bool = False
+    held_out_print_prompt_on_retire: bool = True
+    daily_probe_call_cap: int = DEFAULT_AUDIT_DAILY_CALL_CAP
+    monthly_probe_call_cap: int = DEFAULT_AUDIT_MONTHLY_CALL_CAP
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "included_shelf_files": list(self.included_shelf_files),
+            "include_carryover_text": self.include_carryover_text,
+            "include_threads_text": self.include_threads_text,
+            "held_out_print_prompt_on_retire": self.held_out_print_prompt_on_retire,
+            "daily_probe_call_cap": self.daily_probe_call_cap,
+            "monthly_probe_call_cap": self.monthly_probe_call_cap,
+        }
+
+
+def _resolve_audit_config_path(cfg_path: str | Path | None = None) -> Path | None:
+    if cfg_path is not None:
+        return Path(cfg_path)
+    entity_cand = get_config_dir() / "audit.json"
+    if entity_cand.is_file():
+        return entity_cand
+    house_cand = get_base_dir() / "config" / "audit.json"
+    if house_cand.is_file():
+        return house_cand
+    return None
+
+
+def load_audit_config(cfg_path: str | Path | None = None) -> AuditConfig:
+    """Load per-entity/house `config/audit.json` (Build 1 v3), defaulting safely when absent."""
+    path = _resolve_audit_config_path(cfg_path)
+    if path is None:
+        return AuditConfig()
+
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ConfigError(f"failed to load audit config {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ConfigError(f"audit.json must be a JSON object: {path}")
+
+    raw_files = raw.get("included_shelf_files", list(DEFAULT_AUDIT_INCLUDED_SHELF_FILES))
+    if not isinstance(raw_files, list) or not all(isinstance(x, str) for x in raw_files):
+        raise ConfigError("audit.json 'included_shelf_files' must be a list of shelf filenames")
+    cleaned_files: list[str] = []
+    for fn in raw_files:
+        name = Path(fn.strip().replace("\\", "/")).name
+        if name not in VALID_AUDIT_SHELF_FILENAMES:
+            raise ConfigError(
+                f"audit.json unsupported shelf filename {fn!r}; expected one of "
+                f"{sorted(VALID_AUDIT_SHELF_FILENAMES)}"
+            )
+        if name not in cleaned_files:
+            cleaned_files.append(name)
+
+    def _req_bool(key: str, default: bool) -> bool:
+        val = raw.get(key, default)
+        if not isinstance(val, bool):
+            raise ConfigError(f"audit.json {key!r} must be a boolean")
+        return val
+
+    def _req_pos_int(key: str, default: int) -> int:
+        val = raw.get(key, default)
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise ConfigError(f"audit.json {key!r} must be a positive integer")
+        return val
+
+    return AuditConfig(
+        included_shelf_files=tuple(cleaned_files),
+        include_carryover_text=_req_bool("include_carryover_text", False),
+        include_threads_text=_req_bool("include_threads_text", False),
+        held_out_print_prompt_on_retire=_req_bool("held_out_print_prompt_on_retire", True),
+        daily_probe_call_cap=_req_pos_int("daily_probe_call_cap", DEFAULT_AUDIT_DAILY_CALL_CAP),
+        monthly_probe_call_cap=_req_pos_int("monthly_probe_call_cap", DEFAULT_AUDIT_MONTHLY_CALL_CAP),
+    )

@@ -39,6 +39,7 @@ DEFAULT_DIRECT_BLOCKED_TOOLS: frozenset[str] = frozenset(
         "manage_threads",
         "manage_mistakes",
         "resolve_carryover_thought",
+        "annotate_drift_report",
     }
 )
 

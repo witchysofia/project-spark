@@ -222,6 +222,14 @@ _RAW_WORKLOAD_BUDGETS: dict[str, WorkloadBudget] = {
         monthly_output_cap=100_000,
         mode="enforce",
     ),
+    "audit_probe": WorkloadBudget(
+        workload_id="audit_probe",
+        daily_input_cap=480_000,
+        daily_output_cap=120_000,
+        monthly_input_cap=6_000_000,
+        monthly_output_cap=1_500_000,
+        mode="enforce",
+    ),
 }
 
 # Immutable runtime budget map: prevents dynamic in-process cap inflation.
