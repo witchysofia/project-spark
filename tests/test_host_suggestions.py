@@ -120,59 +120,81 @@ def test_primary_user_can_create_suggestion_via_drawer_and_guest_is_blocked(
                 "timezone": "UTC",
                 "portrait_scale": 1,
                 "shelf_token_cap": 4500,
-                "primary_username": "sofia",
+                "primary_username": "sofia_host_sug_test",
                 "primary_display_name": "Sofia",
             }
         ),
         encoding="utf-8",
     )
 
+    from django.conf import settings
+
+    monkeypatch.setattr(settings, "COMPANION_DATA_DIR", data_dir)
+    monkeypatch.setattr(settings, "COMPANION_CONFIG_DIR", cfg_dir)
+    monkeypatch.setattr("companion.config.get_base_dir", lambda: tmp_path)
+    monkeypatch.setattr(
+        "companion.entities._repo_base_dir",
+        lambda bd=None: Path(bd) if bd is not None else tmp_path,
+    )
     monkeypatch.setenv("COMPANION_DATA_DIR", str(data_dir))
     monkeypatch.setenv("COMPANION_CONFIG_DIR", str(cfg_dir))
 
     User = get_user_model()
-    sofia, _ = User.objects.get_or_create(username="sofia")
-    guest, _ = User.objects.get_or_create(username="guest_user")
-
-    # Guest is blocked (403)
-    guest_client = Client()
-    guest_client.force_login(guest)
-    g_resp = guest_client.post(
-        "/suggestions/create/",
-        {"title": "Guest hijack", "suggestion": "Nope"},
+    sofia, _ = User.objects.get_or_create(
+        username="sofia_host_sug_test", defaults={"is_superuser": True, "is_staff": True}
     )
-    assert g_resp.status_code == 403
-
-    # Primary user sees form in drawer & creates suggestion cleanly
-    c = Client()
-    c.force_login(sofia)
-    drawer_resp = c.get("/drawers/suggestions/")
-    assert drawer_resp.status_code == 200
-    assert "+ New Suggestion (by you)" in drawer_resp.content.decode("utf-8")
-
-    post_resp = c.post(
-        "/suggestions/create/",
-        {
-            "title": "Shared house ritual",
-            "suggestion": "Add a weekly check-in template.",
-            "rationale": "Keeps everyone aligned.",
-            "suggestion_class": "improvement",
-            "shared_visibility": "true",
-            "request_review_from": "default",
-            "request_note": "Please weigh in.",
-        },
+    sofia.is_superuser = True
+    sofia.is_staff = True
+    sofia.save()
+    guest, _ = User.objects.get_or_create(
+        username="guest_host_sug_test", defaults={"is_superuser": False, "is_staff": False}
     )
-    assert post_resp.status_code == 200
-    html = post_resp.content.decode("utf-8")
-    assert "Shared house ritual" in html
-    assert "by Sofia" in html
-    assert ">host<" in html
-    assert "requested review from" in html
+    guest.is_superuser = False
+    guest.is_staff = False
+    guest.save()
 
-    # Empty title renders clean inline error (200, no 500)
-    err_resp = c.post(
-        "/suggestions/create/",
-        {"title": "", "suggestion": "Missing title"},
-    )
-    assert err_resp.status_code == 200
-    assert "suggestion &#x27;title&#x27; must be a non-empty string" in err_resp.content.decode("utf-8")
+    try:
+        # Guest is blocked (403)
+        guest_client = Client()
+        guest_client.force_login(guest)
+        g_resp = guest_client.post(
+            "/suggestions/create/",
+            {"title": "Guest hijack", "suggestion": "Nope"},
+        )
+        assert g_resp.status_code == 403
+
+        # Primary user sees form in drawer & creates suggestion cleanly
+        c = Client()
+        c.force_login(sofia)
+        drawer_resp = c.get("/drawers/suggestions/")
+        assert drawer_resp.status_code == 200
+        assert "+ New Suggestion (by you)" in drawer_resp.content.decode("utf-8")
+
+        post_resp = c.post(
+            "/suggestions/create/",
+            {
+                "title": "Shared house ritual",
+                "suggestion": "Add a weekly check-in template.",
+                "rationale": "Keeps everyone aligned.",
+                "suggestion_class": "improvement",
+                "shared_visibility": "true",
+                "request_review_from": "default",
+                "request_note": "Please weigh in.",
+            },
+        )
+        assert post_resp.status_code == 200
+        html = post_resp.content.decode("utf-8")
+        assert "Shared house ritual" in html
+        assert "by Sofia" in html
+        assert ">host<" in html
+        assert "requested review from" in html
+
+        # Empty title renders clean inline error (200, no 500)
+        err_resp = c.post(
+            "/suggestions/create/",
+            {"title": "", "suggestion": "Missing title"},
+        )
+        assert err_resp.status_code == 200
+        assert "suggestion &#x27;title&#x27; must be a non-empty string" in err_resp.content.decode("utf-8")
+    finally:
+        User.objects.filter(username__in=["sofia_host_sug_test", "guest_host_sug_test"]).delete()
