@@ -445,3 +445,78 @@ def test_permanence_context_enrichment_cap_stops_context_without_blocking_outwar
     assert PERMANENCE_CONTEXT_TOOLS.isdisjoint(mounted_per_round[1])
     assert "outward_tech_study" in mounted_per_round[1]
     assert "record_reading" in mounted_per_round[1]
+
+
+def test_permanence_skip_reason_is_optional_and_never_fabricated(tmp_path: Path) -> None:
+    ws = _setup_workspace(tmp_path, outbound_on=False)
+    now = dt.datetime(2026, 12, 13, 15, 0, tzinfo=dt.timezone.utc)
+
+    class _SilentNoReasonLLM:
+        def complete(
+            self, tier: Any, *, system_prompt: str, messages: list[dict[str, Any]], tools: Any = None
+        ) -> CompletionResult:
+            return CompletionResult(
+                content='{"decision": "silence", "activity": "none"}',
+                tool_calls=(),
+                chip_id=tier.chip_id,
+                model=tier.model,
+                endpoint=tier.endpoint,
+                prompt_tokens=10,
+                completion_tokens=10,
+                finish_reason="stop",
+            )
+
+    res_empty = run_permanence_cycle(
+        trigger="pulse",
+        client=_SilentNoReasonLLM(),
+        models_cfg=_models_cfg(),
+        turns_db_path=ws["turns_db"],
+        locks_db_path=ws["locks_db"],
+        shelf_dir=ws["shelf"],
+        library_dir=ws["lib"],
+        diary_dir=ws["diary_dir"],
+        stats_dir=ws["data_dir"] / "stats",
+        switches_dir=ws["data_dir"] / "switches",
+        logs_dir=ws["data_dir"] / "logs",
+        companion_cfg_path=ws["comp_cfg"],
+        outbound_cfg_path=ws["out_cfg"],
+        now_fn=lambda: now,
+    )
+    assert res_empty.ran is True
+    assert res_empty.reason == "silence"
+    assert res_empty.skip_reason == ""
+
+    class _SilentWithReasonLLM:
+        def complete(
+            self, tier: Any, *, system_prompt: str, messages: list[dict[str, Any]], tools: Any = None
+        ) -> CompletionResult:
+            return CompletionResult(
+                content='{"decision": "silence", "activity": "world_window", "skip_reason": "Nothing sparked curiosity."}',
+                tool_calls=(),
+                chip_id=tier.chip_id,
+                model=tier.model,
+                endpoint=tier.endpoint,
+                prompt_tokens=10,
+                completion_tokens=10,
+                finish_reason="stop",
+            )
+
+    res_with = run_permanence_cycle(
+        trigger="pulse",
+        client=_SilentWithReasonLLM(),
+        models_cfg=_models_cfg(),
+        turns_db_path=ws["turns_db"],
+        locks_db_path=ws["locks_db"],
+        shelf_dir=ws["shelf"],
+        library_dir=ws["lib"],
+        diary_dir=ws["diary_dir"],
+        stats_dir=ws["data_dir"] / "stats",
+        switches_dir=ws["data_dir"] / "switches",
+        logs_dir=ws["data_dir"] / "logs",
+        companion_cfg_path=ws["comp_cfg"],
+        outbound_cfg_path=ws["out_cfg"],
+        now_fn=lambda: now + dt.timedelta(hours=1),
+    )
+    assert res_with.ran is True
+    assert res_with.skip_reason == "Nothing sparked curiosity."
+

@@ -1106,9 +1106,13 @@ def _run_permanence_pulse_module(
 
     acted = len(res.recorded_ids)
     summary = (
-        f"SILENCE ({res.llm_calls} call): {res.skip_reason}"
+        (
+            f"SILENCE ({res.llm_calls} call): {res.skip_reason}"
+            if res.skip_reason
+            else f"SILENCE ({res.llm_calls} call)"
+        )
         if acted == 0
-        else f"permanence ({res.activity_chosen}): +{acted} reading entry(s)"
+        else f"permanence ({res.activity_chosen}): +{acted} ledger entry(s)"
     )
     _record_pulse_outcome_meta(
         turns_db_path,

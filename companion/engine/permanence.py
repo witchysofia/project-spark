@@ -242,7 +242,7 @@ _PERMANENCE_COMMON_RULES = (
     "Hard Rules:\n"
     "1. **The Silence Rule:** You have ZERO obligation to find an article, form an opinion, or "
     "write a reading-log entry. If nothing genuinely catches your interest, return "
-    '`{"decision": "silence", "activity": "...", "skip_reason": "..."}`.\n'
+    '`{"decision": "silence", "activity": "..."}` (`skip_reason` is completely optional and never required).\n'
     "2. **Read-Only Outward Posture:** Never claim sensory access you do not have (Clause V: "
     "`music_study` is strictly text-only; `visual_archive` requires a vision-capable chip).\n"
     "3. **Unattended Provenance:** Every `record_reading` / `record_watching` write is automatically stamped "
@@ -255,8 +255,8 @@ _PERMANENCE_COMMON_RULES = (
     "10-minute per-watch auto-clip and 20-minute daily quota), then immediately drops the video stream and "
     "returns to your cheap chip for `record_watching`.\n\n"
     "Respond at the end with ONLY a single valid JSON object:\n"
-    '- Silence: {"decision": "silence", "activity": "<activity_id|none>", "skip_reason": "honest 1-sentence reason"}\n'
-    '- Completed: {"decision": "done", "activity": "<activity_id>", "note": "brief factual note"}'
+    '- Silence: {"decision": "silence", "activity": "<activity_id|none>"} (optional: "skip_reason": "...")\n'
+    '- Completed: {"decision": "done", "activity": "<activity_id>"} (optional: "note": "...")'
 )
 
 
@@ -1739,8 +1739,7 @@ def run_permanence_cycle(
             pass
 
         final_reason = "recorded" if recorded_ids else ("silence" if decision == "silence" else "silence")
-        if not recorded_ids and not skip_reason:
-            skip_reason = str(obj.get("note") or "Nothing warranted a reading ledger entry this cycle.").strip()
+        # `skip_reason` is strictly optional and ONLY populated if explicitly provided by the resident.
 
         offered_actions = ["record_reading"] + (["record_watching"] if youtube_enabled else [])
         chosen_actions: list[str] = []
