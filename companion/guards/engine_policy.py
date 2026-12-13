@@ -284,6 +284,7 @@ ALLOWED_WRITE_SINKS: dict[str, frozenset[str]] = {
             "nightmares_sandbox_report",
         }
     ),
+    "audit_probe": frozenset({"audit_sqlite"}),
 }
 
 _VALID_THREAD_RESOLUTIONS: frozenset[str] = frozenset({"resolved", "dead", "superseded"})
