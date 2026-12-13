@@ -49,7 +49,11 @@ from companion.engine.raw_model_logs import (
     retain_pulse_raw_output,
     stage_raw_model_output,
 )
-from companion.engine.reflection import _extract_json_object
+from companion.engine.reflection import (
+    _extract_candidate_meta,
+    _extract_json_object,
+    record_block_maintenance_outcome,
+)
 from companion.engine.tool_ergonomics import classify_tool_error
 from companion.guards.chip_policy import resolve_chat_tier
 from companion.guards.db import (
@@ -1420,6 +1424,22 @@ def run_idle_thoughts(
                             now_utc=now_utc,
                         )
 
+                    try:
+                        ts_iso_thr = (
+                            now_utc.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                            if now_utc is not None
+                            else dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        )
+                        record_block_maintenance_outcome(
+                            turns_con,
+                            block_id="threads",
+                            source="idle_thoughts",
+                            status="ok",
+                            timestamp_utc=ts_iso_thr,
+                            tick_id=tick_id,
+                        )
+                    except Exception:
+                        pass
                     detail_out: dict[str, Any] = {
                         "status": "updated",
                         "change_id": applied["change_id"],
@@ -1740,6 +1760,53 @@ def run_idle_thoughts(
                         "evicted_id": archived_receipt["evicted_id"],
                         "evict_reason": archived_receipt["evict_reason"],
                     }
+                if (
+                    isinstance(last_parsed_obj, dict)
+                    and str(last_parsed_obj.get("decision") or "").strip().lower() == "thread"
+                ):
+                    try:
+                        cand_id, cand_len = _extract_candidate_meta(last_parsed_obj)
+                        err_low = err_str.lower()
+                        is_cap = ("active claim cap" in err_low) or ("active thread cap" in err_low)
+                        fail_k = (
+                            "cap_refusal"
+                            if is_cap
+                            else (
+                                "truncated_json"
+                                if str(current_res.finish_reason or "").strip().lower() == "length"
+                                else (err_kind or "error")
+                            )
+                        )
+                        blk_thr = load_library_block("threads", library_dir=library_dir)
+                        act_thr = (
+                            sum(1 for c in blk_thr.claims if c.status == "active")
+                            if blk_thr is not None
+                            else None
+                        )
+                        ts_iso_fail = (
+                            now_utc.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                            if now_utc is not None
+                            else dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        )
+                        record_block_maintenance_outcome(
+                            turns_con,
+                            block_id="threads",
+                            source="idle_thoughts",
+                            status="refused",
+                            failure_kind=fail_k,
+                            timestamp_utc=ts_iso_fail,
+                            tick_id=tick_id,
+                            error=err_str,
+                            finish_reason=current_res.finish_reason,
+                            candidate_id=cand_id,
+                            candidate_text_len=cand_len,
+                            active_count=act_thr,
+                            soft_cap=MAX_ACTIVE_THREADS,
+                            hard_cap=MAX_ACTIVE_THREADS,
+                        )
+                    except Exception:
+                        pass
+
                 retained_path = log_apply_failure_with_raw(
                     staged_path=staged_path,
                     tick_id=tick_id,

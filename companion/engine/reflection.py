@@ -120,6 +120,8 @@ from companion.memory.objections import (
 )
 from companion.memory.people import person_profile_exists, update_person_notes
 from companion.memory.promotion import (
+    get_block_active_cap,
+    get_block_active_hard_cap,
     list_drafts,
     propose_memory_update,
     respond_to_denied_draft,
@@ -165,6 +167,138 @@ from companion.memory.suggestions import (
     submit_suggestion_review_note,
 )
 from companion.memory.threads import close_thread
+
+META_MAINTENANCE_BLOCK_OUTCOMES_KEY = "maintenance:block_last_attempts_json"
+
+_ACTION_TO_MAINTENANCE_BLOCK: dict[str, str] = {
+    "mistakes": "mistakes",
+    "interests": "interests",
+    "positions": "positions",
+    "threads": "threads",
+    "wants": "wants",
+    "questions": "questions",
+    "regrets": "regrets",
+    "position_changes": "changes",
+    "library_block": "library_block",
+    "people_notes": "people_notes",
+}
+
+
+def _extract_candidate_meta(obj: Any) -> tuple[str, int | None]:
+    """Extract `(candidate_id, candidate_text_len)` from a reflection/idle JSON write payload."""
+    if not isinstance(obj, dict):
+        return "", None
+    payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else obj
+    claim = payload.get("claim") if isinstance(payload.get("claim"), dict) else None
+    cid = ""
+    text_val: str | None = None
+    if claim is not None:
+        cid = str(claim.get("id") or "").strip()
+        if isinstance(claim.get("text"), str):
+            text_val = claim["text"]
+    if not cid:
+        for key in ("claim_id", "thread_id", "mistake_id", "id", "block_id"):
+            raw = str(payload.get(key) or obj.get(key) or "").strip()
+            if raw:
+                cid = raw
+                break
+    if text_val is None:
+        for key in ("text", "correction_text", "summary"):
+            raw_t = payload.get(key) if isinstance(payload.get(key), str) else obj.get(key)
+            if isinstance(raw_t, str) and raw_t.strip():
+                text_val = raw_t
+                break
+    return cid, (len(text_val) if text_val is not None else None)
+
+
+def load_block_maintenance_outcomes(turns_con: Any) -> dict[str, dict[str, Any]]:
+    """Load persisted per-block last maintenance write outcomes from `turns.sqlite -> meta`."""
+    if turns_con is None:
+        return {}
+    try:
+        raw = get_meta(turns_con, META_MAINTENANCE_BLOCK_OUTCOMES_KEY)
+        if not raw:
+            return {}
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return {}
+        return {
+            str(k): v
+            for k, v in parsed.items()
+            if isinstance(k, str) and k.strip() and isinstance(v, dict)
+        }
+    except Exception:
+        return {}
+
+
+def record_block_maintenance_outcome(
+    turns_con: Any,
+    *,
+    block_id: str,
+    source: str,
+    status: str,
+    timestamp_utc: str,
+    failure_kind: str = "",
+    tick_id: str = "",
+    error: str = "",
+    finish_reason: str | None = None,
+    candidate_id: str = "",
+    candidate_text_len: int | None = None,
+    active_count: int | None = None,
+    soft_cap: int | None = None,
+    hard_cap: int | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Record the latest maintenance write outcome for `block_id` in `turns.sqlite -> meta` (`sug_db0b38bd8490`).
+
+    A successful write (`status == 'ok'`) clears any prior failure entry for `block_id`.
+    """
+    if turns_con is None:
+        return {}
+    clean_block = str(block_id or "").strip().lower()
+    if not clean_block:
+        return {}
+    current = load_block_maintenance_outcomes(turns_con)
+    entry: dict[str, Any] = {
+        "block_id": clean_block,
+        "source": str(source or "self_reflection").strip(),
+        "status": str(status or "ok").strip(),
+        "timestamp_utc": str(timestamp_utc or "").strip(),
+    }
+    if failure_kind:
+        entry["failure_kind"] = str(failure_kind).strip()
+    if tick_id:
+        entry["tick_id"] = str(tick_id).strip()
+    if error:
+        entry["error"] = str(error).strip()[:240]
+    if finish_reason:
+        entry["finish_reason"] = str(finish_reason).strip()
+    if candidate_id:
+        entry["candidate_id"] = str(candidate_id).strip()[:120]
+    if candidate_text_len is not None:
+        entry["candidate_text_len"] = int(candidate_text_len)
+    if active_count is not None:
+        entry["active_count"] = int(active_count)
+    if soft_cap is not None:
+        entry["soft_cap"] = int(soft_cap)
+    if hard_cap is not None:
+        entry["hard_cap"] = int(hard_cap)
+
+    current[clean_block] = entry
+    set_meta(
+        turns_con,
+        META_MAINTENANCE_BLOCK_OUTCOMES_KEY,
+        json.dumps(current, ensure_ascii=False, sort_keys=True),
+    )
+    return current
+
+
+def _resolve_outcome_maintenance_block(outcome: dict[str, Any]) -> str:
+    action = str(outcome.get("action") or "").strip().lower()
+    tpath = str(outcome.get("target_path") or "").strip()
+    if tpath.startswith("data/library/") and tpath.endswith(".json"):
+        return tpath[len("data/library/") : -len(".json")].strip().lower()
+    return _ACTION_TO_MAINTENANCE_BLOCK.get(action, "")
+
 
 REFLECTION_ACTIONS: tuple[str, ...] = (
     "diary",
@@ -876,10 +1010,17 @@ def _complete_and_apply_json_action(
             logs_dir=logs_dir,
             now_utc=now_utc,
         )
+        fail_kind = (
+            "truncated_json"
+            if str(finish_reason or "").strip().lower() == "length"
+            else "invalid_json"
+        )
         return (
             {
                 "action": action_name,
                 "status": "skipped_invalid_json",
+                "failure_kind": fail_kind,
+                "finish_reason": finish_reason,
                 "error": parse_err,
                 "tick_id": tick_id,
                 "raw_log_path": str(retained),
@@ -1029,15 +1170,26 @@ def _complete_and_apply_json_action(
             logs_dir=logs_dir,
             now_utc=now_utc,
         )
+        cand_id, cand_len = _extract_candidate_meta(obj)
+        err_low = err_str.lower()
+        is_cap = ("active claim cap" in err_low) or ("active thread cap" in err_low)
+        fail_kind = "cap_refusal" if is_cap else (err_kind or "refused")
+        out_refused: dict[str, Any] = {
+            "action": action_name,
+            "status": "refused",
+            "failure_kind": fail_kind,
+            "error": err_str,
+            "error_kind": err_kind,
+            "finish_reason": finish_reason,
+            "tick_id": tick_id,
+            "raw_log_path": str(retained),
+        }
+        if cand_id:
+            out_refused["candidate_id"] = cand_id
+        if cand_len is not None:
+            out_refused["candidate_text_len"] = cand_len
         return (
-            {
-                "action": action_name,
-                "status": "refused",
-                "error": err_str,
-                "error_kind": err_kind,
-                "tick_id": tick_id,
-                "raw_log_path": str(retained),
-            },
+            out_refused,
             pt,
             ct,
         )
@@ -2256,6 +2408,11 @@ def _execute_library_draft_action(
             "target_path": applied["target_path"],
             "diff": applied.get("diff"),
         }
+        if applied.get("over_soft_cap"):
+            out_item["over_soft_cap"] = True
+            out_item["active_count"] = int(applied.get("active_count") or 0)
+            out_item["soft_cap"] = int(applied.get("soft_cap") or 0)
+            out_item["hard_cap"] = int(applied.get("hard_cap") or 0)
         if applied.get("evicted_text"):
             out_item["evicted_text"] = applied["evicted_text"]
         if target_block_id == "mistakes":
@@ -4392,6 +4549,58 @@ def run_self_reflection(
                 )
 
         reviewed_cnt = mark_turns_reflection_reviewed(turns_con, reviewed_ids)
+        # Persist per-block last maintenance write outcomes (`sug_db0b38bd8490`) so
+        # cap refusals, truncated/invalid JSON, and other failures surface loudly in Block 3.
+        outcome_ts_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
+        if outcome_ts_dt.tzinfo is None:
+            outcome_ts_dt = outcome_ts_dt.replace(tzinfo=dt.timezone.utc)
+        else:
+            outcome_ts_dt = outcome_ts_dt.astimezone(dt.timezone.utc)
+        outcome_ts_iso = outcome_ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        for out_rec in outcomes:
+            if not isinstance(out_rec, dict):
+                continue
+            m_block = _resolve_outcome_maintenance_block(out_rec)
+            if not m_block:
+                continue
+            o_status = str(out_rec.get("status") or "").strip().lower()
+            if o_status in ("skipped_invalid_json", "refused", "error", "parse_error"):
+                act_cnt: int | None = None
+                s_cap: int | None = None
+                h_cap: int | None = None
+                try:
+                    blk_now = load_library_block(m_block, library_dir=library_dir)
+                    if blk_now is not None:
+                        act_cnt = sum(1 for c in blk_now.claims if c.status == "active")
+                    s_cap = get_block_active_cap(m_block)
+                    h_cap = get_block_active_hard_cap(m_block)
+                except Exception:
+                    pass
+                record_block_maintenance_outcome(
+                    turns_con,
+                    block_id=m_block,
+                    source="self_reflection",
+                    status=o_status,
+                    failure_kind=str(out_rec.get("failure_kind") or o_status),
+                    timestamp_utc=outcome_ts_iso,
+                    tick_id=str(out_rec.get("tick_id") or refl_tick_id),
+                    error=str(out_rec.get("error") or ""),
+                    finish_reason=out_rec.get("finish_reason"),
+                    candidate_id=str(out_rec.get("candidate_id") or ""),
+                    candidate_text_len=out_rec.get("candidate_text_len"),
+                    active_count=act_cnt,
+                    soft_cap=s_cap,
+                    hard_cap=h_cap,
+                )
+            else:
+                record_block_maintenance_outcome(
+                    turns_con,
+                    block_id=m_block,
+                    source="self_reflection",
+                    status="ok",
+                    timestamp_utc=outcome_ts_iso,
+                    tick_id=str(out_rec.get("tick_id") or refl_tick_id),
+                )
         # A5: advance autonomous-digest cursor ONLY after Phase 2 completes.
         set_meta(turns_con, _META_LAST_AUTONOMOUS_DIGEST_TS, str(now_epoch))
         if trigger != "user_prompt":

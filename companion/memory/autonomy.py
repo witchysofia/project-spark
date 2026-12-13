@@ -54,6 +54,7 @@ from companion.memory.promotion import (
     _validate_claim_date_and_topic,
     _validate_iso_date_field,
     get_block_active_cap,
+    get_block_active_hard_cap,
     resolve_archive_dir,
     resolve_backups_dir,
     resolve_target_entry_schema,
@@ -358,6 +359,11 @@ def _prepare_autonomous_library_change(
         if is_valid_person_block_id(norm_block)
         else get_block_active_cap(norm_block)
     )
+    hard_cap = (
+        MAX_ACTIVE_PERSON_CLAIMS
+        if is_valid_person_block_id(norm_block)
+        else get_block_active_hard_cap(norm_block)
+    )
     diff_summary: dict[str, Any] = {}
     removed_claim: dict[str, Any] | None = None
     archive_reason = ""
@@ -464,14 +470,24 @@ def _prepare_autonomous_library_change(
                 "after": text,
             }
         else:
+            over_soft_cap_flag = False
+            new_active_after_append = sum(1 for c in claims if c.get("status") == "active")
             if new_claim.get("status", "active") == "active":
-                active_count = sum(1 for c in claims if c.get("status") == "active")
-                if active_count >= cap:
+                active_count = new_active_after_append
+                if active_count >= hard_cap:
+                    cap_desc = (
+                        f"hard ceiling {hard_cap}; soft cap {cap}"
+                        if hard_cap > cap
+                        else str(hard_cap)
+                    )
                     raise ValueError(
-                        f"{norm_block}.json active claim cap ({cap}) reached; "
+                        f"{norm_block}.json active claim cap ({cap_desc}) reached; "
                         "supersede an existing claim with 'correct_claim' or evict one "
                         "to data/archive/ with 'archive_claim' before adding a new active claim"
                     )
+                new_active_after_append = active_count + 1
+                if hard_cap > cap and new_active_after_append > cap:
+                    over_soft_cap_flag = True
             claims.append(new_claim)
             diff_summary = {
                 "action": "appended",
@@ -479,6 +495,11 @@ def _prepare_autonomous_library_change(
                 "before": None,
                 "after": text,
             }
+            if over_soft_cap_flag:
+                diff_summary["over_soft_cap"] = True
+                diff_summary["active_count"] = new_active_after_append
+                diff_summary["soft_cap"] = cap
+                diff_summary["hard_cap"] = hard_cap
     elif op == "correct_claim":
         claim_id = str(payload.get("claim_id") or "").strip()
         correction_text = str(payload.get("correction_text") or "").strip()
@@ -739,6 +760,11 @@ def apply_autonomous_library_change(
         "backup_path": backup_path_val,
         "diff": diff_summary,
     }
+    if diff_summary.get("over_soft_cap"):
+        out["over_soft_cap"] = True
+        out["active_count"] = int(diff_summary.get("active_count") or 0)
+        out["soft_cap"] = int(diff_summary.get("soft_cap") or 0)
+        out["hard_cap"] = int(diff_summary.get("hard_cap") or 0)
     if op == "update_block_meta":
         out["previous_summary"] = str(diff_summary.get("before") or "")
         out["new_summary"] = str(diff_summary.get("after") or "")

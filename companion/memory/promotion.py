@@ -72,6 +72,7 @@ MAX_ACTIVE_POSITIONS = 30
 MAX_ACTIVE_THREADS = 15
 MAX_ACTIVE_INTERESTS = 25
 MAX_ACTIVE_MISTAKES = 25
+MAX_ACTIVE_MISTAKES_HARD = 35
 MAX_ACTIVE_WANTS = 20
 MAX_ACTIVE_QUESTIONS = 20
 MAX_ACTIVE_REGRETS = 20
@@ -93,6 +94,14 @@ BLOCK_ACTIVE_CAPS: dict[str, int] = {
     "watching_log": MAX_ACTIVE_WATCHING_ENTRIES,
 }
 
+# Per-block hard ceilings (`sug_db0b38bd8490`): blocks listed here allow soft-overflow
+# writes between `BLOCK_ACTIVE_CAPS[b]` (soft threshold) and `BLOCK_ACTIVE_HARD_CAPS[b]`
+# (hard ceiling), flagging over-budget state in receipts and Block 3 inventory while
+# refusing writes once the hard ceiling is reached. Blocks not listed keep hard == soft.
+BLOCK_ACTIVE_HARD_CAPS: dict[str, int] = {
+    "mistakes": MAX_ACTIVE_MISTAKES_HARD,
+}
+
 # Hard privacy wall (`sug_d6436f555d7f` clause 5): fears stay strictly inside the
 # Base64 private diary and are NEVER created as a public Tier 2 library block.
 PRIVATE_DIARY_ONLY_SLUGS: frozenset[str] = frozenset({"fears", "fear", "private_fears"})
@@ -100,6 +109,12 @@ PRIVATE_DIARY_ONLY_SLUGS: frozenset[str] = frozenset({"fears", "fear", "private_
 
 def get_block_active_cap(block_id: str) -> int:
     return BLOCK_ACTIVE_CAPS.get(block_id, MAX_ACTIVE_CUSTOM_CLAIMS)
+
+
+def get_block_active_hard_cap(block_id: str) -> int:
+    soft_cap = get_block_active_cap(block_id)
+    hard_cap = BLOCK_ACTIVE_HARD_CAPS.get(block_id, soft_cap)
+    return max(soft_cap, hard_cap)
 
 
 # Host-authored reference Tier 2A blocks and cue_index.md (human pre-approval lane).
@@ -849,22 +864,28 @@ def _simulate_library_mutation(
         if not replaced:
             if new_claim.get("status", "active") == "active":
                 active_count = sum(1 for c in claims if c.get("status") == "active")
-                cap = get_block_active_cap(block_id)
-                if active_count >= cap:
+                soft_cap = get_block_active_cap(block_id)
+                hard_cap = get_block_active_hard_cap(block_id)
+                if active_count >= hard_cap:
                     if block_id == "positions":
                         raise ValueError(
-                            f"positions.json active claim cap ({MAX_ACTIVE_POSITIONS}) reached; "
+                            f"positions.json active claim cap ({hard_cap}) reached; "
                             "supersede an existing position with 'correct_claim' or retire one "
                             "with 'archive_claim' before adding a new active position"
                         )
                     if block_id == "threads":
                         raise ValueError(
-                            f"threads.json active thread cap ({MAX_ACTIVE_THREADS}) reached; "
+                            f"threads.json active thread cap ({hard_cap}) reached; "
                             "resolve an existing thread with 'correct_claim' or retire one "
                             "with 'archive_claim' before adding a new open thread"
                         )
+                    cap_desc = (
+                        f"hard ceiling {hard_cap}; soft cap {soft_cap}"
+                        if hard_cap > soft_cap
+                        else str(hard_cap)
+                    )
                     raise ValueError(
-                        f"{block_id}.json active claim cap ({cap}) reached; "
+                        f"{block_id}.json active claim cap ({cap_desc}) reached; "
                         "supersede an existing claim with 'correct_claim' or evict one "
                         "to data/archive/ with 'archive_claim' before adding a new active claim"
                     )

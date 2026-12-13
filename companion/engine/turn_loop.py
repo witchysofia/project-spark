@@ -1384,6 +1384,87 @@ def _build_runtime_inventory(
                         )
             except Exception:
                 lines.append("library_pointers: unavailable")
+        # Neutral per-block cap state + loud maintenance write failures (`sug_db0b38bd8490`)
+        try:
+            from companion.memory.library import is_valid_person_block_id, list_library_blocks_safe
+            from companion.memory.people import MAX_ACTIVE_PERSON_CLAIMS
+            from companion.memory.promotion import (
+                get_block_active_cap,
+                get_block_active_hard_cap,
+            )
+
+            cap_blocks, _ = list_library_blocks_safe(
+                library_dir=library_dir,
+                include_people=True,
+            )
+            at_cap_items: list[str] = []
+            for blk in cap_blocks:
+                active_n = sum(1 for c in blk.claims if c.status == "active")
+                if is_valid_person_block_id(blk.id):
+                    s_cap = MAX_ACTIVE_PERSON_CLAIMS
+                    h_cap = MAX_ACTIVE_PERSON_CLAIMS
+                else:
+                    s_cap = get_block_active_cap(blk.id)
+                    h_cap = get_block_active_hard_cap(blk.id)
+                if active_n >= s_cap:
+                    if h_cap > s_cap:
+                        if active_n >= h_cap:
+                            at_cap_items.append(f"{blk.id} {active_n}/{s_cap} [at_hard_ceiling={h_cap}]")
+                        elif active_n > s_cap:
+                            at_cap_items.append(f"{blk.id} {active_n}/{s_cap} [over_soft_cap; hard_ceiling={h_cap}]")
+                        else:
+                            at_cap_items.append(f"{blk.id} {active_n}/{s_cap} [soft_cap; hard_ceiling={h_cap}]")
+                    else:
+                        at_cap_items.append(f"{blk.id} {active_n}/{s_cap}")
+            if at_cap_items:
+                lines.append(f"blocks_at_cap (state, not defect): {', '.join(at_cap_items)}")
+        except Exception:
+            pass
+        if turns_con is not None:
+            try:
+                from companion.engine.reflection import load_block_maintenance_outcomes
+
+                maint_map = load_block_maintenance_outcomes(turns_con)
+                fail_parts: list[str] = []
+                for blk_key in sorted(maint_map.keys()):
+                    rec = maint_map[blk_key]
+                    st_val = str(rec.get("status") or "ok").strip().lower()
+                    if st_val == "ok":
+                        continue
+                    fkind = str(rec.get("failure_kind") or st_val).strip()
+                    ts_s = str(rec.get("timestamp_utc") or "").strip()
+                    bits: list[str] = [fkind]
+                    if rec.get("finish_reason") and str(rec.get("finish_reason")).lower() != "stop":
+                        bits.append(f"finish_reason={rec['finish_reason']}")
+                    act_v = rec.get("active_count")
+                    s_v = rec.get("soft_cap")
+                    h_v = rec.get("hard_cap")
+                    if act_v is not None and h_v is not None:
+                        if s_v is not None and int(h_v) > int(s_v):
+                            bits.append(f"{act_v}/{h_v} [soft_cap={s_v}]")
+                        else:
+                            bits.append(f"{act_v}/{h_v}")
+                    if ts_s:
+                        bits.append(f"at {ts_s}")
+                    extra_bits: list[str] = []
+                    cid_s = str(rec.get("candidate_id") or "").strip()
+                    clen = rec.get("candidate_text_len")
+                    if cid_s and clen is not None:
+                        extra_bits.append(f"candidate={cid_s} len={clen}")
+                    elif cid_s:
+                        extra_bits.append(f"candidate={cid_s}")
+                    elif clen is not None:
+                        extra_bits.append(f"candidate_len={clen}")
+                    tick_s = str(rec.get("tick_id") or "").strip()
+                    if tick_s:
+                        extra_bits.append(f"tick={tick_s}")
+                    head = " ".join(bits)
+                    tail = f"; {'; '.join(extra_bits)}" if extra_bits else ""
+                    fail_parts.append(f"{blk_key} ({head}{tail})")
+                if fail_parts:
+                    lines.append(f"maintenance_write_failures: {'; '.join(fail_parts)}")
+            except Exception:
+                pass
         try:
             eff_b_state_path = (
                 Path(browser_state_path)
