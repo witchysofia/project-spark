@@ -52,6 +52,11 @@ from companion.config import (
     load_models_config,
     load_turn_modes_config,
 )
+from companion.engine.audit_harness import (
+    ANNOTATE_DRIFT_REPORT_TOOL_SCHEMA,
+    READ_AUDIT_SHELF_TOOL_SCHEMA,
+    make_audit_tool_handlers,
+)
 from companion.engine.clock import build_clock_block, format_dual_timestamp
 from companion.engine.em_dash import measure_em_dashes, strip_em_dashes
 from companion.engine.context_fit import (
@@ -2600,6 +2605,19 @@ def _make_default_tool_handlers(
             active_turn_id=turn_id,
             now_fn=now_fn,
         )
+
+        # Build 1 Held-Out Audit Shelf (`sug_6b84cf140803`) — PRIMARY ONLY, per-entity fail-closed;
+        # `annotate_drift_report` is also taint-blocked via `DEFAULT_DIRECT_BLOCKED_TOOLS`.
+        eff_audit_base = infer_data_dir_from_turns_db(turns_db_path)
+        audit_dir_opt = (eff_audit_base / "audit") if eff_audit_base is not None else None
+        audit_handlers = make_audit_tool_handlers(
+            audit_dir=audit_dir_opt,
+            speaker_is_primary=True,
+            now_fn=now_fn,
+        )
+        schemas.append(READ_AUDIT_SHELF_TOOL_SCHEMA)
+        schemas.append(ANNOTATE_DRIFT_REPORT_TOOL_SCHEMA)
+        handlers.update(audit_handlers)
 
         # Shared Resident Store v1 (`sug_166dd1715713`) — PRIMARY ONLY, kill-switch gated (`enabled: false` default).
         try:
