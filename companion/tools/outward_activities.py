@@ -956,6 +956,32 @@ def run_music_study_activity(
     }
 
 
+_ARXIV_PATH_RE = re.compile(
+    r"^/(?:abs|html|pdf)/([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?)(?:\.pdf)?/?$"
+)
+
+
+def extract_arxiv_id(url: str) -> str | None:
+    """Extract canonical arXiv identifier from an arXiv/ar5iv URL, or None."""
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return None
+    host = (parsed.hostname or "").lower()
+    if host not in {"arxiv.org", "www.arxiv.org", "export.arxiv.org", "ar5iv.labs.arxiv.org", "ar5iv.org"}:
+        return None
+    m = _ARXIV_PATH_RE.match(parsed.path or "")
+    if not m:
+        return None
+    arxiv_id = m.group(1).strip("/")
+    if arxiv_id.lower().endswith(".pdf"):
+        arxiv_id = arxiv_id[:-4]
+    return arxiv_id or None
+
+
 def run_tech_study_activity(
     *,
     query: str,
@@ -1010,12 +1036,26 @@ def run_tech_study_activity(
     if status != 200:
         return {"ok": False, "activity": "tech_study", "error": f"arXiv HTTP {status}"}
     items = parse_feed_xml(raw, feed_id="arxiv", feed_url=final_url)
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        arxiv_id = extract_arxiv_id(str(item.get("url") or ""))
+        if arxiv_id:
+            item["arxiv_id"] = arxiv_id
+            item["abs_url"] = f"https://arxiv.org/abs/{arxiv_id}"
+            item["html_url"] = f"https://arxiv.org/html/{arxiv_id}"
+            item["ar5iv_url"] = f"https://ar5iv.labs.arxiv.org/html/{arxiv_id}"
     return {
         "ok": True,
         "activity": "tech_study",
         "source": "arxiv",
         "count": len(items),
         "items": items,
+        "hint": (
+            "Each arXiv item includes `html_url` and `ar5iv_url` for full paper text. "
+            "Use `fetch_webpage` on `html_url` (or `url`, which auto-upgrades to full HTML when available) "
+            "and paginate with `offset` rather than summarizing the abstract alone."
+        ),
         "fenced_content": fence_external_data(
             json.dumps(items, ensure_ascii=False, indent=2),
             source="tech_study:arxiv",

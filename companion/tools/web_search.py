@@ -49,7 +49,20 @@ SUPPORTED_SEARCH_PROVIDERS: frozenset[str] = frozenset(
 DDG_HTML_ENDPOINT = "https://html.duckduckgo.com/html/"
 DEFAULT_BRAVE_SEARCH_ENDPOINT = "https://api.search.brave.com/res/v1/web/search"
 DEFAULT_BRAVE_API_KEY_ENV = "BRAVE_SEARCH_API_KEY"
-_MAX_FETCH_BYTES = 512_000
+_MAX_FETCH_BYTES = 1_500_000
+_ARXIV_ABS_PATH_RE = re.compile(r"^/abs/([A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?)/?$")
+
+
+def _extract_arxiv_abs_id(url: str) -> str | None:
+    try:
+        parsed = urlparse((url or "").strip())
+    except Exception:
+        return None
+    host = (parsed.hostname or "").lower()
+    if host not in {"arxiv.org", "www.arxiv.org", "export.arxiv.org"}:
+        return None
+    m = _ARXIV_ABS_PATH_RE.match(parsed.path or "")
+    return m.group(1).strip("/") if m else None
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
 ALLOWED_FETCH_CONTENT_TYPES: tuple[str, ...] = (
     "text/",
@@ -1002,6 +1015,8 @@ def fetch_webpage(
     cfg_path: str | Path | None = None,
     http_client: httpx.Client | None = None,
     max_chars: int | None = None,
+    offset: int = 0,
+    prefer_full_text: bool = True,
     allowlist: UrlProvenanceAllowlist | None = None,
     security_cfg: SecurityConfig | None = None,
     dns_resolver: Callable[[str, int], list[Any]] | None = None,
@@ -1089,67 +1104,98 @@ def fetch_webpage(
             transport=transport,
         )
 
-    current_url = clean_url
-    final_url = clean_url
-    resp: httpx.Response | None = None
-    try:
+    def _fetch_single_url(target_url: str) -> tuple[bool, str, str, str, str]:
+        """Fetch one validated URL with hop-by-hop SSRF validation.
+        Returns `(ok, final_url, content_type, raw_text, error_msg)`.
+        """
+        cur = target_url
+        fin = target_url
+        r: httpx.Response | None = None
         for hop in range(max_redirects + 1):
-            resp = client.get(current_url, headers=headers, follow_redirects=False)
-            final_url = str(resp.url)
-            if resp.status_code in _REDIRECT_STATUS_CODES:
-                location = str(resp.headers.get("location") or "").strip()
-                if not location:
-                    return {
-                        "ok": False,
-                        "url": clean_url,
-                        "final_url": final_url,
-                        "error": f"redirect HTTP {resp.status_code} missing Location header",
-                        "measured_at_utc": measured_at,
-                    }
+            r = client.get(cur, headers=headers, follow_redirects=False)
+            fin = str(r.url)
+            if r.status_code in _REDIRECT_STATUS_CODES:
+                loc = str(r.headers.get("location") or "").strip()
+                if not loc:
+                    return False, fin, "", "", f"redirect HTTP {r.status_code} missing Location header"
                 if hop >= max_redirects:
-                    return {
-                        "ok": False,
-                        "url": clean_url,
-                        "final_url": final_url,
-                        "error": f"too many redirects (exceeded max {max_redirects})",
-                        "measured_at_utc": measured_at,
-                    }
-                next_url = urljoin(current_url, location)
-                # Validate EVERY redirect hop BEFORE issuing GET!
-                current_url = validate_public_http_url(
-                    next_url,
+                    return False, fin, "", "", f"too many redirects (exceeded max {max_redirects})"
+                next_u = urljoin(cur, loc)
+                cur = validate_public_http_url(
+                    next_u,
                     resolve_dns=should_resolve_dns,
                     dns_resolver=dns_resolver,
                 )
                 continue
             break
-
-        assert resp is not None
-        # Defense-in-depth re-validation on the terminal response URL.
+        assert r is not None
         validate_public_http_url(
-            final_url,
+            fin,
             resolve_dns=should_resolve_dns,
             dns_resolver=dns_resolver,
         )
-        if resp.status_code >= 400:
-            return {
-                "ok": False,
-                "url": clean_url,
-                "final_url": final_url,
-                "error": f"page returned HTTP {resp.status_code}",
-                "measured_at_utc": measured_at,
-            }
-        ctype = str(resp.headers.get("content-type") or "")
-        if ctype and not _is_allowed_fetch_content_type(ctype):
-            return {
-                "ok": False,
-                "url": clean_url,
-                "final_url": final_url,
-                "error": f"unsupported non-text content-type: {ctype}",
-                "measured_at_utc": measured_at,
-            }
-        raw_bytes = resp.content[:_MAX_FETCH_BYTES]
-        raw_text = raw_bytes.decode(resp.encoding or "utf-8", errors="replace")
+        if r.status_code >= 400:
+            return False, fin, "", "", f"page returned HTTP {r.status_code}"
+        ct = str(r.headers.get("content-type") or "")
+        if ct and not _is_allowed_fetch_content_type(ct):
+            return False, fin, ct, "", f"unsupported non-text content-type: {ct}"
+        raw_b = r.content[:_MAX_FETCH_BYTES]
+        raw_t = raw_b.decode(r.encoding or "utf-8", errors="replace")
+        return True, fin, ct, raw_t, ""
+
+    arxiv_abs_id = _extract_arxiv_abs_id(clean_url) if prefer_full_text else None
+    full_text_source: str | None = None
+    final_url = clean_url
+    ctype = ""
+    raw_text = ""
+    try:
+        if arxiv_abs_id:
+            candidates = [
+                (f"https://arxiv.org/html/{arxiv_abs_id}", "arxiv_html"),
+                (f"https://ar5iv.labs.arxiv.org/html/{arxiv_abs_id}", "ar5iv_html"),
+            ]
+            upgraded = False
+            for cand_url, cand_source in candidates:
+                try:
+                    valid_cand = validate_public_http_url(
+                        cand_url,
+                        resolve_dns=should_resolve_dns,
+                        dns_resolver=dns_resolver,
+                    )
+                    ok_c, fin_c, ct_c, raw_c, _err_c = _fetch_single_url(valid_cand)
+                except (httpx.HTTPError, ValueError, PermissionError):
+                    ok_c = False
+                    fin_c, ct_c, raw_c = cand_url, "", ""
+                if ok_c and raw_c:
+                    _t_probe, _txt_probe, _hn, _hc = extract_readable_text_with_stats(
+                        raw_c, content_type=ct_c
+                    )
+                    if len(_txt_probe.strip()) >= 200:
+                        final_url, ctype, raw_text = fin_c, ct_c, raw_c
+                        full_text_source = cand_source
+                        upgraded = True
+                        break
+            if not upgraded:
+                ok_f, final_url, ctype, raw_text, err_f = _fetch_single_url(clean_url)
+                if not ok_f:
+                    return {
+                        "ok": False,
+                        "url": clean_url,
+                        "final_url": final_url,
+                        "error": err_f,
+                        "measured_at_utc": measured_at,
+                    }
+                full_text_source = "abstract_only"
+        else:
+            ok_f, final_url, ctype, raw_text, err_f = _fetch_single_url(clean_url)
+            if not ok_f:
+                return {
+                    "ok": False,
+                    "url": clean_url,
+                    "final_url": final_url,
+                    "error": err_f,
+                    "measured_at_utc": measured_at,
+                }
     except (httpx.HTTPError, ValueError, PermissionError) as exc:
         return {
             "ok": False,
@@ -1176,9 +1222,18 @@ def fetch_webpage(
 
     full_san_text = body_rep.text
     total_chars = len(full_san_text)
-    returned_end = min(total_chars, char_cap)
-    truncated = total_chars > char_cap
-    excerpt = full_san_text[:char_cap].rstrip() + ("\n...[truncated]" if truncated else "")
+    clamped_offset = min(max(0, int(offset or 0)), total_chars)
+    returned_end = min(total_chars, clamped_offset + char_cap)
+    returned_chars = max(0, returned_end - clamped_offset)
+    has_more = returned_end < total_chars
+    truncated = has_more
+    next_offset: int | None = returned_end if has_more else None
+    slice_text = full_san_text[clamped_offset:returned_end]
+    excerpt = slice_text.rstrip() + (
+        f"\n...[truncated; call fetch_webpage with offset={returned_end} to continue]"
+        if has_more
+        else ""
+    )
     final_report = SanitizeReport(
         text=excerpt,
         invisible_unicode_stripped=(
@@ -1202,7 +1257,7 @@ def fetch_webpage(
                 full_text=full_san_text,
                 title=title_rep.text,
                 tool="fetch_webpage",
-                read_window=(0, returned_end) if returned_end > 0 else None,
+                read_window=(clamped_offset, returned_end) if returned_chars > 0 else None,
                 sanitizer_counts={
                     "hidden_stripped_nodes": final_report.hidden_stripped_nodes,
                     "hidden_stripped_chars": final_report.hidden_stripped_chars,
@@ -1233,12 +1288,17 @@ def fetch_webpage(
         "title": escape_untrusted_tags(title_rep.text),
         "content": fenced_content,
         "truncated": truncated,
+        "offset": clamped_offset,
+        "next_offset": next_offset,
+        "has_more": has_more,
         "total_chars": total_chars,
-        "returned_chars": returned_end,
+        "returned_chars": returned_chars,
         "evidence": "READ",
         "measured_at_utc": measured_at,
         "sanitize_report": final_report.to_dict(),
     }
+    if full_text_source is not None:
+        out_res["full_text_source"] = full_text_source
     if receipt_meta is not None:
         out_res["receipt_id"] = str(receipt_meta.get("receipt_id") or "")
         out_res["content_sha256"] = str(receipt_meta.get("sha256") or "")
@@ -1276,8 +1336,10 @@ FETCH_WEBPAGE_TOOL_SCHEMA: dict[str, Any] = {
     "name": "fetch_webpage",
     "description": (
         "Read-only tool to open and read the plain-text contents of a public http/https "
-        "URL (for example, a result URL returned by `web_search`). Blocks localhost and "
-        "private/internal network addresses, caps page length, and tags output as READ."
+        "URL (for example, a result URL returned by `web_search` or `outward_tech_study`). "
+        "Supports `offset` pagination for long articles/papers and automatically upgrades "
+        "`arxiv.org/abs/<id>` URLs to full HTML (`/html/<id>` or ar5iv) when available. "
+        "Blocks localhost and private/internal network addresses and tags output as READ."
     ),
     "parameters": {
         "type": "object",
@@ -1286,9 +1348,13 @@ FETCH_WEBPAGE_TOOL_SCHEMA: dict[str, Any] = {
                 "type": "string",
                 "description": "Public http:// or https:// URL to read.",
             },
+            "offset": {
+                "type": "integer",
+                "description": "Optional character offset into the extracted text for continuing long reads (default 0).",
+            },
             "max_chars": {
                 "type": "integer",
-                "description": "Optional character cap for extracted text (default 6000).",
+                "description": "Optional character cap for extracted text slice (default 6000).",
             },
         },
         "required": ["url"],
@@ -1388,11 +1454,19 @@ def make_fetch_webpage_tool_handler(
                 parsed_chars = int(raw_chars)
             except (TypeError, ValueError):
                 parsed_chars = None
+        raw_offset = args.get("offset")
+        parsed_offset = 0
+        if raw_offset is not None:
+            try:
+                parsed_offset = max(0, int(raw_offset))
+            except (TypeError, ValueError):
+                parsed_offset = 0
         return fetch_webpage(
             str(args.get("url", "")),
             cfg=effective_cfg,
             http_client=http_client,
             max_chars=parsed_chars,
+            offset=parsed_offset,
             allowlist=allowlist,
             security_cfg=security_cfg,
             cache_dir=cache_dir,

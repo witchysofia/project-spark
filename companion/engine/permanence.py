@@ -80,8 +80,11 @@ from companion.tools.outward_activities import (
     run_world_window_activity,
 )
 from companion.tools.web_search import (
+    FETCH_WEBPAGE_TOOL_SCHEMA,
     WEB_SEARCH_TOOL_SCHEMA,
+    WebSearchConfig,
     load_web_search_config,
+    make_fetch_webpage_tool_handler,
     make_web_search_tool_handler,
 )
 
@@ -89,7 +92,7 @@ PERMANENCE_LOCK_KEY = "permanence:run"
 BROWSER_SESSION_LOCK_KEY = "browser:session"
 DEFAULT_ACTIVE_START_HOUR = 9
 DEFAULT_ACTIVE_END_HOUR = 23
-MAX_PERMANENCE_TOOL_ROUNDS = 4
+MAX_PERMANENCE_TOOL_ROUNDS = 7
 MAX_LEDGER_ENTRIES_PER_CYCLE = 2
 
 
@@ -148,7 +151,10 @@ _PERMANENCE_SYSTEM_SUFFIX = (
     "2. **Read-Only Outward Posture:** Never claim sensory access you do not have (Clause V: "
     "`music_study` is strictly text-only; `visual_archive` requires a vision-capable chip).\n"
     "3. **Unattended Provenance:** Every `record_reading` write is automatically stamped "
-    "`origin='permanence_unattended'` and `human_reviewed=false` (capped at 2 entries/cycle).\n\n"
+    "`origin='permanence_unattended'` and `human_reviewed=false` (capped at 2 entries/cycle).\n"
+    "4. **Read Full Text Before Recording:** When `fetch_webpage` is mounted, open article or arXiv paper "
+    "bodies (`html_url` / `ar5iv_url` — `fetch_webpage` also auto-upgrades `arxiv.org/abs/<id>` to full HTML "
+    "and supports `offset` pagination) rather than recording a summary from an abstract or snippet alone.\n\n"
     "Respond at the end with ONLY a single valid JSON object:\n"
     '- Silence: {"decision": "silence", "activity": "<activity_id|none>", "skip_reason": "honest 1-sentence reason"}\n'
     '- Completed: {"decision": "done", "activity": "<activity_id>", "note": "brief factual note"}'
@@ -440,10 +446,13 @@ def run_permanence_cycle(
                 query=str(args.get("query") or ""),
                 http_client=http_client,
             ),
-            "outward_tech_study": lambda args: run_tech_study_activity(
-                query=str(args.get("query") or ""),
-                source=str(args.get("source") or "arxiv"),
-                http_client=http_client,
+            "outward_tech_study": lambda args: _wrap_feed_for_allowlist(
+                run_tech_study_activity(
+                    query=str(args.get("query") or ""),
+                    source=str(args.get("source") or "arxiv"),
+                    http_client=http_client,
+                ),
+                url_allowlist=url_allowlist,
             ),
             "outward_world_window": lambda _args: run_world_window_activity(
                 timezone_name=companion_cfg.timezone,
@@ -452,7 +461,7 @@ def run_permanence_cycle(
             ),
         }
 
-        # Optional read-only web_search (feeds URL allowlist for same cycle).
+        # Optional read-only web_search & fetch_webpage (feeds URL allowlist for same cycle).
         try:
             ws_cfg = load_web_search_config(web_search_cfg_path)
         except Exception:
@@ -469,6 +478,30 @@ def run_permanence_cycle(
 
             schemas.append(WEB_SEARCH_TOOL_SCHEMA)
             handlers["web_search"] = _ws_wrapper
+            if ws_cfg.fetch_enabled:
+                perm_ws_cfg = WebSearchConfig(
+                    enabled=ws_cfg.enabled,
+                    provider=ws_cfg.provider,
+                    max_results=ws_cfg.max_results,
+                    timeout_seconds=ws_cfg.timeout_seconds,
+                    max_calls_per_turn=ws_cfg.max_calls_per_turn,
+                    fetch_enabled=ws_cfg.fetch_enabled,
+                    max_fetch_calls_per_turn=max(ws_cfg.max_fetch_calls_per_turn, 6),
+                    max_fetch_chars=ws_cfg.max_fetch_chars,
+                    allow_guests=ws_cfg.allow_guests,
+                    allow_permanent_users=ws_cfg.allow_permanent_users,
+                    searxng_base_url=ws_cfg.searxng_base_url,
+                    brave_api_key_env=ws_cfg.brave_api_key_env,
+                )
+                schemas.append(FETCH_WEBPAGE_TOOL_SCHEMA)
+                handlers["fetch_webpage"] = make_fetch_webpage_tool_handler(
+                    cfg=perm_ws_cfg,
+                    http_client=http_client,
+                    allowlist=url_allowlist,
+                    cache_dir=effective_cache,
+                    library_dir=library_dir,
+                    session_id=f"permanence:{now_utc.strftime('%Y%m%d')}",
+                )
 
         # Optional headed browser tools (locked via `browser:session` and ALWAYS closed in `finally`!).
         try:
@@ -781,7 +814,14 @@ def _wrap_feed_for_allowlist(
     *,
     url_allowlist: UrlProvenanceAllowlist,
 ) -> dict[str, Any]:
+    urls: list[str] = []
     for item in feed_result.get("items") or []:
-        if isinstance(item, dict) and item.get("url"):
-            url_allowlist.add_urls([str(item["url"])])
+        if not isinstance(item, dict):
+            continue
+        for key in ("url", "abs_url", "html_url", "ar5iv_url"):
+            val = str(item.get(key) or "").strip()
+            if val:
+                urls.append(val)
+    if urls:
+        url_allowlist.add_urls(urls)
     return feed_result
