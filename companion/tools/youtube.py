@@ -69,13 +69,17 @@ GEMINI_API_KEY_PAID_ENV = "GEMINI_API_KEY_PAID"
 def resolve_youtube_gemini_api_keys(
     *,
     fallback_env: str = DEFAULT_GEMINI_API_KEY_ENV,
+    allow_paid_fallback: bool = True,
 ) -> list[tuple[str, str, str]]:
     """Return ordered `(billing_tier, env_var_name, api_key)` cascade for YouTube Gemini calls.
 
     1. `GEMINI_API_KEY_FREE` -> `("free", "GEMINI_API_KEY_FREE", key)` when set.
-    2. `GEMINI_API_KEY_PAID` -> `("paid", "GEMINI_API_KEY_PAID", key)` when set;
+    2. When `allow_paid_fallback=True` (default; Gemini `premium` chip and Permanence):
+       `GEMINI_API_KEY_PAID` -> `("paid", "GEMINI_API_KEY_PAID", key)` when set;
        otherwise falls back to `fallback_env` (e.g. `GEMINI_API_KEY`) as `"paid"`
        for backward compatibility with single-key deployments and unit tests.
+    3. When `allow_paid_fallback=False` (non-premium chat chips): strictly Free Tier only —
+       never includes `GEMINI_API_KEY_PAID` or `fallback_env`.
     """
     import os as _os
 
@@ -83,6 +87,9 @@ def resolve_youtube_gemini_api_keys(
     free_key = _os.environ.get(GEMINI_API_KEY_FREE_ENV, "").strip()
     if free_key:
         cascade.append(("free", GEMINI_API_KEY_FREE_ENV, free_key))
+
+    if not allow_paid_fallback:
+        return cascade
 
     paid_key = _os.environ.get(GEMINI_API_KEY_PAID_ENV, "").strip()
     if paid_key:
@@ -405,6 +412,7 @@ def secondhand_youtube_summary(
     library_dir: str | Path | None = None,
     session_id: str = "",
     turn_id: str = "",
+    allow_paid_fallback: bool = True,
     timeout_seconds: float = DEFAULT_YOUTUBE_TIMEOUT_SECONDS,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -494,8 +502,23 @@ def secondhand_youtube_summary(
         }
 
     target = resolve_youtube_gemini_target(models_cfg)
-    key_cascade = resolve_youtube_gemini_api_keys(fallback_env=target.api_key_env)
+    key_cascade = resolve_youtube_gemini_api_keys(
+        fallback_env=target.api_key_env,
+        allow_paid_fallback=allow_paid_fallback,
+    )
     if not key_cascade:
+        if not allow_paid_fallback:
+            return {
+                "ok": False,
+                "status": "error",
+                "error_code": "missing_free_api_key",
+                "url": canonical_url,
+                "video_id": video_id,
+                "error": (
+                    f"{GEMINI_API_KEY_FREE_ENV!r} is not set and Paid Tier fallback is disabled "
+                    "on non-premium chips; switch to the premium chip or configure the free key."
+                ),
+            }
         return {
             "ok": False,
             "status": "error",
@@ -641,6 +664,16 @@ def secondhand_youtube_summary(
 
     if resp.status_code >= 400:
         err_code, err_msg = _classify_gemini_youtube_http_error(resp.status_code, resp.text)
+        if (
+            not allow_paid_fallback
+            and used_billing_tier == "free"
+            and is_gemini_quota_exhausted_error(status_code=resp.status_code, body=resp.text)
+        ):
+            err_code = "free_tier_quota_exhausted"
+            err_msg = (
+                f"Free Tier Gemini quota reached (HTTP {resp.status_code}) and Paid Tier fallback "
+                "is disabled on non-premium chips; try again later or switch to the premium chip."
+            )
         log_companion_event(
             category="youtube",
             level="warning",
@@ -952,6 +985,7 @@ def make_secondhand_youtube_summary_tool_handler(
     library_dir: str | Path | None = None,
     session_id: str = "",
     turn_id: str = "",
+    allow_paid_fallback: bool = True,
     max_calls_per_turn: int = DEFAULT_YOUTUBE_MAX_CALLS_PER_TURN,
     bypass_caps: bool = False,
     now_fn: Callable[[], dt.datetime] | None = None,
@@ -988,6 +1022,7 @@ def make_secondhand_youtube_summary_tool_handler(
             library_dir=library_dir,
             session_id=session_id,
             turn_id=turn_id,
+            allow_paid_fallback=allow_paid_fallback,
             now_utc=now_fn() if now_fn is not None else None,
         )
 
@@ -1214,12 +1249,13 @@ def prepare_direct_youtube_watch(
 WATCH_YOUTUBE_TOOL_SCHEMA: dict[str, Any] = {
     "name": "watch_youtube",
     "description": (
-        "Directly watch and listen to a single public YouTube video in your own active video-capable "
-        "chip (attaches the YouTube video/audio stream directly to your next round—no intermediary "
-        "summarizer). Ephemeral by design: the video stream is attached for ONE round only and "
-        "automatically dropped afterward (never persisted into future turns or re-billed on follow-up "
-        "tool rounds). Primary waking chat only on video-capable chips (e.g. `gemini-3.8-flash`); "
-        "counts against the dedicated `watch_youtube` ceiling and taints the turn like external web "
+        "Directly watch and listen to a single public YouTube video (attaches the YouTube video/audio "
+        "stream directly to your next round—no intermediary summarizer). Ephemeral by design: the video "
+        "stream is attached for ONE round only and automatically dropped afterward (never persisted into "
+        "future turns or re-billed on follow-up tool rounds). Primary waking chat: on video-capable Gemini "
+        "chips it runs natively (Free Tier first, Paid Tier fallback on 429); on non-video chips it hands "
+        "the viewing and reply of this turn to Gemini Free Tier ONLY (zero Paid Tier fallback). "
+        "Counts against the dedicated `watch_youtube` ceiling and taints the turn like external web "
         "reads. For a secondhand text analysis report or `agentic` zoom on long videos with a saved "
         "receipt, use `secondhand_youtube_summary` instead."
     ),

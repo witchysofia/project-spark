@@ -383,3 +383,362 @@ def test_direct_turn_loop_watch_youtube_cascades_free_to_paid_on_429(tmp_path: P
     assert len(yt_telem) == 1
     assert yt_telem[0]["billing_tier"] == "paid"
     assert "Free Tier quota reached" in (logs_dir / "companion.jsonl").read_text(encoding="utf-8")
+
+
+def test_non_premium_chip_watch_youtube_hands_off_to_gemini_free_only_through_reply(
+    tmp_path: Path, monkeypatch
+):
+    """On a non-premium chip (`cheap`), `watch_youtube` hands off to Gemini Free Tier ($0.00)
+    for direct perception AND keeps the post-watch reply round on Gemini Free (zero Paid calls).
+    """
+    from companion.auth import SpeakerIdentity
+    from companion.engine.turn_loop import run_turn
+    from companion.guards.db import create_session, create_turn, open_turns_db
+    from companion.llm.client import StreamChunk, ToolCall
+    from companion.memory.library import materialize_starter_library
+    from companion.memory.shelf import materialize_starter_shelf
+
+    monkeypatch.setenv("GEMINI_API_KEY_FREE", "free_key_handoff")
+    monkeypatch.setenv("GEMINI_API_KEY_PAID", "paid_key_forbidden")
+
+    shelf_dir = tmp_path / "shelf"
+    lib_dir = tmp_path / "library"
+    stats_dir = tmp_path / "stats"
+    logs_dir = tmp_path / "logs"
+    materialize_starter_shelf(shelf_dir)
+    materialize_starter_library(lib_dir)
+
+    comp_cfg = tmp_path / "companion.json"
+    comp_cfg.write_text(
+        json.dumps(
+            {
+                "name": "Companion",
+                "primary_username": "host",
+                "primary_display_name": "Host",
+                "timezone": "UTC",
+                "portrait_scale": 1,
+                "shelf_token_cap": 4500,
+                "tool_turn_format_enabled": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    turns_db = tmp_path / "turns.sqlite"
+    locks_db = tmp_path / "locks.sqlite"
+    con = open_turns_db(turns_db)
+    try:
+        sess = create_session(con, title="Cheap Direct YT", owner_username="host")
+        sid = sess["session_id"]
+        create_turn(
+            con,
+            session_id=sid,
+            role="user",
+            status="done",
+            content="Watch https://www.youtube.com/watch?v=dQw4w9WgXcQ directly!",
+        )
+        asst = create_turn(con, session_id=sid, role="assistant", status="pending", content="")
+        tid = asst["turn_id"]
+    finally:
+        con.close()
+
+    called_trace: list[tuple[str, str, bool]] = []
+
+    class FakeHandoffLLM:
+        def __init__(self):
+            self.step = 0
+
+        def stream_chat(self, tier, *, messages, tools=None, **kwargs):
+            has_video = any(isinstance(m, dict) and bool(m.get("videos")) for m in messages)
+            called_trace.append((tier.chip_id, tier.api_key_env, has_video))
+            self.step += 1
+            if self.step == 1:
+                tool_names = {t["name"] for t in (tools or [])}
+                assert "watch_youtube" in tool_names
+                assert "rewatch_youtube" in tool_names
+                yield StreamChunk(
+                    kind="done",
+                    tool_calls=(
+                        ToolCall(
+                            id="tc_yt_cheap",
+                            name="watch_youtube",
+                            arguments={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
+                        ),
+                    ),
+                    prompt_tokens=100,
+                    completion_tokens=20,
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                )
+            elif self.step == 2:
+                # Round 1: Gemini Free directly perceives the video and opens turn (`turn_open`).
+                assert tier.provider == "gemini"
+                assert tier.api_key_env == "GEMINI_API_KEY_FREE"
+                assert has_video is True
+                yield StreamChunk(
+                    kind="done",
+                    tool_calls=(
+                        ToolCall(
+                            id="tc_open",
+                            name="turn_open",
+                            arguments={
+                                "opening_label": "intrigued",
+                                "opening_reason": "Saw the clip directly.",
+                                "note_prospective": "none",
+                                "claim": "none",
+                            },
+                        ),
+                    ),
+                    prompt_tokens=4500,
+                    completion_tokens=40,
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                )
+            else:
+                # Round 2: video attachment already dropped, STILL on Gemini Free so the viewer writes the reply!
+                assert tier.provider == "gemini"
+                assert tier.api_key_env == "GEMINI_API_KEY_FREE"
+                assert has_video is False
+                yield StreamChunk(kind="text", text="I directly watched the 1987 clip on the free key!")
+                yield StreamChunk(
+                    kind="done",
+                    tool_calls=(
+                        ToolCall(
+                            id="tc_close",
+                            name="turn_close",
+                            arguments={
+                                "closing_label": "intrigued",
+                                "closing_reason": "Clear clip.",
+                                "note_reflective": "Clean free-tier direct perception.",
+                            },
+                        ),
+                    ),
+                    prompt_tokens=500,
+                    completion_tokens=50,
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                )
+
+    speaker = SpeakerIdentity(
+        username="host",
+        display_name="Host",
+        is_primary=True,
+        is_authenticated=True,
+        trust_tier="primary_human",
+    )
+    evs = list(
+        run_turn(
+            session_id=sid,
+            turn_id=tid,
+            tier_id="cheap",
+            speaker=speaker,
+            client=FakeHandoffLLM(),
+            models_cfg=_models_cfg(),
+            companion_cfg_path=comp_cfg,
+            turns_db_path=turns_db,
+            locks_db_path=locks_db,
+            shelf_dir=shelf_dir,
+            library_dir=lib_dir,
+            stats_dir=stats_dir,
+            logs_dir=logs_dir,
+            drafts_dir=tmp_path / "drafts",
+            archive_dir=tmp_path / "archive",
+            backups_dir=tmp_path / "backups",
+            changes_dir=tmp_path / "changes",
+            diary_dir=tmp_path / "diary",
+            shelf_proposals_dir=tmp_path / "shelf_proposals",
+            switches_dir=tmp_path / "switches",
+        )
+    )
+    done = next(e.data for e in evs if e.event == "done")
+    assert done["status"] == "done"
+    assert "directly watched" in done["content"]
+    assert called_trace == [
+        ("cheap", "DEEPSEEK_API_KEY", False),
+        ("premium", "GEMINI_API_KEY_FREE", True),
+        ("premium", "GEMINI_API_KEY_FREE", False),
+    ]
+    telem = load_cache_telemetry_events(stats_dir=stats_dir)
+    yt_telem = [e for e in telem if e.get("operation") == "watch_youtube"]
+    assert len(yt_telem) == 2
+    assert all(e["billing_tier"] == "free" for e in yt_telem)
+    rate = resolve_effective_rate(
+        load_model_rates(),
+        provider="gemini",
+        model="gemini-3.8-flash",
+        at_utc=dt.datetime(2026, 12, 14, 20, 0, tzinfo=dt.timezone.utc),
+    )
+    assert all(compute_event_cost(e, rate)["total_cost"] == 0.0 for e in yt_telem)
+
+
+def test_non_premium_chip_watch_youtube_429_never_falls_back_to_paid(tmp_path: Path, monkeypatch):
+    """On a non-premium chip (`cheap`), HTTP 429 on `GEMINI_API_KEY_FREE` NEVER tries `GEMINI_API_KEY_PAID`,
+    drops the video stream, and hands back cleanly to `cheap` with a `free_tier_quota_exhausted` notice.
+    """
+    from companion.auth import SpeakerIdentity
+    from companion.engine.turn_loop import run_turn
+    from companion.guards.db import create_session, create_turn, open_turns_db
+    from companion.llm.client import LLMError, StreamChunk, ToolCall
+    from companion.memory.library import materialize_starter_library
+    from companion.memory.shelf import materialize_starter_shelf
+
+    monkeypatch.setenv("GEMINI_API_KEY_FREE", "free_key_exhausted")
+    monkeypatch.setenv("GEMINI_API_KEY_PAID", "paid_key_must_not_be_used")
+
+    shelf_dir = tmp_path / "shelf"
+    lib_dir = tmp_path / "library"
+    stats_dir = tmp_path / "stats"
+    logs_dir = tmp_path / "logs"
+    materialize_starter_shelf(shelf_dir)
+    materialize_starter_library(lib_dir)
+
+    turns_db = tmp_path / "turns.sqlite"
+    locks_db = tmp_path / "locks.sqlite"
+    con = open_turns_db(turns_db)
+    try:
+        sess = create_session(con, title="Cheap YT 429", owner_username="host")
+        sid = sess["session_id"]
+        create_turn(
+            con,
+            session_id=sid,
+            role="user",
+            status="done",
+            content="Watch https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        )
+        asst = create_turn(con, session_id=sid, role="assistant", status="pending", content="")
+        tid = asst["turn_id"]
+    finally:
+        con.close()
+
+    called_pairs: list[tuple[str, str]] = []
+    seen_fallback_notice = {"found": False}
+
+    class Fake429LLM:
+        def __init__(self):
+            self.step = 0
+
+        def stream_chat(self, tier, *, messages, **kwargs):
+            called_pairs.append((tier.chip_id, tier.api_key_env))
+            self.step += 1
+            if self.step == 1:
+                yield StreamChunk(
+                    kind="done",
+                    tool_calls=(
+                        ToolCall(
+                            id="tc_yt_429",
+                            name="watch_youtube",
+                            arguments={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
+                        ),
+                    ),
+                    prompt_tokens=100,
+                    completion_tokens=20,
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                )
+            elif self.step == 2:
+                assert tier.api_key_env == "GEMINI_API_KEY_FREE"
+                raise LLMError(
+                    "HTTP 429 RESOURCE_EXHAUSTED",
+                    status_code=429,
+                    response_body='{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}',
+                )
+            else:
+                assert tier.chip_id == "cheap"
+                assert tier.api_key_env == "DEEPSEEK_API_KEY"
+                for m in messages:
+                    if "free_tier_quota_exhausted" in str(m.get("content") or ""):
+                        seen_fallback_notice["found"] = True
+                    assert not m.get("videos")
+                yield StreamChunk(
+                    kind="text",
+                    text="<shadow>free quota out</shadow>\nopened: neutral\nThe free Gemini quota is exhausted right now.<emotion>neutral | honest</emotion>",
+                )
+                yield StreamChunk(
+                    kind="done",
+                    prompt_tokens=200,
+                    completion_tokens=30,
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                )
+
+    speaker = SpeakerIdentity(
+        username="host",
+        display_name="Host",
+        is_primary=True,
+        is_authenticated=True,
+        trust_tier="primary_human",
+    )
+    list(
+        run_turn(
+            session_id=sid,
+            turn_id=tid,
+            tier_id="cheap",
+            speaker=speaker,
+            client=Fake429LLM(),
+            models_cfg=_models_cfg(),
+            turns_db_path=turns_db,
+            locks_db_path=locks_db,
+            shelf_dir=shelf_dir,
+            library_dir=lib_dir,
+            stats_dir=stats_dir,
+            logs_dir=logs_dir,
+            drafts_dir=tmp_path / "drafts",
+            archive_dir=tmp_path / "archive",
+            backups_dir=tmp_path / "backups",
+            changes_dir=tmp_path / "changes",
+            diary_dir=tmp_path / "diary",
+            shelf_proposals_dir=tmp_path / "shelf_proposals",
+            switches_dir=tmp_path / "switches",
+        )
+    )
+    assert called_pairs == [
+        ("cheap", "DEEPSEEK_API_KEY"),
+        ("premium", "GEMINI_API_KEY_FREE"),
+        ("cheap", "DEEPSEEK_API_KEY"),
+    ]
+    assert seen_fallback_notice["found"] is True
+
+
+def test_secondhand_youtube_summary_free_only_never_falls_back_to_paid(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY_FREE", "free_key_only")
+    monkeypatch.setenv("GEMINI_API_KEY_PAID", "paid_key_forbidden")
+    seen_keys: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen_keys.append(req.headers.get("x-goog-api-key", ""))
+        return httpx.Response(
+            429,
+            json={"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded"}},
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as http:
+        res = watch_youtube(
+            url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            question="Summarize",
+            models_cfg=_models_cfg(),
+            http_client=http,
+            allow_paid_fallback=False,
+            stats_dir=tmp_path / "stats",
+            switches_dir=tmp_path / "switches",
+            logs_dir=tmp_path / "logs",
+            cache_dir=tmp_path / "cache",
+        )
+    assert res["ok"] is False
+    assert res["error_code"] == "free_tier_quota_exhausted"
+    assert seen_keys == ["free_key_only"]
+
+    # Also verify unset free key refuses without touching paid key
+    monkeypatch.delenv("GEMINI_API_KEY_FREE", raising=False)
+    res_missing = watch_youtube(
+        url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        question="Summarize",
+        models_cfg=_models_cfg(),
+        allow_paid_fallback=False,
+        stats_dir=tmp_path / "stats",
+        switches_dir=tmp_path / "switches",
+        logs_dir=tmp_path / "logs",
+        cache_dir=tmp_path / "cache",
+    )
+    assert res_missing["ok"] is False
+    assert res_missing["error_code"] == "missing_free_api_key"
+

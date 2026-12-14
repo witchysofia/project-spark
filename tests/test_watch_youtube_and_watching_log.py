@@ -309,7 +309,8 @@ def test_watch_youtube_dedicated_gemini_routing_static_agentic_errors_and_spend_
 def test_watch_youtube_in_cheap_deepseek_turn_routes_to_gemini_and_taints_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Running a turn on `cheap` (DeepSeek) calls Gemini for `watch_youtube`, persists `taint_sources_json`, and blocks direct live writes in that turn."""
+    """Running a turn on `cheap` (DeepSeek) calls Gemini Free Tier for YouTube tools, persists `taint_sources_json`, and blocks direct live writes in that turn."""
+    monkeypatch.setenv("GEMINI_API_KEY_FREE", "AIzaTestFakeFreeGeminiKey00000000000")
     monkeypatch.setenv("GEMINI_API_KEY", "AIzaTestFakeGeminiKey0000000000000000")
     cfg = load_models_config()
     shelf_dir = materialize_starter_shelf(tmp_path / "shelf")
@@ -343,7 +344,8 @@ def test_watch_youtube_in_cheap_deepseek_turn_routes_to_gemini_and_taints_turn(
                 assert tier.supports_video is False
                 tool_names = {t["name"] for t in (tools or [])}
                 assert "secondhand_youtube_summary" in tool_names
-                assert "watch_youtube" not in tool_names
+                assert "watch_youtube" in tool_names
+                assert "rewatch_youtube" in tool_names
                 yield StreamChunk(
                     "done",
                     tool_calls=(

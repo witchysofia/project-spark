@@ -374,6 +374,7 @@ from companion.tools.web_search import (
 )
 from companion.tools.youtube import (
     CAPTURE_YOUTUBE_FRAME_TOOL_SCHEMA,
+    GEMINI_API_KEY_FREE_ENV,
     REWATCH_YOUTUBE_TOOL_SCHEMA,
     SEARCH_YOUTUBE_TOOL_SCHEMA,
     SECONDHAND_YOUTUBE_SUMMARY_TOOL_SCHEMA,
@@ -2366,6 +2367,7 @@ def _make_default_tool_handlers(
     youtube_frame_fetcher: Any = None,
     supports_vision: bool = False,
     supports_video: bool = False,
+    allow_paid_youtube_fallback: bool = True,
     stats_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
     repo_dir: str | Path | None = None,
@@ -2724,8 +2726,10 @@ def _make_default_tool_handlers(
 
         # YouTube video tools — PRIMARY WAKING CHAT ONLY, gated by `data/switches/watch_youtube.OFF`:
         # - `secondhand_youtube_summary`: separate Gemini sub-call returning a text summary + cached receipt
-        #   (always mounted even when the active chip supports direct video).
-        # - `watch_youtube`: direct active-chip video/audio perception (mounted ONLY when `supports_video=True`).
+        #   (always mounted; strictly Free Tier only on non-premium chips).
+        # - `watch_youtube` / `rewatch_youtube`: direct video/audio perception mounted natively when
+        #   `supports_video=True`, OR on any other chip when a Gemini video tier exists AND
+        #   `GEMINI_API_KEY_FREE` is configured (hands off strictly to Free Tier, zero paid fallback).
         # - `capture_youtube_frame`: single-frame JPEG grab (mounted ONLY when `supports_vision=True`).
         if not is_workload_switched_off("watch_youtube", switches_dir=switches_dir):
             schemas.append(SEARCH_YOUTUBE_TOOL_SCHEMA)
@@ -2745,10 +2749,17 @@ def _make_default_tool_handlers(
                 library_dir=library_dir,
                 session_id=session_id,
                 turn_id=turn_id,
+                allow_paid_fallback=allow_paid_youtube_fallback,
                 bypass_caps=browsing_caps_bypassed,
                 now_fn=now_fn,
             )
-            if supports_video:
+            can_handoff_free_video = bool(
+                not supports_video
+                and models_cfg is not None
+                and models_cfg.get_video_tier() is not None
+                and resolve_youtube_gemini_api_keys(allow_paid_fallback=False)
+            )
+            if supports_video or can_handoff_free_video:
                 direct_video_calls_used = {"count": 0}
                 schemas.append(WATCH_YOUTUBE_TOOL_SCHEMA)
                 handlers["watch_youtube"] = make_direct_watch_youtube_tool_handler(
@@ -4211,6 +4222,7 @@ def run_turn(
             youtube_frame_fetcher=youtube_frame_fetcher,
             supports_vision=tier.supports_vision,
             supports_video=tier.supports_video,
+            allow_paid_youtube_fallback=bool(tier.provider == "gemini" and tier.supports_video),
             browser_cfg_path=browser_cfg_path,
             browser_backend=browser_backend,
             browser_state_path=effective_browser_state_path,
@@ -4796,6 +4808,9 @@ def run_turn(
         pending_direct_video_urls: list[str] = []
         direct_video_key_cascade: list[tuple[str, str, str]] = []
         direct_video_cascade_idx = 0
+        is_premium_gemini_video = bool(tier.provider == "gemini" and tier.supports_video)
+        direct_video_handoff_tier = None if is_premium_gemini_video else cfg.get_video_tier()
+        direct_video_turn_handoff_active = False
         turn_watched_targets: list[dict[str, Any]] = []
         while True:
             research_budget_cap = base_tool_rounds + validation_bonus_rounds
@@ -4902,16 +4917,60 @@ def run_turn(
 
             round_tier = tier
             round_billing_tier = ""
-            if pending_direct_video_round and tier.provider == "gemini":
-                if not direct_video_key_cascade:
-                    direct_video_key_cascade = resolve_youtube_gemini_api_keys(
-                        fallback_env=tier.api_key_env
-                    )
-                    direct_video_cascade_idx = 0
-                if direct_video_key_cascade and direct_video_cascade_idx < len(direct_video_key_cascade):
-                    round_billing_tier, env_name, _k = direct_video_key_cascade[direct_video_cascade_idx]
-                    if env_name and env_name != tier.api_key_env:
-                        round_tier = replace(tier, api_key_env=env_name)
+            round_used_video_handoff = False
+            if pending_direct_video_round:
+                base_vid_tier = tier if is_premium_gemini_video else direct_video_handoff_tier
+                if base_vid_tier is not None and base_vid_tier.provider == "gemini":
+                    if not direct_video_key_cascade:
+                        direct_video_key_cascade = resolve_youtube_gemini_api_keys(
+                            fallback_env=base_vid_tier.api_key_env,
+                            allow_paid_fallback=is_premium_gemini_video,
+                        )
+                        direct_video_cascade_idx = 0
+                    if direct_video_key_cascade and direct_video_cascade_idx < len(direct_video_key_cascade):
+                        round_billing_tier, env_name, _k = direct_video_key_cascade[direct_video_cascade_idx]
+                        round_tier = (
+                            replace(base_vid_tier, api_key_env=env_name)
+                            if env_name and env_name != base_vid_tier.api_key_env
+                            else base_vid_tier
+                        )
+                        if not is_premium_gemini_video:
+                            round_used_video_handoff = True
+                    elif not is_premium_gemini_video:
+                        failed_urls = list(pending_direct_video_urls)
+                        pending_direct_video_round = False
+                        direct_video_turn_handoff_active = False
+                        pending_direct_video_urls = []
+                        for _msg in messages:
+                            if isinstance(_msg, dict) and _msg.get("videos"):
+                                _msg.pop("videos", None)
+                                _msg["content"] = (
+                                    f"[DIRECT YOUTUBE WATCH FAILED: code=missing_free_api_key, "
+                                    f"urls={', '.join(failed_urls) or 'unknown'}]\n"
+                                    f"{GEMINI_API_KEY_FREE_ENV} is not configured and Paid Tier fallback "
+                                    "is disabled on non-premium chips. Do NOT fabricate what is in the video. "
+                                    "Tell the user plainly or suggest switching to the premium chip."
+                                )
+                        continue
+            elif direct_video_turn_handoff_active and direct_video_handoff_tier is not None:
+                # Keep the rest of this single video-watching turn (e.g. reply + turn_close after turn_open)
+                # on Gemini Free Tier ($0.00) so the exact model that perceived the video writes the reply.
+                free_keys = resolve_youtube_gemini_api_keys(allow_paid_fallback=False)
+                if free_keys:
+                    round_billing_tier, env_name, _k = free_keys[0]
+                    round_tier = replace(direct_video_handoff_tier, api_key_env=env_name)
+                    round_used_video_handoff = True
+                else:
+                    direct_video_turn_handoff_active = False
+
+            # Adjust provider-specific stream kwargs if this round handed off to Gemini Free Tier.
+            if round_tier.provider != tier.provider:
+                if round_tier.provider != "anthropic":
+                    stream_kwargs.pop("cache_system", None)
+                if not getattr(round_tier, "send_prompt_cache_key", False):
+                    stream_kwargs.pop("prompt_cache_key", None)
+                if round_tier.provider == "gemini" and pending_direct_video_round and supports_include_thoughts:
+                    stream_kwargs["include_thoughts"] = True
 
             try:
                 for chunk in llm.stream_chat(round_tier, **stream_kwargs):
@@ -5015,9 +5074,25 @@ def run_turn(
                         yt_err_code, yt_diagnosis = _classify_gemini_youtube_http_error(
                             http_status, raw_body
                         )
+                        if (
+                            not is_premium_gemini_video
+                            and round_billing_tier == "free"
+                            and is_gemini_quota_exhausted_error(
+                                status_code=http_status, body=raw_body
+                            )
+                        ):
+                            yt_err_code = "free_tier_quota_exhausted"
+                            yt_diagnosis = (
+                                f"Free Tier Gemini quota reached (HTTP {http_status}) and Paid Tier "
+                                "fallback is disabled on non-premium chips. Tell the user plainly "
+                                "or suggest switching to the premium chip."
+                            )
                         failed_urls = list(pending_direct_video_urls)
                         pending_direct_video_round = False
+                        direct_video_turn_handoff_active = False
                         pending_direct_video_urls = []
+                        direct_video_key_cascade = []
+                        direct_video_cascade_idx = 0
                         for _msg in messages:
                             if isinstance(_msg, dict) and _msg.get("videos"):
                                 _msg.pop("videos", None)
@@ -5040,8 +5115,9 @@ def run_turn(
                             detail={
                                 "turn_id": turn_id,
                                 "session_id": session_id,
-                                "chip_id": tier.chip_id,
-                                "model": tier.model,
+                                "chip_id": round_tier.chip_id,
+                                "model": round_tier.model,
+                                "billing_tier": round_billing_tier,
                                 "http_status": http_status,
                                 "error_code": yt_err_code,
                                 "diagnosis": yt_diagnosis,
@@ -5054,6 +5130,36 @@ def run_turn(
                         round_shadow_notes = pre_round_shadow_notes
                         turn_opened_raw = pre_round_opened_raw
                         continue
+                elif (
+                    round_used_video_handoff
+                    and not talking_emitted
+                    and is_gemini_quota_exhausted_error(
+                        status_code=int(getattr(exc, "status_code", 0) or 0),
+                        body=str(getattr(exc, "response_body", "") or str(exc)),
+                    )
+                ):
+                    # Follow-up reply round after Gemini Free viewing hit 429: drop handoff cleanly back to active chip (never Paid Tier).
+                    direct_video_turn_handoff_active = False
+                    log_companion_event(
+                        category="youtube",
+                        level="warning",
+                        message=(
+                            f"[{turn_id}] Gemini Free Tier quota reached during post-watch reply round; "
+                            f"returning to active chip {tier.chip_id!r} without Paid Tier fallback"
+                        ),
+                        detail={
+                            "turn_id": turn_id,
+                            "session_id": session_id,
+                            "chip_id": round_tier.chip_id,
+                            "fallback_chip_id": tier.chip_id,
+                            "billing_tier": "free",
+                        },
+                        logs_dir=effective_logs_dir,
+                        now_utc=clock_fn(),
+                    )
+                    round_shadow_notes = pre_round_shadow_notes
+                    turn_opened_raw = pre_round_opened_raw
+                    continue
                 if (
                     round_index == 0
                     and not overflow_retried
@@ -5118,14 +5224,15 @@ def run_turn(
                     ]
                 )
                 round_had_direct_video = pending_direct_video_round
+                is_video_billing_round = bool(round_had_direct_video or round_used_video_handoff)
                 record_cache_telemetry_event(
                     turn_id=turn_id,
                     session_id=session_id,
                     session_turn_index=session_turn_index,
                     round_index=round_index,
-                    chip_id=tier.chip_id,
+                    chip_id=round_tier.chip_id,
                     model=actual_model,
-                    provider=tier.provider,
+                    provider=round_tier.provider,
                     endpoint=actual_endpoint,
                     prompt_tokens=round_prompt_tokens,
                     completion_tokens=round_completion_tokens,
@@ -5136,8 +5243,8 @@ def run_turn(
                     cache_reporting_status=round_cache_reporting_status,
                     prompt_segments=round_segments,
                     layout_version=PROMPT_LAYOUT_VERSION,
-                    operation="watch_youtube" if round_had_direct_video else "chat",
-                    billing_tier=round_billing_tier if round_had_direct_video else "",
+                    operation="watch_youtube" if is_video_billing_round else "chat",
+                    billing_tier=round_billing_tier if is_video_billing_round else "",
                     stats_dir=effective_stats_dir,
                     now_utc=round_now_utc,
                 )
@@ -5575,7 +5682,7 @@ def run_turn(
                             ],
                         }
                     )
-                if round_inline_videos and tier.supports_video:
+                if round_inline_videos and (tier.supports_video or direct_video_handoff_tier is not None):
                     vid_captions = [
                         str(v.get("caption") or "").strip()
                         for v in round_inline_videos
@@ -5608,6 +5715,8 @@ def run_turn(
                         }
                     )
                     pending_direct_video_round = True
+                    if not is_premium_gemini_video and direct_video_handoff_tier is not None:
+                        direct_video_turn_handoff_active = True
                     direct_video_key_cascade = []
                     direct_video_cascade_idx = 0
                     pending_direct_video_urls = [
