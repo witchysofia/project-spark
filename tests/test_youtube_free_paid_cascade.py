@@ -742,3 +742,90 @@ def test_secondhand_youtube_summary_free_only_never_falls_back_to_paid(tmp_path:
     assert res_missing["ok"] is False
     assert res_missing["error_code"] == "missing_free_api_key"
 
+
+def test_gemini_contents_injects_skip_thought_signature_for_unsigned_cross_provider_tool_calls():
+    from companion.llm.client import GEMINI_SKIP_THOUGHT_SIGNATURE, _to_gemini_contents
+
+    # 1. Cross-provider assistant message (e.g. DeepSeek `cheap` calling `watch_youtube` with no thought_signature)
+    unsigned_msgs = [
+        {"role": "user", "content": "Watch this video"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "tc1", "name": "watch_youtube", "arguments": {"url": "https://youtu.be/dQw4w9WgXcQ"}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "tc1", "name": "watch_youtube", "content": '{"ok": true}'},
+    ]
+    gem_unsigned = _to_gemini_contents(unsigned_msgs)
+    model_parts = gem_unsigned[1]["parts"]
+    assert model_parts[0]["functionCall"]["name"] == "watch_youtube"
+    assert model_parts[0]["thoughtSignature"] == GEMINI_SKIP_THOUGHT_SIGNATURE
+
+    # 2. Native Gemini parallel tool calls: real signature preserved, 2nd sibling NOT overwritten
+    signed_msgs = [
+        {"role": "user", "content": "Check two things"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "tc1", "name": "load_block", "arguments": {"block_id": "human"}, "thought_signature": "real_sig_123"},
+                {"id": "tc2", "name": "load_block", "arguments": {"block_id": "threads"}},
+            ],
+        },
+    ]
+    gem_signed = _to_gemini_contents(signed_msgs)
+    signed_parts = gem_signed[1]["parts"]
+    assert signed_parts[0]["thoughtSignature"] == "real_sig_123"
+    assert "thoughtSignature" not in signed_parts[1]
+
+
+def test_classify_gemini_youtube_http_error_does_not_mislabel_request_errors_as_private_video():
+    from companion.tools.youtube import _classify_gemini_youtube_http_error
+
+    # HTTP 400 with INVALID_ARGUMENT about thought_signature MUST report gemini_request_error + real message
+    sig_body = json.dumps(
+        {
+            "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": "Function call is missing a thought_signature in functionCall parts.",
+            }
+        }
+    )
+    code, msg = _classify_gemini_youtube_http_error(400, sig_body)
+    assert code == "gemini_request_error"
+    assert "thought_signature" in msg
+    assert "age/region-restricted" not in msg
+    assert "unlisted" not in msg
+
+    # Generic HTTP 400 INVALID_ARGUMENT unrelated to video also stays gemini_api_error with real message
+    generic_400 = json.dumps(
+        {
+            "error": {
+                "code": 400,
+                "status": "INVALID_ARGUMENT",
+                "message": "Request payload size exceeds limit.",
+            }
+        }
+    )
+    code2, msg2 = _classify_gemini_youtube_http_error(400, generic_400)
+    assert code2 == "gemini_api_error"
+    assert "Request payload size exceeds limit." in msg2
+
+    # True video-inaccessible 403 still classifies cleanly AND includes the actual Gemini message
+    priv_403 = json.dumps(
+        {
+            "error": {
+                "code": 403,
+                "status": "PERMISSION_DENIED",
+                "message": "The requested YouTube video is private.",
+            }
+        }
+    )
+    code3, msg3 = _classify_gemini_youtube_http_error(403, priv_403)
+    assert code3 == "video_inaccessible_or_private"
+    assert "The requested YouTube video is private." in msg3
+
+

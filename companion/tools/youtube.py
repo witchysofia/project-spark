@@ -277,20 +277,71 @@ def parse_video_offset_seconds(raw: Any, *, field_name: str) -> tuple[float, str
     return secs, formatted
 
 
+def _extract_gemini_error_summary(body: str, *, max_chars: int = 260) -> str:
+    """Extract a concise, secret-redacted upstream error string from a Gemini HTTP error body."""
+    raw = str(body or "").strip()
+    if not raw:
+        return "(empty response body)"
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            err = parsed.get("error")
+            if isinstance(err, dict):
+                status = str(err.get("status") or "").strip()
+                msg = str(err.get("message") or "").strip()
+                if status and msg:
+                    return redact_secrets(f"{status}: {msg}")[:max_chars]
+                if msg:
+                    return redact_secrets(msg)[:max_chars]
+    except ValueError:
+        pass
+    return redact_secrets(" ".join(raw.split()))[:max_chars]
+
+
 def _classify_gemini_youtube_http_error(status_code: int, body: str) -> tuple[str, str]:
     low = (body or "").lower()
+    summary = _extract_gemini_error_summary(body)
     if status_code == 429 or "resource_exhausted" in low or "quota" in low:
         return (
             "quota_exceeded",
             "Gemini API quota or rate limit reached (note: free-tier API keys have an 8-hour/day "
-            "YouTube processing limit). Try again later or check Gemini API quota.",
+            f"YouTube processing limit). Gemini reported (HTTP {status_code}): {summary}",
         )
     is_api_key_error = any(
         tok in low for tok in ("api key", "api_key", "key not valid", "invalid key")
     )
+    if is_api_key_error:
+        return (
+            "gemini_api_error",
+            f"Gemini API authentication/key error (HTTP {status_code}): {summary}",
+        )
+    # Never misclassify Gemini API request/schema/tool-protocol errors (which also carry status=INVALID_ARGUMENT)
+    # as private/unlisted/age-restricted video failures!
+    is_request_protocol_error = any(
+        tok in low
+        for tok in (
+            "thought_signature",
+            "thoughtsignature",
+            "functioncall",
+            "function_call",
+            "functionresponse",
+            "function_response",
+            "generationconfig",
+            "generation_config",
+            "invalid json",
+            "unknown name",
+            "invalid value at",
+            "contents[",
+            "tools[",
+        )
+    )
+    if is_request_protocol_error:
+        return (
+            "gemini_request_error",
+            f"Gemini API rejected the request payload (HTTP {status_code}): {summary}",
+        )
     if (
         status_code in (400, 403, 404)
-        and not is_api_key_error
         and any(
             tok in low
             for tok in (
@@ -304,23 +355,21 @@ def _classify_gemini_youtube_http_error(status_code: int, body: str) -> tuple[st
                 "inaccessible",
                 "restricted",
                 "cannot access",
-                "access",
                 "video",
                 "youtube",
                 "file_uri",
-                "failed_precondition",
-                "invalid_argument",
             )
         )
     ):
         return (
             "video_inaccessible_or_private",
             "YouTube video could not be accessed by Gemini (only public YouTube videos are "
-            "supported; private, unlisted, deleted, or age/region-restricted videos will fail).",
+            "supported; private, unlisted, deleted, or age/region-restricted videos will fail). "
+            f"Gemini reported (HTTP {status_code}): {summary}",
         )
     return (
         "gemini_api_error",
-        f"Gemini API returned HTTP {status_code}: {redact_secrets(body)[:260]}",
+        f"Gemini API returned HTTP {status_code}: {summary}",
     )
 
 

@@ -460,6 +460,9 @@ def _resolve_gemini_stream_url(endpoint: str, model: str) -> str:
     return url
 
 
+GEMINI_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
+
+
 def _to_gemini_contents(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for msg in messages:
@@ -489,7 +492,12 @@ def _to_gemini_contents(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
             parts: list[dict[str, Any]] = []
             if msg.get("content"):
                 parts.append({"text": str(msg["content"])})
-            for tc in msg.get("tool_calls") or []:
+            msg_tool_calls = list(msg.get("tool_calls") or [])
+            has_real_sig = any(
+                isinstance(tc.get("thought_signature"), str) and bool(tc.get("thought_signature"))
+                for tc in msg_tool_calls
+            )
+            for tc in msg_tool_calls:
                 fc_part: dict[str, Any] = {
                     "functionCall": {
                         "name": tc["name"],
@@ -499,6 +507,10 @@ def _to_gemini_contents(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 sig = tc.get("thought_signature")
                 if isinstance(sig, str) and sig:
                     fc_part["thoughtSignature"] = sig
+                elif not has_real_sig:
+                    # Official Google Gemini escape hatch for cross-provider / unsigned function calls
+                    # (e.g. DeepSeek/OpenRouter/local calling `watch_youtube` before handing off to Gemini).
+                    fc_part["thoughtSignature"] = GEMINI_SKIP_THOUGHT_SIGNATURE
                 parts.append(fc_part)
             if parts:
                 out.append({"role": "model", "parts": parts})
