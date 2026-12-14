@@ -171,8 +171,10 @@ from companion.engine.turn_format_tools import (
     is_terminal_tool_schema,
 )
 from companion.memory.format_failures import (
+    detect_literal_control_markup,
     find_format_failure_for_turn,
     record_format_failure_event,
+    strip_literal_control_markup_for_display,
     summarize_recent_format_failures,
 )
 from companion.memory.carryover import (
@@ -2125,8 +2127,20 @@ _SYNTHETIC_SHADOW_ERRORS: frozenset[str] = frozenset(
 )
 
 
-def _format_assistant_history_content(row: dict[str, Any]) -> str:
-    """Rehydrate stored `<shadow>`, `opened: <slug>`, and inline `<emotion>` tags so chat history demonstrates the format."""
+def _format_assistant_history_content(
+    row: dict[str, Any],
+    *,
+    tool_turn_format_active: bool = False,
+) -> str:
+    """Render an assistant turn for Block 2 chat history.
+
+    Under `tool_v1` (`tool_turn_format_active=True`), returns pure visible prose only
+    (stripping any leaked literal control markup / typed closing blocks) without
+    rehydrating retired `<shadow>`, `opened: <slug>`, or `<emotion>` inline tags
+    (`sug_16b7ac7c4ead` Item 4 / `sug_87744c21af49`).
+    Under legacy inline mode (`tool_turn_format_active=False`), rehydrates stored tags
+    so chat history demonstrates the legacy format.
+    """
     if str(row.get("status") or "") == "read_no_reply":
         meta_parts: list[str] = []
         sk = str(row.get("silence_kind") or "").strip()
@@ -2146,6 +2160,8 @@ def _format_assistant_history_content(row: dict[str, Any]) -> str:
             if meta_parts
             else READ_NO_REPLY_HISTORY_MARKER
         )
+        if tool_turn_format_active:
+            return state_line
         shadow = (row.get("shadow_note") or "").strip()
         if (
             shadow
@@ -2155,6 +2171,9 @@ def _format_assistant_history_content(row: dict[str, Any]) -> str:
             return f"{state_line}\n<shadow>{shadow}</shadow>"
         return state_line
     visible = _sanitize_leaked_tool_markup((row.get("content") or "").strip())
+    if tool_turn_format_active:
+        cleaned_vis, _ = strip_literal_control_markup_for_display(visible)
+        return cleaned_vis
     parts: list[str] = []
     shadow = (row.get("shadow_note") or "").strip()
     if (
@@ -2197,6 +2216,7 @@ def _recent_messages_from_turns(
     supports_vision: bool = False,
     attachments_dir: str | Path | None = None,
     max_inline_images: int = MAX_INLINE_HISTORY_IMAGES,
+    tool_turn_format_active: bool = False,
 ) -> tuple[list[dict[str, Any]], str]:
     included_rows: list[dict[str, Any]] = []
     for row in turns:
@@ -2229,7 +2249,15 @@ def _recent_messages_from_turns(
     for row in included_rows:
         role = row["role"]
         if role == "assistant":
-            messages.append({"role": "assistant", "content": _format_assistant_history_content(row)})
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": _format_assistant_history_content(
+                        row,
+                        tool_turn_format_active=tool_turn_format_active,
+                    ),
+                }
+            )
             continue
 
         raw_text = row["content"] or ""
@@ -3793,11 +3821,15 @@ def run_turn(
         selected_turns = stepped_prior_rows + (
             [incoming_user_row] if incoming_user_row is not None else []
         )
+        tool_turn_format_active = bool(
+            active_speaker.is_primary and getattr(companion_cfg, "tool_turn_format_enabled", False)
+        )
         messages, last_user_prompt = _recent_messages_from_turns(
             selected_turns,
             exclude_turn_id=turn_id,
             supports_vision=tier.supports_vision,
             attachments_dir=effective_attachments_dir,
+            tool_turn_format_active=tool_turn_format_active,
         )
         # Exclude the just-posted user message in this exchange when checking if
         # the companion has ever spoken with this account before.
@@ -4469,59 +4501,64 @@ def run_turn(
 
         # Evidence-gated `=== FORMAT REMINDER ===` retirement/reinstatement (`sug_df92ee21d973` Part 4):
         # Retires when trailing 50-turn end-tag miss rate falls below 10%; reinstates if > 25%.
-        prev_reminder_retired = False
-        raw_gate_meta = get_meta(turns_con, FORMAT_REMINDER_META_KEY)
-        if raw_gate_meta:
-            try:
-                parsed_gate = json.loads(raw_gate_meta)
-                if isinstance(parsed_gate, dict):
-                    prev_reminder_retired = bool(parsed_gate.get("retired", False))
-            except ValueError:
-                prev_reminder_retired = False
-        reminder_gate = evaluate_format_reminder_gate(
-            prev_retired=prev_reminder_retired,
-            stats_dir=effective_stats_dir,
-        )
-        if reminder_gate["transition"] != "none":
-            set_meta(
-                turns_con,
-                FORMAT_REMINDER_META_KEY,
-                json.dumps(
-                    {
-                        "retired": reminder_gate["retired"],
-                        "updated_at_utc": turn_now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                        "trailing_turns": reminder_gate["trailing_turns"],
-                        "trailing_end_misses": reminder_gate["trailing_end_misses"],
-                        "trailing_end_miss_rate": reminder_gate["trailing_end_miss_rate"],
-                    },
-                    ensure_ascii=False,
-                ),
-            )
-            log_companion_event(
-                category="emotion",
-                level="info",
-                message=(
-                    f"[{turn_id}] FORMAT REMINDER {reminder_gate['transition']} "
-                    f"(trailing {reminder_gate['trailing_turns']}-turn end-tag miss rate="
-                    f"{(reminder_gate['trailing_end_miss_rate'] or 0.0) * 100:.1f}%)"
-                ),
-                detail={
-                    "turn_id": turn_id,
-                    "session_id": session_id,
-                    "gate": reminder_gate,
-                },
-                logs_dir=effective_logs_dir,
-                now_utc=turn_now_utc,
-            )
-        if reminder_gate["retired"]:
+        # Under `tool_v1`, assistant history intentionally omits legacy inline tags (`sug_16b7ac7c4ead`
+        # Items 4 & 5), so skip `_has_untagged_assistant_messages` and force `show_format_reminder = False`.
+        if tool_turn_format_active:
             show_format_reminder = False
         else:
-            reinstated_rate = (
-                reminder_gate["trailing_turns"] >= FORMAT_REMINDER_WINDOW_TURNS
-                and (reminder_gate["trailing_end_miss_rate"] or 0.0)
-                > FORMAT_REMINDER_REINSTATE_ABOVE
+            prev_reminder_retired = False
+            raw_gate_meta = get_meta(turns_con, FORMAT_REMINDER_META_KEY)
+            if raw_gate_meta:
+                try:
+                    parsed_gate = json.loads(raw_gate_meta)
+                    if isinstance(parsed_gate, dict):
+                        prev_reminder_retired = bool(parsed_gate.get("retired", False))
+                except ValueError:
+                    prev_reminder_retired = False
+            reminder_gate = evaluate_format_reminder_gate(
+                prev_retired=prev_reminder_retired,
+                stats_dir=effective_stats_dir,
             )
-            show_format_reminder = _has_untagged_assistant_messages(messages) or reinstated_rate
+            if reminder_gate["transition"] != "none":
+                set_meta(
+                    turns_con,
+                    FORMAT_REMINDER_META_KEY,
+                    json.dumps(
+                        {
+                            "retired": reminder_gate["retired"],
+                            "updated_at_utc": turn_now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                            "trailing_turns": reminder_gate["trailing_turns"],
+                            "trailing_end_misses": reminder_gate["trailing_end_misses"],
+                            "trailing_end_miss_rate": reminder_gate["trailing_end_miss_rate"],
+                        },
+                        ensure_ascii=False,
+                    ),
+                )
+                log_companion_event(
+                    category="emotion",
+                    level="info",
+                    message=(
+                        f"[{turn_id}] FORMAT REMINDER {reminder_gate['transition']} "
+                        f"(trailing {reminder_gate['trailing_turns']}-turn end-tag miss rate="
+                        f"{(reminder_gate['trailing_end_miss_rate'] or 0.0) * 100:.1f}%)"
+                    ),
+                    detail={
+                        "turn_id": turn_id,
+                        "session_id": session_id,
+                        "gate": reminder_gate,
+                    },
+                    logs_dir=effective_logs_dir,
+                    now_utc=turn_now_utc,
+                )
+            if reminder_gate["retired"]:
+                show_format_reminder = False
+            else:
+                reinstated_rate = (
+                    reminder_gate["trailing_turns"] >= FORMAT_REMINDER_WINDOW_TURNS
+                    and (reminder_gate["trailing_end_miss_rate"] or 0.0)
+                    > FORMAT_REMINDER_REINSTATE_ABOVE
+                )
+                show_format_reminder = _has_untagged_assistant_messages(messages) or reinstated_rate
 
         # Deterministic pre-Round-0 Behavioral Mistake Watch (0 LLM calls, Block 3 only — zero Block 1/2 cache bust).
         loaded_block_ids: set[str] = {item.id.lower() for item in matched_cues if item.loaded}
@@ -4534,9 +4571,6 @@ def run_turn(
                     )[:16_000]
                 except Exception:
                     pass
-        tool_turn_format_active = bool(
-            active_speaker.is_primary and getattr(companion_cfg, "tool_turn_format_enabled", False)
-        )
         fmt_state = TurnFormatState()
         known_library_block_ids: frozenset[str] = frozenset()
         turn_format_batch_flag = {"batched": False, "emitted_prose": False}
@@ -4619,6 +4653,11 @@ def run_turn(
             try:
                 prev_fmt = find_format_failure_for_turn(
                     _prev_asst_turn_id,
+                    format_protocol=(
+                        TURN_FORMAT_PROTOCOL_TOOL
+                        if tool_turn_format_active
+                        else TURN_FORMAT_PROTOCOL_LEGACY
+                    ),
                     stats_dir=effective_stats_dir,
                 )
                 if prev_fmt is not None:
@@ -6002,6 +6041,11 @@ def run_turn(
                     raw_output_chars=len(raw_final_output),
                     opened_line_reclassified_chars=reclassified_chars_total,
                     status_after="error",
+                    format_protocol=(
+                        TURN_FORMAT_PROTOCOL_TOOL
+                        if tool_turn_format_active
+                        else TURN_FORMAT_PROTOCOL_LEGACY
+                    ),
                     stats_dir=effective_stats_dir,
                     now_utc=clock_fn(),
                 )
@@ -6208,6 +6252,7 @@ def run_turn(
                         raw_output_chars=len("".join(final_round_raw_parts)),
                         opened_line_reclassified_chars=0,
                         status_after="unclosed",
+                        format_protocol=TURN_FORMAT_PROTOCOL_TOOL,
                         stats_dir=effective_stats_dir,
                         now_utc=last_round_now_utc,
                     )
@@ -6447,8 +6492,9 @@ def run_turn(
         except Exception:
             pass
 
-        # Item 5 (`sug_3adfb8c5b2fb`): log every retry, parser rescue, and fallback to
-        # `format_failures.jsonl` + structured `companion.jsonl` trace.
+        # Item 5 (`sug_3adfb8c5b2fb`) + literal control markup detector (`sug_16b7ac7c4ead` / `sug_87744c21af49`):
+        # log every retry, parser rescue, fallback, and hand-typed control markup / closing block in visible prose
+        # to `format_failures.jsonl` + structured `companion.jsonl` trace (zero reply prose logged).
         rescued_by_parser = bool(
             parser.had_shadow_opener
             and (bool(parser.shadow_auto_closed_reason) or parser.orphaned_shadow_close_stripped)
@@ -6458,17 +6504,42 @@ def run_turn(
         for a in current_round_assertions:
             if a not in merged_assertions:
                 merged_assertions.append(a)
+        literal_markup_det: dict[str, Any] = (
+            detect_literal_control_markup(visible_reply)
+            if tool_turn_format_active
+            else {
+                "detected": False,
+                "has_typed_closing_block": False,
+                "matched_tokens": [],
+                "line_indices": [],
+                "span_line_indices": [],
+            }
+        )
+        has_literal_markup = bool(literal_markup_det["detected"])
+        if has_literal_markup:
+            if "literal_control_markup" not in merged_assertions:
+                merged_assertions.append("literal_control_markup")
+            if (
+                literal_markup_det.get("has_typed_closing_block")
+                and "typed_closing_block" not in merged_assertions
+            ):
+                merged_assertions.append("typed_closing_block")
         has_start_tag_reclassified = "start_tag_reclassified_as_body" in merged_assertions
         if (
             format_reemit_attempted
             or rescued_by_parser
             or fallback_was_used
             or has_start_tag_reclassified
-            or emotion_outcome == "start_only"
+            or has_literal_markup
+            or (not tool_turn_format_active and emotion_outcome == "start_only")
         ):
-            primary_reason = _select_primary_format_reason(
-                merged_assertions,
-                fallback_reason=f"emotion_{settled_emotion_source}",
+            primary_reason = (
+                "literal_control_markup"
+                if (has_literal_markup and not (format_reemit_attempted or rescued_by_parser or fallback_was_used))
+                else _select_primary_format_reason(
+                    merged_assertions,
+                    fallback_reason=f"emotion_{settled_emotion_source}",
+                )
             )
 
             try:
@@ -6487,12 +6558,24 @@ def run_turn(
                     raw_output_chars=len(raw_final_output),
                     opened_line_reclassified_chars=reclassified_chars_total,
                     status_after="done",
+                    format_protocol=(
+                        TURN_FORMAT_PROTOCOL_TOOL
+                        if tool_turn_format_active
+                        else TURN_FORMAT_PROTOCOL_LEGACY
+                    ),
+                    matched_tokens=literal_markup_det.get("matched_tokens") if has_literal_markup else None,
+                    line_indices=literal_markup_det.get("line_indices") if has_literal_markup else None,
                     stats_dir=effective_stats_dir,
                     now_utc=last_round_now_utc,
                 )
                 if (
                     bool(getattr(companion_cfg, "format_failure_warnings_enabled", True))
-                    and (rescued_by_parser or format_reemit_attempted or has_start_tag_reclassified)
+                    and (
+                        rescued_by_parser
+                        or format_reemit_attempted
+                        or has_start_tag_reclassified
+                        or has_literal_markup
+                    )
                 ):
                     log_companion_event(
                         category="format",

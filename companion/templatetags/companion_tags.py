@@ -131,10 +131,12 @@ def render_safe_markdown(value: Any) -> str:
 
 @register.filter(name="render_assistant_markdown")
 def render_assistant_markdown(value: Any) -> str:
-    """Render assistant turn Markdown with opt-in display-layer em-dash stripping.
+    """Render assistant turn Markdown with display-layer cleanup (verbatim `turns.sqlite`).
 
-    Stored `turns.sqlite` rows remain 100% verbatim; stripping applies only when
-    the active entity's `companion.json` has `em_dash_strip_enabled: true`.
+    Stored `turns.sqlite` rows remain 100% verbatim:
+    - When `tool_turn_format_enabled: true`, strips leaked literal control markup /
+      typed closing blocks from rendered display (`sug_87744c21af49` / `sug_16b7ac7c4ead`).
+    - When `em_dash_strip_enabled: true`, strips unprotected em-dashes at display time.
     """
     raw = str(value or "")
     if not raw:
@@ -142,8 +144,11 @@ def render_assistant_markdown(value: Any) -> str:
     try:
         from companion.config import load_companion_config
         from companion.engine.em_dash import maybe_strip_em_dashes
+        from companion.memory.format_failures import strip_literal_control_markup_for_display
 
         cfg = load_companion_config()
+        if bool(getattr(cfg, "tool_turn_format_enabled", False)):
+            raw, _ = strip_literal_control_markup_for_display(raw)
         if bool(getattr(cfg, "em_dash_strip_enabled", False)):
             raw = maybe_strip_em_dashes(raw, enabled=True)
     except Exception:

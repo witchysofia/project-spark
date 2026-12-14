@@ -218,6 +218,9 @@ def build_live_history_seed(
         selected,
         exclude_turn_id="",
         supports_vision=False,
+        tool_turn_format_active=bool(
+            speaker.is_primary and getattr(companion_cfg, "tool_turn_format_enabled", False)
+        ),
     )
 
     context_chunks: list[str] = [

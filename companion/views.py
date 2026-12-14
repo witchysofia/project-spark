@@ -1802,6 +1802,10 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
             yield format_sse_event("shadow", shadow_html)
             if turn_row["content"]:
                 replay_text = str(turn_row["content"])
+                if bool(getattr(companion_cfg, "tool_turn_format_enabled", False)):
+                    from companion.memory.format_failures import strip_literal_control_markup_for_display
+
+                    replay_text, _ = strip_literal_control_markup_for_display(replay_text)
                 if bool(getattr(companion_cfg, "em_dash_strip_enabled", False)):
                     from companion.engine.em_dash import maybe_strip_em_dashes
 
@@ -2180,18 +2184,30 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                             html.escape("system error | format fallback (excluded from history & diary)"),
                         )
                         continue
-                    if bool(getattr(companion_cfg, "em_dash_strip_enabled", False)):
-                        final_content = str(ev.data.get("content") or "")
-                        if final_content:
+                    final_content = str(ev.data.get("content") or "")
+                    if final_content:
+                        display_final = final_content
+                        needs_display_replay = False
+                        if bool(getattr(companion_cfg, "tool_turn_format_enabled", False)):
+                            from companion.memory.format_failures import strip_literal_control_markup_for_display
+
+                            cleaned_ctrl, ctrl_det = strip_literal_control_markup_for_display(display_final)
+                            if ctrl_det.get("detected") and cleaned_ctrl != display_final:
+                                display_final = cleaned_ctrl
+                                needs_display_replay = True
+                        if bool(getattr(companion_cfg, "em_dash_strip_enabled", False)):
                             from companion.engine.em_dash import strip_em_dashes
 
-                            stripped_final, strip_stats = strip_em_dashes(final_content)
+                            stripped_final, strip_stats = strip_em_dashes(display_final)
                             if int(strip_stats.get("stripped_count") or 0) > 0:
-                                yield format_sse_event("replay_reset", "1")
-                                yield format_sse_event(
-                                    "token",
-                                    _format_token_chunk_html(stripped_final),
-                                )
+                                display_final = stripped_final
+                                needs_display_replay = True
+                        if needs_display_replay:
+                            yield format_sse_event("replay_reset", "1")
+                            yield format_sse_event(
+                                "token",
+                                _format_token_chunk_html(display_final),
+                            )
                     done_tool_calls = ev.data.get("tool_calls") or []
                     if done_tool_calls:
                         final_shadow_html = _render_shadow_partial(
