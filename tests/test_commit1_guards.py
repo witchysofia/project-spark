@@ -124,7 +124,15 @@ class TestConfigLoaders:
 
     def test_models_config_loads_tiers_and_enforces_background_policy(self) -> None:
         models = load_models_config()
-        assert set(models.tiers.keys()) == {"cheap", "premium", "local", "local-unbound"}
+        assert set(models.tiers.keys()) == {
+            "cheap",
+            "premium",
+            "local",
+            "local-unbound",
+            "live",
+        }
+        assert models.tiers["live"].provider == "gemini_live"
+        assert models.tiers["live"].supports_live_audio is True
         assert models.tiers["local-unbound"].model == "gemma4-e4b-heretic-32k"
         assert models.tiers["local-unbound"].max_tokens == 4096
         assert models.tiers["local-unbound"].supports_vision is False
