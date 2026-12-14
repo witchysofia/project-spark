@@ -1794,6 +1794,12 @@ def should_autostart_pulse(
         "yes",
     ):
         return False
+    if str(environ.get("COMPANION_AUTOSTART_PULSE", "")).strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    ):
+        return True
     if "runserver" not in args:
         return False
     if "--noreload" in args:
