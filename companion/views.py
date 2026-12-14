@@ -108,7 +108,7 @@ from companion.engine.mailbox_loop import run_mailbox_cycle
 from companion.engine.permanence import run_permanence_cycle
 from companion.engine.reflection import run_self_reflection
 from companion.engine.session_titles import maybe_spawn_session_title_thread
-from companion.engine.sse import format_sse_event
+from companion.engine.sse import AsyncSafeStreamingHttpResponse, format_sse_event
 from companion.engine.thinking_buffer import (
     append_thinking_chunk,
     finish_thinking_turn,
@@ -688,7 +688,7 @@ def menu_status_stream_view(request: HttpRequest) -> StreamingHttpResponse:
             except GeneratorExit:
                 return
 
-    resp = StreamingHttpResponse(_event_stream(), content_type="text/event-stream")
+    resp = AsyncSafeStreamingHttpResponse(_event_stream(), content_type="text/event-stream")
     resp["Cache-Control"] = "no-cache"
     resp["X-Accel-Buffering"] = "no"
     return resp
@@ -1725,7 +1725,7 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
             from companion.engine.typing_state import is_dispatch_superseded
 
             if speaker.is_typing_cadence_eligible and is_dispatch_superseded(ent_slug, turn_id):
-                resp = StreamingHttpResponse(
+                resp = AsyncSafeStreamingHttpResponse(
                     iter([format_sse_event("done", '<span data-turn-status="superseded"></span>')]),
                     content_type="text/event-stream",
                 )
@@ -2283,7 +2283,7 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
             if track_thinking:
                 finish_thinking_turn(turn_id)
 
-    response = StreamingHttpResponse(_event_stream(), content_type="text/event-stream")
+    response = AsyncSafeStreamingHttpResponse(_event_stream(), content_type="text/event-stream")
     response["Cache-Control"] = "no-cache"
     response["X-Accel-Buffering"] = "no"
     return response
