@@ -303,8 +303,7 @@
           if (m.type === "playback_rms") {
             playbackIsActive = Boolean(m.playing);
             if (playbackIsActive) {
-              var mouthOpen = m.rms > 0.015;
-              renderTalkingPortrait(!mouthOpen, mouthOpen);
+              renderTalkingPortrait(false, true);
             }
           } else if (m.type === "playback_drained") {
             playbackIsActive = false;

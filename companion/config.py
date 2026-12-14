@@ -187,6 +187,7 @@ class CompanionSettings:
     live_max_call_minutes: int = 60
     live_compression_trigger_tokens: int = 32000
     live_compression_target_tokens: int = 16000
+    live_input_language_codes: tuple[str, ...] = ("pt-BR", "en-US")
     slug: str = ""
     theme: dict[str, str] = field(default_factory=dict)
     message_portrait_crop: dict[str, int | float] = field(
@@ -623,6 +624,13 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
             "companion.json 'live_compression_target_tokens' must be between 2048 and live_compression_trigger_tokens"
         )
 
+    raw_live_langs = raw.get("live_input_language_codes", ["pt-BR", "en-US"])
+    if raw_live_langs is None:
+        raw_live_langs = []
+    if not isinstance(raw_live_langs, list) or not all(isinstance(x, str) for x in raw_live_langs):
+        raise ConfigError("companion.json 'live_input_language_codes' must be a list of BCP-47 strings")
+    live_input_language_codes = tuple(x.strip() for x in raw_live_langs if x.strip())
+
     from companion.entities import validate_theme_dict
 
     try:
@@ -708,6 +716,7 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         live_max_call_minutes=live_max_call_minutes,
         live_compression_trigger_tokens=live_compression_trigger_tokens,
         live_compression_target_tokens=live_compression_target_tokens,
+        live_input_language_codes=live_input_language_codes,
         slug=slug,
         theme=theme,
         message_portrait_crop=message_portrait_crop,

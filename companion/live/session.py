@@ -395,13 +395,16 @@ class LiveVoiceSession:
                 "thinkingLevel": self.thinking_level,
             },
         }
+        lang_codes = list(getattr(self.companion_cfg, "live_input_language_codes", ()) or ())
         setup: dict[str, Any] = {
             "model": _normalize_live_model_name(self.live_tier.model),
             "generationConfig": gen_cfg,
             "systemInstruction": {
                 "parts": [{"text": self._system_instruction}],
             },
-            "inputAudioTranscription": {},
+            "inputAudioTranscription": (
+                {"languageCodes": lang_codes} if lang_codes else {}
+            ),
             "outputAudioTranscription": {},
             "contextWindowCompression": {
                 "triggerTokens": str(int(self.companion_cfg.live_compression_trigger_tokens)),
