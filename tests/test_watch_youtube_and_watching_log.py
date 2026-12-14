@@ -28,6 +28,13 @@ from companion.tools.youtube import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_live_youtube_cascade_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep legacy single-key YouTube tests isolated from live `.env` cascade keys."""
+    monkeypatch.delenv("GEMINI_API_KEY_FREE", raising=False)
+    monkeypatch.delenv("GEMINI_API_KEY_PAID", raising=False)
+
+
 def test_parse_youtube_url_and_offsets_strict_validation() -> None:
     assert parse_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s") == (
         "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
