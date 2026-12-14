@@ -27,6 +27,7 @@ import base64
 import datetime as dt
 import json
 import logging
+import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -325,7 +326,12 @@ class LiveVoiceSession:
                 locks_con,
                 self._lock_key,
                 stale_after_s=120.0,
-                owner_meta={"kind": "gemini_live", "call_id": self.call_id},
+                owner_meta={
+                    "kind": "gemini_live",
+                    "call_id": self.call_id,
+                    "pid": os.getpid(),
+                },
+                reclaim_if_dead_pid=True,
             )
         finally:
             locks_con.close()
@@ -1396,9 +1402,12 @@ class LiveVoiceSession:
                     task.cancel()
             if self._lock_acquired:
                 try:
-                    await asyncio.to_thread(self._release_session_lock_sync)
+                    # Synchronous 1ms SQLite delete so asyncio.CancelledError on abrupt WS
+                    # disconnect can never abort lock cleanup and leave a stale 409 lock.
+                    self._release_session_lock_sync()
                 except Exception:
                     _logger.warning("Failed to release live session lock", exc_info=True)
+                self._lock_acquired = False
 
 
 async def run_live_voice_session(**kwargs: Any) -> None:

@@ -372,3 +372,54 @@ def test_live_session_tool_excerpt_barge_in_provenance_telemetry_and_lazy_voice_
     # 6. Abrupt hang-up without call_close recorded honestly as host_ended_without_close
     ended_msg = [j for j in out_jsons if j.get("type") == "call_ended"][0]
     assert ended_msg["call_close_status"] == "host_ended_without_close"
+
+
+def test_live_session_releases_lock_even_when_cancelled_abruptly(tmp_path: Path):
+    import sqlite3
+
+    cfg_dir, data_dir, rates_path, session_id, speaker, models_cfg, comp_cfg, now = (
+        _setup_live_env(tmp_path)
+    )
+    upstream = FakeUpstreamWS([{"setupComplete": {}}])
+    started_listening = asyncio.Event()
+
+    async def receive():
+        await asyncio.sleep(60)
+        return {"type": "websocket.disconnect", "code": 1000}
+
+    async def send(msg: dict[str, Any]):
+        if msg.get("text"):
+            parsed = json.loads(msg["text"])
+            if parsed.get("type") == "status" and parsed.get("state") == "listening":
+                started_listening.set()
+
+    session = LiveVoiceSession(
+        receive=receive,
+        send=send,
+        session_id=session_id,
+        speaker=speaker,
+        models_cfg=models_cfg,
+        companion_cfg=comp_cfg,
+        live_tier=models_cfg.get_live_tier(),
+        data_dir=data_dir,
+        config_dir=cfg_dir,
+        upstream_connect=lambda url, hdrs: upstream,
+        now_fn=lambda: now,
+        rates_path=rates_path,
+    )
+
+    async def _run_and_cancel():
+        task = asyncio.create_task(session.run())
+        await asyncio.wait_for(started_listening.wait(), timeout=5.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run_and_cancel())
+
+    con = sqlite3.connect(data_dir / "db" / "locks.sqlite")
+    try:
+        rows = con.execute("SELECT key FROM active_locks").fetchall()
+    finally:
+        con.close()
+    assert rows == []
