@@ -44,8 +44,8 @@ LIVE_EXCLUDED_TOOLS: frozenset[str] = frozenset(
     }
 )
 
-# Tools that execute silently without interrupting/triggering an extra spoken reply.
-LIVE_SILENT_TOOLS: frozenset[str] = frozenset({"set_turn_emotion"})
+# Tools that execute silently without triggering a redundant follow-up spoken turn.
+LIVE_SILENT_TOOLS: frozenset[str] = frozenset({"set_turn_emotion", "call_open", "call_close"})
 
 # Tools whose raw outputs must never have prose excerpted into turns.sqlite.
 _EXCERPT_REDACTED_TOOLS: frozenset[str] = frozenset({"write_diary", "read_diary"})

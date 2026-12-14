@@ -50,7 +50,9 @@
     var ws = null;
     var audioCtx = null;
     var micStream = null;
+    var micSourceNode = null;
     var captureNode = null;
+    var silentSinkNode = null;
     var playbackNode = null;
     var timerInterval = null;
     var callStartMs = 0;
@@ -193,6 +195,14 @@
         try { captureNode.disconnect(); } catch (_e) {}
         captureNode = null;
       }
+      if (micSourceNode) {
+        try { micSourceNode.disconnect(); } catch (_e) {}
+        micSourceNode = null;
+      }
+      if (silentSinkNode) {
+        try { silentSinkNode.disconnect(); } catch (_e) {}
+        silentSinkNode = null;
+      }
       if (playbackNode) {
         try { playbackNode.disconnect(); } catch (_e) {}
         playbackNode = null;
@@ -256,15 +266,25 @@
           },
         });
         audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-        await audioCtx.audioWorklet.addModule("/static/js/live_audio_worklet.js");
+        if (audioCtx.state === "suspended") {
+          await audioCtx.resume();
+        }
+        await audioCtx.audioWorklet.addModule("/static/js/live_audio_worklet.js?v=2");
 
-        var srcNode = audioCtx.createMediaStreamSource(micStream);
+        micSourceNode = audioCtx.createMediaStreamSource(micStream);
         captureNode = new AudioWorkletNode(audioCtx, "live-capture-processor", {
           processorOptions: { silenceGate: defaultSilenceGate },
         });
+        // Route captureNode through a zero-gain sink into destination so Chromium's
+        // audio graph actively pulls LiveCaptureProcessor.process() without echo.
+        silentSinkNode = audioCtx.createGain();
+        silentSinkNode.gain.value = 0;
+        micSourceNode.connect(captureNode);
+        captureNode.connect(silentSinkNode);
+        silentSinkNode.connect(audioCtx.destination);
+
         playbackNode = new AudioWorkletNode(audioCtx, "live-playback-processor");
         playbackNode.connect(audioCtx.destination);
-        srcNode.connect(captureNode);
 
         captureNode.port.onmessage = function (ev) {
           var m = ev.data || {};

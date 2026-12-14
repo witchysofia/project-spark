@@ -1146,9 +1146,10 @@ class LiveVoiceSession:
                     await self._send_upstream_json(
                         {
                             "realtimeInput": {
-                                "mediaChunks": [
-                                    {"mimeType": "audio/pcm;rate=16000", "data": b64}
-                                ]
+                                "audio": {
+                                    "mimeType": "audio/pcm;rate=16000",
+                                    "data": b64,
+                                }
                             }
                         }
                     )

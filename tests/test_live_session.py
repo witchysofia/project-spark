@@ -267,8 +267,11 @@ def test_live_session_tool_excerpt_barge_in_provenance_telemetry_and_lazy_voice_
                             ),
                         }
                     )
-            # After Turn 1 finalizes, simulate Turn 2 voice barge-in + toolCallCancellation -> hang_up
+            # After Turn 1 finalizes, simulate browser binary PCM audio + Turn 2 barge-in + toolCallCancellation -> hang_up
             elif parsed.get("type") == "turn_finalized" and not parsed.get("interrupted"):
+                await browser_in.put(
+                    {"type": "websocket.receive", "bytes": b"\x10\x00\x20\x00"}
+                )
                 upstream.push(
                     {
                         "serverContent": {
@@ -311,6 +314,16 @@ def test_live_session_tool_excerpt_barge_in_provenance_telemetry_and_lazy_voice_
     assert "contextWindowCompression" in setup_msg
     assert "inputAudioTranscription" in setup_msg
     assert "outputAudioTranscription" in setup_msg
+
+    # 1b. Binary mic PCM forwarded using active `realtimeInput.audio` (NOT deprecated mediaChunks)
+    audio_msgs = [
+        p["realtimeInput"]["audio"]
+        for p in upstream.sent_payloads
+        if isinstance(p.get("realtimeInput"), dict) and "audio" in p["realtimeInput"]
+    ]
+    assert len(audio_msgs) >= 1
+    assert audio_msgs[0]["mimeType"] == "audio/pcm;rate=16000"
+    assert base64.b64decode(audio_msgs[0]["data"]) == b"\x10\x00\x20\x00"
 
     # 2. Browser received binary PCM audio + audio_clear on barge-in + usage_update
     assert any(m.get("bytes") for m in browser_out)
