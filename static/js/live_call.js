@@ -35,13 +35,13 @@
     var captionEl = document.getElementById("live-call-caption");
     var muteBtn = document.getElementById("live-mute-btn");
     var pttBtn = document.getElementById("live-ptt-btn");
-    var wrapupBtn = document.getElementById("live-wrapup-btn");
     var endBtn = document.getElementById("live-end-call-btn");
     var textForm = document.getElementById("live-text-form");
     var textInput = document.getElementById("live-text-input");
 
     var wsPath = startBtn.getAttribute("data-live-ws-path") || "";
     var portraitBase = startBtn.getAttribute("data-portrait-base-url") || "/static/portraits/";
+    var portraitScale = startBtn.getAttribute("data-portrait-scale") || "1";
     var companionName = startBtn.getAttribute("data-companion-name") || "Companion";
     var speakerName = startBtn.getAttribute("data-speaker-name") || "You";
     var defaultSilenceGate = startBtn.getAttribute("data-silence-gate") !== "0";
@@ -55,6 +55,7 @@
     var silentSinkNode = null;
     var playbackNode = null;
     var timerInterval = null;
+    var drainTimeout = null;
     var callStartMs = 0;
 
     var muted = false;
@@ -77,9 +78,10 @@
       var src = portraitBase + safeState + ".png";
       var fallback = portraitBase + "neutral.png";
       portraitStage.innerHTML =
-        '<div class="portrait-frame" data-portrait-state="' + escapeHtml(safeState) + '">' +
-        '<img class="portrait-img" src="' + escapeHtml(src) + '" alt="' + escapeHtml(companionName + " — " + safeState) + '" onerror="this.onerror=null;this.src=\'' + escapeHtml(fallback) + '\'">' +
-        "</div>";
+        '<div class="portrait-frame" style="--portrait-scale: ' + escapeHtml(portraitScale) + ';" data-portrait-state="' + escapeHtml(safeState) + '">' +
+        '<img class="portrait-img" src="' + escapeHtml(src) + '" alt="' + escapeHtml(companionName + " — " + safeState) + '" width="256" height="256" onerror="this.onerror=null;this.src=\'' + escapeHtml(fallback) + '\'">' +
+        "</div>" +
+        '<div class="portrait-meta"><span class="portrait-name">' + escapeHtml(companionName) + '</span><span class="portrait-state-label">' + escapeHtml(safeState.replace(/_/g, " ")) + "</span></div>";
     }
 
     function renderTalkingPortrait(paused, speakingGlow) {
@@ -90,10 +92,11 @@
         var t2 = portraitBase + "talking_2.png";
         var fallback = portraitBase + "neutral.png";
         portraitStage.innerHTML =
-          '<div class="portrait-frame is-talking' + (paused ? " is-talking-paused" : "") + (speakingGlow ? " is-live-speaking" : "") + '" data-portrait-state="talking">' +
-          '<img class="portrait-img portrait-talk-frame-1" src="' + escapeHtml(t1) + '" alt="' + escapeHtml(companionName + " — talking") + '" onerror="this.onerror=null;this.src=\'' + escapeHtml(fallback) + '\'">' +
-          '<img class="portrait-img portrait-talk-frame-2" src="' + escapeHtml(t2) + '" alt="" aria-hidden="true" onerror="this.onerror=null;this.src=\'' + escapeHtml(fallback) + '\'">' +
-          "</div>";
+          '<div class="portrait-frame is-talking' + (paused ? " is-talking-paused" : "") + (speakingGlow ? " is-live-speaking" : "") + '" style="--portrait-scale: ' + escapeHtml(portraitScale) + ';" data-portrait-state="talking">' +
+          '<img class="portrait-img portrait-talk-frame portrait-talk-frame-1" src="' + escapeHtml(t1) + '" alt="' + escapeHtml(companionName + " — talking") + '" width="256" height="256" onerror="this.onerror=null;this.src=\'' + escapeHtml(fallback) + '\'">' +
+          '<img class="portrait-img portrait-talk-frame portrait-talk-frame-2" src="' + escapeHtml(t2) + '" alt="" aria-hidden="true" width="256" height="256" onerror="this.onerror=null;this.src=\'' + escapeHtml(fallback) + '\'">' +
+          "</div>" +
+          '<div class="portrait-meta"><span class="portrait-name">' + escapeHtml(companionName) + '</span><span class="portrait-state-label">talking</span></div>';
         currentPortraitState = "talking";
         return;
       }
@@ -181,6 +184,10 @@
       if (timerInterval) {
         clearInterval(timerInterval);
         timerInterval = null;
+      }
+      if (drainTimeout) {
+        clearTimeout(drainTimeout);
+        drainTimeout = null;
       }
       if (sendHangup && ws && ws.readyState === WebSocket.OPEN) {
         try {
@@ -303,16 +310,25 @@
           if (m.type === "playback_rms") {
             playbackIsActive = Boolean(m.playing);
             if (playbackIsActive) {
+              if (drainTimeout) {
+                clearTimeout(drainTimeout);
+                drainTimeout = null;
+              }
               renderTalkingPortrait(false, true);
             }
           } else if (m.type === "playback_drained") {
             playbackIsActive = false;
-            if (pendingEmotionAfterDrain) {
-              renderStaticPortrait(pendingEmotionAfterDrain);
-              pendingEmotionAfterDrain = null;
-            } else if (currentPortraitState === "talking") {
-              renderTalkingPortrait(true, false);
-            }
+            if (drainTimeout) clearTimeout(drainTimeout);
+            drainTimeout = setTimeout(function () {
+              drainTimeout = null;
+              if (playbackIsActive) return;
+              if (pendingEmotionAfterDrain) {
+                renderStaticPortrait(pendingEmotionAfterDrain);
+                pendingEmotionAfterDrain = null;
+              } else if (currentPortraitState === "talking") {
+                renderTalkingPortrait(true, false);
+              }
+            }, 180);
           }
         };
 
@@ -442,15 +458,6 @@
         setStatePill("Listening", "is-listening");
       }
     });
-
-    if (wrapupBtn) {
-      wrapupBtn.addEventListener("click", function () {
-        if (ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "wrap_up" }));
-          setStatePill("Wrapping up…", "is-thinking");
-        }
-      });
-    }
 
     if (endBtn) {
       endBtn.addEventListener("click", function () {

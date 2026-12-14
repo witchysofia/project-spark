@@ -20,7 +20,7 @@
   {% endfor %}
   <script src="{% static 'js/htmx.min.js' %}" defer></script>
   <script src="{% static 'js/sse.js' %}" defer></script>
-  <script src="{% static 'js/live_call.js' %}?v=3" defer></script>
+  <script src="{% static 'js/live_call.js' %}?v=4" defer></script>
 </head>
 <body class="{% if is_light_theme %}is-light-theme{% endif %}{% if mobile_sticky_portrait %} is-sticky-mobile-portrait{% endif %}" data-typewriter-enabled="{% if typewriter_enabled %}1{% else %}0{% endif %}" hx-headers='{"X-CSRFToken": "{{ csrf_token }}"}'>
   {% block content %}{% endblock %}

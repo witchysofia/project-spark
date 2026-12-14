@@ -70,8 +70,7 @@
             <div class="live-mic-meter" aria-hidden="true"><div id="live-mic-meter-fill" class="live-mic-meter-fill"></div></div>
             <button type="button" id="live-mute-btn" class="btn btn-small" aria-pressed="false">Mute</button>
             <button type="button" id="live-ptt-btn" class="btn btn-small" aria-pressed="false" title="Toggle Push-to-Talk (hold Space to speak)">PTT: Off</button>
-            <button type="button" id="live-wrapup-btn" class="btn btn-small" title="Cue resident for a brief goodbye &amp; call_close note">Wrap up</button>
-            <button type="button" id="live-end-call-btn" class="btn btn-small btn-call-end" title="Hang up immediately">End Call</button>
+            <button type="button" id="live-end-call-btn" class="btn btn-small btn-call-end" title="End call immediately">End Call</button>
           </div>
         </div>
         <div id="live-call-caption" class="live-call-caption" aria-live="polite" hidden></div>
@@ -318,6 +317,7 @@
               class="btn btn-small btn-call-start"
               data-live-ws-path="{{ live_ws_path }}"
               data-portrait-base-url="{{ live_portrait_base_url }}"
+              data-portrait-scale="{{ portrait_scale|default:1 }}"
               data-companion-name="{{ companion_name }}"
               data-speaker-name="{{ speaker_display_name }}"
               data-silence-gate="{% if live_client_silence_gate %}1{% else %}0{% endif %}"
@@ -389,8 +389,7 @@
             <div class="live-mic-meter" aria-hidden="true"><div id="live-mic-meter-fill" class="live-mic-meter-fill"></div></div>
             <button type="button" id="live-mute-btn" class="btn btn-small" aria-pressed="false">Mute</button>
             <button type="button" id="live-ptt-btn" class="btn btn-small" aria-pressed="false" title="Toggle Push-to-Talk (hold Space to speak)">PTT: Off</button>
-            <button type="button" id="live-wrapup-btn" class="btn btn-small" title="Cue resident for a brief goodbye &amp; call_close note">Wrap up</button>
-            <button type="button" id="live-end-call-btn" class="btn btn-small btn-call-end" title="Hang up immediately">End Call</button>
+            <button type="button" id="live-end-call-btn" class="btn btn-small btn-call-end" title="End call immediately">End Call</button>
           </div>
         </div>
         <div id="live-call-caption" class="live-call-caption" aria-live="polite" hidden></div>

@@ -117,7 +117,7 @@ def test_chat_template_gates_start_call_button_to_primary_user_only():
     assert 'id="live-call-bar"' in primary_html
     assert 'id="live-text-input"' in primary_html
     assert 'id="live-end-call-btn"' in primary_html
-    assert 'id="live-wrapup-btn"' in primary_html
+    assert 'id="live-wrapup-btn"' not in primary_html
     assert 'value="live"' not in primary_html
 
     guest_html = render_to_string(
