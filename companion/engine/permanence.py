@@ -1486,7 +1486,64 @@ def run_permanence_cycle(
             }
             if round_is_video:
                 complete_kwargs["include_thoughts"] = True
-            res = llm.complete(active_tier, **complete_kwargs)
+
+            round_billing_tier = ""
+            if round_is_video and active_tier.provider == "gemini":
+                from dataclasses import replace as _dc_replace
+
+                from companion.llm.client import LLMError
+                from companion.tools.youtube import (
+                    is_gemini_quota_exhausted_error,
+                    resolve_youtube_gemini_api_keys,
+                )
+
+                vid_cascade = resolve_youtube_gemini_api_keys(
+                    fallback_env=active_tier.api_key_env
+                )
+                if not vid_cascade:
+                    vid_cascade = [("paid", active_tier.api_key_env, "")]
+                res = None
+                for c_idx, (c_tier_name, c_env, _c_key) in enumerate(vid_cascade):
+                    round_billing_tier = c_tier_name
+                    call_tier = (
+                        _dc_replace(active_tier, api_key_env=c_env)
+                        if c_env and c_env != active_tier.api_key_env
+                        else active_tier
+                    )
+                    try:
+                        res = llm.complete(call_tier, **complete_kwargs)
+                        break
+                    except LLMError as exc:
+                        http_st = int(getattr(exc, "status_code", 0) or 0)
+                        raw_b = str(getattr(exc, "response_body", "") or str(exc))
+                        if (
+                            c_tier_name == "free"
+                            and (c_idx + 1) < len(vid_cascade)
+                            and is_gemini_quota_exhausted_error(
+                                status_code=http_st, body=raw_b
+                            )
+                        ):
+                            log_companion_event(
+                                category="youtube",
+                                level="info",
+                                message=(
+                                    f"[watch_youtube] Free Tier quota reached "
+                                    f"(HTTP {http_st}), falling back to Paid Tier (permanence)"
+                                ),
+                                detail={
+                                    "cycle_id": cycle_id,
+                                    "http_status": http_st,
+                                    "from_billing_tier": "free",
+                                    "to_billing_tier": "paid",
+                                },
+                                logs_dir=effective_logs,
+                                now_utc=clock_fn(),
+                            )
+                            continue
+                        raise
+                assert res is not None
+            else:
+                res = llm.complete(active_tier, **complete_kwargs)
             from companion.memory.cache_telemetry import record_completion_cache_telemetry
 
             record_completion_cache_telemetry(
@@ -1494,6 +1551,7 @@ def run_permanence_cycle(
                 operation="watch_youtube" if round_is_video else "permanence",
                 tier=active_tier,
                 round_index=round_idx,
+                billing_tier=round_billing_tier if round_is_video else "",
                 stats_dir=effective_stats,
                 now_utc=clock_fn(),
             )

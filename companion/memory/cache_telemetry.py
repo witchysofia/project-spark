@@ -155,6 +155,7 @@ def record_cache_telemetry_event(
     audio_output_tokens: int | None = None,
     call_id: str = "",
     call_duration_s: float | None = None,
+    billing_tier: str = "",
     stats_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -224,6 +225,9 @@ def record_cache_telemetry_event(
         record["call_id"] = str(call_id).strip()
     if call_duration_s is not None:
         record["call_duration_s"] = round(max(0.0, float(call_duration_s)), 2)
+    clean_billing_tier = str(billing_tier or "").strip().lower()
+    if clean_billing_tier in ("free", "paid"):
+        record["billing_tier"] = clean_billing_tier
 
     log_path = resolve_cache_telemetry_path(stats_dir)
     line = json.dumps(record, ensure_ascii=False) + "\n"
@@ -244,6 +248,7 @@ def record_completion_cache_telemetry(
     session_turn_index: int = 0,
     round_index: int = 0,
     layout_version: str = "background",
+    billing_tier: str = "",
     stats_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any] | None:
@@ -271,6 +276,7 @@ def record_completion_cache_telemetry(
             ),
             layout_version=layout_version,
             operation=operation,
+            billing_tier=billing_tier,
             stats_dir=stats_dir,
             now_utc=now_utc,
         )

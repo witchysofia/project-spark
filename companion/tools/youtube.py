@@ -62,6 +62,51 @@ from companion.security.untrusted import (
 DEFAULT_YOUTUBE_MODEL = "gemini-3.8-flash"
 DEFAULT_GEMINI_API_ROOT = "https://generativelanguage.googleapis.com/v1beta"
 DEFAULT_GEMINI_API_KEY_ENV = "GEMINI_API_KEY"
+GEMINI_API_KEY_FREE_ENV = "GEMINI_API_KEY_FREE"
+GEMINI_API_KEY_PAID_ENV = "GEMINI_API_KEY_PAID"
+
+
+def resolve_youtube_gemini_api_keys(
+    *,
+    fallback_env: str = DEFAULT_GEMINI_API_KEY_ENV,
+) -> list[tuple[str, str, str]]:
+    """Return ordered `(billing_tier, env_var_name, api_key)` cascade for YouTube Gemini calls.
+
+    1. `GEMINI_API_KEY_FREE` -> `("free", "GEMINI_API_KEY_FREE", key)` when set.
+    2. `GEMINI_API_KEY_PAID` -> `("paid", "GEMINI_API_KEY_PAID", key)` when set;
+       otherwise falls back to `fallback_env` (e.g. `GEMINI_API_KEY`) as `"paid"`
+       for backward compatibility with single-key deployments and unit tests.
+    """
+    import os as _os
+
+    cascade: list[tuple[str, str, str]] = []
+    free_key = _os.environ.get(GEMINI_API_KEY_FREE_ENV, "").strip()
+    if free_key:
+        cascade.append(("free", GEMINI_API_KEY_FREE_ENV, free_key))
+
+    paid_key = _os.environ.get(GEMINI_API_KEY_PAID_ENV, "").strip()
+    if paid_key:
+        cascade.append(("paid", GEMINI_API_KEY_PAID_ENV, paid_key))
+    elif fallback_env:
+        fb_key = _os.environ.get(fallback_env, "").strip()
+        if fb_key:
+            cascade.append(("paid", fallback_env, fb_key))
+    return cascade
+
+
+def is_gemini_quota_exhausted_error(
+    *,
+    status_code: int | None = None,
+    body: str = "",
+) -> bool:
+    """Return True strictly for quota / rate-limit errors (`429` or `RESOURCE_EXHAUSTED`).
+
+    Other errors (400 invalid URL, 401/403 auth/private video, 404, 500) return False so
+    they propagate immediately without spending tokens on the paid key.
+    """
+    if status_code == 429:
+        return True
+    return "resource_exhausted" in str(body or "").lower()
 DEFAULT_YOUTUBE_TIMEOUT_SECONDS = 120.0
 DEFAULT_YOUTUBE_MAX_CALLS_PER_TURN = 2
 DEFAULT_DIRECT_YOUTUBE_MAX_CALLS_PER_TURN = 1
@@ -449,8 +494,8 @@ def secondhand_youtube_summary(
         }
 
     target = resolve_youtube_gemini_target(models_cfg)
-    api_key = target.resolve_api_key()
-    if not api_key:
+    key_cascade = resolve_youtube_gemini_api_keys(fallback_env=target.api_key_env)
+    if not key_cascade:
         return {
             "ok": False,
             "status": "error",
@@ -458,7 +503,8 @@ def secondhand_youtube_summary(
             "url": canonical_url,
             "video_id": video_id,
             "error": (
-                f"Gemini API key environment variable {target.api_key_env!r} is not set; "
+                f"Gemini API key environment variables ({GEMINI_API_KEY_FREE_ENV!r}, "
+                f"{GEMINI_API_KEY_PAID_ENV!r}, or {target.api_key_env!r}) are not set; "
                 "cannot run watch_youtube."
             ),
         }
@@ -478,10 +524,6 @@ def secondhand_youtube_summary(
         if end_parsed is not None:
             clip_window["end_offset"] = end_parsed[1]
 
-    headers = {
-        "Content-Type": "application/json",
-        "x-goog-api-key": api_key,
-    }
     if eff_mode == "agentic":
         endpoint_url = f"{target.api_root}/interactions"
         payload: dict[str, Any] = {
@@ -531,14 +573,56 @@ def secondhand_youtube_summary(
 
     should_close = http_client is None
     client = http_client if http_client is not None else httpx.Client(timeout=float(timeout_seconds))
+    resp: Any = None
+    used_billing_tier = key_cascade[0][0]
+    fell_back_to_paid = False
     try:
-        resp = client.post(endpoint_url, headers=headers, json=payload)
+        for idx, (attempt_tier, _env_name, attempt_key) in enumerate(key_cascade):
+            used_billing_tier = attempt_tier
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": attempt_key,
+            }
+            resp = client.post(endpoint_url, headers=headers, json=payload)
+            if (
+                resp.status_code >= 400
+                and attempt_tier == "free"
+                and (idx + 1) < len(key_cascade)
+                and is_gemini_quota_exhausted_error(
+                    status_code=resp.status_code, body=resp.text
+                )
+            ):
+                fell_back_to_paid = True
+                log_companion_event(
+                    category="youtube",
+                    level="info",
+                    message=(
+                        f"[watch_youtube] Free Tier quota reached (HTTP {resp.status_code}), "
+                        f"falling back to Paid Tier for {video_id}"
+                    ),
+                    detail={
+                        "video_id": video_id,
+                        "mode": eff_mode,
+                        "status_code": resp.status_code,
+                        "from_billing_tier": "free",
+                        "to_billing_tier": "paid",
+                    },
+                    logs_dir=logs_dir,
+                    now_utc=ts_dt,
+                )
+                continue
+            break
     except httpx.HTTPError as exc:
         log_companion_event(
             category="youtube",
             level="warning",
             message=f"watch_youtube network error for {video_id}: {redact_secrets(str(exc))[:200]}",
-            detail={"video_id": video_id, "mode": eff_mode, "endpoint": endpoint_url},
+            detail={
+                "video_id": video_id,
+                "mode": eff_mode,
+                "endpoint": endpoint_url,
+                "billing_tier": used_billing_tier,
+            },
             logs_dir=logs_dir,
             now_utc=ts_dt,
         )
@@ -546,6 +630,7 @@ def secondhand_youtube_summary(
             "ok": False,
             "status": "error",
             "error_code": "network_error",
+            "billing_tier": used_billing_tier,
             "url": canonical_url,
             "video_id": video_id,
             "error": f"watch_youtube HTTP request failed: {redact_secrets(str(exc))[:240]}",
@@ -559,12 +644,17 @@ def secondhand_youtube_summary(
         log_companion_event(
             category="youtube",
             level="warning",
-            message=f"watch_youtube failed ({err_code}, HTTP {resp.status_code}) for {video_id}",
+            message=(
+                f"watch_youtube failed ({err_code}, HTTP {resp.status_code}, "
+                f"billing_tier={used_billing_tier}) for {video_id}"
+            ),
             detail={
                 "video_id": video_id,
                 "mode": eff_mode,
                 "status_code": resp.status_code,
                 "error_code": err_code,
+                "billing_tier": used_billing_tier,
+                "free_tier_fallback": fell_back_to_paid,
             },
             logs_dir=logs_dir,
             now_utc=ts_dt,
@@ -574,6 +664,8 @@ def secondhand_youtube_summary(
             "status": "error",
             "error_code": err_code,
             "http_status": resp.status_code,
+            "billing_tier": used_billing_tier,
+            "free_tier_fallback": fell_back_to_paid,
             "url": canonical_url,
             "video_id": video_id,
             "error": err_msg,
@@ -635,6 +727,7 @@ def secondhand_youtube_summary(
             cache_reporting_status="reported_hit" if cached_tok > 0 else "reported_zero_hit",
             layout_version="tool_subcall",
             operation="watch_youtube",
+            billing_tier=used_billing_tier,
             stats_dir=stats_dir,
             now_utc=ts_dt,
         )
@@ -693,6 +786,8 @@ def secondhand_youtube_summary(
                     "media_resolution": req_res if eff_mode == "static" else "agentic",
                     "clip_window": clip_window,
                     "model": target.model,
+                    "billing_tier": used_billing_tier,
+                    "free_tier_fallback": fell_back_to_paid,
                     "input_tokens": in_tok,
                     "output_tokens": out_tok,
                     "thinking_tokens": think_tok,
@@ -734,7 +829,8 @@ def secondhand_youtube_summary(
         category="youtube",
         level="info",
         message=(
-            f"watch_youtube({video_id}, mode={eff_mode}, model={target.model}) "
+            f"watch_youtube({video_id}, mode={eff_mode}, model={target.model}, "
+            f"billing_tier={used_billing_tier}) "
             f"in={in_tok} out={out_tok} think={think_tok}"
         ),
         detail={
@@ -745,6 +841,8 @@ def secondhand_youtube_summary(
             "processing_mode": eff_mode,
             "clip_window": clip_window,
             "model": target.model,
+            "billing_tier": used_billing_tier,
+            "free_tier_fallback": fell_back_to_paid,
             "input_tokens": in_tok,
             "output_tokens": out_tok,
             "thinking_tokens": think_tok,
@@ -762,6 +860,8 @@ def secondhand_youtube_summary(
         "video_id": video_id,
         "question_asked": clean_q,
         "model": target.model,
+        "billing_tier": used_billing_tier,
+        "free_tier_fallback": fell_back_to_paid,
         "processing_mode": eff_mode,
         "clip_window": clip_window,
         "coverage_note": coverage_note,

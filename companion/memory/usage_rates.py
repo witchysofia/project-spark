@@ -477,6 +477,30 @@ def compute_event_cost(
     """Compute 3-bucket token cost using the event's stored `deepseek_peak_window`."""
     raw_win = str(ev.get("deepseek_peak_window") or "off_peak").strip().lower()
     peak_window = "peak" if raw_win == "peak" else "off_peak"
+    billing_tier = str(ev.get("billing_tier") or "").strip().lower()
+
+    if billing_tier == "free":
+        curr = (
+            str(rate.get("currency") or "USD").strip().upper() or "USD"
+            if isinstance(rate, Mapping)
+            else "USD"
+        )
+        return {
+            "priced": True,
+            "currency": curr,
+            "multiplier": 1.0,
+            "peak_window": peak_window,
+            "billing_tier": "free",
+            "uncached_input_cost": 0.0,
+            "audio_input_cost": 0.0,
+            "cached_input_cost": 0.0,
+            "cache_write_cost": 0.0,
+            "output_cost": 0.0,
+            "audio_output_cost": 0.0,
+            "thinking_cost": 0.0,
+            "total_cost": 0.0,
+            "rate_id": "free_tier",
+        }
 
     if rate is None:
         return {

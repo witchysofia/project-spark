@@ -30,7 +30,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -377,6 +377,7 @@ from companion.tools.youtube import (
     SECONDHAND_YOUTUBE_SUMMARY_TOOL_SCHEMA,
     WATCH_YOUTUBE_TOOL_SCHEMA,
     _classify_gemini_youtube_http_error,
+    is_gemini_quota_exhausted_error,
     lookup_watching_entry_for_rewatch,
     make_capture_youtube_frame_tool_handler,
     make_direct_watch_youtube_tool_handler,
@@ -384,6 +385,7 @@ from companion.tools.youtube import (
     make_search_youtube_tool_handler,
     make_secondhand_youtube_summary_tool_handler,
     parse_youtube_url,
+    resolve_youtube_gemini_api_keys,
 )
 
 MAX_TOOL_ROUNDS = 4
@@ -4753,6 +4755,8 @@ def run_turn(
         research_budget_notice_sent = False
         pending_direct_video_round = False
         pending_direct_video_urls: list[str] = []
+        direct_video_key_cascade: list[tuple[str, str, str]] = []
+        direct_video_cascade_idx = 0
         turn_watched_targets: list[dict[str, Any]] = []
         while True:
             research_budget_cap = base_tool_rounds + validation_bonus_rounds
@@ -4857,8 +4861,21 @@ def run_turn(
             if supports_prompt_cache_key and turn_prompt_cache_key:
                 stream_kwargs["prompt_cache_key"] = turn_prompt_cache_key
 
+            round_tier = tier
+            round_billing_tier = ""
+            if pending_direct_video_round and tier.provider == "gemini":
+                if not direct_video_key_cascade:
+                    direct_video_key_cascade = resolve_youtube_gemini_api_keys(
+                        fallback_env=tier.api_key_env
+                    )
+                    direct_video_cascade_idx = 0
+                if direct_video_key_cascade and direct_video_cascade_idx < len(direct_video_key_cascade):
+                    round_billing_tier, env_name, _k = direct_video_key_cascade[direct_video_cascade_idx]
+                    if env_name and env_name != tier.api_key_env:
+                        round_tier = replace(tier, api_key_env=env_name)
+
             try:
-                for chunk in llm.stream_chat(tier, **stream_kwargs):
+                for chunk in llm.stream_chat(round_tier, **stream_kwargs):
                     if chunk.kind == "thought":
                         if chunk.text:
                             round_thought_parts.append(chunk.text)
@@ -4920,6 +4937,37 @@ def run_turn(
                     http_status = int(getattr(exc, "status_code", 0) or 0)
                     raw_body = str(getattr(exc, "response_body", "") or str(exc))
                     low_body = raw_body.lower()
+                    if (
+                        round_billing_tier == "free"
+                        and (direct_video_cascade_idx + 1) < len(direct_video_key_cascade)
+                        and is_gemini_quota_exhausted_error(
+                            status_code=http_status, body=raw_body
+                        )
+                    ):
+                        direct_video_cascade_idx += 1
+                        log_companion_event(
+                            category="youtube",
+                            level="info",
+                            message=(
+                                f"[{turn_id}] [watch_youtube] Free Tier quota reached "
+                                f"(HTTP {http_status}), falling back to Paid Tier"
+                            ),
+                            detail={
+                                "turn_id": turn_id,
+                                "session_id": session_id,
+                                "chip_id": tier.chip_id,
+                                "model": tier.model,
+                                "http_status": http_status,
+                                "from_billing_tier": "free",
+                                "to_billing_tier": "paid",
+                                "urls": list(pending_direct_video_urls),
+                            },
+                            logs_dir=effective_logs_dir,
+                            now_utc=clock_fn(),
+                        )
+                        round_shadow_notes = pre_round_shadow_notes
+                        turn_opened_raw = pre_round_opened_raw
+                        continue
                     is_api_key_auth_err = http_status == 401 or any(
                         tok in low_body
                         for tok in ("api key", "api_key", "key not valid", "invalid key")
@@ -5050,6 +5098,7 @@ def run_turn(
                     prompt_segments=round_segments,
                     layout_version=PROMPT_LAYOUT_VERSION,
                     operation="watch_youtube" if round_had_direct_video else "chat",
+                    billing_tier=round_billing_tier if round_had_direct_video else "",
                     stats_dir=effective_stats_dir,
                     now_utc=round_now_utc,
                 )
@@ -5069,6 +5118,8 @@ def run_turn(
                 pass
 
             if pending_direct_video_round:
+                direct_video_key_cascade = []
+                direct_video_cascade_idx = 0
                 # Ephemeral single-round video guarantee: drop all attached `videos` immediately
                 # after the model has viewed them so follow-up tool rounds never re-bill video tokens!
                 for _m in messages:
@@ -5518,6 +5569,8 @@ def run_turn(
                         }
                     )
                     pending_direct_video_round = True
+                    direct_video_key_cascade = []
+                    direct_video_cascade_idx = 0
                     pending_direct_video_urls = [
                         str(v["file_uri"]) for v in round_inline_videos if v.get("file_uri")
                     ]
