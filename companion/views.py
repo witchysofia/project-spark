@@ -4715,6 +4715,8 @@ def _handle_usage_add_rate_post(request: HttpRequest, *, scope: str) -> HttpResp
             input_cached_per_mtok=request.POST.get("input_cached_per_mtok") or "",
             output_per_mtok=request.POST.get("output_per_mtok") or "",
             input_cache_write_per_mtok=request.POST.get("input_cache_write_per_mtok") or None,
+            audio_input_per_mtok=request.POST.get("audio_input_per_mtok") or None,
+            audio_output_per_mtok=request.POST.get("audio_output_per_mtok") or None,
             peak_multiplier=request.POST.get("peak_multiplier") or "1.0",
             off_peak_multiplier=request.POST.get("off_peak_multiplier") or "1.0",
             note=request.POST.get("note") or "",

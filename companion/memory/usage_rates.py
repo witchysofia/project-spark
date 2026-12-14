@@ -130,6 +130,18 @@ def _normalize_rate_entry(raw: Mapping[str, Any]) -> dict[str, Any] | None:
                 cache_write_raw, field_name="input_cache_write_per_mtok"
             )
         )
+        audio_in_raw = raw.get("audio_input_per_mtok")
+        audio_in = (
+            None
+            if audio_in_raw in (None, "")
+            else _validate_nonneg_float(audio_in_raw, field_name="audio_input_per_mtok")
+        )
+        audio_out_raw = raw.get("audio_output_per_mtok")
+        audio_out = (
+            None
+            if audio_out_raw in (None, "")
+            else _validate_nonneg_float(audio_out_raw, field_name="audio_output_per_mtok")
+        )
         peak_mult = _validate_nonneg_float(
             raw.get("peak_multiplier", 1.0),
             field_name="peak_multiplier",
@@ -154,6 +166,8 @@ def _normalize_rate_entry(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         "input_cached_per_mtok": cached,
         "output_per_mtok": output,
         "input_cache_write_per_mtok": cache_write,
+        "audio_input_per_mtok": audio_in,
+        "audio_output_per_mtok": audio_out,
         "peak_multiplier": peak_mult,
         "off_peak_multiplier": off_peak_mult,
         "note": str(raw.get("note") or "").strip(),
@@ -212,6 +226,8 @@ def append_model_rate_entry(
     recorded_by: str,
     currency: str = "USD",
     input_cache_write_per_mtok: float | str | None = None,
+    audio_input_per_mtok: float | str | None = None,
+    audio_output_per_mtok: float | str | None = None,
     peak_multiplier: float | str = 1.0,
     off_peak_multiplier: float | str = 1.0,
     rates_path: str | Path | None = None,
@@ -257,6 +273,20 @@ def append_model_rate_entry(
             input_cache_write_per_mtok, field_name="input_cache_write_per_mtok"
         )
     )
+    audio_in = (
+        None
+        if audio_input_per_mtok in (None, "")
+        else _validate_nonneg_float(
+            audio_input_per_mtok, field_name="audio_input_per_mtok"
+        )
+    )
+    audio_out = (
+        None
+        if audio_output_per_mtok in (None, "")
+        else _validate_nonneg_float(
+            audio_output_per_mtok, field_name="audio_output_per_mtok"
+        )
+    )
     peak_mult = _validate_nonneg_float(
         peak_multiplier if peak_multiplier not in (None, "") else 1.0,
         field_name="peak_multiplier",
@@ -284,6 +314,8 @@ def append_model_rate_entry(
         "input_cached_per_mtok": cached,
         "output_per_mtok": output,
         "input_cache_write_per_mtok": cache_write,
+        "audio_input_per_mtok": audio_in,
+        "audio_output_per_mtok": audio_out,
         "peak_multiplier": peak_mult,
         "off_peak_multiplier": off_peak_mult,
         "note": clean_note,
@@ -314,6 +346,8 @@ def append_model_rate_entry(
         (
             f"rates ({clean_currency}/1M): in={uncached}, hit={cached}, out={output}"
             + (f", write={cache_write}" if cache_write is not None else "")
+            + (f", audio_in={audio_in}" if audio_in is not None else "")
+            + (f", audio_out={audio_out}" if audio_out is not None else "")
         ),
         f"multipliers: peak={peak_mult}, off_peak={off_peak_mult}",
         f"note: {clean_note}",
@@ -425,11 +459,30 @@ def compute_event_cost(
     write_rate = (
         float(raw_write_rate) if raw_write_rate is not None else uncached_rate
     )
+    raw_audio_in_rate = rate.get("audio_input_per_mtok")
+    raw_audio_out_rate = rate.get("audio_output_per_mtok")
 
-    uncached_cost = (uncached_input / 1_000_000.0) * uncached_rate * mult
+    audio_in_cost = 0.0
+    if ev.get("audio_input_tokens") is not None and raw_audio_in_rate is not None:
+        audio_in_toks = min(uncached_input, max(0, int(ev.get("audio_input_tokens") or 0)))
+        text_in_toks = max(0, uncached_input - audio_in_toks)
+        audio_in_cost = (audio_in_toks / 1_000_000.0) * float(raw_audio_in_rate) * mult
+        uncached_cost = ((text_in_toks / 1_000_000.0) * uncached_rate * mult) + audio_in_cost
+    else:
+        uncached_cost = (uncached_input / 1_000_000.0) * uncached_rate * mult
+
     cached_cost = (cache_read / 1_000_000.0) * cached_rate * mult
     cache_write_cost = (cache_write / 1_000_000.0) * write_rate * mult
-    output_cost = (completion / 1_000_000.0) * output_rate * mult
+
+    audio_out_cost = 0.0
+    if ev.get("audio_output_tokens") is not None and raw_audio_out_rate is not None:
+        audio_out_toks = min(completion, max(0, int(ev.get("audio_output_tokens") or 0)))
+        text_out_toks = max(0, completion - audio_out_toks)
+        audio_out_cost = (audio_out_toks / 1_000_000.0) * float(raw_audio_out_rate) * mult
+        output_cost = ((text_out_toks / 1_000_000.0) * output_rate * mult) + audio_out_cost
+    else:
+        output_cost = (completion / 1_000_000.0) * output_rate * mult
+
     thinking_cost = (thinking / 1_000_000.0) * output_rate * mult
     total_cost = uncached_cost + cached_cost + cache_write_cost + output_cost + thinking_cost
 
@@ -439,9 +492,11 @@ def compute_event_cost(
         "multiplier": mult,
         "peak_window": peak_window,
         "uncached_input_cost": uncached_cost,
+        "audio_input_cost": audio_in_cost,
         "cached_input_cost": cached_cost,
         "cache_write_cost": cache_write_cost,
         "output_cost": output_cost,
+        "audio_output_cost": audio_out_cost,
         "thinking_cost": thinking_cost,
         "total_cost": total_cost,
         "rate_id": str(rate.get("rate_id") or ""),
@@ -479,6 +534,8 @@ def _new_bucket() -> dict[str, Any]:
         "cache_creation_tokens": 0,
         "completion_tokens": 0,
         "thinking_tokens": 0,
+        "audio_input_tokens": 0,
+        "audio_output_tokens": 0,
         "total_tokens": 0,
         "reported_cache_prompt_tokens": 0,
         "reported_cache_read_tokens": 0,
@@ -509,6 +566,8 @@ def _accumulate_bucket(
     bucket["cache_creation_tokens"] += cc
     bucket["completion_tokens"] += ct
     bucket["thinking_tokens"] += th
+    bucket["audio_input_tokens"] += max(0, int(ev.get("audio_input_tokens") or 0))
+    bucket["audio_output_tokens"] += max(0, int(ev.get("audio_output_tokens") or 0))
     bucket["total_tokens"] += pt + ct + th
     if ev.get("cache_read_tokens") is not None:
         bucket["reported_cache_prompt_tokens"] += pt

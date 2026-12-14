@@ -149,6 +149,12 @@ def record_cache_telemetry_event(
     prompt_segments: Sequence[dict[str, Any]] = (),
     layout_version: str = "v1_legacy",
     operation: str = "chat",
+    text_input_tokens: int | None = None,
+    audio_input_tokens: int | None = None,
+    text_output_tokens: int | None = None,
+    audio_output_tokens: int | None = None,
+    call_id: str = "",
+    call_duration_s: float | None = None,
     stats_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -206,6 +212,18 @@ def record_cache_telemetry_event(
         "total_segment_bytes": total_bytes,
         "prompt_segments": segs,
     }
+    if text_input_tokens is not None:
+        record["text_input_tokens"] = max(0, int(text_input_tokens))
+    if audio_input_tokens is not None:
+        record["audio_input_tokens"] = max(0, int(audio_input_tokens))
+    if text_output_tokens is not None:
+        record["text_output_tokens"] = max(0, int(text_output_tokens))
+    if audio_output_tokens is not None:
+        record["audio_output_tokens"] = max(0, int(audio_output_tokens))
+    if call_id:
+        record["call_id"] = str(call_id).strip()
+    if call_duration_s is not None:
+        record["call_duration_s"] = round(max(0.0, float(call_duration_s)), 2)
 
     log_path = resolve_cache_telemetry_path(stats_dir)
     line = json.dumps(record, ensure_ascii=False) + "\n"
