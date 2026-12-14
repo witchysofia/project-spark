@@ -1889,14 +1889,20 @@ def _build_runtime_inventory(
                         )
                 except Exception:
                     pass
-            try:
-                fmt_summary = summarize_recent_format_failures(
-                    stats_dir=stats_dir,
-                    now_utc=utc_dt,
-                )
-                lines.append(str(fmt_summary["inventory_line"]))
-            except Exception:
-                pass
+            fmt_warnings_on = bool(
+                getattr(companion_cfg, "format_failure_warnings_enabled", True)
+                if companion_cfg is not None
+                else True
+            )
+            if fmt_warnings_on:
+                try:
+                    fmt_summary = summarize_recent_format_failures(
+                        stats_dir=stats_dir,
+                        now_utc=utc_dt,
+                    )
+                    lines.append(str(fmt_summary["inventory_line"]))
+                except Exception:
+                    pass
             if prev_assistant_turn_id:
                 if turns_con is not None:
                     try:
@@ -4603,7 +4609,11 @@ def run_turn(
             if completed_assistant_before
             else ""
         )
-        if active_speaker.is_primary and _prev_asst_turn_id:
+        if (
+            active_speaker.is_primary
+            and _prev_asst_turn_id
+            and bool(getattr(companion_cfg, "format_failure_warnings_enabled", True))
+        ):
             try:
                 prev_fmt = find_format_failure_for_turn(
                     _prev_asst_turn_id,
@@ -6106,28 +6116,29 @@ def run_turn(
                 )
                 settled_emotion_source = "tool_unclosed"
                 current_round_assertions = ["turn_unclosed"]
-                log_companion_event(
-                    category="format",
-                    level="warning",
-                    message=(
-                        f"[{turn_id}] Turn ended unclosed under tool_v1 protocol "
-                        f"(open_attempts={fmt_state.open_attempts}, close_attempts={fmt_state.close_attempts}, "
-                        f"settled={settled_emotion})"
-                    ),
-                    detail={
-                        "turn_id": turn_id,
-                        "session_id": session_id,
-                        "primary_reason": "turn_unclosed",
-                        "format_protocol": TURN_FORMAT_PROTOCOL_TOOL,
-                        "cutoff_date": TURN_FORMAT_CUTOFF_DATE,
-                        "open_accepted": fmt_state.open_accepted,
-                        "close_accepted": fmt_state.close_accepted,
-                        "open_attempts": fmt_state.open_attempts,
-                        "close_attempts": fmt_state.close_attempts,
-                    },
-                    logs_dir=effective_logs_dir,
-                    now_utc=last_round_now_utc,
-                )
+                if bool(getattr(companion_cfg, "format_failure_warnings_enabled", True)):
+                    log_companion_event(
+                        category="format",
+                        level="warning",
+                        message=(
+                            f"[{turn_id}] Turn ended unclosed under tool_v1 protocol "
+                            f"(open_attempts={fmt_state.open_attempts}, close_attempts={fmt_state.close_attempts}, "
+                            f"settled={settled_emotion})"
+                        ),
+                        detail={
+                            "turn_id": turn_id,
+                            "session_id": session_id,
+                            "primary_reason": "turn_unclosed",
+                            "format_protocol": TURN_FORMAT_PROTOCOL_TOOL,
+                            "cutoff_date": TURN_FORMAT_CUTOFF_DATE,
+                            "open_accepted": fmt_state.open_accepted,
+                            "close_accepted": fmt_state.close_accepted,
+                            "open_attempts": fmt_state.open_attempts,
+                            "close_attempts": fmt_state.close_attempts,
+                        },
+                        logs_dir=effective_logs_dir,
+                        now_utc=last_round_now_utc,
+                    )
                 try:
                     record_format_failure_event(
                         turn_id=turn_id,
@@ -6426,7 +6437,10 @@ def run_turn(
                     stats_dir=effective_stats_dir,
                     now_utc=last_round_now_utc,
                 )
-                if rescued_by_parser or format_reemit_attempted or has_start_tag_reclassified:
+                if (
+                    bool(getattr(companion_cfg, "format_failure_warnings_enabled", True))
+                    and (rescued_by_parser or format_reemit_attempted or has_start_tag_reclassified)
+                ):
                     log_companion_event(
                         category="format",
                         level="warning",

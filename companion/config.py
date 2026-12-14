@@ -167,6 +167,7 @@ class CompanionSettings:
     mobile_sticky_portrait: bool = False
     format_shelf_enabled: bool = False
     tool_turn_format_enabled: bool = False
+    format_failure_warnings_enabled: bool = True
     tryouts_draft_enabled: bool = False
     tryouts_max_tokens: int = 1000
     em_dash_strip_enabled: bool = False
@@ -488,6 +489,10 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     if not isinstance(tool_turn_format_enabled, bool):
         raise ConfigError("companion.json 'tool_turn_format_enabled' must be a boolean")
 
+    format_failure_warnings_enabled = raw.get("format_failure_warnings_enabled", True)
+    if not isinstance(format_failure_warnings_enabled, bool):
+        raise ConfigError("companion.json 'format_failure_warnings_enabled' must be a boolean")
+
     tryouts_draft_enabled = raw.get("tryouts_draft_enabled", False)
     if not isinstance(tryouts_draft_enabled, bool):
         raise ConfigError("companion.json 'tryouts_draft_enabled' must be a boolean")
@@ -696,6 +701,7 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         mobile_sticky_portrait=mobile_sticky_portrait,
         format_shelf_enabled=format_shelf_enabled,
         tool_turn_format_enabled=tool_turn_format_enabled,
+        format_failure_warnings_enabled=format_failure_warnings_enabled,
         tryouts_draft_enabled=tryouts_draft_enabled,
         tryouts_max_tokens=tryouts_max_tokens,
         em_dash_strip_enabled=em_dash_strip_enabled,
