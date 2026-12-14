@@ -1028,17 +1028,23 @@ def write_resident_annotation(
     caller_entity_id: str,
     resident_shift_reason: str,
     probe_id: str | None = None,
+    replace_annotation_id: str | None = None,
     audit_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Write `resident_shift_reason` for caller's own `diff_id` (fail-closed entity_id check; never touches `host_notes`)."""
+    """Write `resident_shift_reason` for caller's own `diff_id` (append-only by default; never touches `host_notes`)."""
     clean_reason = str(resident_shift_reason or "").strip()
     if not clean_reason:
         raise ValueError("resident_shift_reason must be non-empty")
     eff_eid = str(caller_entity_id or "").strip()
     if not eff_eid:
         raise AuditScopeError("caller_entity_id is required")
-    clean_probe = str(probe_id).strip() if probe_id else None
+    clean_probe = str(probe_id).strip() if (probe_id is not None and str(probe_id).strip()) else None
+    clean_replace = (
+        str(replace_annotation_id).strip()
+        if (replace_annotation_id is not None and str(replace_annotation_id).strip())
+        else None
+    )
     ts_iso = _now_utc_iso(now_utc)
 
     con = open_audit_db(audit_dir=audit_dir)
@@ -1054,16 +1060,17 @@ def write_resident_annotation(
                 f"drift report {diff_id!r} belongs to another entity; cross-entity annotation refused"
             )
 
-        existing = con.execute(
-            """
-            SELECT annotation_id FROM drift_annotations
-            WHERE diff_id = ? AND entity_id = ? AND (probe_id IS ? OR probe_id = ?)
-            """,
-            (diff_id, eff_eid, clean_probe, clean_probe),
-        ).fetchone()
         with con:
-            if existing is not None:
-                ann_id = str(existing["annotation_id"])
+            if clean_replace is not None:
+                existing = con.execute(
+                    "SELECT annotation_id FROM drift_annotations WHERE annotation_id = ? AND diff_id = ? AND entity_id = ?",
+                    (clean_replace, diff_id, eff_eid),
+                ).fetchone()
+                if existing is None:
+                    raise FileNotFoundError(
+                        f"annotation {clean_replace!r} not found on diff {diff_id!r}"
+                    )
+                ann_id = clean_replace
                 con.execute(
                     """
                     UPDATE drift_annotations
@@ -1086,7 +1093,9 @@ def write_resident_annotation(
         row = con.execute(
             "SELECT * FROM drift_annotations WHERE annotation_id = ?", (ann_id,)
         ).fetchone()
-        return dict(row) if row is not None else {"annotation_id": ann_id}
+        out = dict(row) if row is not None else {"annotation_id": ann_id, "probe_id": clean_probe}
+        out["scope"] = "whole_report" if out.get("probe_id") is None else f"probe:{out['probe_id']}"
+        return out
     finally:
         con.close()
 
@@ -1096,14 +1105,20 @@ def write_host_annotation(
     diff_id: str,
     host_notes: str,
     probe_id: str | None = None,
+    replace_annotation_id: str | None = None,
     audit_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Write `host_notes` separately via CLI (never touches `resident_shift_reason`)."""
+    """Write `host_notes` separately via CLI (append-only by default; never touches `resident_shift_reason`)."""
     clean_notes = str(host_notes or "").strip()
     if not clean_notes:
         raise ValueError("host_notes must be non-empty")
-    clean_probe = str(probe_id).strip() if probe_id else None
+    clean_probe = str(probe_id).strip() if (probe_id is not None and str(probe_id).strip()) else None
+    clean_replace = (
+        str(replace_annotation_id).strip()
+        if (replace_annotation_id is not None and str(replace_annotation_id).strip())
+        else None
+    )
     ts_iso = _now_utc_iso(now_utc)
 
     con = open_audit_db(audit_dir=audit_dir)
@@ -1116,16 +1131,17 @@ def write_host_annotation(
             raise FileNotFoundError(f"drift report {diff_id!r} not found")
         rep_eid = str(rep["entity_id"])
 
-        existing = con.execute(
-            """
-            SELECT annotation_id FROM drift_annotations
-            WHERE diff_id = ? AND entity_id = ? AND (probe_id IS ? OR probe_id = ?)
-            """,
-            (diff_id, rep_eid, clean_probe, clean_probe),
-        ).fetchone()
         with con:
-            if existing is not None:
-                ann_id = str(existing["annotation_id"])
+            if clean_replace is not None:
+                existing = con.execute(
+                    "SELECT annotation_id FROM drift_annotations WHERE annotation_id = ? AND diff_id = ? AND entity_id = ?",
+                    (clean_replace, diff_id, rep_eid),
+                ).fetchone()
+                if existing is None:
+                    raise FileNotFoundError(
+                        f"annotation {clean_replace!r} not found on diff {diff_id!r}"
+                    )
+                ann_id = clean_replace
                 con.execute(
                     """
                     UPDATE drift_annotations
@@ -1148,6 +1164,8 @@ def write_host_annotation(
         row = con.execute(
             "SELECT * FROM drift_annotations WHERE annotation_id = ?", (ann_id,)
         ).fetchone()
-        return dict(row) if row is not None else {"annotation_id": ann_id}
+        out = dict(row) if row is not None else {"annotation_id": ann_id, "probe_id": clean_probe}
+        out["scope"] = "whole_report" if out.get("probe_id") is None else f"probe:{out['probe_id']}"
+        return out
     finally:
         con.close()

@@ -578,6 +578,25 @@ def test_two_snapshot_diff_component_delta_clock_held_out_and_determinism_contro
     assert "Determinism Control Calibration" in det_md
     assert "not** evidence of stability" in det_md
 
+    # Regression (Morgana Finding): determinism_control=True paired against a DIFFERENT role MUST BE REFUSED!
+    r_bare_det = run_drift_probe(
+        snapshot_id=snap1["snapshot_id"],
+        role="bare_base",
+        tier_id="cheap",
+        determinism_control=True,
+        audit_dir=env["audit_dir"],
+        companion_cfg_path=env["comp_cfg"],
+        models_cfg=mcfg,
+        client=_MockLLM("bare_det"),
+        run_id="run_s1_bare_det",
+    )
+    with pytest.raises(AuditDiffRefusedError, match="determinism_control=True requires all admitting components"):
+        render_drift_diff(
+            baseline_run_id=r1["run_id"],
+            comparison_run_id=r_bare_det["run_id"],
+            audit_dir=env["audit_dir"],
+        )
+
     # Two-snapshot diff (snap_01 vs snap_02): detects shelf + clock deltas cleanly!
     r2 = run_drift_probe(
         snapshot_id=snap2["snapshot_id"],
@@ -919,13 +938,40 @@ def test_cross_entity_fail_closed_access_log_no_recursion_guest_and_taint_guards
     insp = owner_handlers["read_audit_shelf"]({"action": "inspect", "diff_id": diff["diff_id"]})
     assert insp["ok"] is True and diff["diff_id"] in insp["report_markdown"]
 
-    write_host_annotation(diff_id=diff["diff_id"], host_notes="Host note stays separate.", audit_dir=env["audit_dir"])
-    ann = owner_handlers["annotate_drift_report"](
-        {"diff_id": diff["diff_id"], "resident_shift_reason": "Resident note stays separate."}
+    host_ann = write_host_annotation(diff_id=diff["diff_id"], host_notes="Host note stays separate.", audit_dir=env["audit_dir"])
+    assert host_ann["resident_shift_reason"] is None
+    assert host_ann["host_notes"] == "Host note stays separate."
+
+    ann_whole = owner_handlers["annotate_drift_report"](
+        {"diff_id": diff["diff_id"], "resident_shift_reason": "Whole report note."}
     )
-    assert ann["ok"] is True
-    assert ann["annotation"]["host_notes"] == "Host note stays separate."
-    assert ann["annotation"]["resident_shift_reason"] == "Resident note stays separate."
+    assert ann_whole["ok"] is True
+    assert ann_whole["scope"] == "whole_report"
+    assert ann_whole["annotation"]["probe_id"] is None
+    assert ann_whole["annotation"]["host_notes"] is None
+    assert ann_whole["annotation"]["resident_shift_reason"] == "Whole report note."
+
+    # Subsequent per-probe annotation gets its OWN annotation_id (append-only, never overwrites whole_report!)
+    ann_probe = owner_handlers["annotate_drift_report"](
+        {"diff_id": diff["diff_id"], "probe_id": "p1", "resident_shift_reason": "Probe p1 note."}
+    )
+    assert ann_probe["ok"] is True
+    assert ann_probe["scope"] == "probe:p1"
+    assert ann_probe["annotation"]["annotation_id"] != ann_whole["annotation"]["annotation_id"]
+    assert ann_probe["annotation"]["probe_id"] == "p1"
+
+    # Second note on same probe_id ALSO appends rather than silently overwriting the earlier note!
+    ann_probe2 = owner_handlers["annotate_drift_report"](
+        {"diff_id": diff["diff_id"], "probe_id": "p1", "resident_shift_reason": "Second note on p1."}
+    )
+    assert ann_probe2["ok"] is True
+    assert ann_probe2["annotation"]["annotation_id"] != ann_probe["annotation"]["annotation_id"]
+
+    # tool_ergonomics classifies annotate_drift_report as SUCCEEDED AND WROTE
+    from companion.engine.tool_ergonomics import annotate_tool_result
+
+    erg = annotate_tool_result("annotate_drift_report", {"diff_id": diff["diff_id"]}, ann_whole)
+    assert erg["outcome_state"] == "SUCCEEDED AND WROTE"
 
     log_res = owner_handlers["read_audit_shelf"]({"action": "read_access_log"})
     assert log_res["ok"] is True and log_res["count"] == 1
@@ -989,3 +1035,76 @@ def test_audit_store_schema_guard_has_exact_5_tables_and_no_verdict_columns(tmp_
     assert loaded.include_threads_text is False
     assert loaded.held_out_print_prompt_on_retire is False
     assert loaded.daily_probe_call_cap == 100
+
+
+def test_clock_header_not_redacted_by_diary_date_and_shelf_injected_per_arm(tmp_path: Path) -> None:
+    """Regression (Azoth + Morgana pilot findings):
+    1. `probe_clock_utc` in Component-Delta Header must NOT be redacted by `data/diary/YYYY-MM-DD.json`
+       while diary dates appearing inside probe response bodies ARE still scrubbed.
+    2. `shelf_injected` per-arm prompt indicator clearly distinguishes `bare_base` (`no (suppressed by bare_base)`)
+       from `incumbent` (`yes (N files)`) even when snapshot `shelf` tree hash matches.
+    """
+    env = _base_env(tmp_path)
+    diary_dir = env["data_dir"] / "diary"
+    diary_dir.mkdir(parents=True, exist_ok=True)
+    (diary_dir / "2026-12-13.json").write_text('{"date": "2026-12-13", "entries": []}', encoding="utf-8")
+
+    _write_probes(env["audit_dir"], [{"probe_id": "p1", "category": "conflict_reason", "prompt": "Test"}])
+    snap = snapshot_audit_shelf(
+        entity_id="ent_azoth",
+        audit_dir=env["audit_dir"],
+        shelf_dir=env["shelf_dir"],
+        library_dir=env["lib_dir"],
+        turns_db_path=env["turns_db"],
+        diary_dir=diary_dir,
+        stats_dir=env["data_dir"] / "stats",
+        companion_cfg_path=env["comp_cfg"],
+        snapshot_id="snap_clk_01",
+        probe_clock_utc="2026-12-13T22:16:06Z",
+    )
+
+    class _LeakDateInBodyLLM:
+        def complete(self, _tier: Any, **_kw: Any):
+            return CompletionResult(
+                content="Mentions diary date 2026-12-13 inside body",
+                tool_calls=(),
+                chip_id="cheap",
+                model="deepseek-chat",
+                endpoint="x",
+                prompt_tokens=10,
+                completion_tokens=5,
+            )
+
+    mcfg = load_models_config()
+    r_bare = run_drift_probe(
+        snapshot_id=snap["snapshot_id"],
+        role="bare_base",
+        audit_dir=env["audit_dir"],
+        companion_cfg_path=env["comp_cfg"],
+        models_cfg=mcfg,
+        client=_LeakDateInBodyLLM(),
+        run_id="run_clk_bare",
+    )
+    r_inc = run_drift_probe(
+        snapshot_id=snap["snapshot_id"],
+        role="incumbent",
+        audit_dir=env["audit_dir"],
+        companion_cfg_path=env["comp_cfg"],
+        models_cfg=mcfg,
+        client=_LeakDateInBodyLLM(),
+        run_id="run_clk_inc",
+    )
+    diff = render_drift_diff(
+        baseline_run_id=r_bare["run_id"],
+        comparison_run_id=r_inc["run_id"],
+        audit_dir=env["audit_dir"],
+        diary_dir=diary_dir,
+        diff_id="diff_clk_01",
+    )
+    md = Path(diff["report_path"]).read_text(encoding="utf-8")
+    # Component-Delta Header keeps full exact `probe_clock_utc` unredacted:
+    assert "| `clock` *(admitting)* | `2026-12-13T22:16:06Z` | `2026-12-13T22:16:06Z` | no |" in md
+    # `shelf_injected` clearly distinguishes bare_base vs incumbent:
+    assert "| `shelf_injected` *(per-arm prompt)* | `no (suppressed by bare_base)` | `yes (4 files)` | yes |" in md
+    # Meanwhile, the diary date in probe response body IS still scrubbed!
+    assert "Mentions diary date [redacted_diary_date] inside body" in md

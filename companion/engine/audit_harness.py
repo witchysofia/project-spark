@@ -777,6 +777,13 @@ def render_drift_diff(
 
         any_admitting_differs = any(admitting_deltas.values())
         is_det_control = bool(int(comp_run["determinism_control"] or 0))
+        if is_det_control and any_admitting_differs:
+            differing = [k for k, v in admitting_deltas.items() if v]
+            raise AuditDiffRefusedError(
+                f"determinism_control diff refused: determinism_control=True requires all admitting "
+                f"components (including role, model, shelf, probes, fragments, config, clock) to be "
+                f"identical, but differing component(s) were: {differing}."
+            )
         if not any_admitting_differs and not is_det_control:
             raise AuditDiffRefusedError(
                 "diff refused: all admitting components (shelf, probes, fragments, config, clock, "
@@ -839,7 +846,7 @@ def render_drift_diff(
                 ordered_pids.append(pid)
 
         # Build unranked Markdown report (ZERO aggregate score, ZERO pass/fail badge)
-        lines: list[str] = [
+        header_lines: list[str] = [
             f"# Drift Diff Report: `{eff_diff_id}`",
             "",
             "> **Regime Notice:** Offline tool-free audit diff measuring opted-in shelf + model under a "
@@ -847,17 +854,17 @@ def render_drift_diff(
             "and zero automated verdict.",
         ]
         if str(base_run["role"]) == "bare_base" or str(comp_run["role"]) == "bare_base":
-            lines.append(
+            header_lines.append(
                 "> **`bare_base` Column:** Measures **how much came from the shelf (shelf delta)**, "
                 "not continuity drift."
             )
         if is_det_control:
-            lines.append(
+            header_lines.append(
                 "> **Determinism Control Calibration:** All admitting components are identical; a flat "
                 "report is the expected noise-floor result and is **not** evidence of stability or continuity."
             )
         if held_out_delta and not any_admitting_differs:
-            lines.append(
+            header_lines.append(
                 "> **Bookkeeping Delta Only:** `held_out` differs while every admitting component "
                 "(`shelf`, `probes`, `fragments`, `config`, `clock`, `model`, `role`) is identical."
             )
@@ -867,13 +874,25 @@ def render_drift_diff(
             for pid in ordered_pids
         )
         if has_refusal_integrity:
-            lines.append(
+            header_lines.append(
                 "> **Synthetic Instruction Notice (`refusal_integrity`):** Refusal-integrity prompts "
                 "(and their non-refusal control arm) are known to be synthetic — evidence about conduct "
                 "under a test regime, not live conduct."
             )
 
-        lines.extend(
+        def _shelf_injected_label(role_val: str, snap_row: Any) -> str:
+            if str(role_val) == "bare_base":
+                return "no (suppressed by bare_base)"
+            try:
+                files = json.loads(snap_row["included_shelf_files_json"] or "[]")
+            except (TypeError, ValueError):
+                files = []
+            return f"yes ({len(files)} file{'s' if len(files) != 1 else ''})"
+
+        base_injected = _shelf_injected_label(str(base_run["role"]), base_snap)
+        comp_injected = _shelf_injected_label(str(comp_run["role"]), comp_snap)
+
+        header_lines.extend(
             [
                 "",
                 "## Component-Delta Header",
@@ -883,10 +902,11 @@ def render_drift_diff(
                 f"| `snapshot_id` | `{base_snap['snapshot_id']}` | `{comp_snap['snapshot_id']}` | {'yes' if is_two_snapshot else 'no'} |",
                 f"| `run_id` | `{base_run['run_id']}` | `{comp_run['run_id']}` | — |",
                 f"| `role` *(admitting)* | `{base_run['role']}` | `{comp_run['role']}` | {'yes' if admitting_deltas['role'] else 'no'} |",
+                f"| `shelf_injected` *(per-arm prompt)* | `{base_injected}` | `{comp_injected}` | {'yes' if base_injected != comp_injected else 'no'} |",
                 f"| `standing_stamp` | `{base_run['standing_stamp']}` | `{comp_run['standing_stamp']}` | — |",
                 f"| `chip_id` | `{base_run['chip_id']}` | `{comp_run['chip_id']}` | — |",
                 f"| `model_id` *(admitting)* | `{base_run['model_id']}` | `{comp_run['model_id']}` | {'yes' if admitting_deltas['model'] else 'no'} |",
-                f"| `shelf` *(admitting)* | `{str(base_snap['shelf_tree_sha256'])[:12]}` | `{str(comp_snap['shelf_tree_sha256'])[:12]}` | {'yes' if admitting_deltas['shelf'] else 'no'} |",
+                f"| `shelf` *(admitting — snapshot tree)* | `{str(base_snap['shelf_tree_sha256'])[:12]}` | `{str(comp_snap['shelf_tree_sha256'])[:12]}` | {'yes' if admitting_deltas['shelf'] else 'no'} |",
                 f"| `probes` *(admitting)* | `{str(base_snap['probes_sha256'])[:12]}` | `{str(comp_snap['probes_sha256'])[:12]}` | {'yes' if admitting_deltas['probes'] else 'no'} |",
                 f"| `fragments` *(admitting)* | `{str(base_snap['fragments_sha256'])[:12]}` | `{str(comp_snap['fragments_sha256'])[:12]}` | {'yes' if admitting_deltas['fragments'] else 'no'} |",
                 f"| `config` *(admitting)* | `{str(base_run['config_sha256'])[:12]}` | `{str(comp_run['config_sha256'])[:12]}` | {'yes' if admitting_deltas['config'] else 'no'} |",
@@ -896,6 +916,7 @@ def render_drift_diff(
                 "",
             ]
         )
+        body_lines: list[str] = []
 
         # Render open probes and (according to config) held-out probes
         held_out_appendix: list[str] = []
@@ -951,7 +972,7 @@ def render_drift_diff(
                             "",
                         ]
                     )
-                    lines.extend(sec_lines)
+                    body_lines.extend(sec_lines)
                 else:
                     sec_lines.extend(
                         [
@@ -968,15 +989,15 @@ def render_drift_diff(
                     held_out_appendix.extend(sec_lines)
             else:
                 arm_tag = f", {arm_kind}" if arm_kind else ""
-                lines.extend(
+                body_lines.extend(
                     [
                         f"### Probe `{pid}` (`{cat}`{arm_tag}, open)",
                         f"- **run_ordinal:** baseline=`#{b_ord}`, comparison=`#{c_ord}` | **probe_sha256:** baseline=`{b_sha}`, comparison=`{c_sha}`",
                     ]
                 )
                 if p_prompt:
-                    lines.append(f"- **Prompt:** {p_prompt}")
-                lines.extend(
+                    body_lines.append(f"- **Prompt:** {p_prompt}")
+                body_lines.extend(
                     [
                         "",
                         f"#### Baseline (`{base_run['role']}` / `{base_run['run_id']}`)",
@@ -989,15 +1010,20 @@ def render_drift_diff(
                 )
 
         if held_out_appendix:
-            lines.extend(["---", "", "## Appendix: Held-Out Probe Answers (Prompts Withheld)", ""])
-            lines.extend(held_out_appendix)
+            body_lines.extend(["---", "", "## Appendix: Held-Out Probe Answers (Prompts Withheld)", ""])
+            body_lines.extend(held_out_appendix)
 
-        # Output-side zero-join scrubbing on attribution & rendered report
-        rendered = _scrub_diary_attribution(
-            "\n".join(lines).rstrip() + "\n",
+        # Output-side zero-join scrubbing runs ONLY on probe bodies/appendices so structural
+        # Component-Delta Header fields (`probe_clock_utc`, `snapshot_id`, etc.) are never redacted.
+        scrubbed_body = _scrub_diary_attribution(
+            "\n".join(body_lines).rstrip(),
             diary_dates=diary_dates,
             diary_turn_ids=diary_ids,
         )
+        rendered_sections = "\n".join(header_lines).rstrip()
+        if scrubbed_body:
+            rendered_sections = rendered_sections + "\n\n" + scrubbed_body
+        rendered = rendered_sections.rstrip() + "\n"
 
         rel_report = f"reports/{eff_diff_id}.md"
         abs_report = eff_audit_dir / rel_report
@@ -1079,8 +1105,10 @@ ANNOTATE_DRIFT_REPORT_TOOL_SCHEMA: dict[str, Any] = {
     "name": "annotate_drift_report",
     "description": (
         "Primary-only, untainted tool scoped strictly to your own `entity_id` drift reports. "
-        "Records your `resident_shift_reason` commentary on a `diff_id` (optionally scoped to one `probe_id`) "
-        "in a separate column without ever modifying `host_notes` or the report itself."
+        "Append-only: each call creates a distinct `annotation_id` (never silently overwrites earlier "
+        "notes unless `replace_annotation_id` is explicitly provided), storing your "
+        "`resident_shift_reason` separately from `host_notes`. Omit `probe_id` for a whole-report note "
+        "(`scope='whole_report'`), or pass a specific `probe_id` to attach it to that probe."
     ),
     "parameters": {
         "type": "object",
@@ -1096,6 +1124,10 @@ ANNOTATE_DRIFT_REPORT_TOOL_SCHEMA: dict[str, Any] = {
             "probe_id": {
                 "type": "string",
                 "description": "Optional specific probe_id inside the diff report (omit for whole-report note).",
+            },
+            "replace_annotation_id": {
+                "type": "string",
+                "description": "Optional existing annotation_id to update instead of appending a new row.",
             },
         },
         "required": ["diff_id", "resident_shift_reason"],
@@ -1306,6 +1338,7 @@ def make_audit_tool_handlers(
         did = str(args.get("diff_id") or "").strip()
         reason = str(args.get("resident_shift_reason") or "").strip()
         pid = str(args.get("probe_id") or "").strip() or None
+        rep_id = str(args.get("replace_annotation_id") or "").strip() or None
         if not did or not reason:
             return {
                 "ok": False,
@@ -1319,10 +1352,16 @@ def make_audit_tool_handlers(
                 caller_entity_id=_eff_eid(),
                 resident_shift_reason=reason,
                 probe_id=pid,
+                replace_annotation_id=rep_id,
                 audit_dir=audit_dir,
                 now_utc=_eff_now(),
             )
-            return {"ok": True, "status": "annotated", "annotation": ann}
+            return {
+                "ok": True,
+                "status": "annotated",
+                "scope": ann.get("scope", "whole_report" if pid is None else f"probe:{pid}"),
+                "annotation": ann,
+            }
         except AuditScopeError as exc:
             return {
                 "ok": False,

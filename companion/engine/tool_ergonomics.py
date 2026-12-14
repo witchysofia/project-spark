@@ -386,6 +386,7 @@ def annotate_tool_result(
         "file_design_objection",
         "update_emotions",
         "resolve_carryover_thought",
+        "annotate_drift_report",
     ):
         out["outcome_state"] = "SUCCEEDED AND WROTE"
         out["result_line"] = f"SUCCEEDED AND WROTE: {_write_summary(tool_name, out)}"
