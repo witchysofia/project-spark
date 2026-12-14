@@ -487,9 +487,14 @@ def compute_turn_salience(
     """Compute bounded `[0.15, 1.0]` memory salience without LLM calls.
 
     - Base: `0.50` personal (`0.38` external).
-    - Emotion adjustment applies ONLY when `emotion_source == 'inline'`
-      (`neutral` / `fallback` / `start_only` / empty get `+0.0`).
-      - Every non-neutral inline emotion (including unlisted/new labels)
+    - Emotion adjustment applies ONLY when `emotion_source` is resident
+      self-reported (`'inline'`, `'tool_close'`, or `'live_self_report'`);
+      `'neutral'`, `'fallback'`, `'start_only'`, `'live_inferred'`, or empty get `+0.0`.
+      - Sampling-skew note (per Morgana's Build 4 review): excluding `'live_inferred'`
+        classifier fills prevents fabricated self-reports from skewing retention, which
+        necessarily concentrates live self-report counts on utterances where the resident
+        had a beat to declare an emotion (speaking opportunity skew, not emotional sparsity).
+      - Every non-neutral self-reported emotion (including unlisted/new labels)
         receives one uniform adjustment: `+0.10` (`INLINE_NON_NEUTRAL_EMOTION_BONUS`).
       - Reads the turn's closing/settled emotion label (declared explicitly in
         Build 2's `salience_spec.md`).
@@ -500,7 +505,7 @@ def compute_turn_salience(
     score = 0.38 if is_external else 0.50
     src = (emotion_source or "").strip().lower()
     emo = (emotion or "").strip().lower()
-    if src in ("inline", "tool_close") and emo and emo != "neutral":
+    if src in ("inline", "tool_close", "live_self_report") and emo and emo != "neutral":
         score += INLINE_NON_NEUTRAL_EMOTION_BONUS
 
     if used_memory_or_write_tool:

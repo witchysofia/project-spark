@@ -1352,6 +1352,38 @@ def read_session_turns_for_tool(
         if r.get("typing_char_count") is not None:
             turn_entry["typing_char_count"] = int(r["typing_char_count"])
             turn_entry["typing_checked_at_utc"] = str(r.get("typing_checked_at_utc") or "")
+        raw_meta = str(r.get("initiative_meta") or "").strip()
+        if raw_meta.startswith("{"):
+            import json as _json
+
+            try:
+                parsed_meta = _json.loads(raw_meta)
+            except ValueError:
+                parsed_meta = None
+            if isinstance(parsed_meta, dict) and parsed_meta.get("transport") == "gemini_live":
+                turn_entry["transport"] = "gemini_live"
+                if parsed_meta.get("call_id"):
+                    turn_entry["call_id"] = str(parsed_meta["call_id"])
+                if parsed_meta.get("input_modality"):
+                    turn_entry["input_modality"] = str(parsed_meta["input_modality"])
+                if parsed_meta.get("interrupted"):
+                    turn_entry["interrupted"] = True
+                if parsed_meta.get("call_close_status"):
+                    turn_entry["call_close_status"] = str(parsed_meta["call_close_status"])
+        emo_src = str(r.get("emotion_source") or "").strip()
+        if emo_src in ("live_self_report", "live_inferred"):
+            turn_entry["emotion"] = str(r.get("emotion") or "neutral")
+            turn_entry["emotion_source"] = emo_src
+        raw_tc = str(r.get("tool_calls_json") or "").strip()
+        if raw_tc and turn_entry.get("transport") == "gemini_live":
+            import json as _json
+
+            try:
+                parsed_tc = _json.loads(raw_tc)
+                if isinstance(parsed_tc, list) and parsed_tc:
+                    turn_entry["tool_calls"] = parsed_tc
+            except ValueError:
+                pass
         from companion.guards.db import parse_turn_taint_sources
 
         parsed_taint = parse_turn_taint_sources(r.get("taint_sources_json"))
