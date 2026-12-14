@@ -183,6 +183,9 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
                     "endpoint": entry.get("endpoint"),
                     "chip_id": entry.get("chip_id", tier_id),
                     "supports_vision": bool(entry.get("supports_vision", False)),
+                    "supports_live_audio": bool(
+                        entry.get("supports_live_audio", entry.get("provider") == "gemini_live")
+                    ),
                     "context_window_tokens": entry.get("context_window_tokens"),
                     "instruction_style": entry.get("instruction_style", "standard"),
                 }
@@ -241,6 +244,13 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "typing_reassess_delay_seconds": float(raw.get("typing_reassess_delay_seconds", 8.0)),
             "typing_reassess_max_checks": int(raw.get("typing_reassess_max_checks", 6)),
             "manual_reflection_tier": str(raw.get("manual_reflection_tier", "") or "").strip(),
+            "live_voice_name": str(raw.get("live_voice_name", "") or "").strip(),
+            "live_voice_note": str(raw.get("live_voice_note", "") or "").strip(),
+            "live_voice_review_by_utc": str(raw.get("live_voice_review_by_utc", "") or "").strip(),
+            "live_thinking_level": str(raw.get("live_thinking_level", "") or "").strip().upper(),
+            "live_ambient_recall_enabled": bool(raw.get("live_ambient_recall_enabled", True)),
+            "live_client_silence_gate": bool(raw.get("live_client_silence_gate", True)),
+            "live_max_call_minutes": int(raw.get("live_max_call_minutes", 60)),
         }
     if filename == "outbound.json":
         return {"enabled": bool(raw.get("enabled", False))}

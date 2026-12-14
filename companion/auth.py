@@ -320,10 +320,33 @@ def allowed_tiers_for_speaker(
     speaker: SpeakerIdentity,
     models_cfg: ModelsConfig,
 ) -> list[str]:
-    """Return the ordered list of tier IDs a speaker is permitted to select."""
+    """Return the ordered list of text-chat tier IDs a speaker is permitted to select.
+
+    WebSocket-only live audio tiers (`supports_live_audio=True`) are excluded here so
+    they never leak into standard HTTP text turns; check `can_speaker_use_live_voice`
+    for live call access.
+    """
     if speaker.is_primary:
-        return list(models_cfg.tiers.keys())
-    return [t for t in models_cfg.tiers.keys() if t in GUEST_ALLOWED_TIERS]
+        return [
+            t
+            for t, tier_cfg in models_cfg.tiers.items()
+            if not getattr(tier_cfg, "supports_live_audio", False)
+        ]
+    return [
+        t
+        for t, tier_cfg in models_cfg.tiers.items()
+        if t in GUEST_ALLOWED_TIERS and not getattr(tier_cfg, "supports_live_audio", False)
+    ]
+
+
+def can_speaker_use_live_voice(
+    speaker: SpeakerIdentity,
+    models_cfg: ModelsConfig,
+) -> bool:
+    """Return True iff the speaker is primary and a live-audio tier is configured."""
+    if not speaker.is_primary:
+        return False
+    return models_cfg.get_live_tier() is not None
 
 
 def require_primary_user(view_func: Callable[..., HttpResponse]) -> Callable[..., HttpResponse]:

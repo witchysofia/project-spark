@@ -14,6 +14,7 @@ class ConfigError(ValueError):
 
 ALLOWED_FOR_BACKGROUND: frozenset[str] = frozenset({"cheap", "local"})
 ALLOWED_CHAT_TIERS: frozenset[str] = frozenset({"cheap", "premium", "local", "local-unbound"})
+ALLOWED_LIVE_TIERS: frozenset[str] = frozenset({"live"})
 
 
 def resolve_background_chip(
@@ -56,5 +57,15 @@ def resolve_chat_tier(value: object) -> str:
         raise ConfigError(
             f"{value!r} is not a valid chat tier; "
             f"expected one of {sorted(ALLOWED_CHAT_TIERS)}"
+        )
+    return value.strip()
+
+
+def resolve_live_tier(value: object) -> str:
+    """Validate a bidirectional live-audio tier (never permitted on text/background paths)."""
+    if not isinstance(value, str) or value.strip() not in ALLOWED_LIVE_TIERS:
+        raise ConfigError(
+            f"{value!r} is not a valid live audio tier; "
+            f"expected one of {sorted(ALLOWED_LIVE_TIERS)}"
         )
     return value.strip()

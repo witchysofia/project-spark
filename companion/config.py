@@ -15,7 +15,10 @@ from companion.guards.chip_policy import (
 )
 
 SUPPORTED_PROVIDERS: frozenset[str] = frozenset(
-    {"openai_compatible", "anthropic", "gemini"}
+    {"openai_compatible", "anthropic", "gemini", "gemini_live"}
+)
+VALID_LIVE_THINKING_LEVELS: frozenset[str] = frozenset(
+    {"MINIMAL", "LOW", "MEDIUM", "HIGH"}
 )
 SUPPORTED_EMBEDDING_PROVIDERS: frozenset[str] = frozenset(
     {"gemini", "openai_compatible", "fastembed", "lexical_fallback"}
@@ -175,6 +178,15 @@ class CompanionSettings:
     scratchpad_max_notes: int = 10
     scratchpad_max_chars_per_note: int = 600
     manual_reflection_tier: str = ""
+    live_voice_name: str = ""
+    live_voice_note: str = ""
+    live_voice_review_by_utc: str = ""
+    live_thinking_level: str = ""
+    live_ambient_recall_enabled: bool = True
+    live_client_silence_gate: bool = True
+    live_max_call_minutes: int = 60
+    live_compression_trigger_tokens: int = 32000
+    live_compression_target_tokens: int = 16000
     slug: str = ""
     theme: dict[str, str] = field(default_factory=dict)
     message_portrait_crop: dict[str, int | float] = field(
@@ -214,6 +226,9 @@ class ModelTierConfig:
     strip_empty_required: bool = False
     instruction_style: str = "standard"
     supports_video: bool = False
+    supports_live_audio: bool = False
+    thinking_level: str = "MINIMAL"
+    default_voice: str = "Puck"
 
     def resolve_api_key(self) -> str:
         if not self.api_key_env:
@@ -262,6 +277,16 @@ class ModelsConfig:
                 return t
         for t in self.tiers.values():
             if bool(getattr(t, "supports_video", False)):
+                return t
+        return None
+
+    def get_live_tier(self) -> ModelTierConfig | None:
+        """Return the configured live-audio tier (`supports_live_audio=True`), or None."""
+        live = self.tiers.get("live")
+        if live is not None and bool(getattr(live, "supports_live_audio", False)):
+            return live
+        for t in self.tiers.values():
+            if bool(getattr(t, "supports_live_audio", False)):
                 return t
         return None
 
@@ -532,6 +557,72 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     if manual_reflection_tier:
         manual_reflection_tier = resolve_chat_tier(manual_reflection_tier)
 
+    raw_live_voice = raw.get("live_voice_name", "")
+    if raw_live_voice is None:
+        raw_live_voice = ""
+    if not isinstance(raw_live_voice, str):
+        raise ConfigError("companion.json 'live_voice_name' must be a string")
+    live_voice_name = raw_live_voice.strip()
+
+    raw_live_voice_note = raw.get("live_voice_note", "")
+    if raw_live_voice_note is None:
+        raw_live_voice_note = ""
+    if not isinstance(raw_live_voice_note, str):
+        raise ConfigError("companion.json 'live_voice_note' must be a string")
+    live_voice_note = raw_live_voice_note.strip()
+
+    raw_live_review_by = raw.get("live_voice_review_by_utc", "")
+    if raw_live_review_by is None:
+        raw_live_review_by = ""
+    if not isinstance(raw_live_review_by, str):
+        raise ConfigError("companion.json 'live_voice_review_by_utc' must be a string")
+    live_voice_review_by_utc = raw_live_review_by.strip()
+
+    raw_live_thinking = raw.get("live_thinking_level", "")
+    if raw_live_thinking is None:
+        raw_live_thinking = ""
+    if not isinstance(raw_live_thinking, str):
+        raise ConfigError("companion.json 'live_thinking_level' must be a string")
+    live_thinking_level = raw_live_thinking.strip().upper()
+    if live_thinking_level and live_thinking_level not in VALID_LIVE_THINKING_LEVELS:
+        raise ConfigError(
+            f"companion.json 'live_thinking_level' must be one of "
+            f"{sorted(VALID_LIVE_THINKING_LEVELS)} or empty"
+        )
+
+    live_ambient_recall_enabled = raw.get("live_ambient_recall_enabled", True)
+    if not isinstance(live_ambient_recall_enabled, bool):
+        raise ConfigError("companion.json 'live_ambient_recall_enabled' must be a boolean")
+
+    live_client_silence_gate = raw.get("live_client_silence_gate", True)
+    if not isinstance(live_client_silence_gate, bool):
+        raise ConfigError("companion.json 'live_client_silence_gate' must be a boolean")
+
+    raw_live_max_min = raw.get("live_max_call_minutes", 60)
+    if isinstance(raw_live_max_min, bool) or not isinstance(raw_live_max_min, int):
+        raise ConfigError("companion.json 'live_max_call_minutes' must be an integer")
+    live_max_call_minutes = int(raw_live_max_min)
+    if not (1 <= live_max_call_minutes <= 240):
+        raise ConfigError("companion.json 'live_max_call_minutes' must be between 1 and 240")
+
+    raw_live_comp_trigger = raw.get("live_compression_trigger_tokens", 32000)
+    if isinstance(raw_live_comp_trigger, bool) or not isinstance(raw_live_comp_trigger, int):
+        raise ConfigError("companion.json 'live_compression_trigger_tokens' must be an integer")
+    live_compression_trigger_tokens = int(raw_live_comp_trigger)
+    if not (4096 <= live_compression_trigger_tokens <= 120000):
+        raise ConfigError(
+            "companion.json 'live_compression_trigger_tokens' must be between 4096 and 120000"
+        )
+
+    raw_live_comp_target = raw.get("live_compression_target_tokens", 16000)
+    if isinstance(raw_live_comp_target, bool) or not isinstance(raw_live_comp_target, int):
+        raise ConfigError("companion.json 'live_compression_target_tokens' must be an integer")
+    live_compression_target_tokens = int(raw_live_comp_target)
+    if not (2048 <= live_compression_target_tokens <= live_compression_trigger_tokens):
+        raise ConfigError(
+            "companion.json 'live_compression_target_tokens' must be between 2048 and live_compression_trigger_tokens"
+        )
+
     from companion.entities import validate_theme_dict
 
     try:
@@ -608,6 +699,15 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         scratchpad_max_notes=scratchpad_max_notes,
         scratchpad_max_chars_per_note=scratchpad_max_chars_per_note,
         manual_reflection_tier=manual_reflection_tier,
+        live_voice_name=live_voice_name,
+        live_voice_note=live_voice_note,
+        live_voice_review_by_utc=live_voice_review_by_utc,
+        live_thinking_level=live_thinking_level,
+        live_ambient_recall_enabled=live_ambient_recall_enabled,
+        live_client_silence_gate=live_client_silence_gate,
+        live_max_call_minutes=live_max_call_minutes,
+        live_compression_trigger_tokens=live_compression_trigger_tokens,
+        live_compression_target_tokens=live_compression_target_tokens,
         slug=slug,
         theme=theme,
         message_portrait_crop=message_portrait_crop,
@@ -738,6 +838,27 @@ def load_models_config(cfg_path: str | Path | None = None) -> ModelsConfig:
                 f"tier {tier_name!r} 'instruction_style' must be one of "
                 f"{sorted(VALID_INSTRUCTION_STYLES)}, got {instruction_style!r}"
             )
+        raw_supports_live = entry.get("supports_live_audio")
+        if raw_supports_live is None:
+            supports_live_audio = bool(provider == "gemini_live")
+        elif not isinstance(raw_supports_live, bool):
+            raise ConfigError(
+                f"tier {tier_name!r} 'supports_live_audio' must be a boolean"
+            )
+        else:
+            supports_live_audio = raw_supports_live
+        raw_thinking_level = entry.get("thinking_level", "MINIMAL")
+        if not isinstance(raw_thinking_level, str) or raw_thinking_level.strip().upper() not in VALID_LIVE_THINKING_LEVELS:
+            raise ConfigError(
+                f"tier {tier_name!r} 'thinking_level' must be one of {sorted(VALID_LIVE_THINKING_LEVELS)}"
+            )
+        thinking_level = raw_thinking_level.strip().upper()
+        raw_default_voice = entry.get("default_voice", "Puck")
+        if not isinstance(raw_default_voice, str) or not raw_default_voice.strip():
+            raise ConfigError(
+                f"tier {tier_name!r} 'default_voice' must be a non-empty string"
+            )
+        default_voice = raw_default_voice.strip()
         tiers[tier_name] = ModelTierConfig(
             chip_id=chip_id.strip(),
             provider=provider,
@@ -753,6 +874,9 @@ def load_models_config(cfg_path: str | Path | None = None) -> ModelsConfig:
             strip_empty_required=strip_empty_required,
             instruction_style=instruction_style,
             supports_video=supports_video,
+            supports_live_audio=supports_live_audio,
+            thinking_level=thinking_level,
+            default_voice=default_voice,
         )
 
     if default_chat_tier not in tiers:
