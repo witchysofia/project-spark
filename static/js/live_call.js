@@ -392,7 +392,17 @@
               typeof msg.estimated_usd === "number"
                 ? " · $" + msg.estimated_usd.toFixed(4)
                 : "";
-            usageEl.textContent = totTok.toLocaleString() + " tok" + usdStr;
+            var brlStr =
+              typeof msg.estimated_brl === "number"
+                ? " (R$ " + msg.estimated_brl.toFixed(2) + ")"
+                : "";
+            usageEl.textContent = totTok.toLocaleString() + " tok" + usdStr + brlStr;
+            if (typeof msg.brl_per_usd === "number") {
+              usageEl.title =
+                "Live session tokens & estimated spend (1 USD = R$ " +
+                msg.brl_per_usd.toFixed(2) +
+                " from config/model_rates.json)";
+            }
           } else if (msg.type === "ambient_recall" && recallBadge) {
             recallBadge.hidden = false;
             setTimeout(function () {

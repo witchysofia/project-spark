@@ -142,6 +142,12 @@ def _normalize_rate_entry(raw: Mapping[str, Any]) -> dict[str, Any] | None:
             if audio_out_raw in (None, "")
             else _validate_nonneg_float(audio_out_raw, field_name="audio_output_per_mtok")
         )
+        brl_raw = raw.get("brl_per_usd")
+        brl_per_usd = (
+            None
+            if brl_raw in (None, "")
+            else _validate_nonneg_float(brl_raw, field_name="brl_per_usd", allow_zero=False)
+        )
         peak_mult = _validate_nonneg_float(
             raw.get("peak_multiplier", 1.0),
             field_name="peak_multiplier",
@@ -168,6 +174,7 @@ def _normalize_rate_entry(raw: Mapping[str, Any]) -> dict[str, Any] | None:
         "input_cache_write_per_mtok": cache_write,
         "audio_input_per_mtok": audio_in,
         "audio_output_per_mtok": audio_out,
+        "brl_per_usd": brl_per_usd,
         "peak_multiplier": peak_mult,
         "off_peak_multiplier": off_peak_mult,
         "note": str(raw.get("note") or "").strip(),
@@ -194,6 +201,44 @@ def load_model_rates(rates_path: str | Path | None = None) -> list[dict[str, Any
         if norm is not None:
             entries.append(norm)
     return entries
+
+
+def load_brl_per_usd_rate(
+    rates_path: str | Path | None = None,
+    *,
+    rate_entry: Mapping[str, Any] | None = None,
+) -> float | None:
+    """Return the configured BRL-per-USD billing conversion rate from `model_rates.json`, or None.
+
+    Checks `rate_entry["brl_per_usd"]` first, then top-level `brl_per_usd` in `model_rates.json`.
+    Never hardcodes an exchange rate in code.
+    """
+    if isinstance(rate_entry, Mapping) and rate_entry.get("brl_per_usd") not in (None, ""):
+        try:
+            return _validate_nonneg_float(
+                rate_entry.get("brl_per_usd"),
+                field_name="brl_per_usd",
+                allow_zero=False,
+            )
+        except ValueError:
+            pass
+    path = resolve_model_rates_path(rates_path)
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict) or payload.get("brl_per_usd") in (None, ""):
+        return None
+    try:
+        return _validate_nonneg_float(
+            payload.get("brl_per_usd"),
+            field_name="brl_per_usd",
+            allow_zero=False,
+        )
+    except ValueError:
+        return None
 
 
 def _resolve_target_changelog_paths(
@@ -228,6 +273,7 @@ def append_model_rate_entry(
     input_cache_write_per_mtok: float | str | None = None,
     audio_input_per_mtok: float | str | None = None,
     audio_output_per_mtok: float | str | None = None,
+    brl_per_usd: float | str | None = None,
     peak_multiplier: float | str = 1.0,
     off_peak_multiplier: float | str = 1.0,
     rates_path: str | Path | None = None,
@@ -287,6 +333,13 @@ def append_model_rate_entry(
             audio_output_per_mtok, field_name="audio_output_per_mtok"
         )
     )
+    brl_val = (
+        None
+        if brl_per_usd in (None, "")
+        else _validate_nonneg_float(
+            brl_per_usd, field_name="brl_per_usd", allow_zero=False
+        )
+    )
     peak_mult = _validate_nonneg_float(
         peak_multiplier if peak_multiplier not in (None, "") else 1.0,
         field_name="peak_multiplier",
@@ -316,6 +369,7 @@ def append_model_rate_entry(
         "input_cache_write_per_mtok": cache_write,
         "audio_input_per_mtok": audio_in,
         "audio_output_per_mtok": audio_out,
+        "brl_per_usd": brl_val,
         "peak_multiplier": peak_mult,
         "off_peak_multiplier": off_peak_mult,
         "note": clean_note,
@@ -325,12 +379,15 @@ def append_model_rate_entry(
 
     target_path = resolve_model_rates_path(rates_path)
     with _RATES_FILE_LOCK:
+        existing_brl = load_brl_per_usd_rate(target_path)
         existing = load_model_rates(target_path)
         existing.append(entry)
-        doc = {
+        doc: dict[str, Any] = {
             "schema_version": MODEL_RATES_SCHEMA_VERSION,
             "entries": existing,
         }
+        if existing_brl is not None:
+            doc["brl_per_usd"] = existing_brl
         target_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = target_path.with_name(f".{target_path.name}.{uuid.uuid4().hex}.tmp")
         tmp_path.write_text(

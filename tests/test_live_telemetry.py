@@ -126,3 +126,18 @@ def test_legacy_rate_without_audio_fields_falls_back_cleanly():
     cost = compute_event_cost(ev, legacy_rate)
     assert cost["priced"] is True
     assert cost["total_cost"] == pytest.approx(0.001 + 0.001)
+
+
+def test_load_brl_per_usd_rate_from_model_rates_json(tmp_path: Path):
+    import json
+    from companion.memory.usage_rates import load_brl_per_usd_rate
+
+    rates_path = tmp_path / "model_rates.json"
+    assert load_brl_per_usd_rate(rates_path) is None
+
+    rates_path.write_text(
+        json.dumps({"schema_version": 1, "brl_per_usd": 5.75, "entries": []}),
+        encoding="utf-8",
+    )
+    assert load_brl_per_usd_rate(rates_path) == pytest.approx(5.75)
+    assert load_brl_per_usd_rate(rates_path, rate_entry={"brl_per_usd": 5.90}) == pytest.approx(5.90)

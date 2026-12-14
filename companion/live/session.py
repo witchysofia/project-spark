@@ -74,6 +74,7 @@ from companion.memory.cache_telemetry import record_cache_telemetry_event
 from companion.memory.changelog import mark_changelog_events_seen
 from companion.memory.usage_rates import (
     compute_event_cost,
+    load_brl_per_usd_rate,
     load_model_rates,
     resolve_effective_rate,
 )
@@ -693,6 +694,7 @@ class LiveVoiceSession:
             at_utc=now,
         )
         cost = compute_event_cost(ev, active_rate)
+        brl_per_usd = load_brl_per_usd_rate(self.rates_path, rate_entry=active_rate)
 
         self.emotion_state.reset_turn()
         self._turns_completed += 1
@@ -710,6 +712,7 @@ class LiveVoiceSession:
             "shadow_note": shadow_note,
             "call_close_status": call_close_status,
             "cost": cost,
+            "brl_per_usd": brl_per_usd,
         }
 
     def _post_turn_associative_and_ambient_sync(
@@ -864,14 +867,21 @@ class LiveVoiceSession:
                 "call_close_status": persisted["call_close_status"],
             }
         )
+        brl_rate = persisted.get("brl_per_usd")
+        est_usd = round(self._cumulative_usd, 6) if self._cumulative_usd is not None else None
+        est_brl = (
+            round(self._cumulative_usd * float(brl_rate), 4)
+            if self._cumulative_usd is not None and brl_rate is not None
+            else None
+        )
         await self._send_browser_json(
             {
                 "type": "usage_update",
                 "turn_usage": usage,
                 "call_usage": dict(self._cumulative_usage),
-                "estimated_usd": (
-                    round(self._cumulative_usd, 6) if self._cumulative_usd is not None else None
-                ),
+                "estimated_usd": est_usd,
+                "estimated_brl": est_brl,
+                "brl_per_usd": brl_rate,
                 "duration_s": round(time.monotonic() - self.call_started_mono, 1),
             }
         )
