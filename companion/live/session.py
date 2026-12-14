@@ -810,10 +810,17 @@ class LiveVoiceSession:
         self._latest_turn_usage = parse_gemini_live_usage(None)
         self._model_speaking = False
 
-        if not user_text and not assistant_text and not tool_calls and not call_close_status:
+        if not assistant_text and not tool_calls and not interrupted and not call_close_status:
+            # Keep user_text buffered if Gemini emitted a premature turnComplete before speaking.
+            if user_text:
+                self._current_user_transcript_parts = [user_text]
+                self._current_input_modality = input_modality
             await self._flush_pending_ambient_recalls_if_idle()
             return
 
+        import re as _re
+
+        assistant_text = _re.sub(r"</?(?:emotion|shadow)[^>]*>", "", assistant_text).strip()
         persisted = await asyncio.to_thread(
             self._persist_turn_and_telemetry_sync,
             user_text=user_text,

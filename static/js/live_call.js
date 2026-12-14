@@ -363,10 +363,12 @@
               captionEl.textContent = "";
             }
             appendFinalizedTurn(msg);
-            pendingEmotionAfterDrain = msg.emotion || "neutral";
-            if (!playbackIsActive) {
-              renderStaticPortrait(pendingEmotionAfterDrain);
-              pendingEmotionAfterDrain = null;
+            if (msg.assistant_text || msg.interrupted) {
+              pendingEmotionAfterDrain = msg.emotion || "neutral";
+              if (!playbackIsActive) {
+                renderStaticPortrait(pendingEmotionAfterDrain);
+                pendingEmotionAfterDrain = null;
+              }
             }
           } else if (msg.type === "usage_update" && usageEl) {
             var cu = msg.call_usage || {};

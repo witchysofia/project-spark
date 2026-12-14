@@ -11,7 +11,7 @@ class LiveCaptureProcessor extends AudioWorkletProcessor {
     this.pttEnabled = false;
     this.pttActive = false;
     this.rmsThreshold = 0.005;
-    this.hangoverFrames = Math.ceil((0.6 * sampleRate) / 128);
+    this.hangoverFrames = Math.ceil((1.0 * sampleRate) / 128);
     this.hangoverCounter = 0;
     this.gateOpen = false;
     this._acc = [];
