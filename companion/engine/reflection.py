@@ -1652,7 +1652,7 @@ def _build_compact_memory_overview(
         suggestions_dir=suggestions_dir
     )
     denied_list = list_drafts(drafts_dir=drafts_dir, status="denied_justified")
-    flagged_list = list_autonomous_changes(changes_dir=changes_dir, awaiting_azoth_only=True)
+    flagged_list = list_autonomous_changes(changes_dir=changes_dir, awaiting_companion_only=True)
     lines.append(f"- open_design_objections: {open_obj}")
     lines.append(f"- open_suggestions: {open_sug}")
     if open_sug_list:
@@ -3081,7 +3081,7 @@ def _execute_flagged_changes_action(
     tool_schemas: list[dict[str, Any]] | None = None,
     tool_handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None = None,
 ) -> tuple[dict[str, Any], int, int]:
-    flagged = list_autonomous_changes(changes_dir=changes_dir, awaiting_azoth_only=True)
+    flagged = list_autonomous_changes(changes_dir=changes_dir, awaiting_companion_only=True)
     if not flagged:
         return {"action": "flagged_changes", "status": "none_pending", "responses": []}, 0, 0
 
@@ -3110,7 +3110,7 @@ def _execute_flagged_changes_action(
         "- `acknowledge_revert`: acknowledge a reverted change and note what you learned.\n"
         "Do NOT include `<shadow>...</shadow>` tags or prose outside JSON. Return ONLY JSON:\n"
         '{"responses": [{"change_id": "...", "decision": "revise|stand_by|archive|acknowledge_revert", '
-        '"azoth_note": "...", "new_operation": null, "new_payload": null}]}'
+        '"companion_note": "...", "new_operation": null, "new_payload": null}]}'
     )
     obj, pt, ct, parse_err = _complete_json_action(
         action_name="flagged_changes",
@@ -3139,19 +3139,19 @@ def _execute_flagged_changes_action(
             continue
         cid = str(item.get("change_id") or "").strip()
         dec = str(item.get("decision") or "").strip().lower()
-        note = str(item.get("azoth_note") or "").strip()
+        note = str(item.get("companion_note") or item.get("azoth_note") or "").strip()
         if not cid or not dec or not note:
             continue
         try:
             _assert_reflection_sink_valid(
                 "flagged_change_response",
-                {"change_id": cid, "decision": dec, "azoth_note": note},
+                {"change_id": cid, "decision": dec, "companion_note": note},
                 library_dir=library_dir,
             )
             out = respond_to_flagged_change(
                 cid,
                 decision=dec,
-                azoth_note=note,
+                companion_note=note,
                 new_operation=str(item.get("new_operation")).strip() if item.get("new_operation") else None,
                 new_payload=item.get("new_payload") if isinstance(item.get("new_payload"), dict) else None,
                 library_dir=library_dir,
@@ -3555,7 +3555,7 @@ def run_self_reflection(
         denied_drafts = list_drafts(drafts_dir=drafts_dir, status="denied_justified")
         flagged_changes = list_autonomous_changes(
             changes_dir=effective_changes_dir,
-            awaiting_azoth_only=True,
+            awaiting_companion_only=True,
         )
         pending_dreams = list_dream_candidates(
             status="awaiting_waking_endorsement",

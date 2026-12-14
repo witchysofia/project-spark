@@ -536,7 +536,7 @@ def _run_self_reflection_pulse_module(
         else (base_data_dir / "stats" if base_data_dir is not None else None)
     )
     denied_count = len(list_drafts(drafts_dir=drafts_dir, status="denied_justified"))
-    flagged_count = len(list_autonomous_changes(changes_dir=eff_changes, awaiting_azoth_only=True))
+    flagged_count = len(list_autonomous_changes(changes_dir=eff_changes, awaiting_companion_only=True))
     if unreflected == 0 and unrecorded_diary == 0 and denied_count == 0 and flagged_count == 0:
         record_decision_event(
             kind="self_reflection",

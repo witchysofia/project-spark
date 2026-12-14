@@ -646,7 +646,7 @@ class TestReverseShelfProposals:
             shelf_dir=ws["shelf_dir"],
             proposals_dir=ws["proposals_dir"],
         )
-        assert prop["status"] == "awaiting_azoth"
+        assert prop["status"] == "awaiting_companion"
         assert stance_path.read_text(encoding="utf-8") == original_stance
 
         # Primary turn gets notice + review_shelf_proposal tool; guest turn does NOT!

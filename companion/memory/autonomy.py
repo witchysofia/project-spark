@@ -295,8 +295,8 @@ def build_autonomous_change_record(
         "review_status": "unreviewed",
         "reviewed_at": None,
         "sofia_comment": "",
-        "azoth_response": "",
-        "azoth_decision": "",
+        "companion_response": "",
+        "companion_decision": "",
         "history": [
             {
                 "event": "applied_autonomously",
@@ -782,6 +782,14 @@ def apply_autonomous_library_change(
 # ---------------------------------------------------------------------------
 
 
+def _normalize_change_record(data: dict[str, Any]) -> dict[str, Any]:
+    """Read-side normalizer exposing resident-neutral `companion_decision` / `companion_response` for legacy records."""
+    rec = dict(data)
+    rec["companion_decision"] = str(rec.get("companion_decision") or rec.get("azoth_decision") or "")
+    rec["companion_response"] = str(rec.get("companion_response") or rec.get("azoth_response") or "")
+    return rec
+
+
 def _load_change_file(
     change_id: str,
     changes_dir: str | Path | None = None,
@@ -795,7 +803,7 @@ def _load_change_file(
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"corrupt change record JSON: {path}")
-    return path, data
+    return path, _normalize_change_record(data)
 
 
 def get_autonomous_change(
@@ -817,21 +825,24 @@ def list_autonomous_changes(
     block_id: str | None = None,
     sources: Sequence[str] | None = None,
     since_ts: float | None = None,
+    awaiting_companion_only: bool = False,
     awaiting_azoth_only: bool = False,
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
     base = resolve_changes_dir(changes_dir)
     if not base.is_dir():
         return []
+    only_awaiting = bool(awaiting_companion_only or awaiting_azoth_only)
     source_filter = {str(s).strip() for s in sources if str(s).strip()} if sources is not None else None
     items: list[dict[str, Any]] = []
     for path in sorted(base.glob("*.json")):
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            raw_data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if not isinstance(data, dict):
+        if not isinstance(raw_data, dict):
             continue
+        data = _normalize_change_record(raw_data)
         if review_status is not None and data.get("review_status") != review_status:
             continue
         if block_id is not None and data.get("block_id") != block_id:
@@ -840,11 +851,11 @@ def list_autonomous_changes(
             continue
         if since_ts is not None and float(data.get("created_at", 0.0)) <= float(since_ts):
             continue
-        if awaiting_azoth_only:
+        if only_awaiting:
             rstat = data.get("review_status")
             if rstat not in ("flagged_for_revision", "reverted"):
                 continue
-            if data.get("azoth_decision"):
+            if data.get("companion_decision") or data.get("azoth_decision"):
                 continue
         items.append(data)
     items.sort(key=lambda d: float(d.get("created_at", 0.0)), reverse=True)
@@ -941,8 +952,10 @@ def flag_change_for_revision(
     rec["review_status"] = "flagged_for_revision"
     rec["reviewed_at"] = time.time()
     rec["sofia_comment"] = clean_comment
-    rec["azoth_decision"] = ""
-    rec["azoth_response"] = ""
+    rec["companion_decision"] = ""
+    rec["companion_response"] = ""
+    rec.pop("azoth_decision", None)
+    rec.pop("azoth_response", None)
     hist = list(rec.get("history") or [])
     hist.append(
         {
@@ -1084,8 +1097,10 @@ def revert_change_to_backup(
     rec["review_status"] = "reverted"
     rec["reviewed_at"] = time.time()
     rec["sofia_comment"] = clean_reason
-    rec["azoth_decision"] = ""
-    rec["azoth_response"] = ""
+    rec["companion_decision"] = ""
+    rec["companion_response"] = ""
+    rec.pop("azoth_decision", None)
+    rec.pop("azoth_response", None)
     hist = list(rec.get("history") or [])
     hist.append(
         {
@@ -1103,7 +1118,8 @@ def respond_to_flagged_change(
     change_id: str,
     *,
     decision: str,  # "revise" | "stand_by" | "archive" | "acknowledge_revert"
-    azoth_note: str,
+    companion_note: str | None = None,
+    azoth_note: str | None = None,
     new_operation: str | None = None,
     new_payload: dict[str, Any] | None = None,
     library_dir: str | Path | None = None,
@@ -1112,15 +1128,16 @@ def respond_to_flagged_change(
     changes_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Let Azoth respond during `self_reflection` to Sofia's soft comment or revert reason."""
+    """Let the companion respond during `self_reflection` to the host's soft comment or revert reason."""
     clean_dec = (decision or "").strip().lower()
     if clean_dec not in ("revise", "stand_by", "archive", "acknowledge_revert"):
         raise ValueError(
             f"invalid decision {decision!r}; expected 'revise', 'stand_by', 'archive', or 'acknowledge_revert'"
         )
-    clean_note = (azoth_note or "").strip()
+    raw_note = companion_note if companion_note is not None else azoth_note
+    clean_note = (raw_note or "").strip()
     if not clean_note:
-        raise ValueError("azoth_note must be non-empty")
+        raise ValueError("companion_note must be non-empty")
 
     path, rec = _load_change_file(change_id, changes_dir)
     if rec.get("review_status") not in ("flagged_for_revision", "reverted"):
@@ -1155,12 +1172,14 @@ def respond_to_flagged_change(
         )
         follow_up_change_id = str(applied.get("change_id") or "")
 
-    rec["azoth_decision"] = clean_dec
-    rec["azoth_response"] = clean_note
+    rec["companion_decision"] = clean_dec
+    rec["companion_response"] = clean_note
+    rec.pop("azoth_decision", None)
+    rec.pop("azoth_response", None)
     if follow_up_change_id:
         rec["follow_up_change_id"] = follow_up_change_id
-    # If Azoth revised or archived, return the record to unreviewed only via the new follow-up record
-    # while marking this flagged record resolved cleanly; if he stood by, keep it visible to Sofia.
+    # If the companion revised or archived, return the record to unreviewed only via the new follow-up record
+    # while marking this flagged record resolved cleanly; if they stood by, keep it visible to the host.
     if clean_dec in ("revise", "archive"):
         rec["review_status"] = "acknowledged"
     elif clean_dec == "stand_by":
@@ -1169,9 +1188,9 @@ def respond_to_flagged_change(
     hist = list(rec.get("history") or [])
     hist.append(
         {
-            "event": f"azoth_{clean_dec}",
+            "event": f"companion_{clean_dec}",
             "timestamp_utc": ts_iso,
-            "azoth_note": clean_note,
+            "companion_note": clean_note,
             "follow_up_change_id": follow_up_change_id,
         }
     )
@@ -1253,7 +1272,7 @@ def make_read_recent_changes_tool_handler(
                     "review_status": str(rec.get("review_status") or "unreviewed"),
                     "reviewed_at_utc": rev_at_utc,
                     "sofia_comment": str(rec.get("sofia_comment") or ""),
-                    "azoth_decision": str(rec.get("azoth_decision") or ""),
+                    "companion_decision": str(rec.get("companion_decision") or rec.get("azoth_decision") or ""),
                     "diff_summary": {
                         "claim_id": str(diff_obj.get("claim_id") or ""),
                         "after": str(diff_obj.get("after") or "")[:200],

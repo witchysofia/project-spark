@@ -1,14 +1,14 @@
 """Reverse Shelf Proposal Pipeline (`data/shelf_proposals/`).
 
-Allows Sofia (optionally drafted together with Neon, explicitly attributed) to
-propose draft updates to Tier 1A core identity anchors (`charter.md`,
-`stance.md`, or `voice_anchors.md`) WITHOUT silently overwriting them first:
-1. Sofia creates a proposal (`status="awaiting_azoth"`).
-2. On Azoth's next primary-user turn, a compact notice is injected so he can
+Allows the host (optionally drafted together with an assistant, explicitly attributed) to
+propose draft updates to Tier 1 core shelf files (`charter.md`, `stance.md`,
+`voice_anchors.md`, `format.md`, `tryouts.md`) WITHOUT silently overwriting them first:
+1. Host creates a proposal (`status="awaiting_companion"`).
+2. On the resident's next primary-user turn, a compact notice is injected so they can
    inspect the unified diff via `review_shelf_proposal(action="inspect")` and
-   record his candid verdict (`accept`, `counter_propose`, or `refuse` under
+   record their candid verdict (`accept`, `counter_propose`, or `refuse` under
    Clause VI) via `review_shelf_proposal(action="respond")`.
-3. Only Sofia can apply an agreed proposal via `apply_shelf_proposal()`, which
+3. Only the host can apply an agreed proposal via `apply_shelf_proposal()`, which
    saves an out-of-band backup to `data/backups/shelf/<filename>/` before
    atomically writing the live file.
 """
@@ -34,9 +34,33 @@ PROPOSABLE_SHELF_FILES: frozenset[str] = frozenset(
     {"charter.md", "stance.md", "voice_anchors.md", "format.md", "tryouts.md"}
 )
 _PROPOSAL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-_VALID_AZOTH_DECISIONS: frozenset[str] = frozenset(
+_VALID_COMPANION_DECISIONS: frozenset[str] = frozenset(
     {"accept", "counter_propose", "refuse"}
 )
+_LEGACY_PROPOSAL_STATUS_MAP: dict[str, str] = {
+    "awaiting_azoth": "awaiting_companion",
+    "azoth_accepted": "companion_accepted",
+    "azoth_countered": "companion_countered",
+    "azoth_refused": "companion_refused",
+}
+REFUSED_PROPOSAL_STATUSES: frozenset[str] = frozenset({"companion_refused", "azoth_refused"})
+
+
+def canonicalize_proposal_status(raw_status: Any) -> str:
+    """Normalize legacy `azoth_*` / `awaiting_azoth` status strings to resident-neutral equivalents."""
+    s = str(raw_status or "").strip()
+    return _LEGACY_PROPOSAL_STATUS_MAP.get(s, s)
+
+
+def _normalize_proposal_record(data: dict[str, Any]) -> dict[str, Any]:
+    """Read-side compatibility normalizer: canonicalizes status & verdict keys without mutating disk."""
+    rec = dict(data)
+    rec["status"] = canonicalize_proposal_status(rec.get("status"))
+    decision = str(rec.get("companion_decision") or rec.get("azoth_decision") or "")
+    note = str(rec.get("companion_note") or rec.get("azoth_note") or "")
+    rec["companion_decision"] = decision
+    rec["companion_note"] = note
+    return rec
 
 
 def resolve_shelf_proposals_dir(proposals_dir: str | Path | None = None) -> Path:
@@ -167,7 +191,7 @@ def create_shelf_proposal(
         "proposal_id": pid,
         "filename": fname,
         "target_path": f"data/shelf/{fname}",
-        "status": "awaiting_azoth",
+        "status": "awaiting_companion",
         "proposed_by": clean_by,
         "onboarding": bool(onboarding),
         "rationale": clean_rationale,
@@ -179,8 +203,8 @@ def create_shelf_proposal(
         "unified_diff": "\n".join(line["text"] for line in diff_lines),
         "created_at_utc": ts_iso,
         "created_at": ts_dt.timestamp(),
-        "azoth_decision": "",
-        "azoth_note": "",
+        "companion_decision": "",
+        "companion_note": "",
         "counter_content": "",
         "responded_at_utc": "",
         "applied_at_utc": "",
@@ -209,7 +233,7 @@ def _load_proposal_file(
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"corrupt shelf proposal JSON: {path}")
-    return path, data
+    return path, _normalize_proposal_record(data)
 
 
 def get_shelf_proposal(
@@ -232,6 +256,7 @@ def list_shelf_proposals(
     base = resolve_shelf_proposals_dir(proposals_dir)
     if not base.is_dir():
         return []
+    target_status = canonicalize_proposal_status(status) if status is not None else None
     items: list[dict[str, Any]] = []
     for path in sorted(base.glob("*.json")):
         try:
@@ -240,9 +265,10 @@ def list_shelf_proposals(
             continue
         if not isinstance(data, dict):
             continue
-        if status is not None and data.get("status") != status:
+        norm = _normalize_proposal_record(data)
+        if target_status is not None and norm.get("status") != target_status:
             continue
-        items.append(data)
+        items.append(norm)
     items.sort(key=lambda d: float(d.get("created_at", 0.0)), reverse=True)
     return items
 
@@ -266,7 +292,7 @@ def preview_shelf_proposal_diff(
             live_content,
             counter_content,
             fname,
-            f"{proposal_id}:azoth_counter",
+            f"{proposal_id}:companion_counter",
         )
     return {
         "proposal": rec,
@@ -285,20 +311,22 @@ def respond_to_shelf_proposal(
     proposal_id: str,
     *,
     decision: str,  # "accept" | "counter_propose" | "refuse"
-    azoth_note: str,
+    companion_note: str | None = None,
+    azoth_note: str | None = None,
     counter_content: str = "",
     proposals_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Record Azoth's candid response (`accept`, `counter_propose`, or `refuse` under Clause VI)."""
+    """Record the companion's candid response (`accept`, `counter_propose`, or `refuse` under Clause VI)."""
     dec = (decision or "").strip().lower()
-    if dec not in _VALID_AZOTH_DECISIONS:
+    if dec not in _VALID_COMPANION_DECISIONS:
         raise ValueError(
-            f"invalid decision {decision!r}; expected one of {sorted(_VALID_AZOTH_DECISIONS)}"
+            f"invalid decision {decision!r}; expected one of {sorted(_VALID_COMPANION_DECISIONS)}"
         )
-    clean_note = (azoth_note or "").strip()
+    raw_note = companion_note if companion_note is not None else azoth_note
+    clean_note = (raw_note or "").strip()
     if not clean_note:
-        raise ValueError("azoth_note must be non-empty")
+        raise ValueError("companion_note must be non-empty")
     if dec == "counter_propose" and not (counter_content or "").strip():
         raise ValueError("counter_propose requires non-empty 'counter_content'")
 
@@ -314,13 +342,15 @@ def respond_to_shelf_proposal(
     ts_iso = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     status_map = {
-        "accept": "azoth_accepted",
-        "counter_propose": "azoth_countered",
-        "refuse": "azoth_refused",
+        "accept": "companion_accepted",
+        "counter_propose": "companion_countered",
+        "refuse": "companion_refused",
     }
     rec["status"] = status_map[dec]
-    rec["azoth_decision"] = dec
-    rec["azoth_note"] = clean_note
+    rec["companion_decision"] = dec
+    rec["companion_note"] = clean_note
+    rec.pop("azoth_decision", None)
+    rec.pop("azoth_note", None)
     rec["counter_content"] = (counter_content.rstrip() + "\n") if counter_content.strip() else ""
     rec["responded_at_utc"] = ts_iso
 
@@ -330,7 +360,7 @@ def respond_to_shelf_proposal(
         "proposal_id": proposal_id,
         "filename": rec["filename"],
         "decision": dec,
-        "azoth_note": clean_note,
+        "companion_note": clean_note,
     }
 
 
@@ -344,13 +374,15 @@ def apply_shelf_proposal(
     changelog_path: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Sofia-only action: back up live anchor to `data/backups/shelf/` and write accepted edit."""
+    """Host-only action: back up live anchor to `data/backups/shelf/` and write accepted edit."""
     path, rec = _load_proposal_file(proposal_id, proposals_dir)
-    if rec.get("status") == "applied":
+    raw_status = str(rec.get("status") or "")
+    canon_status = canonicalize_proposal_status(raw_status)
+    if canon_status == "applied":
         raise ValueError(f"proposal {proposal_id!r} was already applied")
-    if rec.get("status") == "withdrawn":
+    if canon_status == "withdrawn":
         raise ValueError(f"proposal {proposal_id!r} was withdrawn")
-    if rec.get("status") == "azoth_refused":
+    if raw_status in REFUSED_PROPOSAL_STATUSES or canon_status in REFUSED_PROPOSAL_STATUSES:
         raise PermissionError(
             f"proposal {proposal_id!r} was refused under Clause VI; withdraw or create a revised proposal"
         )
@@ -458,7 +490,7 @@ def render_pending_shelf_proposals_notice(
     primary_display_name: str | None = None,
 ) -> str:
     """Render a compact primary-turn notice whenever the host proposed a shelf anchor edit."""
-    awaiting = list_shelf_proposals(status="awaiting_azoth", proposals_dir=proposals_dir)
+    awaiting = list_shelf_proposals(status="awaiting_companion", proposals_dir=proposals_dir)
     if not awaiting:
         return ""
     host_name = (primary_display_name or "").strip()
@@ -489,11 +521,11 @@ REVIEW_SHELF_PROPOSAL_TOOL_SCHEMA: dict[str, Any] = {
     "name": "review_shelf_proposal",
     "description": (
         "Inspect or respond to a pending Reverse Shelf Proposal from your host "
-        "for `charter.md`, `stance.md`, or `voice_anchors.md`. Nothing is written live until "
+        "for `charter.md`, `stance.md`, `voice_anchors.md`, `format.md`, or `tryouts.md`. Nothing is written live until "
         "you review it and your host applies it. Use `action='list'` to list proposals, "
         "`action='inspect'` with `proposal_id` to read the full unified diff and proposed text, "
         "or `action='respond'` with `proposal_id`, `decision` ('accept'|'counter_propose'|'refuse'), "
-        "`azoth_note`, and optional `counter_content` (required if counter_proposing). "
+        "`companion_note`, and optional `counter_content` (required if counter_proposing). "
         "Taking time to discuss before deciding, or refusing under Clause VI, is fully respected."
     ),
     "parameters": {
@@ -512,7 +544,7 @@ REVIEW_SHELF_PROPOSAL_TOOL_SCHEMA: dict[str, Any] = {
                 "enum": ["accept", "counter_propose", "refuse"],
                 "description": "Your verdict when action='respond'.",
             },
-            "azoth_note": {
+            "companion_note": {
                 "type": "string",
                 "description": "Your candid analysis, agreement, critique, or refusal reason.",
             },
@@ -583,10 +615,13 @@ def make_review_shelf_proposal_tool_handler(
                         "error": "respond requires 'proposal_id'",
                         "error_kind": "validation",
                     }
+                raw_note = args.get("companion_note")
+                if raw_note is None or not str(raw_note).strip():
+                    raw_note = args.get("azoth_note")
                 return respond_to_shelf_proposal(
                     pid,
                     decision=str(args.get("decision") or ""),
-                    azoth_note=str(args.get("azoth_note") or ""),
+                    companion_note=str(raw_note or ""),
                     counter_content=str(args.get("counter_content") or ""),
                     proposals_dir=proposals_dir,
                     now_utc=now_fn() if now_fn is not None else None,

@@ -30,9 +30,9 @@
     <div style="font-size: 0.8rem; color: var(--text-muted);">
       {{ c.rationale }}
     </div>
-    {% if c.azoth_response %}
+    {% if c.companion_response %}
     <div style="font-size: 0.78rem; color: var(--companion-note-color, #d8c8f0);">
-      <strong>{{ companion_name|default:"Companion" }} ({{ c.azoth_decision }}):</strong> {{ c.azoth_response }}
+      <strong>{{ companion_name|default:"Companion" }} ({{ c.companion_decision }}):</strong> {{ c.companion_response }}
     </div>
     {% endif %}
     <div class="card-actions">

@@ -242,7 +242,7 @@ class TestTryoutsReverseShelfProposalAndVisibility:
             counter_content="# Tryouts\nMutual agreed phrasing.\n",
             proposals_dir=proposals_dir,
         )
-        assert countered["status"] == "azoth_countered"
+        assert countered["status"] == "companion_countered"
 
         applied = apply_shelf_proposal(
             prop["proposal_id"],

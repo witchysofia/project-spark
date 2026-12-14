@@ -562,8 +562,8 @@ def update_emotions_shelf(
         "review_status": "unreviewed",
         "reviewed_at": None,
         "sofia_comment": "",
-        "azoth_response": "",
-        "azoth_decision": "",
+        "companion_response": "",
+        "companion_decision": "",
         "history": [
             {
                 "event": "applied_autonomously",

@@ -654,9 +654,11 @@ def validate_write_sink_payload(
     if clean_sink in ("flagged_change_response", "denied_draft_response"):
         if not str(payload.get("decision") or "").strip():
             return False, f"{clean_sink} requires non-empty 'decision'"
-        note_key = "azoth_note" if clean_sink == "flagged_change_response" else "companion_note"
-        if not str(payload.get(note_key) or "").strip():
-            return False, f"{clean_sink} requires non-empty '{note_key}'"
+        note_val = str(payload.get("companion_note") or "").strip()
+        if not note_val and clean_sink == "flagged_change_response":
+            note_val = str(payload.get("azoth_note") or "").strip()
+        if not note_val:
+            return False, f"{clean_sink} requires non-empty 'companion_note'"
         return True, ""
 
     if clean_sink in (

@@ -3336,7 +3336,7 @@ def _reflection_drawer_context(
 
     carryover_items = load_carryover_items()
     active_threads = list_active_threads()
-    flagged_count = len(list_autonomous_changes(awaiting_azoth_only=True))
+    flagged_count = len(list_autonomous_changes(awaiting_companion_only=True))
     idle_s = get_host_idle_seconds()
     return {
         "unreflected_turn_count": unreflected_count,

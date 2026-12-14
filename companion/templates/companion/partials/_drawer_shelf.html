@@ -45,15 +45,15 @@
   <div class="card" data-proposal-id="{{ p.proposal_id }}">
     <div class="draft-card-top">
       <span class="card-title">{{ p.target_path }}</span>
-      <span class="badge {% if p.status == 'awaiting_azoth' %}has-items{% elif p.status == 'azoth_refused' %}is-warn{% endif %}">{{ p.status }}</span>
+      <span class="badge {% if p.status == 'awaiting_companion' or p.status == 'awaiting_azoth' %}has-items{% elif p.status == 'companion_refused' or p.status == 'azoth_refused' %}is-warn{% endif %}">{{ p.status }}</span>
     </div>
     <div style="font-size: 0.76rem; color: var(--text-faint); font-family: var(--font-mono);">
       {{ p.proposal_id }} | by: {{ p.proposed_by }}
     </div>
     <div style="font-size: 0.8rem; color: var(--text-muted);">{{ p.rationale }}</div>
-    {% if p.azoth_note %}
+    {% if p.companion_note %}
     <div style="font-size: 0.8rem; color: var(--companion-note-color, #d8c8f0);">
-      <strong>{{ shelf.companion_name }} ({{ p.azoth_decision }}):</strong> {{ p.azoth_note }}
+      <strong>{{ shelf.companion_name }} ({{ p.companion_decision }}):</strong> {{ p.companion_note }}
     </div>
     {% endif %}
     {% if p.unified_diff %}
@@ -64,7 +64,7 @@
     {% endif %}
     {% if p.status not in "applied,withdrawn" %}
     <div class="card-actions" style="flex-wrap: wrap;">
-      {% if p.status == "azoth_accepted" or p.status == "azoth_countered" %}
+      {% if p.status == "companion_accepted" or p.status == "companion_countered" or p.status == "azoth_accepted" or p.status == "azoth_countered" %}
       <form
         method="post"
         action="{% room_url 'apply_shelf_proposal' p.proposal_id %}"
@@ -74,7 +74,7 @@
         style="margin: 0;"
       >
         {% csrf_token %}
-        {% if p.status == "azoth_countered" and p.counter_content %}
+        {% if p.status == "companion_countered" and p.counter_content or p.status == "azoth_countered" and p.counter_content %}
         <input type="hidden" name="use_counter" value="true">
         <button type="submit" class="btn btn-primary btn-small">Apply {{ shelf.companion_name }}'s Counter (Backup)</button>
         {% else %}
