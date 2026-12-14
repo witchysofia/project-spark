@@ -1361,12 +1361,14 @@
       });
 
       function retargetHubForms(rootEl) {
-        var hubBody = rootEl && rootEl.id === "hub-tab-body"
-          ? rootEl
-          : (rootEl && rootEl.querySelector ? rootEl.querySelector("#hub-tab-body") : null);
-        if (!hubBody) return;
-        var targets = hubBody.querySelectorAll('[hx-target="#drawer-content"]');
+        var hubBody = document.getElementById("hub-tab-body");
+        if (!hubBody || !rootEl || !rootEl.querySelectorAll) return;
+        var scope = rootEl.id === "drawer-content" ? hubBody : rootEl;
+        var targets = scope.querySelectorAll('[hx-target="#drawer-content"]');
         for (var i = 0; i < targets.length; i++) {
+          if (targets[i].classList && targets[i].classList.contains("drawer-tab-btn")) {
+            continue;
+          }
           targets[i].setAttribute("hx-target", "#hub-tab-body");
           if (window.htmx && window.htmx.process) {
             window.htmx.process(targets[i]);
@@ -1374,9 +1376,36 @@
         }
       }
 
+      document.body.addEventListener("htmx:beforeSwap", function (ev) {
+        if (!ev.detail || !ev.detail.target || ev.detail.target.id !== "drawer-content") {
+          return;
+        }
+        var hubBody = document.getElementById("hub-tab-body");
+        if (!hubBody) return;
+        var respText = String(ev.detail.serverResponse || "");
+        // Full hub responses contain `id="hub-tab-body"`; sub-tab actions (e.g. Acknowledge Change,
+        // modal forms, Thinking refresh) do not — route them into #hub-tab-body so hub tabs persist.
+        if (respText && respText.indexOf('id="hub-tab-body"') === -1) {
+          ev.detail.shouldSwap = false;
+          hubBody.innerHTML = respText;
+          if (window.htmx && window.htmx.process) {
+            window.htmx.process(hubBody);
+          }
+          retargetHubForms(hubBody);
+          formatLocalTimestamps(hubBody);
+          tickPulseCountdown();
+          if (window.refreshCompanionMenuStatus) {
+            window.refreshCompanionMenuStatus(true);
+          }
+        }
+      });
+
       document.body.addEventListener("htmx:afterSwap", function (ev) {
         if (ev.detail && ev.detail.target) {
           formatLocalTimestamps(ev.detail.target);
+        }
+        if (ev.detail && ev.detail.target && ev.detail.target.id === "modal-root") {
+          retargetHubForms(ev.detail.target);
         }
         if (ev.detail && ev.detail.target && ev.detail.target.id === "chat-stream") {
           var empty = document.getElementById("chat-empty-placeholder");
@@ -1473,7 +1502,8 @@
       var _thinkingReloadPendingTurn = "";
       window.appendLiveThinkingChunk = function (rawJson) {
         var panel = document.getElementById("drawer-panel");
-        if (!panel || !panel.classList.contains("is-open") || activeDrawerTab !== "thinking") {
+        var listEl = document.getElementById("thinking-live-list");
+        if (!panel || !panel.classList.contains("is-open") || !listEl) {
           return;
         }
         var payload;
@@ -1487,18 +1517,43 @@
         var text = String(payload.text || "");
         if (!turnId || !text) return;
 
-        var listEl = document.getElementById("thinking-live-list");
-        if (!listEl) return;
         var cardEl = listEl.querySelector('[data-thinking-turn="' + turnId + '"]');
         if (!cardEl) {
-          var drawerUrl = listEl.getAttribute("data-drawer-url") || "";
-          if (drawerUrl && window.htmx && _thinkingReloadPendingTurn !== turnId) {
-            _thinkingReloadPendingTurn = turnId;
-            window.htmx.ajax("GET", drawerUrl, { target: "#drawer-content", swap: "innerHTML" }).finally(function () {
-              if (_thinkingReloadPendingTurn === turnId) _thinkingReloadPendingTurn = "";
-            });
+          var emptyMsg = listEl.querySelector("p");
+          if (emptyMsg && !listEl.querySelector("[data-thinking-turn]")) {
+            emptyMsg.remove();
           }
-          return;
+          cardEl = document.createElement("div");
+          cardEl.className = "card";
+          cardEl.setAttribute("data-thinking-turn", turnId);
+          cardEl.setAttribute("data-thinking-status", "streaming");
+          var hdr = document.createElement("div");
+          hdr.className = "card-title";
+          hdr.style.display = "flex";
+          hdr.style.justifyContent = "space-between";
+          hdr.style.gap = "8px";
+          hdr.style.flexWrap = "wrap";
+          var titleSpan = document.createElement("span");
+          titleSpan.textContent = "Live reasoning";
+          var badgeWrap = document.createElement("span");
+          badgeWrap.style.display = "inline-flex";
+          badgeWrap.style.gap = "6px";
+          badgeWrap.style.alignItems = "center";
+          var statusBadge = document.createElement("span");
+          statusBadge.className = "badge has-items";
+          statusBadge.setAttribute("data-thinking-status-badge", "");
+          statusBadge.textContent = "streaming...";
+          badgeWrap.appendChild(statusBadge);
+          hdr.appendChild(titleSpan);
+          hdr.appendChild(badgeWrap);
+          var roundsWrap = document.createElement("div");
+          roundsWrap.setAttribute("data-thinking-rounds", "");
+          roundsWrap.style.display = "flex";
+          roundsWrap.style.flexDirection = "column";
+          roundsWrap.style.gap = "6px";
+          cardEl.appendChild(hdr);
+          cardEl.appendChild(roundsWrap);
+          listEl.insertBefore(cardEl, listEl.firstChild);
         }
         var roundsEl = cardEl.querySelector("[data-thinking-rounds]");
         if (!roundsEl) return;
@@ -2020,23 +2075,27 @@
           }
           var thinkingBtn = getTabButton("thinking");
           clearTabAttention(thinkingBtn);
+          var thListEl = document.getElementById("thinking-live-list");
+          var thinkingVisible = Boolean(
+            openTab && thListEl
+          );
           if (
-            openTab !== "thinking" &&
+            !thinkingVisible &&
             (data.thinking_sig || "") !== (seen.thinking || "")
           ) {
             if (thinkingBtn) thinkingBtn.classList.add("is-attention");
           } else if (
-            openTab === "thinking" &&
+            thinkingVisible &&
             (data.thinking_sig || "") !== (seen.thinking || "")
           ) {
             seen.thinking = data.thinking_sig || "";
             seenChanged = true;
-            var thList = document.getElementById("thinking-live-list");
-            var thUrl = thList ? thList.getAttribute("data-drawer-url") : "";
+            var thUrl = thListEl ? thListEl.getAttribute("data-drawer-url") : "";
             var isActivelyStreamingTurn = Boolean(document.querySelector("#chat-stream .msg-streaming[sse-connect]"));
+            var thTarget = document.getElementById("hub-tab-body") ? "#hub-tab-body" : "#drawer-content";
             if (thUrl && window.htmx && !window._thinkingDrawerRefreshing && !isActivelyStreamingTurn) {
               window._thinkingDrawerRefreshing = true;
-              window.htmx.ajax("GET", thUrl, { target: "#drawer-content", swap: "innerHTML" }).finally(function () {
+              window.htmx.ajax("GET", thUrl, { target: thTarget, swap: "innerHTML" }).finally(function () {
                 window._thinkingDrawerRefreshing = false;
               });
             }
