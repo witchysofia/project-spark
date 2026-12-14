@@ -1346,7 +1346,7 @@ def consider_diary_entry(
 
     # Policy enforcement BEFORE any DB/LLM work (Pattern §7).
     if explicit_user_tier is not None:
-        tier_id = resolve_chat_tier(explicit_user_tier)
+        tier_id = resolve_chat_tier(explicit_user_tier, allowed_tiers=cfg.tiers)
         tier = cfg.get_tier(tier_id)
     else:
         tier = cfg.get_background_tier(

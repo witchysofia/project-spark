@@ -7,13 +7,18 @@ Config may choose only among safe, explicitly allowlisted chips.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
+from typing import Any
+
 
 class ConfigError(ValueError):
     """Raised when configuration is missing, invalid, or attempts privilege escalation."""
 
 
 ALLOWED_FOR_BACKGROUND: frozenset[str] = frozenset({"cheap", "local"})
-ALLOWED_CHAT_TIERS: frozenset[str] = frozenset({"cheap", "premium", "local", "local-unbound"})
+ALLOWED_CHAT_TIERS: frozenset[str] = frozenset(
+    {"cheap", "premium", "local", "local-unbound", "free"}
+)
 ALLOWED_LIVE_TIERS: frozenset[str] = frozenset({"live"})
 
 
@@ -51,14 +56,47 @@ def resolve_background_chip(
     return cleaned
 
 
-def resolve_chat_tier(value: object) -> str:
-    """Validate a user-selected interactive chat tier."""
-    if not isinstance(value, str) or value.strip() not in ALLOWED_CHAT_TIERS:
+def resolve_chat_tier(
+    value: object,
+    *,
+    allowed_tiers: Mapping[str, Any] | Iterable[str] | None = None,
+) -> str:
+    """Validate a user-selected interactive text-chat tier.
+
+    When `allowed_tiers` (e.g. `models_cfg.tiers`) is provided, accepts any configured,
+    enabled, non-live tier from `models.json` while still rejecting live-only, disabled,
+    or unknown tier IDs.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{value!r} is not a valid chat tier")
+    cleaned = value.strip()
+    if cleaned in ALLOWED_LIVE_TIERS:
+        raise ConfigError(
+            f"{value!r} is a live-audio tier and cannot be used on the text-chat path"
+        )
+    if allowed_tiers is not None:
+        if isinstance(allowed_tiers, Mapping):
+            valid = {
+                str(k).strip()
+                for k, v in allowed_tiers.items()
+                if str(k).strip() not in ALLOWED_LIVE_TIERS
+                and bool(getattr(v, "enabled", True))
+                and not bool(getattr(v, "supports_live_audio", False))
+            }
+        else:
+            valid = {
+                str(k).strip()
+                for k in allowed_tiers
+                if str(k).strip() and str(k).strip() not in ALLOWED_LIVE_TIERS
+            }
+    else:
+        valid = set(ALLOWED_CHAT_TIERS)
+    if cleaned not in valid:
         raise ConfigError(
             f"{value!r} is not a valid chat tier; "
-            f"expected one of {sorted(ALLOWED_CHAT_TIERS)}"
+            f"expected one of {sorted(valid)}"
         )
-    return value.strip()
+    return cleaned
 
 
 def resolve_live_tier(value: object) -> str:

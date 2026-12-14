@@ -3596,7 +3596,7 @@ def run_turn(
 ) -> Iterator[TurnEvent]:
     """Execute an assistant turn and stream structured `TurnEvent` objects."""
     cfg = models_cfg if models_cfg is not None else load_models_config()
-    selected_tier_id = resolve_chat_tier(tier_id or cfg.default_chat_tier)
+    selected_tier_id = resolve_chat_tier(tier_id or cfg.default_chat_tier, allowed_tiers=cfg.tiers)
     tier = cfg.get_tier(selected_tier_id)
     effective_mode = resolve_turn_mode(turn_mode)
     modes_cfg = turn_modes_cfg if turn_modes_cfg is not None else load_turn_modes_config()

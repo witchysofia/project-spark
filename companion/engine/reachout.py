@@ -1145,7 +1145,7 @@ def run_reachout_knock(
     ro_cfg = load_reachout_config(reachout_cfg_path)
     cfg = models_cfg if models_cfg is not None else load_models_config()
     if explicit_user_tier is not None:
-        tier = cfg.get_tier(resolve_chat_tier(explicit_user_tier))
+        tier = cfg.get_tier(resolve_chat_tier(explicit_user_tier, allowed_tiers=cfg.tiers))
     else:
         effective_chip = chip_override or ro_cfg.chip
         tier = cfg.get_background_tier("self_reflection", chip_override=effective_chip)

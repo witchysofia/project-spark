@@ -705,21 +705,22 @@ def _base_sidebar_context(
     companion_cfg = load_companion_config()
     models_cfg = load_models_config()
     allowed_tiers = allowed_tiers_for_speaker(speaker, models_cfg)
+    grouped_tiers: dict[str, list[dict[str, Any]]] = {}
+    for tier_id in allowed_tiers:
+        tcfg = models_cfg.tiers[tier_id]
+        glabel = (getattr(tcfg, "group", "") or tier_id).strip() or tier_id
+        grouped_tiers.setdefault(glabel, []).append(
+            {
+                "value": tier_id,
+                "model": tcfg.model,
+                "provider": tcfg.provider,
+                "supports_vision": tcfg.supports_vision,
+                "max_tokens": tcfg.max_tokens,
+            }
+        )
     tier_groups = [
-        {
-            "tier_id": tier_id,
-            "label": tier_id,
-            "models": [
-                {
-                    "value": tier_id,
-                    "model": models_cfg.tiers[tier_id].model,
-                    "provider": models_cfg.tiers[tier_id].provider,
-                    "supports_vision": models_cfg.tiers[tier_id].supports_vision,
-                    "max_tokens": models_cfg.tiers[tier_id].max_tokens,
-                }
-            ],
-        }
-        for tier_id in allowed_tiers
+        {"tier_id": glabel, "label": glabel, "models": opts}
+        for glabel, opts in grouped_tiers.items()
     ]
 
     turn_modes_cfg = load_turn_modes_config()
@@ -1278,7 +1279,7 @@ def session_view(request: HttpRequest, session_id: str) -> HttpResponse:
     )
     requested_tier = request.GET.get("tier") or fallback_tier
     try:
-        selected_tier = resolve_chat_tier(requested_tier)
+        selected_tier = resolve_chat_tier(requested_tier, allowed_tiers=models_cfg.tiers)
     except ConfigError:
         selected_tier = fallback_tier
     if selected_tier not in allowed:
@@ -1421,7 +1422,7 @@ def post_message_view(request: HttpRequest, session_id: str) -> HttpResponse:
     raw_tier = request.POST.get("tier") or default_tier
     selected_mode = resolve_turn_mode(request.POST.get("mode"))
     try:
-        selected_tier = resolve_chat_tier(raw_tier)
+        selected_tier = resolve_chat_tier(raw_tier, allowed_tiers=models_cfg.tiers)
     except ConfigError as exc:
         return HttpResponseBadRequest(str(exc))
 
@@ -1836,7 +1837,7 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
 
         tier_id = turn_row["chip_id"] or fallback_tier
         try:
-            tier_id = resolve_chat_tier(tier_id)
+            tier_id = resolve_chat_tier(tier_id, allowed_tiers=models_cfg.tiers)
         except ConfigError:
             tier_id = fallback_tier
         if tier_id not in allowed:
@@ -3251,7 +3252,7 @@ def _resolve_manual_reflection_tier(
         candidate = str(getattr(companion_cfg, "manual_reflection_tier", "") or "").strip()
     if not candidate:
         return fallback
-    resolved = resolve_chat_tier(candidate)
+    resolved = resolve_chat_tier(candidate, allowed_tiers=models_cfg.tiers)
     if resolved not in models_cfg.tiers:
         raise ConfigError(f"Configured reflection tier {resolved!r} is not defined in models.json.")
     return resolved

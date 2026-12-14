@@ -231,6 +231,8 @@ class ModelTierConfig:
     supports_live_audio: bool = False
     thinking_level: str = "MINIMAL"
     default_voice: str = "Puck"
+    enabled: bool = True
+    group: str = ""
 
     def resolve_api_key(self) -> str:
         if not self.api_key_env:
@@ -272,23 +274,31 @@ class ModelsConfig:
         return self.tiers[tier_id]
 
     def get_video_tier(self) -> ModelTierConfig | None:
-        """Return the preferred configured tier with `supports_video=True`, or None."""
+        """Return the preferred configured enabled tier with `supports_video=True`, or None."""
         for preferred in ("premium", self.default_chat_tier):
             t = self.tiers.get(preferred)
-            if t is not None and bool(getattr(t, "supports_video", False)):
+            if (
+                t is not None
+                and bool(getattr(t, "enabled", True))
+                and bool(getattr(t, "supports_video", False))
+            ):
                 return t
         for t in self.tiers.values():
-            if bool(getattr(t, "supports_video", False)):
+            if bool(getattr(t, "enabled", True)) and bool(getattr(t, "supports_video", False)):
                 return t
         return None
 
     def get_live_tier(self) -> ModelTierConfig | None:
-        """Return the configured live-audio tier (`supports_live_audio=True`), or None."""
+        """Return the configured enabled live-audio tier (`supports_live_audio=True`), or None."""
         live = self.tiers.get("live")
-        if live is not None and bool(getattr(live, "supports_live_audio", False)):
+        if (
+            live is not None
+            and bool(getattr(live, "enabled", True))
+            and bool(getattr(live, "supports_live_audio", False))
+        ):
             return live
         for t in self.tiers.values():
-            if bool(getattr(t, "supports_live_audio", False)):
+            if bool(getattr(t, "enabled", True)) and bool(getattr(t, "supports_live_audio", False)):
                 return t
         return None
 
@@ -777,7 +787,7 @@ def load_models_config(cfg_path: str | Path | None = None) -> ModelsConfig:
     if not isinstance(raw, dict):
         raise ConfigError(f"models config must be a JSON object: {path}")
 
-    default_chat_tier = resolve_chat_tier(raw.get("default_chat_tier", "cheap"))
+    raw_default_chat_tier = raw.get("default_chat_tier", "cheap")
 
     raw_tiers = raw.get("tiers")
     if not isinstance(raw_tiers, dict) or not raw_tiers:
@@ -874,6 +884,14 @@ def load_models_config(cfg_path: str | Path | None = None) -> ModelsConfig:
                 f"tier {tier_name!r} 'default_voice' must be a non-empty string"
             )
         default_voice = raw_default_voice.strip()
+        raw_enabled = entry.get("enabled", True)
+        if not isinstance(raw_enabled, bool):
+            raise ConfigError(f"tier {tier_name!r} 'enabled' must be a boolean")
+        raw_group = entry.get("group", "")
+        if raw_group is None:
+            raw_group = ""
+        if not isinstance(raw_group, str):
+            raise ConfigError(f"tier {tier_name!r} 'group' must be a string")
         tiers[tier_name] = ModelTierConfig(
             chip_id=chip_id.strip(),
             provider=provider,
@@ -892,8 +910,11 @@ def load_models_config(cfg_path: str | Path | None = None) -> ModelsConfig:
             supports_live_audio=supports_live_audio,
             thinking_level=thinking_level,
             default_voice=default_voice,
+            enabled=raw_enabled,
+            group=raw_group.strip(),
         )
 
+    default_chat_tier = resolve_chat_tier(raw_default_chat_tier, allowed_tiers=tiers)
     if default_chat_tier not in tiers:
         raise ConfigError(f"default_chat_tier {default_chat_tier!r} not found in tiers")
 

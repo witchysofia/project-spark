@@ -706,7 +706,7 @@ def run_idle_thoughts(
     _ = drafts_dir  # retained in signature for strict caller compatibility
     cfg = models_cfg if models_cfg is not None else load_models_config()
     if explicit_user_tier is not None:
-        tier = cfg.get_tier(resolve_chat_tier(explicit_user_tier))
+        tier = cfg.get_tier(resolve_chat_tier(explicit_user_tier, allowed_tiers=cfg.tiers))
     else:
         tier = cfg.get_background_tier(
             "self_reflection",

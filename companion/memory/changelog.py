@@ -186,6 +186,8 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
                     "supports_live_audio": bool(
                         entry.get("supports_live_audio", entry.get("provider") == "gemini_live")
                     ),
+                    "enabled": bool(entry.get("enabled", True)),
+                    "group": str(entry.get("group", "") or "").strip(),
                     "context_window_tokens": entry.get("context_window_tokens"),
                     "instruction_style": entry.get("instruction_style", "standard"),
                 }

@@ -841,7 +841,7 @@ def run_tune(
     _ = spotlight_quota_every_n  # retained for legacy caller compatibility; spotlight Tier 2 writes disabled
     cfg = models_cfg if models_cfg is not None else load_models_config()
     if explicit_user_tier is not None:
-        tier = cfg.get_tier(resolve_chat_tier(explicit_user_tier))
+        tier = cfg.get_tier(resolve_chat_tier(explicit_user_tier, allowed_tiers=cfg.tiers))
     else:
         tier = cfg.get_background_tier(
             "self_reflection",

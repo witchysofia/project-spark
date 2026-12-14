@@ -330,12 +330,15 @@ def allowed_tiers_for_speaker(
         return [
             t
             for t, tier_cfg in models_cfg.tiers.items()
-            if not getattr(tier_cfg, "supports_live_audio", False)
+            if bool(getattr(tier_cfg, "enabled", True))
+            and not getattr(tier_cfg, "supports_live_audio", False)
         ]
     return [
         t
         for t, tier_cfg in models_cfg.tiers.items()
-        if t in GUEST_ALLOWED_TIERS and not getattr(tier_cfg, "supports_live_audio", False)
+        if t in GUEST_ALLOWED_TIERS
+        and bool(getattr(tier_cfg, "enabled", True))
+        and not getattr(tier_cfg, "supports_live_audio", False)
     ]
 
 
