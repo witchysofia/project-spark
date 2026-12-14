@@ -3,7 +3,16 @@
   {% if turn.role == "user" %}
   <article class="msg msg-user" id="turn-{{ turn.turn_id }}">
     <header class="msg-header">
-      <span class="msg-author">{{ turn.speaker|default:speaker_display_name }}</span>
+      <span class="msg-author">
+        {{ turn.speaker|default:speaker_display_name }}
+        {% if turn.live_meta %}
+          {% if turn.live_meta.input_modality == "typed_in_call" %}
+          <span class="live-badge is-typed" title="Typed verbatim into the call text box">typed in call</span>
+          {% else %}
+          <span class="live-badge is-voice" title="Live speech transcription">voice</span>
+          {% endif %}
+        {% endif %}
+      </span>
       <span class="msg-meta">
         {% if turn.created_at_utc %}<time class="local-time" datetime="{{ turn.created_at_utc }}" title="{{ turn.created_at_utc }}">{{ turn.created_at_utc }}</time>{% endif %}
         {% if turn.read_receipt %}
@@ -58,6 +67,12 @@
       <div class="msg-header-info">
         <span class="msg-author">
           {{ turn.speaker|default:companion_name }}
+          {% if turn.live_meta %}
+          <span class="live-badge is-voice" title="Gemini Live voice call turn">live</span>
+            {% if turn.live_meta.interrupted %}
+            <span class="live-badge is-interrupted" title="Interrupted by speaker barge-in">interrupted</span>
+            {% endif %}
+          {% endif %}
           {% if turn.initiative %}
           <span class="initiative-badge" title="{{ turn.initiative.grounds_summary }}">Initiative</span>
             {% if turn.initiative.external_domain %}

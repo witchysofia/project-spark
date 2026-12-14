@@ -51,6 +51,42 @@
           + New Session
         </button>
       </form>
+
+      {% if is_primary_user and live_call_available %}
+      <section
+        id="live-call-bar"
+        class="live-call-bar"
+        aria-label="Live voice call controls"
+        hidden
+      >
+        <div class="live-call-status-row">
+          <div class="live-call-status-left">
+            <span id="live-call-state-pill" class="live-call-state-pill">Connecting…</span>
+            <span id="live-call-timer" class="live-call-meta">00:00</span>
+            <span id="live-call-usage" class="live-call-meta" title="Live session tokens &amp; estimated spend"></span>
+            <span id="live-call-recall-badge" class="live-badge is-recall" hidden>ambient recall</span>
+          </div>
+          <div class="live-call-status-right">
+            <div class="live-mic-meter" aria-hidden="true"><div id="live-mic-meter-fill" class="live-mic-meter-fill"></div></div>
+            <button type="button" id="live-mute-btn" class="btn btn-small" aria-pressed="false">Mute</button>
+            <button type="button" id="live-ptt-btn" class="btn btn-small" aria-pressed="false" title="Toggle Push-to-Talk (hold Space to speak)">PTT: Off</button>
+            <button type="button" id="live-wrapup-btn" class="btn btn-small" title="Cue resident for a brief goodbye &amp; call_close note">Wrap up</button>
+            <button type="button" id="live-end-call-btn" class="btn btn-small btn-call-end" title="Hang up immediately">End Call</button>
+          </div>
+        </div>
+        <div id="live-call-caption" class="live-call-caption" aria-live="polite" hidden></div>
+        <form id="live-text-form" class="live-text-form">
+          <input
+            type="text"
+            id="live-text-input"
+            class="live-text-input"
+            placeholder="Type exact ID, URL, number, or quote mid-call (tagged typed_in_call)…"
+            autocomplete="off"
+          >
+          <button type="submit" id="live-text-send-btn" class="btn btn-small btn-primary">Send text</button>
+        </form>
+      </section>
+      {% endif %}
     </section>
 
     <section class="sidebar-section">
@@ -275,6 +311,19 @@
               <option value="max" data-mode="max" data-tool-rounds="16" data-retries="4" data-tok-mult="2" {% if selected_mode == 'max' %}selected{% endif %}>Max</option>
               {% endfor %}
             </select>
+            {% if is_primary_user and live_call_available %}
+            <button
+              type="button"
+              id="start-live-call-btn"
+              class="btn btn-small btn-call-start"
+              data-live-ws-path="{{ live_ws_path }}"
+              data-portrait-base-url="{{ live_portrait_base_url }}"
+              data-companion-name="{{ companion_name }}"
+              data-speaker-name="{{ speaker_display_name }}"
+              data-silence-gate="{% if live_client_silence_gate %}1{% else %}0{% endif %}"
+              title="Start a bidirectional Gemini Live voice call in this session"
+            >&#9742; Start Call</button>
+            {% endif %}
           </div>
           <div class="composer-toolbar-meta">
             <span id="tier-vision-hint" class="tier-vision-hint composer-hint" aria-live="polite"></span>
@@ -321,6 +370,42 @@
           </div>
         </div>
       </form>
+
+      {% if is_primary_user and live_call_available %}
+      <section
+        id="live-call-bar"
+        class="live-call-bar"
+        aria-label="Live voice call controls"
+        hidden
+      >
+        <div class="live-call-status-row">
+          <div class="live-call-status-left">
+            <span id="live-call-state-pill" class="live-call-state-pill">Connecting…</span>
+            <span id="live-call-timer" class="live-call-meta">00:00</span>
+            <span id="live-call-usage" class="live-call-meta" title="Live session tokens &amp; estimated spend"></span>
+            <span id="live-call-recall-badge" class="live-badge is-recall" hidden>ambient recall</span>
+          </div>
+          <div class="live-call-status-right">
+            <div class="live-mic-meter" aria-hidden="true"><div id="live-mic-meter-fill" class="live-mic-meter-fill"></div></div>
+            <button type="button" id="live-mute-btn" class="btn btn-small" aria-pressed="false">Mute</button>
+            <button type="button" id="live-ptt-btn" class="btn btn-small" aria-pressed="false" title="Toggle Push-to-Talk (hold Space to speak)">PTT: Off</button>
+            <button type="button" id="live-wrapup-btn" class="btn btn-small" title="Cue resident for a brief goodbye &amp; call_close note">Wrap up</button>
+            <button type="button" id="live-end-call-btn" class="btn btn-small btn-call-end" title="Hang up immediately">End Call</button>
+          </div>
+        </div>
+        <div id="live-call-caption" class="live-call-caption" aria-live="polite" hidden></div>
+        <form id="live-text-form" class="live-text-form">
+          <input
+            type="text"
+            id="live-text-input"
+            class="live-text-input"
+            placeholder="Type exact ID, URL, number, or quote mid-call (tagged typed_in_call)…"
+            autocomplete="off"
+          >
+          <button type="submit" id="live-text-send-btn" class="btn btn-small btn-primary">Send text</button>
+        </form>
+      </section>
+      {% endif %}
     </section>
 
     <div id="drawer-backdrop" class="drawer-backdrop" aria-hidden="true"></div>

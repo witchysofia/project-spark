@@ -2547,3 +2547,159 @@ body.is-light-theme .md-code-block {
   color: var(--text-main);
   font-size: 0.82rem;
 }
+
+/* ==========================================================================
+   Gemini Live Voice Call Mode
+   ========================================================================== */
+
+.btn-call-start {
+  border-color: var(--accent, #a86b4c);
+  color: var(--text-main);
+}
+
+.btn-call-end {
+  background: rgba(185, 56, 56, 0.22);
+  border-color: #b93838;
+  color: #ffb8b8;
+}
+
+.btn-call-end:hover {
+  background: rgba(185, 56, 56, 0.38);
+}
+
+.live-call-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--border-dim);
+  background: var(--bg-panel);
+}
+
+.live-call-bar[hidden] {
+  display: none;
+}
+
+.live-call-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.live-call-status-left,
+.live-call-status-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.live-call-state-pill {
+  font-size: 0.76rem;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-dim);
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.live-call-state-pill.is-listening {
+  border-color: #4f9d69;
+  color: #9de0b2;
+}
+
+.live-call-state-pill.is-speaking {
+  border-color: var(--accent, #c28838);
+  color: var(--accent, #e2b46d);
+}
+
+.live-call-state-pill.is-thinking {
+  border-color: #6b8fd4;
+  color: #a8c5ff;
+}
+
+.live-call-state-pill.is-error {
+  border-color: #b93838;
+  color: #ffb8b8;
+}
+
+.live-call-meta {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.live-mic-meter {
+  width: 56px;
+  height: 8px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+  border: 1px solid var(--border-dim);
+}
+
+.live-mic-meter-fill {
+  height: 100%;
+  width: 0%;
+  background: #4f9d69;
+  transition: width 60ms linear;
+}
+
+.live-call-caption {
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  font-style: italic;
+  padding: 4px 8px;
+  border-left: 2px solid var(--accent, #a86b4c);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.live-text-form {
+  display: flex;
+  gap: 6px;
+}
+
+.live-text-input {
+  flex: 1 1 auto;
+  min-width: 160px;
+  padding: 6px 10px;
+  font-size: 0.84rem;
+  border-radius: 6px;
+  border: 1px solid var(--border-dim);
+  background: var(--bg-input, var(--bg-main));
+  color: var(--text-main);
+}
+
+.live-badge {
+  display: inline-block;
+  font-size: 0.68rem;
+  font-weight: 500;
+  padding: 1px 6px;
+  margin-left: 4px;
+  border-radius: 999px;
+  border: 1px solid var(--border-dim);
+  color: var(--text-muted);
+  vertical-align: middle;
+}
+
+.live-badge.is-typed {
+  border-color: #6b8fd4;
+  color: #a8c5ff;
+}
+
+.live-badge.is-interrupted {
+  border-color: var(--warn-amber, #c28838);
+  color: var(--warn-amber, #e2b46d);
+}
+
+.live-badge.is-recall {
+  border-color: #7c6bd4;
+  color: #c2b6ff;
+}
+
+.portrait-frame.is-live-speaking {
+  box-shadow: 0 0 0 2px var(--accent, #c28838), 0 0 18px rgba(194, 136, 56, 0.35);
+  transition: box-shadow 120ms ease;
+}

@@ -50,6 +50,7 @@ from companion.auth import (
     TRUST_EPHEMERAL,
     SpeakerIdentity,
     allowed_tiers_for_speaker,
+    can_speaker_use_live_voice,
     is_primary_user,
     require_primary_user,
     resolve_speaker_from_user,
@@ -727,6 +728,15 @@ def _base_sidebar_context(
     deep_profile = turn_modes_cfg.get_mode("deep")
     max_profile = turn_modes_cfg.get_mode("max")
     default_selected_mode = resolve_turn_mode(turn_modes_cfg.default_mode)
+    live_call_available = can_speaker_use_live_voice(speaker, models_cfg)
+    active_ent = get_active_entity()
+    sid_str = str(active_session.get("session_id") or "")
+    if active_ent is not None:
+        live_ws_path = f"/e/{active_ent.slug}/ws/sessions/{sid_str}/live/"
+        live_portrait_base_url = f"/e/{active_ent.slug}/portraits/"
+    else:
+        live_ws_path = f"/ws/sessions/{sid_str}/live/"
+        live_portrait_base_url = "/static/portraits/"
     context: dict[str, Any] = {
         "companion_name": companion_cfg.effective_name,
         "portrait_scale": companion_cfg.portrait_scale,
@@ -735,6 +745,10 @@ def _base_sidebar_context(
         "speaker_username": speaker.username,
         "speaker_display_name": speaker.display_name,
         "is_primary_user": speaker.is_primary,
+        "live_call_available": live_call_available,
+        "live_ws_path": live_ws_path,
+        "live_portrait_base_url": live_portrait_base_url,
+        "live_client_silence_gate": companion_cfg.live_client_silence_gate,
         "typing_indicator_allowed": bool(
             speaker.is_typing_cadence_eligible and companion_cfg.typing_indicator_enabled
         ),
@@ -1160,25 +1174,34 @@ def turn_attachment_view(
 def _enrich_turns_for_template(turns: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for idx, t in enumerate(turns):
         raw_init = str(t.get("initiative_meta") or "").strip()
+        t["live_meta"] = None
         if raw_init:
             try:
                 parsed = json.loads(raw_init)
-                t["initiative"] = parsed if isinstance(parsed, dict) else None
+                if isinstance(parsed, dict) and parsed.get("transport") == "gemini_live":
+                    t["live_meta"] = parsed
+                    t["initiative"] = None
+                else:
+                    t["initiative"] = parsed if isinstance(parsed, dict) else None
             except ValueError:
                 t["initiative"] = None
         else:
             t["initiative"] = None
         t["attachments"] = parse_attachments_json(t.get("attachments_json"))
         t["tool_calls"] = parse_tool_calls_json(t.get("tool_calls_json"))
-        t["emotion_display"] = (
-            format_emotion_display(
-                t.get("emotion") or "",
-                opened_emotion=t.get("opened_emotion") or "",
-                emotion_source=t.get("emotion_source") or "",
+        emo_src = str(t.get("emotion_source") or "").strip()
+        if emo_src == "live_inferred" and t.get("emotion"):
+            t["emotion_display"] = f"{t['emotion']} (inferred)"
+        else:
+            t["emotion_display"] = (
+                format_emotion_display(
+                    t.get("emotion") or "",
+                    opened_emotion=t.get("opened_emotion") or "",
+                    emotion_source=emo_src,
+                )
+                if t.get("emotion")
+                else ""
             )
-            if t.get("emotion")
-            else ""
-        )
         if t.get("role") == "user":
             # Pair user message with assistant turns before the next user message (supporting
             # multi-message bursts and buffering silences later resolved by a reply).
