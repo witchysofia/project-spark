@@ -78,6 +78,12 @@ DENIED_PATH_PREFIXES: tuple[str, ...] = (
     "data/audit",
 )
 
+# Narrow, explicitly enumerated carve-outs inside `DENIED_PATH_PREFIXES` (`sug_5f52b4fb9ed1`, `sug_6ee34f40360a`).
+# Every carve-out MUST also be present in `ALLOWED_READ_ROOTS` and is logged via `gate_exception` on use.
+DENY_EXCEPTIONS: tuple[str, ...] = (
+    "data/backups/shelf",
+)
+
 MAX_LIST_ENTRIES: int = 200
 MAX_SPAN_LINES: int = 200
 MAX_SPAN_CHARS: int = 24_000
@@ -118,6 +124,56 @@ def _normalize_rel_input(raw_path: str) -> str:
     return "/".join(parts)
 
 
+def _matches_prefix(low: str, prefix: str) -> bool:
+    p = prefix.strip().lower().rstrip("/")
+    return bool(p) and (low == p or low.startswith(p + "/"))
+
+
+def _matched_deny_exception(rel_posix: str) -> str | None:
+    low = rel_posix.strip().lower().lstrip("/")
+    for exc in DENY_EXCEPTIONS:
+        if _matches_prefix(low, exc):
+            return exc
+    return None
+
+
+def _evaluate_path_gate(rel_posix: str) -> tuple[bool, str, bool]:
+    """Evaluate a normalized repo-relative POSIX path fail-closed.
+
+    Order: secret/git segments -> `DENIED_PATH_PREFIXES` -> `DENY_EXCEPTIONS` -> `ALLOWED_READ_ROOTS` -> refuse.
+    Returns `(allowed, matched_rule, via_deny_exception)`.
+    """
+    low = rel_posix.strip().lower().lstrip("/")
+    if not low:
+        return False, "deny:empty", False
+    segments = low.split("/")
+    if any(seg == ".git" or seg == ".env" or seg.startswith(".env.") for seg in segments):
+        return False, "deny:secret_or_git", False
+
+    matched_deny: str | None = None
+    for pref in DENIED_PATH_PREFIXES:
+        if _matches_prefix(low, pref):
+            matched_deny = pref
+            break
+
+    matched_allow: str | None = None
+    for root in ALLOWED_READ_ROOTS:
+        if _matches_prefix(low, root):
+            matched_allow = root
+            break
+
+    if matched_deny is not None:
+        exc = _matched_deny_exception(low)
+        if exc is not None and matched_allow is not None:
+            return True, f"deny_exception:{exc}", True
+        return False, f"deny:{matched_deny}", False
+
+    if matched_allow is not None:
+        return True, f"allow:{matched_allow}", False
+
+    return False, "outside_allowlist", False
+
+
 def _matches_denied_prefix(rel_posix: str) -> bool:
     low = rel_posix.strip().lower().lstrip("/")
     if not low:
@@ -125,14 +181,10 @@ def _matches_denied_prefix(rel_posix: str) -> bool:
     segments = low.split("/")
     if any(seg == ".git" or seg == ".env" or seg.startswith(".env.") for seg in segments):
         return True
-    # Narrow carve-out (`sug_5f52b4fb9ed1`): entity-scoped `data/backups/shelf/` is readable
-    # so residents can inspect prior shelf file backups while ALL sibling `data/backups/*`
-    # (Tier 2 snapshots, person cards, etc.) remain strictly denied.
-    if low == "data/backups/shelf" or low.startswith("data/backups/shelf/"):
+    if _matched_deny_exception(low) is not None:
         return False
     for pref in DENIED_PATH_PREFIXES:
-        p = pref.lower().rstrip("/")
-        if low == p or low.startswith(p + "/"):
+        if _matches_prefix(low, pref):
             return True
     return False
 
@@ -140,8 +192,7 @@ def _matches_denied_prefix(rel_posix: str) -> bool:
 def _matches_allowed_root(rel_posix: str) -> bool:
     low = rel_posix.strip().lower().lstrip("/")
     for root in ALLOWED_READ_ROOTS:
-        r = root.lower().rstrip("/")
-        if low == r or low.startswith(r + "/"):
+        if _matches_prefix(low, root):
             return True
     return False
 
@@ -149,16 +200,35 @@ def _matches_allowed_root(rel_posix: str) -> bool:
 def _matches_entity_scoped_root(rel_posix: str) -> bool:
     low = rel_posix.strip().lower().lstrip("/")
     for root in ENTITY_SCOPED_READ_ROOTS:
-        r = root.lower().rstrip("/")
-        if low == r or low.startswith(r + "/"):
+        if _matches_prefix(low, root):
             return True
     return False
 
 
 def _matches_house_config_root(rel_posix: str) -> bool:
     low = rel_posix.strip().lower().lstrip("/")
-    r = HOUSE_CONFIG_FALLBACK_ROOT.lower().rstrip("/")
-    return low == r or low.startswith(r + "/")
+    return _matches_prefix(low, HOUSE_CONFIG_FALLBACK_ROOT)
+
+
+def _format_scaffold_gate_summary() -> str:
+    """Single-source description string interpolated directly from gate constants (`sug_6ee34f40360a`)."""
+    allowed_str = ", ".join(f"`{r}/`" for r in ALLOWED_READ_ROOTS)
+    denied_str = ", ".join(
+        f"`{p}`" if p.startswith(".") else f"`{p}/`" for p in DENIED_PATH_PREFIXES
+    )
+    if DENY_EXCEPTIONS:
+        exc_str = ", ".join(f"`{e}/`" for e in DENY_EXCEPTIONS)
+        return (
+            f"Allowed roots: {allowed_str}. "
+            f"Hard-refused prefixes: {denied_str} "
+            f"(narrow deny-exceptions: {exc_str}, entity-scoped and logged via `gate_exception`; "
+            "all other paths outside allowed roots are refused fail-closed)."
+        )
+    return (
+        f"Allowed roots: {allowed_str}. "
+        f"Hard-refused prefixes: {denied_str} "
+        "(all other paths outside allowed roots are refused fail-closed)."
+    )
 
 
 def _active_entity_root_for(repo_root: Path) -> Path | None:
@@ -177,15 +247,15 @@ def _active_entity_root_for(repo_root: Path) -> Path | None:
     return ent_root
 
 
-def _resolve_allowed_file(
+def _resolve_allowed_file_with_rule(
     raw_path: str,
     *,
     repo_root: Path,
-) -> tuple[Path, str]:
-    """Resolve `raw_path` with `Path.resolve(strict=True)` BEFORE allowlist validation."""
+) -> tuple[Path, str, str, bool]:
+    """Resolve `raw_path` with `Path.resolve(strict=True)` and return `(resolved, canonical_rel, matched_rule, via_deny_exception)`."""
     norm_input = _normalize_rel_input(raw_path)
 
-    # Check raw input against denied prefixes immediately (prevents existence probing).
+    # Check normalized input against denied prefixes immediately (prevents existence probing).
     if _matches_denied_prefix(norm_input):
         raise ScaffoldAccessError(f"path is denied by scaffold policy: {norm_input!r}")
 
@@ -215,9 +285,10 @@ def _resolve_allowed_file(
                     f"cannot resolve scaffold path {norm_input!r}: {exc2}"
                 ) from exc2
         else:
-            if not _matches_allowed_root(norm_input):
+            allowed_pre, rule_pre, _ = _evaluate_path_gate(norm_input)
+            if not allowed_pre:
                 raise ScaffoldAccessError(
-                    f"path is outside allowlisted scaffold roots: {norm_input!r}"
+                    f"path is outside allowlisted scaffold roots ({rule_pre}): {norm_input!r}"
                 ) from exc
             if is_ent_scoped:
                 raise FileNotFoundError(
@@ -236,19 +307,62 @@ def _resolve_allowed_file(
 
     canonical_rel = resolved.relative_to(anchor_root).as_posix()
 
-    # Check resolved canonical path against denylist AND allowlist.
-    if _matches_denied_prefix(canonical_rel):
+    # Check resolved canonical path fail-closed against denylist, deny-exceptions, and allowlist.
+    allowed, matched_rule, via_deny_exception = _evaluate_path_gate(canonical_rel)
+    if not allowed:
+        if matched_rule.startswith("deny:"):
+            raise ScaffoldAccessError(
+                f"path is denied by scaffold policy after symlink resolution ({matched_rule}): {norm_input!r}"
+            )
         raise ScaffoldAccessError(
-            f"path is denied by scaffold policy after symlink resolution: {norm_input!r}"
-        )
-    if not _matches_allowed_root(canonical_rel):
-        raise ScaffoldAccessError(
-            f"path is outside allowlisted scaffold roots after symlink resolution: {norm_input!r}"
+            f"path is outside allowlisted scaffold roots after symlink resolution ({matched_rule}): {norm_input!r}"
         )
     if not resolved.is_file():
         raise ValueError(f"target is not a regular file: {canonical_rel!r}")
 
+    return resolved, canonical_rel, matched_rule, via_deny_exception
+
+
+def _resolve_allowed_file(
+    raw_path: str,
+    *,
+    repo_root: Path,
+) -> tuple[Path, str]:
+    """Resolve `raw_path` with `Path.resolve(strict=True)` BEFORE allowlist validation."""
+    resolved, canonical_rel, _rule, _via_exc = _resolve_allowed_file_with_rule(
+        raw_path,
+        repo_root=repo_root,
+    )
     return resolved, canonical_rel
+
+
+def _log_gate_exception(
+    *,
+    tool: str,
+    normalized_path: str,
+    matched_rule: str,
+    logs_dir: str | Path | None = None,
+    turn_id: str = "",
+    now_utc: dt.datetime | None = None,
+) -> None:
+    """Emit a structured `gate_exception` log event (zero file prose) when a read passes via `DENY_EXCEPTIONS`."""
+    detail: dict[str, Any] = {
+        "event": "gate_exception",
+        "tool": str(tool),
+        "normalized_path": str(normalized_path),
+        "matched_rule": str(matched_rule),
+    }
+    if turn_id:
+        detail["turn_id"] = turn_id
+    log_companion_event(
+        category="scaffold_read",
+        level="info",
+        message=f"gate_exception:{tool} ({matched_rule}) {normalized_path}",
+        detail=detail,
+        logs_dir=logs_dir,
+        now_utc=now_utc,
+        emit_python_log=False,
+    )
 
 
 def _audit_log(
@@ -491,11 +605,23 @@ def list_scaffold_files(
         {"path": crel, "bytes": int(fpath.stat().st_size)}
         for fpath, crel in sliced
     ]
+    norm_prefix = _normalize_rel_input(prefix) if prefix else ""
+    if norm_prefix:
+        _allowed_p, matched_p_rule, via_exc_p = _evaluate_path_gate(norm_prefix)
+        if via_exc_p:
+            _log_gate_exception(
+                tool="list_scaffold_files",
+                normalized_path=norm_prefix,
+                matched_rule=matched_p_rule,
+                logs_dir=logs_dir,
+                turn_id=turn_id,
+                now_utc=now_utc,
+            )
     _audit_log(
         tool="list_scaffold_files",
         status="ok",
         detail={
-            "prefix": str(prefix or ""),
+            "prefix": norm_prefix,
             "returned": len(entries),
             "total_matching": total,
             "truncated": truncated,
@@ -507,8 +633,9 @@ def list_scaffold_files(
     return {
         "ok": True,
         "evidence": "MEASURED",
-        "prefix": str(prefix or ""),
+        "prefix": norm_prefix,
         "allowed_roots": list(ALLOWED_READ_ROOTS),
+        "deny_exceptions": list(DENY_EXCEPTIONS),
         "files": entries,
         "returned": len(entries),
         "total_matching": total,
@@ -532,7 +659,10 @@ def read_scaffold_span(
     """Read an exact numbered line span with AST enclosing symbol, total_lines, and loud truncation."""
     repo_root = _resolve_repo_root(repo_dir)
     try:
-        resolved, canonical_rel = _resolve_allowed_file(path, repo_root=repo_root)
+        resolved, canonical_rel, matched_rule, via_deny_exception = _resolve_allowed_file_with_rule(
+            path,
+            repo_root=repo_root,
+        )
     except (ScaffoldAccessError, FileNotFoundError, ValueError) as exc:
         _audit_log(
             tool="read_scaffold_span",
@@ -543,6 +673,16 @@ def read_scaffold_span(
             now_utc=now_utc,
         )
         return {"ok": False, "status": "refused", "error": str(exc)}
+
+    if via_deny_exception:
+        _log_gate_exception(
+            tool="read_scaffold_span",
+            normalized_path=canonical_rel,
+            matched_rule=matched_rule,
+            logs_dir=logs_dir,
+            turn_id=turn_id,
+            now_utc=now_utc,
+        )
 
     raw_bytes = resolved.read_bytes()
     sha12 = hashlib.sha256(raw_bytes).hexdigest()[:12]
@@ -574,6 +714,7 @@ def read_scaffold_span(
             status="ok",
             detail={
                 "path": canonical_rel,
+                "matched_rule": matched_rule,
                 "start_line": req_start,
                 "end_line": req_end,
                 "total_lines": total_lines,
@@ -588,6 +729,7 @@ def read_scaffold_span(
             "ok": True,
             "evidence": "MEASURED",
             "path": canonical_rel,
+            "matched_rule": matched_rule,
             "sha256_prefix": sha12,
             "start_line": req_start,
             "end_line": req_start - 1,
@@ -655,6 +797,7 @@ def read_scaffold_span(
         status="ok",
         detail={
             "path": canonical_rel,
+            "matched_rule": matched_rule,
             "start_line": req_start,
             "end_line": actual_end,
             "total_lines": total_lines,
@@ -672,6 +815,7 @@ def read_scaffold_span(
         "ok": True,
         "evidence": "MEASURED",
         "path": canonical_rel,
+        "matched_rule": matched_rule,
         "sha256_prefix": sha12,
         "start_line": req_start,
         "end_line": actual_end,
@@ -936,6 +1080,16 @@ def search_scaffold_files(
                 )
 
         if file_hits > 0:
+            _ok_s, s_rule, via_exc_s = _evaluate_path_gate(rel)
+            if via_exc_s:
+                _log_gate_exception(
+                    tool="search_scaffold_files",
+                    normalized_path=rel,
+                    matched_rule=s_rule,
+                    logs_dir=logs_dir,
+                    turn_id=turn_id,
+                    now_utc=now_utc,
+                )
             files_matched += 1
             total_matches += file_hits
             per_file_counts[rel] = file_hits
@@ -1750,7 +1904,10 @@ def verify_plan_citations(
         raw_end = item.get("end_line")
 
         try:
-            resolved, crel = _resolve_allowed_file(raw_path, repo_root=repo_root)
+            resolved, crel, matched_rule, via_deny_exception = _resolve_allowed_file_with_rule(
+                raw_path,
+                repo_root=repo_root,
+            )
         except ScaffoldAccessError as exc:
             results.append({"path": raw_path, "status": "denied", "error": str(exc)})
             counts["denied"] += 1
@@ -1759,6 +1916,16 @@ def verify_plan_citations(
             results.append({"path": raw_path, "status": "missing_file", "error": str(exc)})
             counts["missing"] += 1
             continue
+
+        if via_deny_exception:
+            _log_gate_exception(
+                tool="verify_plan_citations",
+                normalized_path=crel,
+                matched_rule=matched_rule,
+                logs_dir=logs_dir,
+                turn_id=turn_id,
+                now_utc=now_utc,
+            )
 
         text = resolved.read_text(encoding="utf-8", errors="replace")
         lines = text.splitlines()
@@ -1783,6 +1950,7 @@ def verify_plan_citations(
         span_text = "\n".join(lines[start_ln - 1 : end_ln])
         verdict: dict[str, Any] = {
             "path": crel,
+            "matched_rule": matched_rule,
             "start_line": start_ln,
             "end_line": end_ln,
             "total_lines": total_lines,
@@ -1865,10 +2033,8 @@ SCAFFOLD_TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "list_scaffold_files",
         "description": (
-            "Read-only primary-only tool: list files under allowlisted scaffold roots "
-            "(`companion/`, `config/`, `tests/`, `docs/future_implementations/`, `data/library/`, `data/shelf/`). "
-            "Hard-refuses `.env`, `data/diary/`, `data/nightmares/`, `data/db/`, `data/backups/`, "
-            "`data/browser_profile/`, `data/attachments/`, and `data/mailbox/`."
+            "Read-only primary-only tool: list files under allowlisted scaffold roots. "
+            + _format_scaffold_gate_summary()
         ),
         "parameters": {
             "type": "object",
@@ -1888,8 +2054,9 @@ SCAFFOLD_TOOL_SCHEMAS: list[dict[str, Any]] = [
         "name": "read_scaffold_span",
         "description": (
             "Read-only primary-only tool: read a numbered line span from an allowlisted scaffold file. "
-            "Returns `total_lines`, AST `enclosing_symbol` (for `.py` files), `sha256_prefix`, and loud "
-            "truncation flags (`truncated`, `requested_lines`, `returned_lines`, `cap_reason`) if capped."
+            "Returns `total_lines`, `matched_rule`, AST `enclosing_symbol` (for `.py` files), `sha256_prefix`, and loud "
+            "truncation flags (`truncated`, `requested_lines`, `returned_lines`, `cap_reason`) if capped. "
+            + _format_scaffold_gate_summary()
         ),
         "parameters": {
             "type": "object",
