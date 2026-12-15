@@ -52,7 +52,7 @@ from companion.guards.chip_policy import resolve_background_chip
 from companion.guards.db import arm_once, finish, open_locks_db
 from companion.guards.dedupe import action_key, claim_once
 from companion.guards.engine_policy import assert_engine_tool_allowlist
-from companion.guards.killswitch import outbound_enabled
+from companion.guards.killswitch import external_mailbox_drafts_enabled, outbound_enabled
 from companion.guards.workload_budgets import check_workload_budget, record_workload_usage
 from companion.llm.client import LLMClient
 from companion.logging_store import log_companion_event
@@ -284,13 +284,27 @@ _UPDATE_HOUSEMATE_NOTES_TOOL_SCHEMA: dict[str, Any] = {
 }
 
 
-def _build_enable_outbound_mode_schema(*, outbound_allowed: bool) -> dict[str, Any]:
+def _build_enable_outbound_mode_schema(
+    *,
+    outbound_allowed: bool,
+    external_drafts_allowed: bool | None = None,
+) -> dict[str, Any]:
+    drafts_allowed = outbound_allowed if external_drafts_allowed is None else external_drafts_allowed
     if outbound_allowed:
         desc = (
             "Switch this mailbox wake into external/outbound mode. Unlocks external `mailbox_list` rows, "
             "external letter opens, and external `mailbox_queue_letter` — and immediately disables all "
             "memory tools and `update_housemate_notes` for the rest of this wake. Refused if memory tools "
             "were already used."
+        )
+    elif drafts_allowed:
+        desc = (
+            "Switch this mailbox wake into external host-approved correspondence mode "
+            "(autonomous outbound remains disabled in config/outbound.json, while host-approved external "
+            "mailbox drafts are enabled). Unlocks external `mailbox_list` rows, external `mailbox_open_letter`, "
+            "and external `mailbox_queue_letter` (staged as `awaiting_host_approval` for the host to approve) — "
+            "and immediately disables all memory tools and `update_housemate_notes` for the rest of this wake. "
+            "Refused if memory tools were already used."
         )
     else:
         desc = (
@@ -414,6 +428,7 @@ def run_mailbox_cycle(
         else (Path(companion_cfg_path).parent / "outbound.json" if companion_cfg_path is not None else None)
     )
     is_outbound_allowed = outbound_enabled(effective_outbound_cfg)
+    is_external_drafts_allowed = external_mailbox_drafts_enabled(effective_outbound_cfg)
 
     # 1. Optional active hours gate (None -> 24/7 with zero quiet-hours gate).
     if trigger != "manual":
@@ -616,7 +631,10 @@ def run_mailbox_cycle(
                 READ_DIARY_TOOL_SCHEMA,
                 _RECALL_MEMORIES_TOOL_SCHEMA,
                 _UPDATE_HOUSEMATE_NOTES_TOOL_SCHEMA,
-                _build_enable_outbound_mode_schema(outbound_allowed=is_outbound_allowed),
+                _build_enable_outbound_mode_schema(
+                    outbound_allowed=is_outbound_allowed,
+                    external_drafts_allowed=is_external_drafts_allowed,
+                ),
             ]
         )
 
@@ -704,7 +722,7 @@ def run_mailbox_cycle(
             nonlocal external_correspondence_touched
             rec_raw = str(args.get("recipient") or DEFAULT_CORRESPONDENT).strip().lower()
             is_inhouse_target = rec_raw in housemate_map
-            if not is_inhouse_target and not is_outbound_allowed:
+            if not is_inhouse_target and not is_external_drafts_allowed:
                 return {
                     "status": "refused",
                     "error": (
@@ -923,6 +941,16 @@ def run_mailbox_cycle(
                     "ok": True,
                     "mode": "outbound",
                     "note": "External/outbound mode enabled; memory tools and update_housemate_notes are now disabled for this wake.",
+                }
+            if is_external_drafts_allowed:
+                return {
+                    "ok": True,
+                    "mode": "external_host_approved_drafts",
+                    "note": (
+                        "External host-approved correspondence mode enabled (autonomous outbound remains off; "
+                        "queued external replies require host approval); memory tools and update_housemate_notes "
+                        "are now disabled for this wake."
+                    ),
                 }
             return {
                 "ok": True,
