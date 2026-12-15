@@ -4222,7 +4222,11 @@ def run_turn(
             youtube_frame_fetcher=youtube_frame_fetcher,
             supports_vision=tier.supports_vision,
             supports_video=tier.supports_video,
-            allow_paid_youtube_fallback=bool(tier.provider == "gemini" and tier.supports_video),
+            allow_paid_youtube_fallback=bool(
+                tier.provider == "gemini"
+                and tier.supports_video
+                and tier.api_key_env != GEMINI_API_KEY_FREE_ENV
+            ),
             browser_cfg_path=browser_cfg_path,
             browser_backend=browser_backend,
             browser_state_path=effective_browser_state_path,
@@ -4808,8 +4812,12 @@ def run_turn(
         pending_direct_video_urls: list[str] = []
         direct_video_key_cascade: list[tuple[str, str, str]] = []
         direct_video_cascade_idx = 0
-        is_premium_gemini_video = bool(tier.provider == "gemini" and tier.supports_video)
-        direct_video_handoff_tier = None if is_premium_gemini_video else cfg.get_video_tier()
+        is_native_gemini_video = bool(tier.provider == "gemini" and tier.supports_video)
+        is_free_gemini_tier = bool(
+            tier.provider == "gemini" and tier.api_key_env == GEMINI_API_KEY_FREE_ENV
+        )
+        is_premium_gemini_video = bool(is_native_gemini_video and not is_free_gemini_tier)
+        direct_video_handoff_tier = None if is_native_gemini_video else cfg.get_video_tier()
         direct_video_turn_handoff_active = False
         turn_watched_targets: list[dict[str, Any]] = []
         while True:
@@ -4919,7 +4927,7 @@ def run_turn(
             round_billing_tier = ""
             round_used_video_handoff = False
             if pending_direct_video_round:
-                base_vid_tier = tier if is_premium_gemini_video else direct_video_handoff_tier
+                base_vid_tier = tier if is_native_gemini_video else direct_video_handoff_tier
                 if base_vid_tier is not None and base_vid_tier.provider == "gemini":
                     if not direct_video_key_cascade:
                         direct_video_key_cascade = resolve_youtube_gemini_api_keys(
@@ -4934,7 +4942,7 @@ def run_turn(
                             if env_name and env_name != base_vid_tier.api_key_env
                             else base_vid_tier
                         )
-                        if not is_premium_gemini_video:
+                        if not is_native_gemini_video:
                             round_used_video_handoff = True
                     elif not is_premium_gemini_video:
                         failed_urls = list(pending_direct_video_urls)
@@ -5225,6 +5233,18 @@ def run_turn(
                 )
                 round_had_direct_video = pending_direct_video_round
                 is_video_billing_round = bool(round_had_direct_video or round_used_video_handoff)
+                effective_billing_tier = (
+                    round_billing_tier
+                    if (is_video_billing_round and round_billing_tier)
+                    else (
+                        "free"
+                        if (
+                            round_tier.api_key_env == GEMINI_API_KEY_FREE_ENV
+                            or str(getattr(round_tier, "group", "") or "").strip().lower() == "free"
+                        )
+                        else ""
+                    )
+                )
                 record_cache_telemetry_event(
                     turn_id=turn_id,
                     session_id=session_id,
@@ -5244,7 +5264,7 @@ def run_turn(
                     prompt_segments=round_segments,
                     layout_version=PROMPT_LAYOUT_VERSION,
                     operation="watch_youtube" if is_video_billing_round else "chat",
-                    billing_tier=round_billing_tier if is_video_billing_round else "",
+                    billing_tier=effective_billing_tier,
                     stats_dir=effective_stats_dir,
                     now_utc=round_now_utc,
                 )
@@ -5715,7 +5735,7 @@ def run_turn(
                         }
                     )
                     pending_direct_video_round = True
-                    if not is_premium_gemini_video and direct_video_handoff_tier is not None:
+                    if not is_native_gemini_video and direct_video_handoff_tier is not None:
                         direct_video_turn_handoff_active = True
                     direct_video_key_cascade = []
                     direct_video_cascade_idx = 0

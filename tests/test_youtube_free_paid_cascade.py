@@ -829,3 +829,155 @@ def test_classify_gemini_youtube_http_error_does_not_mislabel_request_errors_as_
     assert "The requested YouTube video is private." in msg3
 
 
+def test_free_gemini_chat_tier_logs_zero_cost_and_never_falls_back_to_paid(tmp_path: Path, monkeypatch):
+    """A `free-gemini` tier (`group="free"`, `api_key_env="GEMINI_API_KEY_FREE"`, `supports_video=True`)
+    runs chat + direct `watch_youtube` natively on the free key, prices both at $0.00, and NEVER falls
+    back to `GEMINI_API_KEY_PAID` on HTTP 429.
+    """
+    from companion.auth import SpeakerIdentity
+    from companion.engine.turn_loop import run_turn
+    from companion.guards.db import create_session, create_turn, open_turns_db
+    from companion.llm.client import LLMError, StreamChunk, ToolCall
+    from companion.memory.library import materialize_starter_library
+    from companion.memory.shelf import materialize_starter_shelf
+
+    monkeypatch.setenv("GEMINI_API_KEY_FREE", "free_key_chat_tier")
+    monkeypatch.setenv("GEMINI_API_KEY_PAID", "paid_key_must_not_be_used")
+
+    base_cfg = _models_cfg()
+    free_gem_tier = ModelTierConfig(
+        chip_id="free-gemini",
+        group="free",
+        enabled=True,
+        provider="gemini",
+        model="gemini-3.8-flash",
+        endpoint="https://generativelanguage.googleapis.com/v1beta/models",
+        api_key_env="GEMINI_API_KEY_FREE",
+        max_tokens=4096,
+        temperature=0.7,
+        supports_vision=True,
+        supports_video=True,
+    )
+    cfg = ModelsConfig(
+        default_chat_tier=base_cfg.default_chat_tier,
+        background_jobs=base_cfg.background_jobs,
+        tiers={**base_cfg.tiers, "free-gemini": free_gem_tier},
+    )
+
+    shelf_dir = tmp_path / "shelf"
+    lib_dir = tmp_path / "library"
+    stats_dir = tmp_path / "stats"
+    logs_dir = tmp_path / "logs"
+    materialize_starter_shelf(shelf_dir)
+    materialize_starter_library(lib_dir)
+
+    turns_db = tmp_path / "turns.sqlite"
+    locks_db = tmp_path / "locks.sqlite"
+    con = open_turns_db(turns_db)
+    try:
+        sess = create_session(con, title="Free Gemini Tier", owner_username="host")
+        sid = sess["session_id"]
+        create_turn(
+            con,
+            session_id=sid,
+            role="user",
+            status="done",
+            content="Watch https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        )
+        asst = create_turn(con, session_id=sid, role="assistant", status="pending", content="")
+        tid = asst["turn_id"]
+    finally:
+        con.close()
+
+    called_envs: list[str] = []
+
+    class FakeFreeGeminiLLM:
+        def __init__(self):
+            self.step = 0
+
+        def stream_chat(self, tier, *, messages, **kwargs):
+            called_envs.append(tier.api_key_env)
+            self.step += 1
+            if self.step == 1:
+                assert tier.chip_id == "free-gemini"
+                yield StreamChunk(
+                    kind="done",
+                    tool_calls=(
+                        ToolCall(
+                            id="tc_fg",
+                            name="watch_youtube",
+                            arguments={"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
+                        ),
+                    ),
+                    prompt_tokens=200,
+                    completion_tokens=20,
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                )
+            elif self.step == 2:
+                assert tier.api_key_env == "GEMINI_API_KEY_FREE"
+                raise LLMError(
+                    "HTTP 429 RESOURCE_EXHAUSTED",
+                    status_code=429,
+                    response_body='{"error":{"code":429,"status":"RESOURCE_EXHAUSTED"}}',
+                )
+            else:
+                # Recovered cleanly back on free-gemini with free_tier_quota_exhausted notice, NEVER Paid!
+                assert tier.api_key_env == "GEMINI_API_KEY_FREE"
+                assert any("free_tier_quota_exhausted" in str(m.get("content") or "") for m in messages)
+                yield StreamChunk(
+                    kind="text",
+                    text="<shadow>quota hit</shadow>\nopened: neutral\nFree tier quota hit.<emotion>neutral | honest</emotion>",
+                )
+                yield StreamChunk(
+                    kind="done",
+                    prompt_tokens=250,
+                    completion_tokens=30,
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                )
+
+    speaker = SpeakerIdentity(
+        username="host",
+        display_name="Host",
+        is_primary=True,
+        is_authenticated=True,
+        trust_tier="primary_human",
+    )
+    list(
+        run_turn(
+            session_id=sid,
+            turn_id=tid,
+            tier_id="free-gemini",
+            speaker=speaker,
+            client=FakeFreeGeminiLLM(),
+            models_cfg=cfg,
+            turns_db_path=turns_db,
+            locks_db_path=locks_db,
+            shelf_dir=shelf_dir,
+            library_dir=lib_dir,
+            stats_dir=stats_dir,
+            logs_dir=logs_dir,
+            drafts_dir=tmp_path / "drafts",
+            archive_dir=tmp_path / "archive",
+            backups_dir=tmp_path / "backups",
+            changes_dir=tmp_path / "changes",
+            diary_dir=tmp_path / "diary",
+            shelf_proposals_dir=tmp_path / "shelf_proposals",
+            switches_dir=tmp_path / "switches",
+        )
+    )
+    assert called_envs == ["GEMINI_API_KEY_FREE", "GEMINI_API_KEY_FREE", "GEMINI_API_KEY_FREE"]
+    telem = load_cache_telemetry_events(stats_dir=stats_dir)
+    assert len(telem) == 2
+    assert all(e.get("billing_tier") == "free" for e in telem)
+    rate = resolve_effective_rate(
+        load_model_rates(),
+        provider="gemini",
+        model="gemini-3.8-flash",
+        at_utc=dt.datetime(2026, 12, 15, 1, 0, tzinfo=dt.timezone.utc),
+    )
+    assert all(compute_event_cost(e, rate)["total_cost"] == 0.0 for e in telem)
+
+
+
