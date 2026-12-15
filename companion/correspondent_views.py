@@ -30,12 +30,13 @@ import json
 from pathlib import Path
 from typing import Any
 
-from django.contrib.auth import authenticate
+from django.contrib.auth import authenticate, get_user_model
 from django.http import HttpRequest, JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 
 from companion.auth import is_correspondent_user, normalize_username
 from companion.config import get_base_dir, get_data_dir, load_companion_config
+from companion.correspondent_tokens import verify_correspondent_bearer_token
 from companion.entities import (
     get_entity_display_name,
     is_multi_entity_mode,
@@ -57,9 +58,10 @@ from companion.memory.mailbox import (
 MAX_INBOX_REQUEST_BYTES = 256 * 1024
 MAX_INBOX_BODY_CHARS = 100_000
 MAX_INBOX_SUBJECT_CHARS = 300
+MAX_INBOX_EMOTION_CHARS = 64
 MAX_ACK_NOTE_CHARS = 300
 SYSTEM_TEST_ENTITY_SLUG = "system"
-_BASIC_AUTH_REALM = 'Basic realm="Correspondent Mailbox"'
+_AUTH_CHALLENGE_HEADER = 'Bearer realm="Correspondent Mailbox", Basic realm="Correspondent Mailbox"'
 
 
 def _now_iso() -> str:
@@ -74,7 +76,7 @@ def _house_logs_dir() -> Path:
 
 def _unauthorized(error: str = "authentication_required") -> JsonResponse:
     resp = JsonResponse({"ok": False, "error": error}, status=401)
-    resp["WWW-Authenticate"] = _BASIC_AUTH_REALM
+    resp["WWW-Authenticate"] = _AUTH_CHALLENGE_HEADER
     return resp
 
 
@@ -109,19 +111,31 @@ def _parse_basic_auth(header_value: str) -> tuple[str, str] | None:
 
 
 def _authenticate_correspondent(request: HttpRequest) -> tuple[Any | None, JsonResponse | None]:
-    """Authenticate via HTTP Basic Auth or Django session and enforce correspondent role."""
-    auth_header = str(request.META.get("HTTP_AUTHORIZATION") or "")
+    """Authenticate via Bearer token (preferred single-secret), HTTP Basic Auth, or Django session."""
+    auth_header = str(request.META.get("HTTP_AUTHORIZATION") or "").strip()
     user: Any = None
-    if auth_header.strip():
-        parsed = _parse_basic_auth(auth_header)
-        if parsed is None:
-            return None, _unauthorized("invalid_basic_authorization")
-        username, password = parsed
-        if not username or not password:
-            return None, _unauthorized("invalid_credentials")
-        user = authenticate(request, username=username, password=password)
-        if user is None:
-            return None, _unauthorized("invalid_credentials")
+    if auth_header:
+        if auth_header.lower().startswith("bearer "):
+            raw_token = auth_header[7:].strip()
+            matched_username = verify_correspondent_bearer_token(raw_token)
+            if not matched_username:
+                return None, _unauthorized("invalid_bearer_token")
+            User = get_user_model()
+            user = User.objects.filter(username=matched_username).first()
+            if user is None:
+                return None, _unauthorized("invalid_bearer_token")
+        elif auth_header.lower().startswith("basic "):
+            parsed = _parse_basic_auth(auth_header)
+            if parsed is None:
+                return None, _unauthorized("invalid_basic_authorization")
+            username, password = parsed
+            if not username or not password:
+                return None, _unauthorized("invalid_credentials")
+            user = authenticate(request, username=username, password=password)
+            if user is None:
+                return None, _unauthorized("invalid_credentials")
+        else:
+            return None, _unauthorized("unsupported_authorization_scheme")
     else:
         session_user = getattr(request, "user", None)
         if session_user is not None and getattr(session_user, "is_authenticated", False):
@@ -497,40 +511,59 @@ def correspondent_inbox_view(request: HttpRequest) -> JsonResponse:
             status=400,
         )
 
+    emotion_raw = payload.get("emotion", "")
+    if emotion_raw is None:
+        emotion_raw = ""
+    if not isinstance(emotion_raw, str):
+        return JsonResponse({"ok": False, "error": "invalid_emotion"}, status=400)
+    emotion = emotion_raw.strip()
+    if len(emotion) > MAX_INBOX_EMOTION_CHARS:
+        return JsonResponse(
+            {
+                "ok": False,
+                "error": "emotion_too_long",
+                "max_chars": MAX_INBOX_EMOTION_CHARS,
+            },
+            status=400,
+        )
+
     # Non-intrusive connectivity smoke test (`to_entity: "system"`):
     # Logs to `data/logs/companion.jsonl` and server console ONLY — touches zero resident inboxes.
     if to_entity_raw.lower() == SYSTEM_TEST_ENTITY_SLUG:
         received_iso = _now_iso()
         preview = body.strip().replace("\r\n", "\n").replace("\n", " ")[:240]
+        detail: dict[str, Any] = {
+            "event": "correspondent_system_test",
+            "correspondent": correspondent,
+            "to_entity": SYSTEM_TEST_ENTITY_SLUG,
+            "subject": subject[:120],
+            "body_chars": len(body),
+            "body_preview": preview,
+            "received_at_utc": received_iso,
+        }
+        if emotion:
+            detail["emotion"] = emotion
         log_companion_event(
             category="correspondent_mailbox",
             level="info",
             message=f"[SYSTEM TEST MAIL] from={correspondent} subject={subject[:80]!r} ({len(body)} chars)",
-            detail={
-                "event": "correspondent_system_test",
-                "correspondent": correspondent,
-                "to_entity": SYSTEM_TEST_ENTITY_SLUG,
-                "subject": subject[:120],
-                "body_chars": len(body),
-                "body_preview": preview,
-                "received_at_utc": received_iso,
-            },
+            detail=detail,
             logs_dir=_house_logs_dir(),
             emit_python_log=True,
         )
-        return JsonResponse(
-            {
-                "ok": True,
-                "mode": "system_test",
-                "logged": True,
-                "correspondent": correspondent,
-                "to_entity": SYSTEM_TEST_ENTITY_SLUG,
-                "subject": subject,
-                "body_chars": len(body),
-                "received_at_utc": received_iso,
-            },
-            status=200,
-        )
+        ping_resp: dict[str, Any] = {
+            "ok": True,
+            "mode": "system_test",
+            "logged": True,
+            "correspondent": correspondent,
+            "to_entity": SYSTEM_TEST_ENTITY_SLUG,
+            "subject": subject,
+            "body_chars": len(body),
+            "received_at_utc": received_iso,
+        }
+        if emotion:
+            ping_resp["emotion"] = emotion
+        return JsonResponse(ping_resp, status=200)
 
     target = _resolve_target_resident(to_entity_raw)
     if target is None:
@@ -544,6 +577,7 @@ def correspondent_inbox_view(request: HttpRequest) -> JsonResponse:
             sender=correspondent,
             body=body,
             subject=subject,
+            emotion=emotion,
             carried_by_host=f"Correspondent pull API ({correspondent})",
             delivery_mode=DELIVERY_MODE_EXTERNAL,
             mailbox_dir=target["mailbox_dir"],
@@ -561,23 +595,24 @@ def correspondent_inbox_view(request: HttpRequest) -> JsonResponse:
             "to_entity": target["slug"],
             "letter_id": summary["letter_id"],
             "subject_present": bool(summary["subject"]),
+            "emotion_present": bool(emotion),
             "body_chars": len(body),
         },
         logs_dir=_house_logs_dir(),
         emit_python_log=True,
     )
 
-    return JsonResponse(
-        {
-            "ok": True,
-            "mode": "delivered",
-            "letter_id": summary["letter_id"],
-            "sender": summary["sender"],
-            "to_entity": target["slug"],
-            "to_display_name": target["display_name"],
-            "subject": summary["subject"],
-            "arrival_at_utc": summary["arrival_at_utc"],
-            "delivery_status": summary["delivery_status"],
-        },
-        status=201,
-    )
+    deliver_resp: dict[str, Any] = {
+        "ok": True,
+        "mode": "delivered",
+        "letter_id": summary["letter_id"],
+        "sender": summary["sender"],
+        "to_entity": target["slug"],
+        "to_display_name": target["display_name"],
+        "subject": summary["subject"],
+        "arrival_at_utc": summary["arrival_at_utc"],
+        "delivery_status": summary["delivery_status"],
+    }
+    if emotion:
+        deliver_resp["emotion"] = emotion
+    return JsonResponse(deliver_resp, status=201)

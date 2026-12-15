@@ -275,6 +275,7 @@ data/feed_subscriptions.json
 data/feed_cursors.json
 data/cache/reading_shelf/
 data/mailbox/
+data/correspondent_tokens.json
 data/nightmares/
 data/house_locks.sqlite*
 entities/*

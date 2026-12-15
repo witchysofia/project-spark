@@ -231,7 +231,16 @@ class ProbeBlockMiddleware:
                 header_val = str(request.META.get(KNOCK_HEADER_NAME) or "").strip()
                 has_valid_cookie = bool(cookie_val and hmac.compare_digest(cookie_val, expected_token))
                 has_valid_header = bool(header_val and hmac.compare_digest(header_val, knock_key))
-                if not (has_valid_cookie or has_valid_header):
+                has_valid_correspondent_bearer = False
+                if not (has_valid_cookie or has_valid_header) and path.startswith("/api/correspondent/"):
+                    raw_auth = str(request.META.get("HTTP_AUTHORIZATION") or "").strip()
+                    if raw_auth.lower().startswith("bearer "):
+                        from companion.correspondent_tokens import verify_correspondent_bearer_token
+
+                        bearer_secret = raw_auth[7:].strip()
+                        if verify_correspondent_bearer_token(bearer_secret) is not None:
+                            has_valid_correspondent_bearer = True
+                if not (has_valid_cookie or has_valid_header or has_valid_correspondent_bearer):
                     provided = str(request.GET.get(KNOCK_QUERY_PARAM) or "")
                     if provided and hmac.compare_digest(provided, knock_key):
                         remaining = [

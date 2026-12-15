@@ -532,3 +532,168 @@ def test_correspondent_single_entity_mode_confinement_and_system_ping(tmp_path: 
         assert (tmp_path / "data" / "logs" / "companion.jsonl").is_file()
         assert list((tmp_path / "data" / "mailbox" / "inbox").glob("*.json")) == []
 
+
+def test_correspondent_single_secret_bearer_token_funnel_and_emotion(tmp_path: Path) -> None:
+    import io
+
+    from companion.correspondent_tokens import resolve_tokens_path
+    from companion.logging_store import redact_secrets
+    from companion.memory.mailbox import list_mailbox_summary
+
+    alpha, _beta = _setup_two_room_house(tmp_path)
+    call_command(
+        "create_user",
+        "bearerpal",
+        display_name="Bearer Pal",
+        password="unused-initial-password-123",
+        correspondent=True,
+    )
+    call_command(
+        "create_user",
+        "normalguest",
+        display_name="Normal Guest",
+        password="guest-password-123",
+        family=True,
+    )
+
+    with override_settings(
+        BASE_DIR=tmp_path,
+        COMPANION_DATA_DIR=tmp_path / "data",
+        COMPANION_PUBLIC_KNOCK_KEY="super-secret-knock-key",
+        ALLOWED_HOSTS=["*"],
+    ):
+        # Issuing a token for a non-correspondent must fail.
+        with pytest.raises(CommandError):
+            call_command("correspondent_token", "normalguest")
+
+        # Mint token via CLI.
+        out1 = io.StringIO()
+        call_command("correspondent_token", "bearerpal", stdout=out1)
+        token_lines = [ln.strip() for ln in out1.getvalue().splitlines() if ln.strip().startswith("whc_")]
+        assert len(token_lines) == 1
+        token1 = token_lines[0]
+
+        # Plaintext token must NEVER appear on disk in correspondent_tokens.json.
+        raw_store = resolve_tokens_path().read_text(encoding="utf-8")
+        assert token1 not in raw_store
+        assert "[REDACTED_CORRESPONDENT_TOKEN]" in redact_secrets(f"leaked={token1}")
+
+        client = Client()
+
+        # Single-secret Bearer token passes Funnel stealth gate on /api/correspondent/* WITHOUT X-Companion-Knock!
+        r_status = client.get(
+            "/api/correspondent/mailbox/status/",
+            HTTP_AUTHORIZATION=f"Bearer {token1}",
+            HTTP_HOST="house.example.ts.net",
+            HTTP_TAILSCALE_FUNNEL_REQUEST="1",
+        )
+        assert r_status.status_code == 200
+        assert r_status.json()["correspondent"] == "bearerpal"
+
+        # Invalid Bearer token on /api/correspondent/* gets silent 0-byte 502 behind Funnel.
+        r_bad_bearer = client.get(
+            "/api/correspondent/mailbox/status/",
+            HTTP_AUTHORIZATION="Bearer whc_invalid_token_value_1234567890",
+            HTTP_HOST="house.example.ts.net",
+            HTTP_TAILSCALE_FUNNEL_REQUEST="1",
+        )
+        assert r_bad_bearer.status_code == 502
+        assert r_bad_bearer.content == b""
+
+        # Valid Bearer token MUST NOT bypass the knock gate on non-correspondent paths (e.g., / or /e/alpha/).
+        for other_path in ("/", "/login/", "/e/alpha/"):
+            r_other = client.get(
+                other_path,
+                HTTP_AUTHORIZATION=f"Bearer {token1}",
+                HTTP_HOST="house.example.ts.net",
+                HTTP_TAILSCALE_FUNNEL_REQUEST="1",
+            )
+            assert r_other.status_code == 502
+            assert r_other.content == b""
+
+        # Optional `emotion` slug on POST /inbox/ (both system test and resident letter).
+        r_sys = client.post(
+            "/api/correspondent/mailbox/inbox/",
+            data=json.dumps(
+                {
+                    "to_entity": "system",
+                    "subject": "Single-secret ping",
+                    "body": "Testing Bearer + emotion",
+                    "emotion": "curious",
+                }
+            ),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token1}",
+            HTTP_HOST="house.example.ts.net",
+            HTTP_TAILSCALE_FUNNEL_REQUEST="1",
+        )
+        assert r_sys.status_code == 200
+        assert r_sys.json()["emotion"] == "curious"
+
+        r_msg = client.post(
+            "/api/correspondent/mailbox/inbox/",
+            data=json.dumps(
+                {
+                    "to_entity": "alpha",
+                    "subject": "With emotion",
+                    "body": "Hello Alpha via single Bearer token!",
+                    "emotion": "warm",
+                }
+            ),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token1}",
+            HTTP_HOST="house.example.ts.net",
+            HTTP_TAILSCALE_FUNNEL_REQUEST="1",
+        )
+        assert r_msg.status_code == 201
+        msg_data = r_msg.json()
+        assert msg_data["emotion"] == "warm"
+
+        # Clause 1: list_mailbox_summary does NOT leak emotion or body before opening.
+        listing = list_mailbox_summary(mailbox_dir=alpha.data_dir / "mailbox")
+        assert len(listing["inbound"]) == 1
+        assert "emotion" not in listing["inbound"][0]
+
+        # Opening the letter surfaces the optional emotion slug.
+        opened = open_mailbox_letter(msg_data["letter_id"], mailbox_dir=alpha.data_dir / "mailbox")
+        assert opened["emotion"] == "warm"
+        assert "Hello Alpha via single Bearer token!" in opened["body"]
+
+        # Rotating the token immediately invalidates token1 and activates token2.
+        out2 = io.StringIO()
+        call_command("correspondent_token", "bearerpal", stdout=out2)
+        token2 = [ln.strip() for ln in out2.getvalue().splitlines() if ln.strip().startswith("whc_")][0]
+        assert token2 != token1
+
+        assert (
+            client.get(
+                "/api/correspondent/mailbox/status/",
+                HTTP_AUTHORIZATION=f"Bearer {token1}",
+                HTTP_HOST="house.example.ts.net",
+                HTTP_TAILSCALE_FUNNEL_REQUEST="1",
+            ).status_code
+            == 502
+        )
+        assert (
+            client.get(
+                "/api/correspondent/mailbox/status/",
+                HTTP_AUTHORIZATION=f"Bearer {token2}",
+                HTTP_HOST="house.example.ts.net",
+                HTTP_TAILSCALE_FUNNEL_REQUEST="1",
+            ).status_code
+            == 200
+        )
+
+        # Revoking invalidates token2 immediately.
+        call_command("correspondent_token", "bearerpal", revoke=True)
+        assert (
+            client.get(
+                "/api/correspondent/mailbox/status/",
+                HTTP_AUTHORIZATION=f"Bearer {token2}",
+                HTTP_HOST="house.example.ts.net",
+                HTTP_TAILSCALE_FUNNEL_REQUEST="1",
+            ).status_code
+            == 502
+        )
+
+

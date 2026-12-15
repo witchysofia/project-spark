@@ -128,6 +128,7 @@ def receive_inbound_letter(
     sender: str = DEFAULT_CORRESPONDENT,
     body: str = "",
     subject: str = "",
+    emotion: str = "",
     carried_by_host: str = "Peer Host -> Host",
     delivery_status: str = "delivered",  # "delivered" | "misdelivered" | "refused"
     host_refusal_statement: str = "",
@@ -164,12 +165,14 @@ def receive_inbound_letter(
         raise ValueError(f"invalid letter_id: {lid!r}")
 
     arrival_iso = _now_iso(now_utc)
+    clean_emotion = str(emotion or "").strip()[:64]
     record: dict[str, Any] = {
         "letter_id": lid,
         "direction": "inbound",
         "delivery_mode": str(delivery_mode or DELIVERY_MODE_EXTERNAL),
         "sender": clean_sender,
         "subject": str(subject if subject is not None else ""),
+        "emotion": clean_emotion,
         "arrival_at_utc": arrival_iso,
         "encoding": MAILBOX_ENCODING,
         "body_b64": encode_shrug_body(body) if body else "",
@@ -186,7 +189,7 @@ def receive_inbound_letter(
     _atomic_write_json(target, record)
 
     # Return host-safe summary (STRICTLY omitting `opened`, `opened_at_utc`, and `body_b64`).
-    return {
+    summary: dict[str, Any] = {
         "letter_id": lid,
         "sender": clean_sender,
         "subject": record["subject"],
@@ -195,6 +198,9 @@ def receive_inbound_letter(
         "refusal_statement": refusal_note,
         "encoding": MAILBOX_ENCODING,
     }
+    if clean_emotion:
+        summary["emotion"] = clean_emotion
+    return summary
 
 
 def filter_mailbox_records(
@@ -587,7 +593,7 @@ def open_mailbox_letter(
         report=sanitized,
     )
     prov = _extract_opened_provenance(rec)
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "folder": "inbox",
         "letter_id": str(rec["letter_id"]),
@@ -601,6 +607,10 @@ def open_mailbox_letter(
         "body": fenced_body,
         "url_auto_trust": False,
     }
+    rec_emotion = str(rec.get("emotion") or "").strip()
+    if rec_emotion:
+        result["emotion"] = rec_emotion
+    return result
 
 
 def _resolve_inhouse_recipient(
