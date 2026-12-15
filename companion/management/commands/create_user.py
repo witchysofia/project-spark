@@ -8,7 +8,13 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Group
 from django.core.management.base import BaseCommand, CommandError
 
-from companion.auth import FAMILY_GROUP_NAME, TRUSTED_GROUP_NAME, normalize_username
+from companion.auth import (
+    CORRESPONDENT_GROUP_NAME,
+    EPHEMERAL_GUEST_GROUP,
+    FAMILY_GROUP_NAME,
+    TRUSTED_GROUP_NAME,
+    normalize_username,
+)
 from companion.config import load_companion_config
 
 
@@ -59,6 +65,15 @@ class Command(BaseCommand):
             default=False,
             help="Assign the 'trusted' qualifier (like 'family' — access to companion blocks and all people/* blocks — while human.json and cosmology.json stay blocked).",
         )
+        parser.add_argument(
+            "--correspondent",
+            action="store_true",
+            default=False,
+            help=(
+                "Create a pull-only external mailbox correspondent account "
+                "(strictly confined to /api/correspondent/mailbox/*; zero chat/room access)."
+            ),
+        )
 
     def handle(self, *args, **options) -> None:
         username = normalize_username(options["username"])
@@ -68,8 +83,11 @@ class Command(BaseCommand):
         is_primary = bool(options["primary"])
         is_family = bool(options["family"])
         is_trusted = bool(options["trusted"])
-        if sum([is_primary, is_family, is_trusted]) > 1:
-            raise CommandError("cannot combine --primary, --family, and --trusted")
+        is_correspondent = bool(options["correspondent"])
+        if sum([is_primary, is_family, is_trusted, is_correspondent]) > 1:
+            raise CommandError("cannot combine --primary, --family, --trusted, and --correspondent")
+        if is_correspondent and bool(options["staff"]):
+            raise CommandError("cannot combine --correspondent with --staff")
 
         password = options["password"]
         if password is None:
@@ -108,6 +126,8 @@ class Command(BaseCommand):
 
         family_group, _ = Group.objects.get_or_create(name=FAMILY_GROUP_NAME)
         trusted_group, _ = Group.objects.get_or_create(name=TRUSTED_GROUP_NAME)
+        correspondent_group, _ = Group.objects.get_or_create(name=CORRESPONDENT_GROUP_NAME)
+        ephemeral_group, _ = Group.objects.get_or_create(name=EPHEMERAL_GUEST_GROUP)
         if is_family:
             user.groups.add(family_group)
         else:
@@ -116,10 +136,17 @@ class Command(BaseCommand):
             user.groups.add(trusted_group)
         else:
             user.groups.remove(trusted_group)
+        if is_correspondent:
+            user.groups.add(correspondent_group)
+            user.groups.remove(ephemeral_group)
+        else:
+            user.groups.remove(correspondent_group)
 
         action = "Created" if created else "Updated"
         if is_primary:
             role = "primary (superuser/admin)"
+        elif is_correspondent:
+            role = "correspondent (pull-only mailbox)"
         elif is_family:
             role = "family"
         elif is_trusted:

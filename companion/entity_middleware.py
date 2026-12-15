@@ -23,7 +23,7 @@ from django.http import (
     HttpResponseRedirect,
 )
 
-from companion.auth import is_primary_user
+from companion.auth import is_correspondent_user, is_primary_user
 from companion.entities import (
     entity_context,
     is_multi_entity_mode,
@@ -31,7 +31,18 @@ from companion.entities import (
 )
 
 _ENTITY_PATH_RE = re.compile(r"^/e/([^/]+)(/.*)?$")
-_HOUSE_PUBLIC_PREFIXES: tuple[str, ...] = ("/login", "/logout", "/static/", "/admin/")
+_HOUSE_PUBLIC_PREFIXES: tuple[str, ...] = (
+    "/login",
+    "/logout",
+    "/static/",
+    "/admin/",
+    "/api/correspondent/",
+)
+_CORRESPONDENT_ALLOWED_PREFIXES: tuple[str, ...] = (
+    "/api/correspondent/",
+    "/login",
+    "/logout",
+)
 
 
 class EntityContextMiddleware:
@@ -43,6 +54,14 @@ class EntityContextMiddleware:
     def __call__(self, request: HttpRequest) -> HttpResponse:
         request.entity = None  # type: ignore[attr-defined]
         path = request.path_info or request.path or "/"
+
+        # Fail-closed confinement for pull-only external correspondent accounts (both single- and multi-entity).
+        user = getattr(request, "user", None)
+        if user is not None and getattr(user, "is_authenticated", False) and is_correspondent_user(user):
+            if not any(path == pref or path.startswith(pref) for pref in _CORRESPONDENT_ALLOWED_PREFIXES):
+                return HttpResponseForbidden(
+                    "Correspondent accounts are strictly restricted to correspondent mailbox endpoints."
+                )
 
         m = _ENTITY_PATH_RE.match(path)
         if m:

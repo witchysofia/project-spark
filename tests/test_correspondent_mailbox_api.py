@@ -1,0 +1,534 @@
+"""Tests for the pull-only external Correspondent Mailbox role, confinement, and HTTP API."""
+
+from __future__ import annotations
+
+import base64
+import json
+from pathlib import Path
+
+import pytest
+from django.contrib.auth import get_user_model
+from django.core.management import call_command
+from django.core.management.base import CommandError
+from django.test import Client, override_settings
+
+from companion.auth import is_correspondent_user, is_primary_user
+from companion.entities import create_entity_room, entity_context
+from companion.memory.mailbox import (
+    DELIVERY_MODE_EXTERNAL,
+    host_decide_outbound_letter,
+    open_mailbox_letter,
+    queue_outbound_letter,
+    withdraw_outbound_letter,
+)
+
+
+def _basic_auth_header(username: str, password: str) -> str:
+    token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+    return f"Basic {token}"
+
+
+def _setup_two_room_house(tmp_path: Path):
+    alpha = create_entity_room(
+        "alpha",
+        display_name="Alpha",
+        primary_username="hostuser",
+        primary_display_name="Host",
+        timezone_name="UTC",
+        theme_preset="nocturnal_crimson",
+        base_dir=tmp_path,
+    )
+    beta = create_entity_room(
+        "beta",
+        display_name="Beta",
+        primary_username="hostuser",
+        primary_display_name="Host",
+        timezone_name="UTC",
+        theme_preset="pastel_lavender",
+        base_dir=tmp_path,
+    )
+    return alpha, beta
+
+
+def test_create_user_correspondent_flag_and_mutual_exclusivity() -> None:
+    call_command(
+        "create_user",
+        "penpal",
+        display_name="Pen Pal",
+        password="strong-secret-password-123",
+        correspondent=True,
+    )
+    User = get_user_model()
+    user = User.objects.get(username="penpal")
+    assert user.first_name == "Pen Pal"
+    assert is_correspondent_user(user) is True
+    assert is_primary_user(user) is False
+    assert user.is_staff is False
+
+    with pytest.raises(CommandError):
+        call_command(
+            "create_user",
+            "badcombo1",
+            password="secret-password-123",
+            correspondent=True,
+            primary=True,
+        )
+    with pytest.raises(CommandError):
+        call_command(
+            "create_user",
+            "badcombo2",
+            password="secret-password-123",
+            correspondent=True,
+            family=True,
+        )
+    with pytest.raises(CommandError):
+        call_command(
+            "create_user",
+            "badcombo3",
+            password="secret-password-123",
+            correspondent=True,
+            staff=True,
+        )
+
+
+def test_correspondent_confinement_blocks_house_and_room_routes(tmp_path: Path) -> None:
+    _setup_two_room_house(tmp_path)
+    call_command(
+        "create_user",
+        "penpal",
+        display_name="Pen Pal",
+        password="penpal-password-123",
+        correspondent=True,
+    )
+
+    with override_settings(BASE_DIR=tmp_path, COMPANION_DATA_DIR=tmp_path / "data"):
+        client = Client()
+        assert client.login(username="penpal", password="penpal-password-123") is True
+
+        for blocked_path in (
+            "/",
+            "/house/correspondence/",
+            "/house/usage/",
+            "/e/alpha/",
+            "/e/alpha/sessions/new/",
+            "/e/alpha/drawers/mailbox/",
+            "/e/alpha/api/menu-status/",
+        ):
+            resp = client.get(blocked_path)
+            assert resp.status_code == 403, f"expected 403 on {blocked_path}, got {resp.status_code}"
+
+        # Still allowed to reach the correspondent status endpoint via session auth.
+        ok_resp = client.get("/api/correspondent/mailbox/status/")
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["correspondent"] == "penpal"
+
+
+def test_correspondent_auth_rbac_and_knock_header(tmp_path: Path) -> None:
+    _setup_two_room_house(tmp_path)
+    call_command(
+        "create_user",
+        "hostuser",
+        display_name="Host",
+        password="host-password-123",
+        primary=True,
+    )
+    call_command(
+        "create_user",
+        "guestuser",
+        display_name="Guest",
+        password="guest-password-123",
+        family=True,
+    )
+    call_command(
+        "create_user",
+        "penpal",
+        display_name="Pen Pal",
+        password="penpal-password-123",
+        correspondent=True,
+    )
+
+    with override_settings(BASE_DIR=tmp_path, COMPANION_DATA_DIR=tmp_path / "data"):
+        client = Client()
+
+        # Unauthenticated -> 401 with WWW-Authenticate.
+        r_unauth = client.get("/api/correspondent/mailbox/status/")
+        assert r_unauth.status_code == 401
+        assert "Basic" in r_unauth["WWW-Authenticate"]
+
+        # Wrong password -> 401.
+        r_bad = client.get(
+            "/api/correspondent/mailbox/status/",
+            HTTP_AUTHORIZATION=_basic_auth_header("penpal", "wrong-password"),
+        )
+        assert r_bad.status_code == 401
+
+        # Primary host and normal chat guest -> 403.
+        for uname, pw in (("hostuser", "host-password-123"), ("guestuser", "guest-password-123")):
+            r_forbid = client.get(
+                "/api/correspondent/mailbox/status/",
+                HTTP_AUTHORIZATION=_basic_auth_header(uname, pw),
+            )
+            assert r_forbid.status_code == 403
+
+        # Valid correspondent -> 200.
+        r_ok = client.get(
+            "/api/correspondent/mailbox/status/",
+            HTTP_AUTHORIZATION=_basic_auth_header("penpal", "penpal-password-123"),
+        )
+        assert r_ok.status_code == 200
+        data = r_ok.json()
+        assert data["ok"] is True
+        assert data["correspondent"] == "penpal"
+        assert data["multi_entity"] is True
+        assert data["test_target"] == "system"
+        assert [r["slug"] for r in data["residents"]] == ["alpha", "beta"]
+
+        # Public knock key gate: Tailscale Funnel / public host requests require X-Companion-Knock.
+        with override_settings(
+            COMPANION_PUBLIC_KNOCK_KEY="test-knock-secret-999",
+            ALLOWED_HOSTS=["*"],
+        ):
+            r_no_knock = client.get(
+                "/api/correspondent/mailbox/status/",
+                HTTP_AUTHORIZATION=_basic_auth_header("penpal", "penpal-password-123"),
+                HTTP_HOST="house.example.ts.net",
+                HTTP_TAILSCALE_FUNNEL_REQUEST="1",
+            )
+            assert r_no_knock.status_code == 502
+            assert r_no_knock.content == b""
+
+            r_wrong_knock = client.get(
+                "/api/correspondent/mailbox/status/",
+                HTTP_AUTHORIZATION=_basic_auth_header("penpal", "penpal-password-123"),
+                HTTP_X_COMPANION_KNOCK="wrong-knock",
+                HTTP_HOST="house.example.ts.net",
+                HTTP_TAILSCALE_FUNNEL_REQUEST="1",
+            )
+            assert r_wrong_knock.status_code == 502
+
+            r_good_knock = client.get(
+                "/api/correspondent/mailbox/status/",
+                HTTP_AUTHORIZATION=_basic_auth_header("penpal", "penpal-password-123"),
+                HTTP_X_COMPANION_KNOCK="test-knock-secret-999",
+                HTTP_HOST="house.example.ts.net",
+                HTTP_TAILSCALE_FUNNEL_REQUEST="1",
+            )
+            assert r_good_knock.status_code == 200
+            assert r_good_knock.json()["correspondent"] == "penpal"
+
+
+def test_correspondent_inbox_system_test_and_resident_delivery(tmp_path: Path) -> None:
+    alpha, beta = _setup_two_room_house(tmp_path)
+    call_command(
+        "create_user",
+        "penpal",
+        display_name="Pen Pal",
+        password="penpal-password-123",
+        correspondent=True,
+    )
+    auth = _basic_auth_header("penpal", "penpal-password-123")
+
+    with override_settings(BASE_DIR=tmp_path, COMPANION_DATA_DIR=tmp_path / "data"):
+        client = Client()
+
+        # 1) System test ping: logs to house companion.jsonl, touches ZERO resident inboxes.
+        r_ping = client.post(
+            "/api/correspondent/mailbox/inbox/",
+            data=json.dumps(
+                {
+                    "to_entity": "system",
+                    "subject": "Connectivity check",
+                    "body": "Hello house, testing pull-only mailbox bridge!",
+                }
+            ),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=auth,
+        )
+        assert r_ping.status_code == 200
+        ping_data = r_ping.json()
+        assert ping_data["ok"] is True
+        assert ping_data["mode"] == "system_test"
+        assert ping_data["logged"] is True
+        assert ping_data["correspondent"] == "penpal"
+        assert ping_data["to_entity"] == "system"
+
+        # Zero resident inbox files created.
+        assert list((alpha.data_dir / "mailbox" / "inbox").glob("*.json")) == []
+        assert list((beta.data_dir / "mailbox" / "inbox").glob("*.json")) == []
+
+        # Log entry exists in house data/logs/companion.jsonl.
+        log_path = tmp_path / "data" / "logs" / "companion.jsonl"
+        assert log_path.is_file()
+        events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        ping_events = [e for e in events if e.get("detail", {}).get("event") == "correspondent_system_test"]
+        assert len(ping_events) == 1
+        assert ping_events[0]["detail"]["correspondent"] == "penpal"
+        assert "testing pull-only mailbox bridge" in ping_events[0]["detail"]["body_preview"]
+
+        # 2) Real inbound letter to resident `alpha` (attempted sender spoofing is ignored).
+        r_deliver = client.post(
+            "/api/correspondent/mailbox/inbox/",
+            data=json.dumps(
+                {
+                    "to_entity": "alpha",
+                    "sender": "spoofed_attacker",
+                    "subject": "First real letter",
+                    "body": "Warm greetings from outside the house.",
+                }
+            ),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=auth,
+        )
+        assert r_deliver.status_code == 201
+        deliv = r_deliver.json()
+        assert deliv["ok"] is True
+        assert deliv["mode"] == "delivered"
+        assert deliv["sender"] == "penpal"
+        assert deliv["to_entity"] == "alpha"
+        assert deliv["delivery_status"] == "delivered"
+        assert "opened" not in deliv
+        assert "opened_at_utc" not in deliv
+        assert "body_b64" not in deliv
+
+        # Resident can open and read the exact letter via normal mailbox core.
+        opened = open_mailbox_letter(
+            deliv["letter_id"],
+            mailbox_dir=alpha.data_dir / "mailbox",
+        )
+        assert opened["sender"] == "penpal"
+        assert opened["subject"] == "First real letter"
+        assert "Warm greetings from outside the house." in opened["body"]
+
+        # 3) Unknown target entity returns 404; missing body returns 400.
+        r_unknown = client.post(
+            "/api/correspondent/mailbox/inbox/",
+            data=json.dumps({"to_entity": "nonexistent", "body": "Hello?"}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=auth,
+        )
+        assert r_unknown.status_code == 404
+
+        r_empty = client.post(
+            "/api/correspondent/mailbox/inbox/",
+            data=json.dumps({"to_entity": "alpha", "body": "   "}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=auth,
+        )
+        assert r_empty.status_code == 400
+
+
+def test_correspondent_outbox_filtering_and_ack_flow(tmp_path: Path) -> None:
+    alpha, beta = _setup_two_room_house(tmp_path)
+    call_command(
+        "create_user",
+        "penpal",
+        display_name="Pen Pal",
+        password="penpal-password-123",
+        correspondent=True,
+    )
+    call_command(
+        "create_user",
+        "otherpal",
+        display_name="Other Pal",
+        password="other-password-123",
+        correspondent=True,
+    )
+
+    with override_settings(BASE_DIR=tmp_path, COMPANION_DATA_DIR=tmp_path / "data"):
+        alpha_mb = alpha.data_dir / "mailbox"
+        beta_mb = beta.data_dir / "mailbox"
+
+        # 1) Approved letter from alpha -> penpal (SHOULD appear).
+        approved = queue_outbound_letter(
+            body="Approved note from Alpha to Pen Pal.",
+            subject="Hello Pen Pal",
+            recipient="penpal",
+            mailbox_dir=alpha_mb,
+            sender_entity=alpha,
+            base_dir=tmp_path,
+        )
+        host_decide_outbound_letter(
+            approved["letter_id"],
+            decision="approve_carry",
+            mailbox_dir=alpha_mb,
+        )
+
+        # 2) Unapproved letter from alpha -> penpal (MUST NOT appear).
+        unapproved = queue_outbound_letter(
+            body="Still waiting for host approval.",
+            subject="Pending",
+            recipient="penpal",
+            mailbox_dir=alpha_mb,
+            sender_entity=alpha,
+            base_dir=tmp_path,
+        )
+
+        # 3) Refused letter from alpha -> penpal (MUST NOT appear).
+        refused = queue_outbound_letter(
+            body="Refused letter.",
+            subject="Refused",
+            recipient="penpal",
+            mailbox_dir=alpha_mb,
+            sender_entity=alpha,
+            base_dir=tmp_path,
+        )
+        host_decide_outbound_letter(
+            refused["letter_id"],
+            decision="refuse",
+            refusal_statement="Not sending this one.",
+            mailbox_dir=alpha_mb,
+        )
+
+        # 4) Withdrawn letter from alpha -> penpal (MUST NOT appear).
+        withdrawn = queue_outbound_letter(
+            body="Changed my mind.",
+            subject="Withdrawn",
+            recipient="penpal",
+            mailbox_dir=alpha_mb,
+            sender_entity=alpha,
+            base_dir=tmp_path,
+        )
+        withdraw_outbound_letter(
+            withdrawn["letter_id"],
+            statement="Decided not to send it.",
+            mailbox_dir=alpha_mb,
+        )
+
+        # 5) Approved letter from beta -> otherpal (MUST NOT appear to penpal).
+        other_letter = queue_outbound_letter(
+            body="Private letter for Other Pal.",
+            subject="For Other Pal",
+            recipient="otherpal",
+            mailbox_dir=beta_mb,
+            sender_entity=beta,
+            base_dir=tmp_path,
+        )
+        host_decide_outbound_letter(
+            other_letter["letter_id"],
+            decision="approve_carry",
+            mailbox_dir=beta_mb,
+        )
+
+        # 6) Direct in-house letter alpha -> beta (MUST NOT appear to any external correspondent).
+        with entity_context(alpha, base_dir=tmp_path):
+            queue_outbound_letter(
+                body="In-house note between roommates.",
+                subject="Roommate chat",
+                recipient="beta",
+                mailbox_dir=alpha_mb,
+                sender_entity=alpha,
+                base_dir=tmp_path,
+            )
+
+        client = Client()
+        penpal_auth = _basic_auth_header("penpal", "penpal-password-123")
+
+        # Poll outbox -> ONLY the single approved letter to penpal is returned.
+        r_poll = client.get("/api/correspondent/mailbox/outbox/", HTTP_AUTHORIZATION=penpal_auth)
+        assert r_poll.status_code == 200
+        poll_data = r_poll.json()
+        assert poll_data["ok"] is True
+        assert poll_data["count"] == 1
+        letter = poll_data["letters"][0]
+        assert letter["letter_id"] == approved["letter_id"]
+        assert letter["from_entity"] == "alpha"
+        assert letter["from_display_name"] == "Alpha"
+        assert letter["recipient"] == "penpal"
+        assert letter["subject"] == "Hello Pen Pal"
+        assert letter["body"] == "Approved note from Alpha to Pen Pal."
+        assert letter["status"] == "approved_to_carry"
+        assert "opened" not in letter
+        assert "opened_at_utc" not in letter
+        assert "body_b64" not in letter
+
+        # Filter by from_entity=beta returns 0 letters; unknown returns 404.
+        r_beta = client.get(
+            "/api/correspondent/mailbox/outbox/?from_entity=beta",
+            HTTP_AUTHORIZATION=penpal_auth,
+        )
+        assert r_beta.status_code == 200
+        assert r_beta.json()["count"] == 0
+
+        r_bad_ent = client.get(
+            "/api/correspondent/mailbox/outbox/?from_entity=unknown",
+            HTTP_AUTHORIZATION=penpal_auth,
+        )
+        assert r_bad_ent.status_code == 404
+
+        # Trying to ack another correspondent's letter or an unapproved letter -> 404.
+        r_other_ack = client.post(
+            f"/api/correspondent/mailbox/outbox/beta/{other_letter['letter_id']}/ack/",
+            data=json.dumps({"outcome": "delivered"}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=penpal_auth,
+        )
+        assert r_other_ack.status_code == 404
+
+        r_unapproved_ack = client.post(
+            f"/api/correspondent/mailbox/outbox/alpha/{unapproved['letter_id']}/ack/",
+            data=json.dumps({"outcome": "delivered"}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=penpal_auth,
+        )
+        assert r_unapproved_ack.status_code == 404
+
+        # Ack the approved letter -> transitions to delivered.
+        r_ack = client.post(
+            letter["ack_url"],
+            data=json.dumps({"outcome": "delivered", "note": "Saved to peer inbox"}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=penpal_auth,
+        )
+        assert r_ack.status_code == 200
+        ack_data = r_ack.json()
+        assert ack_data["ok"] is True
+        assert ack_data["status"] == "delivered"
+        assert ack_data["delivery_note"] == "Saved to peer inbox"
+
+        # Default poll now returns 0 letters; include_delivered=true returns the delivered letter.
+        r_after = client.get("/api/correspondent/mailbox/outbox/", HTTP_AUTHORIZATION=penpal_auth)
+        assert r_after.status_code == 200
+        assert r_after.json()["count"] == 0
+
+        r_hist = client.get(
+            "/api/correspondent/mailbox/outbox/?include_delivered=true",
+            HTTP_AUTHORIZATION=penpal_auth,
+        )
+        assert r_hist.status_code == 200
+        assert r_hist.json()["count"] == 1
+        assert r_hist.json()["letters"][0]["status"] == "delivered"
+        assert DELIVERY_MODE_EXTERNAL == "external_host_carry"
+
+
+def test_correspondent_single_entity_mode_confinement_and_system_ping(tmp_path: Path) -> None:
+    call_command(
+        "create_user",
+        "singlepal",
+        display_name="Single Pal",
+        password="single-password-123",
+        correspondent=True,
+    )
+    auth = _basic_auth_header("singlepal", "single-password-123")
+    with override_settings(BASE_DIR=tmp_path, COMPANION_DATA_DIR=tmp_path / "data"):
+        client = Client()
+        assert client.login(username="singlepal", password="single-password-123") is True
+        assert client.get("/").status_code == 403
+        assert client.get("/drawers/mailbox/").status_code == 403
+
+        r_status = client.get("/api/correspondent/mailbox/status/", HTTP_AUTHORIZATION=auth)
+        assert r_status.status_code == 200
+        sdata = r_status.json()
+        assert sdata["multi_entity"] is False
+        assert sdata["residents"][0]["slug"] == "default"
+
+        r_ping = client.post(
+            "/api/correspondent/mailbox/inbox/",
+            data=json.dumps({"to_entity": "system", "subject": "Ping", "body": "Single mode ok"}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=auth,
+        )
+        assert r_ping.status_code == 200
+        assert r_ping.json()["mode"] == "system_test"
+        assert (tmp_path / "data" / "logs" / "companion.jsonl").is_file()
+        assert list((tmp_path / "data" / "mailbox" / "inbox").glob("*.json")) == []
+

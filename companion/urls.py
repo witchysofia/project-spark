@@ -6,7 +6,7 @@ from typing import Any
 
 from django.urls import include, path
 
-from companion import views
+from companion import correspondent_views, views
 
 app_name = "companion"
 
@@ -183,6 +183,26 @@ urlpatterns = [
     path("login/", views.CompanionLoginView.as_view(), name="login"),
     path("login/guest/", views.guest_login_view, name="guest_login"),
     path("logout/", views.CompanionLogoutView.as_view(), name="logout"),
+    path(
+        "api/correspondent/mailbox/status/",
+        correspondent_views.correspondent_status_view,
+        name="correspondent_mailbox_status",
+    ),
+    path(
+        "api/correspondent/mailbox/outbox/",
+        correspondent_views.correspondent_outbox_view,
+        name="correspondent_mailbox_outbox",
+    ),
+    path(
+        "api/correspondent/mailbox/outbox/<str:entity_slug>/<str:letter_id>/ack/",
+        correspondent_views.correspondent_outbox_ack_view,
+        name="correspondent_mailbox_outbox_ack",
+    ),
+    path(
+        "api/correspondent/mailbox/inbox/",
+        correspondent_views.correspondent_inbox_view,
+        name="correspondent_mailbox_inbox",
+    ),
     path("", views.index_view, name="index"),
     path(
         "house/correspondence/",

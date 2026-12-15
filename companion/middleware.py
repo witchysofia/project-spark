@@ -34,6 +34,7 @@ from django.http import HttpRequest, HttpResponse, HttpResponseRedirect
 
 KNOCK_COOKIE_NAME = "pv_gate"
 KNOCK_QUERY_PARAM = "k"
+KNOCK_HEADER_NAME = "HTTP_X_COMPANION_KNOCK"
 KNOCK_COOKIE_MAX_AGE = 60 * 60 * 24 * 30  # 30 days
 
 _LOCAL_HOSTNAMES: frozenset[str] = frozenset({"localhost", "testserver"})
@@ -227,7 +228,10 @@ class ProbeBlockMiddleware:
             if requires_knock:
                 expected_token = compute_knock_cookie_token(knock_key)
                 cookie_val = str(request.COOKIES.get(KNOCK_COOKIE_NAME) or "")
-                if not (cookie_val and hmac.compare_digest(cookie_val, expected_token)):
+                header_val = str(request.META.get(KNOCK_HEADER_NAME) or "").strip()
+                has_valid_cookie = bool(cookie_val and hmac.compare_digest(cookie_val, expected_token))
+                has_valid_header = bool(header_val and hmac.compare_digest(header_val, knock_key))
+                if not (has_valid_cookie or has_valid_header):
                     provided = str(request.GET.get(KNOCK_QUERY_PARAM) or "")
                     if provided and hmac.compare_digest(provided, knock_key):
                         remaining = [

@@ -17,6 +17,7 @@ from companion.config import CompanionSettings, ModelsConfig, get_config_dir, lo
 GUEST_ALLOWED_TIERS: frozenset[str] = frozenset({"cheap"})
 FAMILY_GROUP_NAME = "family"
 TRUSTED_GROUP_NAME = "trusted"
+CORRESPONDENT_GROUP_NAME = "correspondent"
 
 # 3-tier server-verified trust ladder (Clause VII).
 TRUST_PRIMARY = "primary_human"
@@ -193,6 +194,36 @@ def is_trusted_user(
         except Exception:
             pass
     return bool(getattr(user, "is_trusted", False))
+
+
+def is_correspondent_user(
+    user: Any,
+    *,
+    companion_cfg: CompanionSettings | None = None,
+    companion_cfg_path: str | Path | None = None,
+) -> bool:
+    """Return True if `user` is an authenticated external pull-only mailbox correspondent.
+
+    Correspondent accounts are strictly confined to `/api/correspondent/...` endpoints and
+    may never access chat rooms, sessions, drawers, or house views.
+    """
+    if user is None or not getattr(user, "is_authenticated", False):
+        return False
+    if not getattr(user, "is_active", True):
+        return False
+    if is_primary_user(
+        user,
+        companion_cfg=companion_cfg,
+        companion_cfg_path=companion_cfg_path,
+    ):
+        return False
+    groups = getattr(user, "groups", None)
+    if groups is not None and hasattr(groups, "filter"):
+        try:
+            return bool(groups.filter(name=CORRESPONDENT_GROUP_NAME).exists())
+        except Exception:
+            pass
+    return bool(getattr(user, "is_correspondent", False))
 
 
 def list_existing_usernames(
