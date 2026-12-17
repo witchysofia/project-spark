@@ -168,6 +168,7 @@ def make_mailbox_tool_handlers(
     inhouse_only_fn: Callable[[], bool] | None = None,
     opened_via: str | None = None,
     opened_actor_ref: str | None = None,
+    outbound_cfg_path: str | Path | None = None,
 ) -> dict[str, Callable[[dict[str, Any]], dict[str, Any]]]:
     """Build primary-only mailbox tool handlers (hard-refusing guest sessions)."""
     if not is_primary:
@@ -206,6 +207,7 @@ def make_mailbox_tool_handlers(
                 now_utc=_now(),
                 sender_entity=sender_entity,
                 base_dir=base_dir,
+                outbound_cfg_path=outbound_cfg_path,
             )
         except ValueError as exc:
             return {"status": "refused", "error": str(exc)}

@@ -256,7 +256,19 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "live_max_call_minutes": int(raw.get("live_max_call_minutes", 60)),
         }
     if filename == "outbound.json":
-        return {"enabled": bool(raw.get("enabled", False))}
+        raw_wl = raw.get("mailbox_auto_approve_recipients")
+        wl = sorted(
+            {
+                str(x).strip().lower()
+                for x in (raw_wl if isinstance(raw_wl, list) else [])
+                if isinstance(x, str) and str(x).strip()
+            }
+        )
+        return {
+            "enabled": bool(raw.get("enabled", False)),
+            "allow_external_mailbox_drafts": bool(raw.get("allow_external_mailbox_drafts", False)),
+            "mailbox_auto_approve_recipients": wl,
+        }
     if filename == "shared_store.json":
         return {
             "enabled": bool(raw.get("enabled", False)),

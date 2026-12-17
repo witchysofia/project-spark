@@ -680,6 +680,7 @@ def queue_outbound_letter(
     sender_entity: Any | None = None,
     base_dir: str | Path | None = None,
     strip_em_dashes_enabled: bool | None = None,
+    outbound_cfg_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Queue an outbound letter from the companion in `data/mailbox/outbox/`.
 
@@ -824,6 +825,17 @@ def queue_outbound_letter(
                 "em_dashes_stripped": em_dashes_stripped,
             }
 
+    from companion.guards.killswitch import is_mailbox_recipient_auto_approved
+
+    effective_outbound_cfg = (
+        outbound_cfg_path
+        if outbound_cfg_path is not None
+        else (active_sender.config_dir / "outbound.json" if active_sender is not None else None)
+    )
+    auto_approved = is_mailbox_recipient_auto_approved(
+        clean_recipient,
+        effective_outbound_cfg,
+    )
     record: dict[str, Any] = {
         "letter_id": lid,
         "direction": "outbound",
@@ -833,10 +845,11 @@ def queue_outbound_letter(
         "queued_at_utc": queued_iso,
         "encoding": MAILBOX_ENCODING,
         "body_b64": body_b64,
-        "status": "awaiting_host_approval",  # Clause 6: hard human gate
-        "delivery_status": "pending_host_decision",
-        "host_decision": "",
-        "host_decided_at_utc": None,
+        "status": "approved_to_carry" if auto_approved else "awaiting_host_approval",
+        "delivery_status": "approved_to_carry" if auto_approved else "pending_host_decision",
+        "host_decision": "auto_approve_whitelist" if auto_approved else "",
+        "host_decided_at_utc": queued_iso if auto_approved else None,
+        "auto_approved": auto_approved,
         "refusal_statement": "",
         "withdrawal_statement": "",
         "withdrawn_at_utc": None,
@@ -845,8 +858,8 @@ def queue_outbound_letter(
     }
     target = _outbox_dir(mailbox_dir) / f"{lid}.json"
     _atomic_write_json(target, record)
-    return {
-        "status": "awaiting_host_approval",
+    result: dict[str, Any] = {
+        "status": record["status"],
         "delivery_mode": DELIVERY_MODE_EXTERNAL,
         "letter_id": lid,
         "recipient": clean_recipient,
@@ -855,6 +868,9 @@ def queue_outbound_letter(
         "em_dashes_stripped": em_dashes_stripped,
         "encoding": MAILBOX_ENCODING,
     }
+    if auto_approved:
+        result["auto_approved"] = True
+    return result
 
 
 def withdraw_outbound_letter(
@@ -874,7 +890,11 @@ def withdraw_outbound_letter(
             "Clause 7: withdrawing a queued letter requires a non-empty plain-language statement"
         )
     path, rec = _load_letter_file(_outbox_dir(mailbox_dir), letter_id)
-    if rec.get("status") != "awaiting_host_approval":
+    can_withdraw = rec.get("status") == "awaiting_host_approval" or (
+        rec.get("status") == "approved_to_carry"
+        and rec.get("host_decision") == "auto_approve_whitelist"
+    )
+    if not can_withdraw:
         raise ValueError(
             f"cannot withdraw letter {letter_id!r} with status={rec.get('status')!r}"
         )
@@ -1128,6 +1148,10 @@ def list_host_mailbox_view(
                 "status": str(r.get("status") or "awaiting_host_approval"),
                 "delivery_mode": str(r.get("delivery_mode") or DELIVERY_MODE_EXTERNAL),
                 "delivery_status": str(r.get("delivery_status") or ""),
+                "host_decision": str(r.get("host_decision") or ""),
+                "auto_approved": bool(
+                    r.get("auto_approved") or r.get("host_decision") == "auto_approve_whitelist"
+                ),
                 "refusal_statement": str(r.get("refusal_statement") or ""),
                 "withdrawal_statement": str(r.get("withdrawal_statement") or ""),
                 "delivery_note": str(r.get("delivery_note") or ""),

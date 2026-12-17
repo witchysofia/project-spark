@@ -1309,3 +1309,84 @@ def test_external_host_approved_mailbox_drafts_allowed_when_outbound_closed(tmp_
     # Reply to original external sender stages as awaiting_host_approval (zero network send).
     assert tool_results["d4"]["status"] == "awaiting_host_approval"
     assert tool_results["d4"]["recipient"] == "penpal"
+
+
+def test_mailbox_loop_auto_approves_whitelisted_recipient_while_outbound_off(tmp_path: Path) -> None:
+    """`mailbox_auto_approve_recipients` auto-approves whitelisted replies in mailbox wakes with outbound off."""
+    from companion.guards.killswitch import outbound_enabled
+    from companion.memory.mailbox import DELIVERY_MODE_EXTERNAL
+
+    env = _setup_isolated_env(tmp_path)
+    t0 = dt.datetime(2026, 12, 16, 16, 0, 0, tzinfo=dt.timezone.utc)
+    out_cfg = tmp_path / "outbound.json"
+    out_cfg.write_text(
+        json.dumps(
+            {
+                "enabled": False,
+                "allow_external_mailbox_drafts": False,
+                "mailbox_auto_approve_recipients": ["whitelisted_peer"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert outbound_enabled(out_cfg) is False
+
+    ext_in = receive_inbound_letter(
+        sender="whitelisted_peer",
+        subject="Auto-approve test",
+        body="Checking auto-approved reply flow.",
+        delivery_mode=DELIVERY_MODE_EXTERNAL,
+        mailbox_dir=env["mailbox_dir"],
+        now_utc=t0,
+    )
+
+    client = StrictScriptedLLMClient(
+        [],
+        [
+            _complete_res(
+                "",
+                tool_calls=(
+                    ToolCall("a0", "mailbox_enable_outbound_mode", {}),
+                    ToolCall("a1", "mailbox_open_letter", {"letter_id": ext_in["letter_id"]}),
+                    ToolCall(
+                        "a2",
+                        "mailbox_queue_letter",
+                        {
+                            "recipient": "whitelisted_peer",
+                            "subject": "Re: Auto-approve test",
+                            "body": "Reply ready for direct pull pickup.",
+                        },
+                    ),
+                ),
+            ),
+            _complete_res('{"decision": "done"}'),
+        ],
+    )
+    res = run_mailbox_cycle(
+        trigger="manual",
+        skip_when_no_unopened=False,
+        client=client,
+        models_cfg=load_models_config(),
+        turns_db_path=env["turns_db"],
+        locks_db_path=env["locks_db"],
+        shelf_dir=env["shelf_dir"],
+        library_dir=env["library_dir"],
+        mailbox_dir=env["mailbox_dir"],
+        stats_dir=env["stats_dir"],
+        logs_dir=env["logs_dir"],
+        switches_dir=env["switches_dir"],
+        companion_cfg_path=env["comp_cfg"],
+        outbound_cfg_path=out_cfg,
+        now_fn=lambda: t0 + dt.timedelta(minutes=5),
+    )
+    assert res.ran is True
+    assert "wrote" in res.actions_taken
+    tool_results = {
+        m["tool_call_id"]: json.loads(m["content"])
+        for m in client.complete_calls[1]["messages"]
+        if m.get("role") == "tool"
+    }
+    assert tool_results["a0"]["mode"] == "external_host_approved_drafts"
+    assert tool_results["a2"]["status"] == "approved_to_carry"
+    assert tool_results["a2"]["auto_approved"] is True
+

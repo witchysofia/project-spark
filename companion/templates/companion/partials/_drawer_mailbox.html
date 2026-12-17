@@ -78,7 +78,7 @@
       {% if item.subject %}| {{ item.subject }}{% else %}| (no subject){% endif %}
     </div>
     <div style="font-size: 0.78rem; color: var(--text-muted);">
-      Queued: {{ item.queued_at_utc }} | Status: <strong>{{ item.status }}</strong> | Encoding: <code>{{ item.encoding }}</code> ({{ item.body_b64_bytes }} B64 chars)
+      Queued: {{ item.queued_at_utc }} | Status: <strong>{{ item.status }}</strong>{% if item.auto_approved %} <span class="chip" style="font-size: 0.68rem;">Auto-Approved (Whitelist)</span>{% endif %} | Encoding: <code>{{ item.encoding }}</code> ({{ item.body_b64_bytes }} B64 chars)
     </div>
     {% if item.withdrawal_statement %}
     <div style="font-size: 0.8rem; margin-top: 4px;">

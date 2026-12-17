@@ -52,7 +52,11 @@ from companion.guards.chip_policy import resolve_background_chip
 from companion.guards.db import arm_once, finish, open_locks_db
 from companion.guards.dedupe import action_key, claim_once
 from companion.guards.engine_policy import assert_engine_tool_allowlist
-from companion.guards.killswitch import external_mailbox_drafts_enabled, outbound_enabled
+from companion.guards.killswitch import (
+    external_mailbox_drafts_enabled,
+    mailbox_auto_approve_recipients,
+    outbound_enabled,
+)
 from companion.guards.workload_budgets import check_workload_budget, record_workload_usage
 from companion.llm.client import LLMClient
 from companion.logging_store import log_companion_event
@@ -428,7 +432,10 @@ def run_mailbox_cycle(
         else (Path(companion_cfg_path).parent / "outbound.json" if companion_cfg_path is not None else None)
     )
     is_outbound_allowed = outbound_enabled(effective_outbound_cfg)
-    is_external_drafts_allowed = external_mailbox_drafts_enabled(effective_outbound_cfg)
+    auto_approve_recipients = mailbox_auto_approve_recipients(effective_outbound_cfg)
+    is_external_drafts_allowed = (
+        external_mailbox_drafts_enabled(effective_outbound_cfg) or bool(auto_approve_recipients)
+    )
 
     # 1. Optional active hours gate (None -> 24/7 with zero quiet-hours gate).
     if trigger != "manual":
@@ -655,6 +662,7 @@ def run_mailbox_cycle(
             inhouse_only_fn=lambda: not outbound_mode_active,
             opened_via="pulse",
             opened_actor_ref=tick_id,
+            outbound_cfg_path=effective_outbound_cfg,
         )
         base_diary_handler = make_read_diary_tool_handler(
             diary_dir=effective_diary,
@@ -722,7 +730,10 @@ def run_mailbox_cycle(
             nonlocal external_correspondence_touched
             rec_raw = str(args.get("recipient") or DEFAULT_CORRESPONDENT).strip().lower()
             is_inhouse_target = rec_raw in housemate_map
-            if not is_inhouse_target and not is_external_drafts_allowed:
+            if not is_inhouse_target and not (
+                external_mailbox_drafts_enabled(effective_outbound_cfg)
+                or rec_raw in auto_approve_recipients
+            ):
                 return {
                     "status": "refused",
                     "error": (

@@ -697,3 +697,123 @@ def test_correspondent_single_secret_bearer_token_funnel_and_emotion(tmp_path: P
         )
 
 
+def test_correspondent_outbound_auto_approve_whitelist_and_withdrawal(tmp_path: Path) -> None:
+    import io
+
+    from companion.guards.killswitch import (
+        is_mailbox_recipient_auto_approved,
+        mailbox_auto_approve_recipients,
+    )
+    from companion.memory.mailbox import list_host_mailbox_view
+
+    alpha, _beta = _setup_two_room_house(tmp_path)
+    call_command(
+        "create_user",
+        "whitelistedpal",
+        display_name="Whitelisted Pal",
+        password="pw-whitelisted-123",
+        correspondent=True,
+    )
+    call_command(
+        "create_user",
+        "manualpal",
+        display_name="Manual Pal",
+        password="pw-manual-123",
+        correspondent=True,
+    )
+
+    out_cfg = alpha.config_dir / "outbound.json"
+    # Fail-closed check before whitelisting
+    assert mailbox_auto_approve_recipients(out_cfg) == frozenset()
+    assert is_mailbox_recipient_auto_approved("whitelistedpal", out_cfg) is False
+
+    # Configure whitelist with mixed case + whitespace to verify normalization
+    out_cfg.write_text(
+        json.dumps(
+            {
+                "enabled": False,
+                "allow_external_mailbox_drafts": True,
+                "mailbox_auto_approve_recipients": [" WhitelistedPal "],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert mailbox_auto_approve_recipients(out_cfg) == frozenset({"whitelistedpal"})
+    assert is_mailbox_recipient_auto_approved("whitelistedpal", out_cfg) is True
+    assert is_mailbox_recipient_auto_approved("manualpal", out_cfg) is False
+
+    with override_settings(BASE_DIR=tmp_path, COMPANION_DATA_DIR=tmp_path / "data"):
+        alpha_mb = alpha.data_dir / "mailbox"
+
+        # 1) Letter to whitelistedpal auto-approves immediately without host_decide_outbound_letter!
+        auto_letter = queue_outbound_letter(
+            body="Direct auto-approved note to whitelisted correspondent.",
+            subject="Auto-approved hello",
+            recipient="whitelistedpal",
+            mailbox_dir=alpha_mb,
+            sender_entity=alpha,
+            base_dir=tmp_path,
+        )
+        assert auto_letter["status"] == "approved_to_carry"
+        assert auto_letter["auto_approved"] is True
+
+        # 2) Second auto-approved letter to test Clause 7 withdrawal before pickup.
+        retracted = queue_outbound_letter(
+            body="Wait, never mind!",
+            subject="Retracted",
+            recipient="whitelistedpal",
+            mailbox_dir=alpha_mb,
+            sender_entity=alpha,
+            base_dir=tmp_path,
+        )
+        assert retracted["status"] == "approved_to_carry"
+        withdraw_outbound_letter(
+            retracted["letter_id"],
+            statement="Changed my mind before pickup.",
+            mailbox_dir=alpha_mb,
+        )
+
+        # 3) Letter to non-whitelisted manualpal STILL requires host approval!
+        manual_letter = queue_outbound_letter(
+            body="Must wait for host approval.",
+            subject="Needs approval",
+            recipient="manualpal",
+            mailbox_dir=alpha_mb,
+            sender_entity=alpha,
+            base_dir=tmp_path,
+        )
+        assert manual_letter["status"] == "awaiting_host_approval"
+        assert "auto_approved" not in manual_letter
+
+        # Host drawer view marks auto_approved cleanly.
+        host_view = list_host_mailbox_view(mailbox_dir=alpha_mb)
+        by_id = {row["letter_id"]: row for row in host_view["outbox"]}
+        assert by_id[auto_letter["letter_id"]]["auto_approved"] is True
+        assert by_id[auto_letter["letter_id"]]["host_decision"] == "auto_approve_whitelist"
+        assert by_id[manual_letter["letter_id"]]["auto_approved"] is False
+
+        # Mint Bearer tokens and verify outbox polling end-to-end.
+        out_w = io.StringIO()
+        call_command("correspondent_token", "whitelistedpal", stdout=out_w)
+        tok_w = [ln.strip() for ln in out_w.getvalue().splitlines() if ln.strip().startswith("whc_")][0]
+
+        out_m = io.StringIO()
+        call_command("correspondent_token", "manualpal", stdout=out_m)
+        tok_m = [ln.strip() for ln in out_m.getvalue().splitlines() if ln.strip().startswith("whc_")][0]
+
+        client = Client()
+
+        # Whitelisted correspondent immediately sees auto_letter (and NOT retracted)!
+        r_w = client.get("/api/correspondent/mailbox/outbox/", HTTP_AUTHORIZATION=f"Bearer {tok_w}")
+        assert r_w.status_code == 200
+        w_letters = r_w.json()["letters"]
+        assert [x["letter_id"] for x in w_letters] == [auto_letter["letter_id"]]
+        assert w_letters[0]["body"] == "Direct auto-approved note to whitelisted correspondent."
+
+        # Non-whitelisted correspondent sees 0 letters until host manually approves.
+        r_m = client.get("/api/correspondent/mailbox/outbox/", HTTP_AUTHORIZATION=f"Bearer {tok_m}")
+        assert r_m.status_code == 200
+        assert r_m.json()["count"] == 0
+
+
+

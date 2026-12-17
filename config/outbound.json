@@ -1,4 +1,5 @@
 {
   "enabled": false,
-  "allow_external_mailbox_drafts": false
+  "allow_external_mailbox_drafts": false,
+  "mailbox_auto_approve_recipients": []
 }
