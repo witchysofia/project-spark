@@ -1390,3 +1390,50 @@ def test_mailbox_loop_auto_approves_whitelisted_recipient_while_outbound_off(tmp
     assert tool_results["a2"]["status"] == "approved_to_carry"
     assert tool_results["a2"]["auto_approved"] is True
 
+
+def test_mailbox_loop_search_archive_does_not_pass_invalid_library_dir(tmp_path: Path) -> None:
+    """Regression: `_handle_search_archive` must call `search_archive` without invalid `library_dir` kwarg."""
+    env = _setup_isolated_env(tmp_path)
+    t0 = dt.datetime(2026, 12, 17, 19, 0, 0, tzinfo=dt.timezone.utc)
+    out_cfg = tmp_path / "outbound.json"
+    out_cfg.write_text(json.dumps({"enabled": False}), encoding="utf-8")
+
+    client = StrictScriptedLLMClient(
+        [],
+        [
+            _complete_res(
+                "",
+                tool_calls=(
+                    ToolCall("s1", "search_archive", {"query": "anything"}),
+                ),
+            ),
+            _complete_res('{"decision": "done"}'),
+        ],
+    )
+    res = run_mailbox_cycle(
+        trigger="manual",
+        skip_when_no_unopened=False,
+        client=client,
+        models_cfg=load_models_config(),
+        turns_db_path=env["turns_db"],
+        locks_db_path=env["locks_db"],
+        shelf_dir=env["shelf_dir"],
+        library_dir=env["library_dir"],
+        mailbox_dir=env["mailbox_dir"],
+        stats_dir=env["stats_dir"],
+        logs_dir=env["logs_dir"],
+        switches_dir=env["switches_dir"],
+        companion_cfg_path=env["comp_cfg"],
+        outbound_cfg_path=out_cfg,
+        now_fn=lambda: t0,
+    )
+    assert res.ran is True
+    assert "read_memory" in res.actions_taken
+    tool_results = {
+        m["tool_call_id"]: json.loads(m["content"])
+        for m in client.complete_calls[1]["messages"]
+        if m.get("role") == "tool"
+    }
+    assert "error" not in tool_results["s1"]
+
+

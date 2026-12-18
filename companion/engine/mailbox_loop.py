@@ -808,7 +808,6 @@ def run_mailbox_cycle(
                 archive_dir=effective_archive,
                 owner_username=None,
                 include_archive_files=True,
-                library_dir=effective_library,
                 now_utc=clock_fn(),
             )
 

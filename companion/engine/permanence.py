@@ -1220,7 +1220,6 @@ def run_permanence_cycle(
                 archive_dir=effective_archive,
                 owner_username=None,
                 include_archive_files=True,
-                library_dir=library_dir,
                 now_utc=clock_fn(),
             )
 
