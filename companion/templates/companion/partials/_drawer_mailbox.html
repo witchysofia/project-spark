@@ -5,9 +5,13 @@
 </div>
 
 <p style="margin: 0; font-size: 0.8rem; color: var(--text-muted);">
-  Agreed terms: Base64 shrug-layer encoding (<code>base64_shrug_v1</code>, incidental obscurity not confidentiality).
-  External letters require host carry/refuse (never edit). In-house letters deliver directly between residents and
-  appear read-only below. Read/opened status is never shown here, and there are no unread counters or reply windows.
+  Metadata-only host view: letter bodies are never displayed here.
+  External letters require host carry/refuse (unless whitelisted).
+  {% if host_expose_opened_status %}
+  Addressed-resident open status is shown to the host only and remains hidden from all senders.
+  {% else %}
+  Read/opened status is never shown here, and there are no unread counters or reply windows.
+  {% endif %}
 </p>
 
 {% if mailbox_health %}
@@ -97,12 +101,7 @@
     {% endif %}
     {% if item.delivery_mode == "in_house_direct" %}
     <div style="margin-top: 6px;">
-      <span class="chip" style="font-size: 0.7rem;">In-House Direct (Read-Only)</span>
-      {% if item.decode_error %}
-      <div class="notice-err" style="margin-top: 4px;">Decode error: {{ item.decode_error }}</div>
-      {% elif item.body_text %}
-      <pre style="white-space: pre-wrap; font-family: inherit; font-size: 0.82rem; margin: 6px 0 0; padding: 8px; background: var(--bg-void); border: 1px solid var(--border-dim); border-radius: 4px;">{{ item.body_text }}</pre>
-      {% endif %}
+      <span class="chip" style="font-size: 0.7rem;">In-House Direct</span>
     </div>
     {% endif %}
 
@@ -159,6 +158,13 @@
     </div>
     <div style="font-size: 0.78rem; color: var(--text-muted);">
       Arrived: {{ item.arrival_at_utc }} | Delivery: {{ item.delivery_status }} | Encoding: <code>{{ item.encoding }}</code>
+      {% if host_expose_opened_status %}
+        {% if item.opened %}
+          | <span style="color: var(--ok-green); font-weight: 600;">Opened</span>
+        {% else %}
+          | <span>Unopened</span>
+        {% endif %}
+      {% endif %}
     </div>
     {% if item.refusal_statement %}
     <div style="font-size: 0.8rem; margin-top: 4px;">
@@ -167,12 +173,7 @@
     {% endif %}
     {% if item.delivery_mode == "in_house_direct" %}
     <div style="margin-top: 6px;">
-      <span class="chip" style="font-size: 0.7rem;">In-House Direct (Read-Only)</span>
-      {% if item.decode_error %}
-      <div class="notice-err" style="margin-top: 4px;">Decode error: {{ item.decode_error }}</div>
-      {% elif item.body_text %}
-      <pre style="white-space: pre-wrap; font-family: inherit; font-size: 0.82rem; margin: 6px 0 0; padding: 8px; background: var(--bg-void); border: 1px solid var(--border-dim); border-radius: 4px;">{{ item.body_text }}</pre>
-      {% endif %}
+      <span class="chip" style="font-size: 0.7rem;">In-House Direct</span>
     </div>
     {% endif %}
   </div>

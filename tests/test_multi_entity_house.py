@@ -252,7 +252,18 @@ def test_inhouse_direct_mailbox_daily_cap_privacy_and_health_check(tmp_path: Pat
                 )
             (azoth.data_dir / "switches" / "mailbox.OFF").unlink()
 
-        # 5. Recipient opens letter -> flips `opened` on disk; host views NEVER expose `opened`!
+        # 5. Recipient opens letter -> flips `opened` on disk; host views are metadata-only (ZERO prose)
+        #    and omit `opened` while `host_expose_opened_status=False`!
+        from companion.memory.mailbox import list_mailbox_summary, receive_inbound_letter
+
+        ext_in = receive_inbound_letter(
+            sender="outside_friend",
+            subject="External inbound metadata",
+            body="Private external inbound body.",
+            delivery_mode=DELIVERY_MODE_EXTERNAL,
+            mailbox_dir=azoth.data_dir / "mailbox",
+            now_utc=t0 + dt.timedelta(minutes=30),
+        )
         with entity_context(azoth):
             opened = open_mailbox_letter(in_id, now_utc=t0 + dt.timedelta(hours=1))
             assert opened["ok"] is True
@@ -263,18 +274,62 @@ def test_inhouse_direct_mailbox_daily_cap_privacy_and_health_check(tmp_path: Pat
             host_drawer_json = json.dumps(host_drawer)
             assert '"opened"' not in host_drawer_json
             assert "opened_at_utc" not in host_drawer_json
-            assert "Hello Azoth from the pastel room." in host_drawer_json
+            assert "Hello Azoth from the pastel room." not in host_drawer_json
+            assert "Private external inbound body." not in host_drawer_json
+            assert '"body_text"' not in host_drawer_json
             assert host_drawer["health"]["ok"] is True
 
-        # 6. House correspondence aggregates decoded in-house letters with ZERO `opened` exposure
+        # 6. House correspondence is a unified metadata-only event ledger (in-house + external inbound + external outbound)
         corr = list_house_correspondence()
         corr_json = json.dumps(corr)
         assert '"opened"' not in corr_json
         assert "opened_at_utc" not in corr_json
-        assert len(corr["letters"]) == 8
-        assert any("Hello Azoth from the pastel room." in lt["body_text"] for lt in corr["letters"])
+        assert "Hello Azoth from the pastel room." not in corr_json
+        assert "Private external inbound body." not in corr_json
         assert "External secret note." not in corr_json
+        assert '"body_text"' not in corr_json
+        kinds = {lt["event_kind"] for lt in corr["letters"]}
+        assert kinds == {"in_house", "external_inbound", "external_outbound"}
+        assert sum(1 for lt in corr["letters"] if lt["event_kind"] == "in_house") == 8
+        assert sum(1 for lt in corr["letters"] if lt["event_kind"] == "external_inbound") == 1
+        assert sum(1 for lt in corr["letters"] if lt["event_kind"] == "external_outbound") == 1
         assert corr["overall_health_ok"] is True
+
+        # 6b. Enabling `host_expose_opened_status=True` exposes addressed-resident `opened` ONLY to host views,
+        #     NEVER on external_outbound and NEVER to senders!
+        reg_path = tmp_path / "entities" / "registry.json"
+        reg_raw = json.loads(reg_path.read_text(encoding="utf-8"))
+        reg_raw["house_mailbox"]["host_expose_opened_status"] = True
+        reg_path.write_text(json.dumps(reg_raw, indent=2), encoding="utf-8")
+
+        corr_opened = list_house_correspondence()
+        assert corr_opened["host_expose_opened_status"] is True
+        by_lid = {lt["letter_id"]: lt for lt in corr_opened["letters"]}
+        assert by_lid[in_id]["opened"] is True
+        assert by_lid[ext_in["letter_id"]]["opened"] is False
+        ext_out_rows = [lt for lt in corr_opened["letters"] if lt["event_kind"] == "external_outbound"]
+        assert len(ext_out_rows) == 1
+        assert "opened" not in ext_out_rows[0]
+
+        with entity_context(azoth):
+            host_drawer_opened = list_host_mailbox_view()
+            assert host_drawer_opened["host_expose_opened_status"] is True
+            in_by_id = {row["letter_id"]: row for row in host_drawer_opened["inbound"]}
+            assert in_by_id[in_id]["opened"] is True
+            assert in_by_id[ext_in["letter_id"]]["opened"] is False
+            for out_row in host_drawer_opened["outbox"]:
+                assert "opened" not in out_row
+
+        # Sender (`second`) STILL has zero visibility into whether `azoth` opened their letter!
+        with entity_context(second):
+            sender_summary = list_mailbox_summary()
+            for out_row in sender_summary["outbox"]:
+                assert "opened" not in out_row
+                assert "opened_at_utc" not in out_row
+
+        # Reset flag back to False for subsequent health checks
+        reg_raw["house_mailbox"]["host_expose_opened_status"] = False
+        reg_path.write_text(json.dumps(reg_raw, indent=2), encoding="utf-8")
 
         # 7. Corrupt file + Base64 decode failure triggers mailbox_error health alert (zero prose/opened)
         corrupt_path = azoth.data_dir / "mailbox" / "inbox" / "in_badb64.json"
@@ -403,12 +458,15 @@ def test_house_map_room_themes_portraits_streaming_and_guest_403_confinement(tmp
             sse_body = b"".join(sse_resp.streaming_content).decode("utf-8")
             assert "event: menu_status" in sse_body
 
-            # House Correspondence page shows decoded in-house letters read-only with zero `opened`
+            # House Mailbox Events page is metadata-only (zero letter bodies, zero `opened` by default)
             corr_resp = host_client.get("/house/correspondence/")
             assert corr_resp.status_code == 200
             corr_html = corr_resp.content.decode("utf-8")
-            assert "Warm house hello." in corr_html
+            assert "Warm house hello." not in corr_html
+            assert "In-House" in corr_html
+            assert "Azoth" in corr_html
             assert "Mailbox Readability Health" in corr_html
+            assert "Opened by" not in corr_html
             assert '"opened"' not in corr_html
 
             # 2. Root `/login/guest/` is refused with 403 in multi-entity mode

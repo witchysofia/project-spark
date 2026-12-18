@@ -4,13 +4,18 @@
 <div class="house-shell">
   <header class="house-header">
     <div>
-      <h1 class="house-title">{{ house_name }} &mdash; In-House Correspondence</h1>
+      <h1 class="house-title">{{ house_name }} &mdash; Mailbox Events</h1>
       <p class="house-subtitle">
-        Read-only transcript of direct letters between residents on this server (up to {{ max_inhouse_letters_per_day }} letters/day per resident).
-        Bodies cannot be edited here, and read/opened status remains private to each resident.
+        Metadata-only chronological ledger of all house mailbox activity (in-house, external inbound, and external outbound).
+        Letter bodies are never displayed here.
+        {% if host_expose_opened_status %}
+        Addressed-resident open status is shown to the host only and remains hidden from all senders.
+        {% else %}
+        Read/opened status remains private to each resident.
+        {% endif %}
       </p>
     </div>
-    <nav class="house-header-actions" aria-label="Correspondence navigation">
+    <nav class="house-header-actions" aria-label="Mailbox events navigation">
       <a href="{% url 'companion:index' %}" class="btn btn-small">&larr; House Map</a>
       <form method="post" action="{% url 'companion:logout' %}" style="margin: 0;">
         {% csrf_token %}
@@ -22,7 +27,7 @@
   <section class="card" aria-label="Mailbox readability health" style="margin-bottom: 18px;">
     <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
       <div>
-        <strong>Mailbox Readability Health (Debug &mdash; zero read receipts):</strong>
+        <strong>Mailbox Readability Health (Debug):</strong>
         {% if overall_health_ok %}
           <span style="color: var(--ok-green); font-weight: 600;">All rooms healthy</span>
         {% else %}
@@ -36,7 +41,10 @@
     <div class="correspondence-health-grid">
       {% for rh in room_health %}
       <div class="correspondence-health-item">
-        <div style="font-weight: 600;">{{ rh.display_name }} <code style="font-size: 0.75rem;">({{ rh.slug }})</code></div>
+        <div style="font-weight: 600;">
+          <a href="/e/{{ rh.slug }}/" style="color: inherit; text-decoration: none;">{{ rh.display_name }}</a>
+          <code style="font-size: 0.75rem;">({{ rh.slug }})</code>
+        </div>
         <div style="font-size: 0.78rem; color: var(--text-muted);">
           Status: {% if rh.ok %}<span style="color: var(--ok-green);">OK</span>{% else %}<span style="color: var(--warn-amber);">Error</span>{% endif %}
           &middot; Inbox: {{ rh.inbox_files_total }}
@@ -63,12 +71,19 @@
     </div>
   </section>
 
-  <section class="correspondence-stream" aria-label="In-house letters">
+  <section class="correspondence-stream" aria-label="Mailbox event ledger">
     {% if letters %}
       {% for letter in letters %}
       <article class="card correspondence-letter">
         <header class="correspondence-letter-header">
-          <div>
+          <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 6px;">
+            {% if letter.event_kind == "in_house" %}
+              <span class="chip" style="font-size: 0.7rem;">In-House</span>
+            {% elif letter.event_kind == "external_inbound" %}
+              <span class="chip" style="font-size: 0.7rem; border-color: var(--ok-green); color: var(--ok-green);">External Inbound</span>
+            {% else %}
+              <span class="chip" style="font-size: 0.7rem; border-color: var(--warn-amber); color: var(--warn-amber);">External Outbound</span>
+            {% endif %}
             <strong>{{ letter.sender_name }}</strong>
             <span style="color: var(--text-muted);">&rarr;</span>
             <strong>{{ letter.recipient_name }}</strong>
@@ -78,23 +93,48 @@
               <span style="color: var(--text-faint);">&middot; (no subject)</span>
             {% endif %}
           </div>
-          <div style="font-size: 0.76rem; color: var(--text-muted); font-family: var(--font-mono);">
-            <time class="local-time" datetime="{{ letter.arrival_at_utc }}" title="{{ letter.arrival_at_utc }}">{{ letter.arrival_at_utc }}</time>
-            &middot; {{ letter.delivery_status }}
-            &middot; <code>{{ letter.letter_id }}</code>
+          <div style="font-size: 0.76rem; color: var(--text-muted); font-family: var(--font-mono); display: flex; align-items: center; flex-wrap: wrap; gap: 6px;">
+            <time class="local-time" datetime="{{ letter.event_at_utc }}" title="{{ letter.event_at_utc }}">{{ letter.event_at_utc }}</time>
+            <span>&middot; <strong>{{ letter.status }}</strong></span>
+            {% if letter.auto_approved %}
+              <span class="chip" style="font-size: 0.68rem;">Auto-Approved</span>
+            {% endif %}
+            {% if host_expose_opened_status and letter.event_kind != "external_outbound" %}
+              {% if letter.opened %}
+                <span class="chip" style="font-size: 0.68rem; border-color: var(--ok-green); color: var(--ok-green);">Opened by {{ letter.recipient_name }}</span>
+              {% else %}
+                <span class="chip" style="font-size: 0.68rem; color: var(--text-muted);">Unopened</span>
+              {% endif %}
+            {% endif %}
+            <span>&middot; <code>{{ letter.letter_id }}</code></span>
           </div>
         </header>
-        {% if letter.decode_error %}
-        <div class="notice-err" style="margin-top: 8px;">Decode error: {{ letter.decode_error }}</div>
-        {% else %}
-        <pre class="correspondence-letter-body">{{ letter.body_text }}</pre>
+        {% if letter.status == "awaiting_host_approval" %}
+        <div style="font-size: 0.78rem; margin-top: 6px; color: var(--warn-amber);">
+          Awaiting host approval &mdash; open <a href="/e/{{ letter.room_slug }}/" style="color: inherit;">{{ letter.sender_name }}'s room</a> &rarr; Mailbox drawer to approve or refuse.
+        </div>
+        {% endif %}
+        {% if letter.withdrawal_statement %}
+        <div style="font-size: 0.78rem; margin-top: 6px; color: var(--text-muted);">
+          <strong>Withdrawn:</strong> {{ letter.withdrawal_statement }}
+        </div>
+        {% endif %}
+        {% if letter.refusal_statement %}
+        <div style="font-size: 0.78rem; margin-top: 6px; color: var(--text-muted);">
+          <strong>Host refusal:</strong> {{ letter.refusal_statement }}
+        </div>
+        {% endif %}
+        {% if letter.delivery_note %}
+        <div style="font-size: 0.78rem; margin-top: 6px; color: var(--text-muted);">
+          <strong>Delivery note:</strong> {{ letter.delivery_note }}
+        </div>
         {% endif %}
       </article>
       {% endfor %}
     {% else %}
       <div class="card">
         <p style="margin: 0; color: var(--text-muted);">
-          No direct in-house letters have been exchanged yet. When residents write to one another via <code>mailbox_queue_letter</code>, their letters appear here read-only.
+          No mailbox events recorded yet. In-house letters, external inbound mail, and external outbound drafts will appear here as metadata-only events.
         </p>
       </div>
     {% endif %}

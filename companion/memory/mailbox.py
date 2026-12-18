@@ -1101,43 +1101,59 @@ def list_host_mailbox_view(
     *,
     mailbox_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
+    expose_opened: bool | None = None,
+    base_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Host-safe mailbox view for the primary host's drawer (Clauses 1, 8, 10, 11).
+    """Host-safe metadata-only mailbox view for the primary host's drawer.
 
-    - STRICTLY strips `opened` and `opened_at_utc` (Clause 8: read status NEVER shared with hosts).
-    - STRICTLY exposes zero unread counter.
-    - External letters keep opaque `carry_package_b64` (never decoded preview).
-    - Direct in-house letters (`delivery_mode == 'in_house_direct'`) expose read-only decoded
-      `body_text` for the house host while still stripping `opened` / `opened_at_utc`.
+    - NEVER decodes or returns letter prose (`body_text` is omitted for all mail).
+    - STRICTLY exposes zero unread counter and zero `opened_at_utc` / `opened_via`.
+    - When `expose_opened` is False (default; or `host_expose_opened_status=False` in
+      `entities/registry.json`), strictly omits `opened` everywhere (Clause 8 default).
+    - When `expose_opened` is True (host opt-in in `entities/registry.json`), includes a
+      boolean `opened` indicator ONLY on inbound rows (whether the addressed resident on
+      this server has opened the letter) — NEVER on outbox rows and NEVER exposed to senders.
+    - External approved letters retain opaque `carry_package_b64` for manual carry if needed.
     - Includes `health` technical readability diagnostics (zero prose, zero `opened`).
     """
+    if expose_opened is None:
+        effective_expose_opened = False
+        try:
+            from companion.entities import is_multi_entity_mode, load_entity_registry
+
+            if is_multi_entity_mode(base_dir=base_dir):
+                effective_expose_opened = bool(
+                    load_entity_registry(base_dir=base_dir).house_mailbox.host_expose_opened_status
+                )
+        except Exception:
+            effective_expose_opened = False
+    else:
+        effective_expose_opened = bool(expose_opened)
+
     inbound_raw = _iter_folder_records(_inbox_dir(mailbox_dir))
     inbound_raw.sort(key=lambda r: str(r.get("arrival_at_utc") or ""), reverse=True)
     inbound_host: list[dict[str, Any]] = []
     for r in inbound_raw:
-        body_text, decode_err = _safe_decode_inhouse_body(r)
-        inbound_host.append(
-            {
-                "letter_id": str(r["letter_id"]),
-                "sender": str(r.get("sender") or DEFAULT_CORRESPONDENT),
-                "sender_entity_id": str(r.get("sender_entity_id") or ""),
-                "subject": str(r.get("subject", "")),
-                "arrival_at_utc": str(r.get("arrival_at_utc") or ""),
-                "carried_by_host": str(r.get("carried_by_host") or ""),
-                "delivery_mode": str(r.get("delivery_mode") or DELIVERY_MODE_EXTERNAL),
-                "delivery_status": str(r.get("delivery_status") or "delivered"),
-                "refusal_statement": str(r.get("refusal_statement") or ""),
-                "encoding": str(r.get("encoding") or MAILBOX_ENCODING),
-                "body_text": body_text,
-                "decode_error": decode_err,
-            }
-        )
+        item: dict[str, Any] = {
+            "letter_id": str(r["letter_id"]),
+            "sender": str(r.get("sender") or DEFAULT_CORRESPONDENT),
+            "sender_entity_id": str(r.get("sender_entity_id") or ""),
+            "subject": str(r.get("subject", "")),
+            "arrival_at_utc": str(r.get("arrival_at_utc") or ""),
+            "carried_by_host": str(r.get("carried_by_host") or ""),
+            "delivery_mode": str(r.get("delivery_mode") or DELIVERY_MODE_EXTERNAL),
+            "delivery_status": str(r.get("delivery_status") or "delivered"),
+            "refusal_statement": str(r.get("refusal_statement") or ""),
+            "encoding": str(r.get("encoding") or MAILBOX_ENCODING),
+        }
+        if effective_expose_opened:
+            item["opened"] = bool(r.get("opened", False))
+        inbound_host.append(item)
 
     outbox_raw = _iter_folder_records(_outbox_dir(mailbox_dir))
     outbox_raw.sort(key=lambda r: str(r.get("queued_at_utc") or ""), reverse=True)
     outbox_host: list[dict[str, Any]] = []
     for r in outbox_raw:
-        body_text, decode_err = _safe_decode_inhouse_body(r)
         outbox_host.append(
             {
                 "letter_id": str(r["letter_id"]),
@@ -1162,8 +1178,6 @@ def list_host_mailbox_view(
                     if r.get("status") == "approved_to_carry"
                     else ""
                 ),
-                "body_text": body_text,
-                "decode_error": decode_err,
             }
         )
 
@@ -1171,6 +1185,7 @@ def list_host_mailbox_view(
         "inbound": inbound_host,
         "outbox": outbox_host,
         "health": inspect_mailbox_health(mailbox_dir=mailbox_dir, logs_dir=logs_dir),
+        "host_expose_opened_status": effective_expose_opened,
     }
 
 
@@ -1178,11 +1193,17 @@ def list_house_correspondence(
     *,
     base_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Host-only, strictly read-only chronological view of all in-house letters across rooms.
+    """Host-only, metadata-only unified chronological ledger of ALL house mailbox events.
 
+    - Covers three event kinds:
+      1. `in_house`: direct resident-to-resident letters (deduplicated on `paired_outbox_id`).
+      2. `external_inbound`: external letters delivered to a resident's inbox.
+      3. `external_outbound`: external letters queued/approved/delivered/refused/withdrawn by a resident.
+    - NEVER decodes or returns letter body prose (`body_text` / `body_b64` strictly omitted).
     - Resolves live entity display names via stable `entity_id` (survives lossless renames).
-    - Decodes `body_b64` for in-house letters so the house host can read resident correspondence.
-    - STRICTLY omits `opened` and `opened_at_utc` whenever `host_expose_opened_status=False`.
+    - Strictly omits `opened` whenever `host_expose_opened_status=False`; when `True`,
+      includes boolean `opened` ONLY on addressed-resident events (`in_house` and
+      `external_inbound`) and NEVER on `external_outbound` (and never shared with senders).
     - Aggregates per-room readability health diagnostics (`room_health`, `overall_health_ok`).
     """
     from companion.entities import get_entity_display_name, load_entity_registry
@@ -1207,7 +1228,7 @@ def list_house_correspondence(
         return fallback_slug or "Unknown", fallback_slug
 
     letters: list[dict[str, Any]] = []
-    seen_keys: set[str] = set()
+    seen_inhouse_keys: set[str] = set()
     room_health: list[dict[str, Any]] = []
 
     for ent in reg.entities:
@@ -1222,26 +1243,32 @@ def list_house_correspondence(
             }
         )
 
+        # 1. Inbound letters (both in-house direct and external inbound).
         for rec in _iter_folder_records(mb_dir / "inbox"):
-            if str(rec.get("delivery_mode") or "") != DELIVERY_MODE_INHOUSE:
-                continue
-            dedup_key = str(rec.get("paired_outbox_id") or rec.get("letter_id") or "")
-            if dedup_key in seen_keys:
-                continue
-            seen_keys.add(dedup_key)
+            mode = str(rec.get("delivery_mode") or DELIVERY_MODE_EXTERNAL)
+            is_inhouse = mode == DELIVERY_MODE_INHOUSE
+            if is_inhouse:
+                dedup_key = str(rec.get("paired_outbox_id") or rec.get("letter_id") or "")
+                if dedup_key in seen_inhouse_keys:
+                    continue
+                seen_inhouse_keys.add(dedup_key)
 
             sender_name, sender_slug = _label(
                 str(rec.get("sender_entity_id") or ""),
-                str(rec.get("sender") or ""),
+                str(rec.get("sender") or DEFAULT_CORRESPONDENT),
             )
             recip_name, recip_slug = _label(
                 str(rec.get("recipient_entity_id") or ent.entity_id),
                 ent.slug,
             )
-            body_text, decode_err = _safe_decode_inhouse_body(rec)
+            ts = str(rec.get("arrival_at_utc") or "")
+            dstat = str(rec.get("delivery_status") or "delivered")
             entry: dict[str, Any] = {
+                "event_kind": "in_house" if is_inhouse else "external_inbound",
+                "delivery_mode": mode,
                 "letter_id": str(rec.get("letter_id") or ""),
                 "paired_outbox_id": str(rec.get("paired_outbox_id") or ""),
+                "room_slug": ent.slug,
                 "sender_name": sender_name,
                 "sender_slug": sender_slug,
                 "sender_entity_id": str(rec.get("sender_entity_id") or ""),
@@ -1249,21 +1276,66 @@ def list_house_correspondence(
                 "recipient_slug": recip_slug,
                 "recipient_entity_id": str(rec.get("recipient_entity_id") or ent.entity_id),
                 "subject": str(rec.get("subject", "")),
-                "arrival_at_utc": str(rec.get("arrival_at_utc") or ""),
-                "delivery_status": str(rec.get("delivery_status") or "delivered"),
-                "body_text": body_text,
-                "decode_error": decode_err,
+                "event_at_utc": ts,
+                "arrival_at_utc": ts,
+                "status": dstat,
+                "delivery_status": dstat,
+                "auto_approved": False,
+                "refusal_statement": str(rec.get("refusal_statement") or ""),
+                "withdrawal_statement": "",
+                "delivery_note": "",
             }
             if expose_opened:
                 entry["opened"] = bool(rec.get("opened", False))
             letters.append(entry)
 
-    letters.sort(key=lambda item: str(item.get("arrival_at_utc") or ""), reverse=True)
+        # 2. External outbound letters (in-house outbox copies are already represented above).
+        for rec in _iter_folder_records(mb_dir / "outbox"):
+            mode = str(rec.get("delivery_mode") or DELIVERY_MODE_EXTERNAL)
+            if mode == DELIVERY_MODE_INHOUSE:
+                continue
+            sender_name, sender_slug = _label(ent.entity_id, ent.slug)
+            recip_slug = str(rec.get("recipient") or DEFAULT_CORRESPONDENT).strip().lower()
+            recip_name = recip_slug or "Unknown"
+            ts = str(rec.get("queued_at_utc") or "")
+            status = str(rec.get("status") or "awaiting_host_approval")
+            dstat = str(rec.get("delivery_status") or status)
+            letters.append(
+                {
+                    "event_kind": "external_outbound",
+                    "delivery_mode": mode,
+                    "letter_id": str(rec.get("letter_id") or ""),
+                    "paired_outbox_id": "",
+                    "room_slug": ent.slug,
+                    "sender_name": sender_name,
+                    "sender_slug": sender_slug,
+                    "sender_entity_id": ent.entity_id,
+                    "recipient_name": recip_name,
+                    "recipient_slug": recip_slug,
+                    "recipient_entity_id": "",
+                    "subject": str(rec.get("subject", "")),
+                    "event_at_utc": ts,
+                    "arrival_at_utc": ts,
+                    "status": status,
+                    "delivery_status": dstat,
+                    "host_decision": str(rec.get("host_decision") or ""),
+                    "auto_approved": bool(
+                        rec.get("auto_approved")
+                        or rec.get("host_decision") == "auto_approve_whitelist"
+                    ),
+                    "refusal_statement": str(rec.get("refusal_statement") or ""),
+                    "withdrawal_statement": str(rec.get("withdrawal_statement") or ""),
+                    "delivery_note": str(rec.get("delivery_note") or ""),
+                }
+            )
+
+    letters.sort(key=lambda item: str(item.get("event_at_utc") or ""), reverse=True)
     overall_ok = all(bool(rh.get("ok", True)) for rh in room_health)
     return {
         "house_name": reg.house_name,
         "direct_inhouse_delivery": reg.house_mailbox.direct_inhouse_delivery,
         "max_inhouse_letters_per_day": reg.house_mailbox.max_inhouse_letters_per_day,
+        "host_expose_opened_status": expose_opened,
         "letters": letters,
         "room_health": room_health,
         "overall_health_ok": overall_ok,

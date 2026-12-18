@@ -4273,12 +4273,13 @@ def promote_guest_view(request: HttpRequest, username: str) -> HttpResponse:
 
 
 def _mailbox_drawer_context(*, notice: str = "", error: str = "") -> dict[str, Any]:
-    """Host-safe mailbox drawer context (ZERO `opened` status, ZERO unread counters, ZERO body edit)."""
+    """Host-safe metadata-only mailbox drawer context (zero letter prose, zero unread counters)."""
     view_data = list_host_mailbox_view()
     return {
         "inbound_letters": view_data["inbound"],
         "outbox_letters": view_data["outbox"],
         "mailbox_health": view_data["health"],
+        "host_expose_opened_status": view_data.get("host_expose_opened_status", False),
         "notice": notice,
         "error": error,
     }
