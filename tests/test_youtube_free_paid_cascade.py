@@ -980,4 +980,67 @@ def test_free_gemini_chat_tier_logs_zero_cost_and_never_falls_back_to_paid(tmp_p
     assert all(compute_event_cost(e, rate)["total_cost"] == 0.0 for e in telem)
 
 
+def test_llm_client_uses_300s_read_timeout_only_for_video_turns(monkeypatch) -> None:
+    from companion.llm.client import DEFAULT_VIDEO_READ_TIMEOUT_SECONDS, LLMClient
+    from companion.tools.youtube import DEFAULT_YOUTUBE_TIMEOUT_SECONDS
+
+    assert DEFAULT_VIDEO_READ_TIMEOUT_SECONDS == 300.0
+    assert DEFAULT_YOUTUBE_TIMEOUT_SECONDS == 300.0
+
+    llm = LLMClient()
+    text_client, close_text = llm._get_client()
+    try:
+        assert close_text is True
+        assert text_client.timeout.read == 120.0
+    finally:
+        text_client.close()
+
+    video_client, close_video = llm._get_client(read_timeout=llm._video_read_timeout)
+    try:
+        assert close_video is True
+        assert video_client.timeout.read == 300.0
+        assert video_client.timeout.connect == 120.0
+    finally:
+        video_client.close()
+
+    # Verify `_stream_gemini` selects 300s read_timeout when a video attachment is present and None otherwise.
+    seen_read_timeouts: list[float | None] = []
+    sse_ok = (
+        'data: {"candidates":[{"content":{"parts":[{"text":"ok"}]},"finishReason":"STOP"}],'
+        '"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2}}\n\n'
+    )
+
+    def _fake_get_client(self, *, read_timeout: float | None = None):
+        seen_read_timeouts.append(read_timeout)
+        return (
+            httpx.Client(
+                transport=httpx.MockTransport(
+                    lambda _req: httpx.Response(200, text=sse_ok)
+                )
+            ),
+            True,
+        )
+
+    monkeypatch.setattr(LLMClient, "_get_client", _fake_get_client)
+    monkeypatch.setenv("GEMINI_API_KEY", "test_key_123")
+    tier = _models_cfg().tiers["premium"]
+
+    list(llm.stream_chat(tier, system_prompt="hi", messages=[{"role": "user", "content": "plain text"}]))
+    list(
+        llm.stream_chat(
+            tier,
+            system_prompt="hi",
+            messages=[
+                {
+                    "role": "user",
+                    "content": "watch this",
+                    "videos": [{"file_uri": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}],
+                }
+            ],
+        )
+    )
+    assert seen_read_timeouts == [None, 300.0]
+
+
+
 

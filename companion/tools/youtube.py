@@ -114,7 +114,7 @@ def is_gemini_quota_exhausted_error(
     if status_code == 429:
         return True
     return "resource_exhausted" in str(body or "").lower()
-DEFAULT_YOUTUBE_TIMEOUT_SECONDS = 120.0
+DEFAULT_YOUTUBE_TIMEOUT_SECONDS = 300.0
 DEFAULT_YOUTUBE_MAX_CALLS_PER_TURN = 2
 DEFAULT_DIRECT_YOUTUBE_MAX_CALLS_PER_TURN = 1
 DEFAULT_YOUTUBE_FRAME_MAX_CALLS_PER_TURN = 3

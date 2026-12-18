@@ -604,6 +604,9 @@ def _collect_history_tool_stubs(messages: list[dict[str, Any]]) -> list[dict[str
     ]
 
 
+DEFAULT_VIDEO_READ_TIMEOUT_SECONDS: float = 300.0
+
+
 class LLMClient:
     """Provider-agnostic streaming client backed by httpx."""
 
@@ -612,13 +615,18 @@ class LLMClient:
         *,
         http_client: httpx.Client | None = None,
         timeout: float = 120.0,
+        video_read_timeout: float = DEFAULT_VIDEO_READ_TIMEOUT_SECONDS,
     ) -> None:
         self._external_client = http_client
         self._timeout = timeout
+        self._video_read_timeout = video_read_timeout
 
-    def _get_client(self) -> tuple[httpx.Client, bool]:
+    def _get_client(self, *, read_timeout: float | None = None) -> tuple[httpx.Client, bool]:
         if self._external_client is not None:
             return self._external_client, False
+        if read_timeout is not None:
+            eff_read = max(float(self._timeout), float(read_timeout))
+            return httpx.Client(timeout=httpx.Timeout(self._timeout, read=eff_read)), True
         return httpx.Client(timeout=self._timeout), True
 
     def stream_chat(
@@ -853,7 +861,10 @@ class LLMClient:
         actual_finish_reason = ""
         tool_acc: dict[int, dict[str, str]] = {}
 
-        client, should_close = self._get_client()
+        has_videos = any(_normalize_message_videos(m) for m in messages)
+        client, should_close = self._get_client(
+            read_timeout=self._video_read_timeout if has_videos else None
+        )
         try:
             with client.stream("POST", tier.endpoint, headers=headers, json=payload) as resp:
                 if resp.status_code >= 400:
@@ -1044,7 +1055,10 @@ class LLMClient:
         tool_acc: dict[int, dict[str, Any]] = {}
         block_acc: dict[int, dict[str, Any]] = {}
 
-        client, should_close = self._get_client()
+        has_videos = any(_normalize_message_videos(m) for m in messages)
+        client, should_close = self._get_client(
+            read_timeout=self._video_read_timeout if has_videos else None
+        )
         try:
             with client.stream("POST", tier.endpoint, headers=headers, json=payload) as resp:
                 if resp.status_code >= 400:
@@ -1304,7 +1318,10 @@ class LLMClient:
         actual_finish_reason = ""
         tool_calls: list[ToolCall] = []
 
-        client, should_close = self._get_client()
+        has_videos = any(_normalize_message_videos(m) for m in messages)
+        client, should_close = self._get_client(
+            read_timeout=self._video_read_timeout if has_videos else None
+        )
         try:
             with client.stream("POST", url, headers=headers, json=payload) as resp:
                 if resp.status_code >= 400:
