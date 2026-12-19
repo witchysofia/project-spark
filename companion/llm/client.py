@@ -1038,6 +1038,8 @@ class LLMClient:
             payload["tools"] = _to_anthropic_tools(tools)
             if tool_choice == "none":
                 payload["tool_choice"] = {"type": "none"}
+            elif tool_choice in ("required", "any"):
+                payload["tool_choice"] = {"type": "any"}
         else:
             history_stubs = _collect_history_tool_stubs(messages)
             if history_stubs:
@@ -1303,6 +1305,8 @@ class LLMClient:
             payload["tools"] = _to_gemini_tools(tools)
             if tool_choice == "none":
                 payload["toolConfig"] = {"functionCallingConfig": {"mode": "NONE"}}
+            elif tool_choice in ("required", "any"):
+                payload["toolConfig"] = {"functionCallingConfig": {"mode": "ANY"}}
         else:
             history_stubs = _collect_history_tool_stubs(messages)
             if history_stubs:
