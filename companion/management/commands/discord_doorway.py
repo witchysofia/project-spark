@@ -21,6 +21,11 @@ from companion.discord.config import (
 )
 from companion.discord.daemon import DiscordDoorwayDaemon
 from companion.discord.inspection import build_resident_inspection_packet
+from companion.discord.knock_seeds import (
+    drop_knock_seed,
+    list_knock_seeds,
+    park_knock_seed,
+)
 from companion.discord.porch_summary import (
     approve_porch_summary_proposal,
     list_porch_summary_proposals,
@@ -141,6 +146,15 @@ class Command(EntityScopedCommandMixin, BaseCommand):
         p_sum.add_argument("--reason", default="")
         p_sum.add_argument("--actor", default="sofia")
         p_sum.add_argument("--resident-approved", action="store_true")
+
+        p_sd = sub.add_parser("seeds", help="List, park, or drop resident-authored proactive knock seeds.")
+        p_sd.add_argument("seed_action", choices=["list", "park", "drop"])
+        p_sd.add_argument("--channel", default="")
+        p_sd.add_argument("--text", default="")
+        p_sd.add_argument("--seed-id", default="")
+        p_sd.add_argument("--ttl-days", type=float, default=7.0)
+        p_sd.add_argument("--include-inactive", action="store_true")
+        p_sd.add_argument("--actor", default="resident")
 
     def handle(self, *args: Any, **options: Any) -> None:
         targets = self.resolve_entity_targets(options)
@@ -423,6 +437,39 @@ class Command(EntityScopedCommandMixin, BaseCommand):
                             pid,
                             actor=actor,
                             reason=str(options.get("reason") or ""),
+                            discord_dir=ddir,
+                            metadata_log=dlog,
+                        )
+                        self.stdout.write(json.dumps({"entity": slug, **res}, indent=2))
+                elif subcmd == "seeds":
+                    sact = str(options["seed_action"])
+                    cid = str(options.get("channel") or "").strip() or None
+                    if sact == "list":
+                        rows = list_knock_seeds(
+                            cid,
+                            include_inactive=bool(options.get("include_inactive")),
+                            discord_dir=ddir,
+                        )
+                        self.stdout.write(json.dumps({"entity": slug, "seeds": rows}, indent=2))
+                    elif sact == "park":
+                        if not cid:
+                            raise CommandError("--channel is required for seeds park")
+                        res = park_knock_seed(
+                            cid,
+                            str(options.get("text") or ""),
+                            author=actor,
+                            ttl_seconds=float(options.get("ttl_days") or 7.0) * 86400.0,
+                            max_per_channel=cfg.knock_seed_max_per_channel,
+                            max_chars=cfg.knock_seed_max_chars,
+                            discord_dir=ddir,
+                            metadata_log=dlog,
+                        )
+                        self.stdout.write(json.dumps({"entity": slug, **res}, indent=2))
+                    elif sact == "drop":
+                        res = drop_knock_seed(
+                            str(options.get("seed_id") or ""),
+                            channel_id=cid,
+                            actor=actor,
                             discord_dir=ddir,
                             metadata_log=dlog,
                         )

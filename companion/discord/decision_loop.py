@@ -35,6 +35,11 @@ from companion.discord.filter import (
     RESIDENT_DISCORD_SILENCE_KINDS,
     HouseFilter,
 )
+from companion.discord.knock_seeds import (
+    drop_knock_seed,
+    list_knock_seeds,
+    park_knock_seed,
+)
 from companion.discord.porch_summary import (
     create_porch_summary_proposal,
     load_porch_summary,
@@ -254,6 +259,28 @@ def build_discord_tool_schemas(
                 },
             }
         )
+    if channel_id and not listen_only:
+        schemas.append(
+            {
+                "name": "discord_knock_seed",
+                "description": (
+                    "Manage your own resident-authored proactive knock seeds (park/list/drop). "
+                    "Pair with an outcome tool call (discord_speak/discord_react/discord_silence). "
+                    "Seeds expire automatically (default 7d) and never touch shelf/diary/memory."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["park", "list", "drop"]},
+                        "target_channel_id": {"type": "string"},
+                        "text": {"type": "string"},
+                        "seed_id": {"type": "string"},
+                        "ttl_days": {"type": "number"},
+                    },
+                    "required": ["action"],
+                },
+            }
+        )
     if include_read_tools and channel_id and cfg.is_porch_read_enabled_for(channel_id):
         if cfg.porch_read_shelf_files:
             schemas.append(
@@ -427,6 +454,12 @@ def run_discord_wake(
         )
     )
     author_allowed = bool(wake_payload.get("author_allowed", True))
+    direct_through_soft_cap = bool(wake_payload.get("direct_through_soft_cap", False))
+    wake_sleep_kind = str(wake_payload.get("sleep_kind") or "")
+    knock_seed_meta = wake_payload.get("knock_seed") if isinstance(wake_payload.get("knock_seed"), dict) else None
+    knock_seed_id = str(knock_seed_meta.get("seed_id") or "") if knock_seed_meta else ""
+    knock_seed_sha = str(knock_seed_meta.get("text_sha256_prefix") or "") if knock_seed_meta else ""
+    cap_limit_default = cfg.effective_channel_soft_cap(channel_id, is_dm=is_dm)
     # Populated strictly with the message IDs actually kept inside the wake prompt
     # after context_max_messages and context_max_chars whole-line truncation.
     loaded_message_ids: list[str] = []
@@ -497,6 +530,13 @@ def run_discord_wake(
             prompt_tokens=pt,
             completion_tokens=ct,
             thinking_tokens=th,
+            cap_count_unit="wake",
+            cap_limit=cap_limit_default,
+            cap_used=len(house_filter.room(channel_id).spoken_wake_timestamps) if channel_id else 0,
+            sleep_kind=wake_sleep_kind,
+            direct_through_soft_cap=direct_through_soft_cap,
+            knock_seed_id=knock_seed_id or None,
+            knock_seed_sha256_prefix=knock_seed_sha or None,
         )
         return DiscordWakeResult(
             outcome="system_silence",
@@ -1043,6 +1083,47 @@ def run_discord_wake(
             except ValueError as exc:
                 extras["porch_summary_proposal"] = {"ok": False, "error": str(exc)}
 
+        elif tname == "discord_knock_seed" and not listen_only:
+            kact = str(args.get("action") or "").strip().lower()
+            target_cid = str(args.get("target_channel_id") or channel_id).strip()
+            if not cfg.is_channel_allowed(target_cid) or cfg.is_listen_only_for(target_cid):
+                extras["knock_seed_result"] = {"ok": False, "error": "target_channel_not_allowed"}
+            elif kact == "park":
+                ttl_s = (
+                    float(args["ttl_days"]) * 86400.0
+                    if args.get("ttl_days") is not None
+                    else cfg.knock_seed_default_ttl_seconds
+                )
+                try:
+                    extras["knock_seed_result"] = park_knock_seed(
+                        target_cid,
+                        str(args.get("text") or ""),
+                        author=entity_slug or cfg.display_name or "resident",
+                        ttl_seconds=ttl_s,
+                        max_per_channel=cfg.knock_seed_max_per_channel,
+                        max_chars=cfg.knock_seed_max_chars,
+                        discord_dir=discord_dir,
+                        metadata_log=metadata_log,
+                        ts=ts,
+                    )
+                except (ValueError, RuntimeError) as exc:
+                    extras["knock_seed_result"] = {"ok": False, "error": str(exc)}
+            elif kact == "list":
+                rows = list_knock_seeds(target_cid, discord_dir=discord_dir, ts=ts)
+                extras["knock_seed_result"] = {"ok": True, "seeds": rows}
+            elif kact == "drop":
+                try:
+                    extras["knock_seed_result"] = drop_knock_seed(
+                        str(args.get("seed_id") or ""),
+                        channel_id=target_cid,
+                        actor=entity_slug or cfg.display_name or "resident",
+                        discord_dir=discord_dir,
+                        metadata_log=metadata_log,
+                        ts=ts,
+                    )
+                except ValueError as exc:
+                    extras["knock_seed_result"] = {"ok": False, "error": str(exc)}
+
         elif tname == "discord_edit_own" and cfg.allow_edit_own:
             allowed, deny_reason = house_filter.verify_send_allowed(
                 wake_payload, target_channel_id=channel_id, ts=ts
@@ -1185,6 +1266,13 @@ def run_discord_wake(
         thinking_tokens=total_th,
         soft_cap=bool(cap_res.get("soft_cap")),
         hard_cap=bool(cap_res.get("hard_cap")),
+        cap_count_unit=str(cap_res.get("cap_count_unit") or "wake"),
+        cap_limit=int(cap_res.get("cap_limit") if cap_res.get("cap_limit") is not None else cap_limit_default),
+        cap_used=int(cap_res.get("cap_used") or 0),
+        sleep_kind=str(cap_res.get("sleep_kind") or wake_sleep_kind),
+        direct_through_soft_cap=direct_through_soft_cap,
+        knock_seed_id=knock_seed_id or None,
+        knock_seed_sha256_prefix=knock_seed_sha or None,
     )
     return DiscordWakeResult(
         outcome=outcome,

@@ -183,6 +183,11 @@ def build_discord_wake_user_message_with_ids(
             "room_mode: LISTEN_ONLY (do NOT speak or post text; silence is expected; "
             "reactions are allowed only if discord_react is mounted)"
         )
+    if wake_payload.get("direct_through_soft_cap"):
+        meta_lines.append(
+            "soft_cap_note: room is in soft-cap sleep (ambient held), and this direct tag/reply "
+            "woke through it; silence is still valid."
+        )
     if safe_topic:
         meta_lines.append(f"room_topic_external: {safe_topic}")
     if wake_payload.get("heat"):
@@ -245,6 +250,18 @@ def build_discord_wake_user_message_with_ids(
     )
     if porch_summary is not None and str(getattr(porch_summary, "content", "") or "").strip():
         prompt = _fence_porch_summary(porch_summary) + "\n\n" + prompt
+    knock_seed = wake_payload.get("knock_seed")
+    if isinstance(knock_seed, dict) and str(knock_seed.get("text") or "").strip():
+        ks_id = str(knock_seed.get("seed_id") or "")
+        ks_sha = str(knock_seed.get("text_sha256_prefix") or "")
+        ks_body = escape_untrusted_tags(str(knock_seed.get("text") or ""))
+        seed_block = (
+            f'<knock_seed seed_id="{ks_id}" sha256_prefix="{ks_sha}" provenance="resident_authored" '
+            'note="Your own previously parked proactive knock seed. You may share it, adapt it, or stay silent.">\n'
+            f"{ks_body}\n"
+            "</knock_seed>"
+        )
+        prompt = seed_block + "\n\n" + prompt
     return prompt, loaded_ids
 
 

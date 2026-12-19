@@ -191,6 +191,13 @@ class DiscordDoorwayDaemon:
 
         # Fail closed on corrupt state.json or wakes.sqlite3.
         self.filter.restore_state(self.state_path)
+        for note in self.filter.migration_notes:
+            self.log.write("state_migration", note=note)
+        if self.filter.migration_notes and not self.filter.corrupt_state:
+            try:
+                self.filter.save_state(self.state_path)
+            except Exception:
+                pass
         if self.filter.corrupt_state:
             self.log.write("corrupt_state_quarantined", target="state.json", reason=self.filter.last_error)
         try:
@@ -294,6 +301,8 @@ class DiscordDoorwayDaemon:
                     author_allowed=result.get("author_allowed"),
                     listen_only=result.get("listen_only"),
                     channel_kind=result.get("channel_kind"),
+                    sleep_kind=result.get("sleep_kind"),
+                    direct_through_soft_cap=result.get("direct_through_soft_cap"),
                     system_silence=bool(result.get("system_silence")),
                 )
             self.filter.save_state(self.state_path)
@@ -304,7 +313,11 @@ class DiscordDoorwayDaemon:
         if self.queue is None:
             return results
         with self._lock:
-            swept = self.filter.sweep_due_wakes(now=stamp)
+            swept = self.filter.sweep_due_wakes(
+                now=stamp,
+                discord_dir=self.discord_dir,
+                metadata_log=self.log,
+            )
             for payload in swept:
                 wid = self.queue.enqueue(payload, now=stamp)
                 self.log.write(
