@@ -113,6 +113,7 @@ PULSE_BUSY_LOCK_PREFIXES: tuple[str, ...] = (
     "permanence:",
     "mailbox:",
     "browser:",
+    "discord:",
 )
 PULSE_RATE_LIMIT_BACKOFF_SECONDS: float = 300.0
 PULSE_TRANSIENT_ERROR_BACKOFF_SECONDS: float = 120.0

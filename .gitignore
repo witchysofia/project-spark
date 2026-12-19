@@ -228,6 +228,7 @@ config/web_search.json
 config/model_rates.json
 config/shared_store.json
 config/shelf_policy.json
+config/discord.json
 data/store/*.sqlite*
 data/test_runs/*.json
 data/shelf/*.md
@@ -275,6 +276,7 @@ data/feed_subscriptions.json
 data/feed_cursors.json
 data/cache/reading_shelf/
 data/mailbox/
+data/discord/
 data/correspondent_tokens.json
 data/nightmares/
 data/house_locks.sqlite*

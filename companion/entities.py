@@ -567,6 +567,10 @@ def create_entity_room(
     if ws_src.is_file():
         shutil.copy2(ws_src, cfg_dir / "web_search.json")
 
+    dc_src = src_cfg_dir / "discord.example.json"
+    if dc_src.is_file() and not (cfg_dir / "discord.json").exists():
+        shutil.copy2(dc_src, cfg_dir / "discord.json")
+
     comp_ex = src_cfg_dir / "companion.example.json"
     comp_data = json.loads(comp_ex.read_text(encoding="utf-8")) if comp_ex.is_file() else {}
     comp_data["name"] = display_name.strip()

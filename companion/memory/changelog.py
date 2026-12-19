@@ -49,6 +49,7 @@ _NON_SECRET_CONFIG_FILES: tuple[str, ...] = (
     "shelf_policy.json",
     "turn_modes.json",
     "audit.json",
+    "discord.json",
 )
 _REDACTED_PATH_PREFIXES: tuple[str, ...] = (
     ".env",
@@ -57,6 +58,7 @@ _REDACTED_PATH_PREFIXES: tuple[str, ...] = (
     "data/nightmares/",
     "data/thinking/",
     "data/mailbox/",
+    "data/discord/",
     "data/browser_profile/",
     "data/store/",
 )
@@ -69,6 +71,7 @@ _TRACKED_SHELF_FILES: tuple[str, ...] = (
     "cue_index.md",
     "emotions.md",
     "format.md",
+    "format_discord.md",
 )
 _SHELF_PATH_IN_TITLE_RE = re.compile(r"data/shelf/([a-z0-9_.-]+\.md)", re.I)
 
@@ -284,6 +287,27 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             ),
             "daily_probe_call_cap": raw.get("daily_probe_call_cap", 120),
             "monthly_probe_call_cap": raw.get("monthly_probe_call_cap", 1500),
+        }
+    if filename == "discord.json":
+        return {
+            "separate_outbound_surface": True,
+            "enabled": bool(raw.get("enabled", False)),
+            "chip": str(raw.get("chip") or "cheap").strip(),
+            "allow_premium_chip": bool(raw.get("allow_premium_chip", False)),
+            "bot_token_env": str(raw.get("bot_token_env") or "DISCORD_BOT_TOKEN").strip(),
+            "guild_whitelist_ids": list(raw.get("guild_whitelist_ids") or []),
+            "channel_whitelist_ids": list(raw.get("channel_whitelist_ids") or []),
+            "dm_enabled": bool(raw.get("dm_enabled", False)),
+            "dm_whitelist_user_ids": list(raw.get("dm_whitelist_user_ids") or []),
+            "sofia_exempt_soft_cap": bool(raw.get("sofia_exempt_soft_cap", True)),
+            "sofia_exempt_deliberate_sleep": bool(raw.get("sofia_exempt_deliberate_sleep", False)),
+            "allow_mentions_outbound": bool(raw.get("allow_mentions_outbound", False)),
+            "allow_edit_own": bool(raw.get("allow_edit_own", False)),
+            "proactive_enabled": bool(raw.get("proactive_enabled", False)),
+            "hallway_indexing_enabled": bool(raw.get("hallway_indexing_enabled", False)),
+            "channel_soft_cap_per_hour": raw.get("channel_soft_cap_per_hour", 20),
+            "dm_soft_cap_per_hour": raw.get("dm_soft_cap_per_hour", 40),
+            "hard_cap_per_day": raw.get("hard_cap_per_day", 300),
         }
     if filename == "turn_modes.json":
         raw_modes = raw.get("modes")

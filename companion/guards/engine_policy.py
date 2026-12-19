@@ -192,6 +192,17 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
     ),
     # Build 1 offline audit probe harness: strictly tool-free (zero live reads or writes).
     "audit_probe": frozenset(),
+    # Per-resident Discord doorway: strictly conversation-only, zero shelf/house/memory/web tools.
+    "discord_doorway": frozenset(
+        {
+            "discord_speak",
+            "discord_react",
+            "discord_silence",
+            "discord_sleep",
+            "discord_expect_reply",
+            "discord_edit_own",
+        }
+    ),
 }
 
 # Permanence conditionally mounts web_search/fetch_webpage and browser_*
@@ -200,6 +211,7 @@ _CONDITIONAL_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
     "self_reflection": frozenset({"mailbox_list", "mailbox_open_letter"}),
     "reach_out": frozenset({"store_read", "store_write"}),
     "mailbox": frozenset({"mailbox_enable_outbound_mode"}),
+    "discord_doorway": frozenset({"discord_edit_own"}),
     "permanence": frozenset(
         {
             "permanence_enter_read_only",
@@ -285,6 +297,7 @@ ALLOWED_WRITE_SINKS: dict[str, frozenset[str]] = {
         }
     ),
     "audit_probe": frozenset({"audit_sqlite"}),
+    "discord_doorway": frozenset({"discord_doorway_state"}),
 }
 
 _VALID_THREAD_RESOLUTIONS: frozenset[str] = frozenset({"resolved", "dead", "superseded"})
@@ -667,6 +680,7 @@ def validate_write_sink_payload(
         "mailbox_outbox",
         "housemate_people_notes",
         "nightmares_sandbox_report",
+        "discord_doorway_state",
     ):
         if not payload:
             return False, f"{clean_sink} requires a non-empty payload object"
