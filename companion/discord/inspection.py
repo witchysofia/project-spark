@@ -173,6 +173,12 @@ def build_resident_inspection_packet(
 - **`#general`:** **NOT enabled** (Commons later, Performance last).
 - **Configured `channel_policies`:** `{list(cfg.channel_policies.keys()) or ['(none — using legacy channel_whitelist_ids)']}`
 
+### Warm Chair B, Own-Actions Record & Cross-Room Agency
+- **Own-actions read-only (`discord_read_own_actions`):** reads own recent actions (`data/discord/own_actions.jsonl` + metadata fallback) with `wake_id`, `channel_id`, `message_id`, and `sent_by_resident` vs `attributed_to_resident` provenance (`SELF_RECORD`). Zero other people's bodies, zero diary/shelf/mail. `#family-porch` `own_text` is never leaked into non-family wakes.
+- **Cross-room `discord_speak`:** accepts optional `target_channel_id` strictly within allowed non-listen-only `channel_policies`. Caps/sleep/scrub apply to target room; origin author policy remains active; metadata logs `origin_channel_id`, `target_channel_id`, and `wake_id`. Accidental family-context leak markers are refused.
+- **Warm Chair B (`warm_chair_enabled: {cfg.warm_chair_enabled}`):** event-sleeping worker with **zero idle LLM ticks / zero heartbeat calls**. When enabled per resident/channel, attaches actual recent lines from other enabled rooms fenced separately per room (no merged Tier-1 summary of resident words; `#family-porch` never leaked outward). Sleep and silence stop spending immediately.
+- **Respawn/compaction seam:** `boot_count` and `last_wake_id` carry explicit seam metadata with `no_identity_claim=true`.
+
 ## 3. Closed Toolset (`engine='discord_doorway'`)
 
 `{", ".join(tools_sorted)}`

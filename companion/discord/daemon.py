@@ -191,6 +191,13 @@ class DiscordDoorwayDaemon:
 
         # Fail closed on corrupt state.json or wakes.sqlite3.
         self.filter.restore_state(self.state_path)
+        self.filter.boot_count += 1
+        self.log.write(
+            "daemon_respawn",
+            boot_count=self.filter.boot_count,
+            last_wake_id=self.filter.last_wake_id,
+            no_identity_claim=True,
+        )
         for note in self.filter.migration_notes:
             self.log.write("state_migration", note=note)
         if self.filter.migration_notes and not self.filter.corrupt_state:
@@ -427,6 +434,8 @@ class DiscordDoorwayDaemon:
             "active_expecting_flags": len(self.filter.expecting_flags),
             "dropped_counts": dict(self.filter.dropped_counts),
             "format_discord_adopted": (self.shelf_dir / "format_discord.md").is_file(),
+            "warm_chair_enabled": bool(self.cfg.warm_chair_enabled),
+            "boot_count": int(self.filter.boot_count),
             "porch_summary_enabled": bool(self.cfg.porch_summary_enabled),
             "porch_summary_channel_ids": list(self.cfg.porch_summary_channel_ids),
             "porch_read_access_enabled": bool(self.cfg.porch_read_access_enabled),

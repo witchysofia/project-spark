@@ -40,6 +40,7 @@ from companion.discord.knock_seeds import (
     list_knock_seeds,
     park_knock_seed,
 )
+from companion.discord.own_actions import read_own_actions, record_own_action
 from companion.discord.porch_summary import (
     create_porch_summary_proposal,
     load_porch_summary,
@@ -56,7 +57,14 @@ from companion.guards.workload_budgets import check_workload_budget, record_work
 from companion.llm.client import LLMClient
 from companion.memory.cache_telemetry import record_completion_cache_telemetry
 
-_READ_TOOL_NAMES: frozenset[str] = frozenset({"discord_read_shelf", "discord_read_memory"})
+_READ_TOOL_NAMES: frozenset[str] = frozenset(
+    {"discord_read_shelf", "discord_read_memory", "discord_read_own_actions"}
+)
+
+_FAMILY_LEAK_RE = re.compile(
+    r"(<porch_summary|<external_data[^>]*family|porch-summary-\d+)",
+    re.IGNORECASE,
+)
 
 _PRIVATE_LEAK_RE = re.compile(
     r"(data/diary|\.b64\b|discord_bot_token|discord_control_key|api_key|begin private key|"
@@ -113,6 +121,14 @@ def build_discord_tool_schemas(
                             "maxItems": cfg.max_speaks_per_wake,
                         },
                         "reply_to_message_id": {"type": "string"},
+                        "target_channel_id": {
+                            "type": "string",
+                            "description": (
+                                "Optional target channel ID within allowed non-listen-only channel_policies. "
+                                "Defaults to current wake channel. Do not copy private #family-porch content "
+                                "into non-family rooms."
+                            ),
+                        },
                         "ping_user_ids": {
                             "type": "array",
                             "items": {"type": "string"},
@@ -278,6 +294,29 @@ def build_discord_tool_schemas(
                         "ttl_days": {"type": "number"},
                     },
                     "required": ["action"],
+                },
+            }
+        )
+    if include_read_tools and channel_id:
+        schemas.append(
+            {
+                "name": "discord_read_own_actions",
+                "description": (
+                    "Read-only lookup of your own recent Discord actions (sent messages with own text only, "
+                    "reactions, silences, sleeps, knock seeds) with wake_id, channel_id, message_id, and "
+                    "sent_by_resident vs attributed_to_resident provenance. Never returns other people's bodies, "
+                    "diary, shelf, mail, or family-room content into non-family rooms."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "channel_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                        },
+                        "limit": {"type": "integer"},
+                        "since_hours": {"type": "number"},
+                    },
                 },
             }
         )
@@ -613,7 +652,7 @@ def run_discord_wake(
     max_read_calls = (
         max(1, int(cfg.porch_read_max_calls_per_wake))
         if cfg.is_porch_read_enabled_for(channel_id)
-        else 0
+        else (1 if channel_id else 0)
     )
     max_rounds = (max_read_calls + 1) if max_read_calls > 0 else 1
 
@@ -751,6 +790,19 @@ def run_discord_wake(
                         shelf_dir=shelf_dir,
                         metadata_log=metadata_log,
                     )
+                elif tname == "discord_read_own_actions":
+                    reads_used += 1
+                    result_obj = read_own_actions(
+                        cfg=cfg,
+                        current_channel_id=channel_id,
+                        channel_ids=args.get("channel_ids"),
+                        limit=int(args.get("limit") or 20),
+                        since_hours=args.get("since_hours"),
+                        discord_dir=discord_dir,
+                        metadata_log=metadata_log,
+                        wake_id=wake_id,
+                        now_ts=ts,
+                    )
                 else:
                     reads_used += 1
                     result_obj = read_porch_memory_block(
@@ -846,6 +898,8 @@ def run_discord_wake(
 
     # 7. Safe plain-text salvage if STILL no outcome tool call (strictly outbound-gated).
     sent_ids: list[str] = []
+    sent_target_channel_id = channel_id
+    sent_by_channel: dict[str, int] = {}
     spoke = False
     reacted = False
     outcome = ""
@@ -943,12 +997,27 @@ def run_discord_wake(
         args = dict(getattr(tc, "arguments", {}) or {})
 
         if tname == "discord_speak":
-            if listen_only:
+            req_target = str(args.get("target_channel_id") or "").strip()
+            target_cid = req_target or channel_id
+            is_cross_room = target_cid != channel_id
+            if not is_cross_room and listen_only:
                 dropped_reason = "listen_only"
                 err_code_final = "listen_only"
                 continue
+            if is_cross_room:
+                if not cfg.is_channel_allowed(target_cid):
+                    dropped_reason = "target_channel_not_allowed"
+                    err_code_final = "target_channel_not_allowed"
+                    continue
+                if cfg.is_listen_only_for(target_cid):
+                    dropped_reason = "listen_only"
+                    err_code_final = "listen_only"
+                    continue
             allowed, deny_reason = house_filter.verify_send_allowed(
-                wake_payload, target_channel_id=channel_id, ts=ts
+                wake_payload,
+                target_channel_id=target_cid,
+                allow_cross_room=is_cross_room,
+                ts=ts,
             )
             if not allowed:
                 dropped_reason = deny_reason
@@ -956,16 +1025,25 @@ def run_discord_wake(
             if rest_client is None:
                 err_code_final = "rest_client_unavailable"
                 break
+            origin_is_family = house_filter.room_kind(channel_id, is_dm=is_dm) == "family"
+            target_is_family = house_filter.room_kind(target_cid, is_dm=False) == "family"
             raw_msgs = [str(m) for m in (args.get("messages") or []) if isinstance(m, str)]
             raw_msgs = raw_msgs[: cfg.max_speaks_per_wake]
-            reply_to = str(args.get("reply_to_message_id") or "").strip() or None
+            reply_to = None if is_cross_room else (str(args.get("reply_to_message_id") or "").strip() or None)
             ping_ids = tuple(str(x).strip() for x in (args.get("ping_user_ids") or []) if str(x).strip())
             for msg_text in raw_msgs:
                 scrubbed = scrub_outbound_discord_text(msg_text)
                 if not scrubbed:
                     continue
+                # Guard against accidental family-room context leakage into non-family rooms.
+                if origin_is_family and not target_is_family and (
+                    _FAMILY_LEAK_RE.search(scrubbed) or _PRIVATE_LEAK_RE.search(scrubbed)
+                ):
+                    dropped_reason = "family_context_leak_refused"
+                    err_code_final = "family_context_leak_refused"
+                    break
                 res = rest_client.send_message(
-                    channel_id,
+                    target_cid,
                     scrubbed,
                     reply_to_message_id=reply_to if not sent_ids else None,
                     allow_mentions=bool(cfg.allow_mentions_outbound and ping_ids),
@@ -973,7 +1051,7 @@ def run_discord_wake(
                 )
                 if res.get("error") == "rate_limited":
                     house_filter.apply_rate_limit(
-                        channel_id,
+                        target_cid,
                         float(res.get("retry_after") or 5.0),
                         is_global=bool(res.get("is_global")),
                         ts=ts,
@@ -983,7 +1061,35 @@ def run_discord_wake(
                 if res.get("ok") and res.get("message_id"):
                     mid = str(res["message_id"])
                     sent_ids.append(mid)
-                    house_filter.record_own_message_id(channel_id, mid)
+                    sent_target_channel_id = target_cid
+                    sent_by_channel[target_cid] = sent_by_channel.get(target_cid, 0) + 1
+                    house_filter.record_own_message_id(target_cid, mid)
+                    record_own_action(
+                        action_kind="speak",
+                        channel_id=target_cid,
+                        channel_kind=house_filter.room_kind(target_cid, is_dm=is_dm and not is_cross_room),
+                        origin_channel_id=channel_id,
+                        target_channel_id=target_cid,
+                        wake_id=wake_id,
+                        message_id=mid,
+                        outcome="spoken",
+                        reason=reason,
+                        own_text=scrubbed,
+                        attribution="sent_by_resident",
+                        discord_dir=discord_dir,
+                        max_bytes=cfg.log_max_bytes,
+                        rotations=cfg.log_rotations,
+                        ts=ts,
+                    )
+                    if is_cross_room:
+                        metadata_log.write(
+                            "cross_room_speak",
+                            wake_id=wake_id,
+                            origin_channel_id=channel_id,
+                            target_channel_id=target_cid,
+                            message_id=mid,
+                            reason=reason,
+                        )
                     spoke = True
                 else:
                     dropped_reason = str(res.get("error") or "send_failed")
@@ -1020,6 +1126,23 @@ def run_discord_wake(
                     break
                 if res.get("ok"):
                     reacted = True
+                    record_own_action(
+                        action_kind="react",
+                        channel_id=channel_id,
+                        channel_kind=channel_kind,
+                        origin_channel_id=channel_id,
+                        target_channel_id=channel_id,
+                        wake_id=wake_id,
+                        target_message_id=mid,
+                        emoji=emoji,
+                        outcome="reacted",
+                        reason=reason,
+                        attribution="sent_by_resident",
+                        discord_dir=discord_dir,
+                        max_bytes=cfg.log_max_bytes,
+                        rotations=cfg.log_rotations,
+                        ts=ts,
+                    )
             if reacted and not outcome:
                 req_sk = str(args.get("silence_kind") or "").strip()
                 outcome = req_sk if req_sk in RESIDENT_DISCORD_SILENCE_KINDS else "completion_silence"
@@ -1199,6 +1322,39 @@ def run_discord_wake(
             outcome = "system_silence"
             final_err_code = "no_effective_outcome"
 
+    # Keep explicit error_code if a cross-room/listen_only refusal dropped speech.
+    if not spoke and not reacted and err_code_final in (
+        "listen_only",
+        "target_channel_not_allowed",
+        "family_context_leak_refused",
+    ):
+        outcome = "system_silence"
+        final_err_code = err_code_final
+
+    # Record silence / sleep into own-actions log as well.
+    if outcome in (
+        "completion_silence",
+        "waiting_silence",
+        "declining_silence",
+        "ignored_silence",
+        "sleep",
+    ) and not spoke and not reacted:
+        record_own_action(
+            action_kind="sleep" if outcome == "sleep" else "silence",
+            channel_id=channel_id,
+            channel_kind=channel_kind,
+            origin_channel_id=channel_id,
+            target_channel_id=channel_id,
+            wake_id=wake_id,
+            outcome=outcome,
+            reason=reason,
+            attribution="sent_by_resident",
+            discord_dir=discord_dir,
+            max_bytes=cfg.log_max_bytes,
+            rotations=cfg.log_rotations,
+            ts=ts,
+        )
+
     pt_f, ct_f, th_f = _record_call_usage_and_telemetry(
         pending_comp,
         tier=tier,
@@ -1220,24 +1376,57 @@ def run_discord_wake(
     total_ct += ct_f
     total_th += th_f
 
-    cap_res = house_filter.record_decision(
-        channel_id=channel_id,
-        reason=reason,
-        outcome=outcome,
-        spoke=spoke,
-        reacted=reacted,
-        sent_count=len(sent_ids),
-        is_dm=is_dm,
-        trigger_author_id=trigger_author_id,
-        considered=loaded_message_ids,
-        slot_id=slot_id,
-        ts=ts,
-    )
+    # Apply soft-cap accounting to the TARGET room when speaking cross-room; origin room clears considered/slot.
+    cap_target_cid = sent_target_channel_id if (spoke and sent_target_channel_id != channel_id) else channel_id
+    if cap_target_cid != channel_id:
+        house_filter.record_decision(
+            channel_id=channel_id,
+            reason=reason,
+            outcome=outcome,
+            spoke=False,
+            reacted=reacted,
+            sent_count=0,
+            is_dm=is_dm,
+            trigger_author_id=trigger_author_id,
+            considered=loaded_message_ids,
+            slot_id=slot_id,
+            ts=ts,
+        )
+        cap_res = house_filter.record_decision(
+            channel_id=cap_target_cid,
+            reason=reason,
+            outcome=outcome,
+            spoke=True,
+            reacted=False,
+            sent_count=sent_by_channel.get(cap_target_cid, len(sent_ids)),
+            is_dm=False,
+            trigger_author_id=trigger_author_id,
+            considered=None,
+            slot_id="",
+            ts=ts,
+        )
+    else:
+        cap_res = house_filter.record_decision(
+            channel_id=channel_id,
+            reason=reason,
+            outcome=outcome,
+            spoke=spoke,
+            reacted=reacted,
+            sent_count=len(sent_ids),
+            is_dm=is_dm,
+            trigger_author_id=trigger_author_id,
+            considered=loaded_message_ids,
+            slot_id=slot_id,
+            ts=ts,
+        )
+    house_filter.last_wake_id = wake_id
     final_fr = str(getattr(pending_comp, "finish_reason", "") or "")
     metadata_log.write(
         "wake_outcome",
         wake_id=wake_id,
         channel_id=channel_id,
+        origin_channel_id=channel_id,
+        target_channel_id=cap_target_cid,
         reason=reason,
         outcome=outcome,
         spoke=spoke,

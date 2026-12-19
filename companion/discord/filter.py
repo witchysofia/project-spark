@@ -380,8 +380,10 @@ class HouseFilter:
         self.proactive_room_overrides: dict[str, bool] = {}
         self.dropped_counts: dict[str, int] = {}
         self.last_wake_at: float = 0.0
+        self.last_wake_id: str = ""
         self.last_outcome: str = ""
         self.last_error: str = config.config_error or ""
+        self.boot_count: int = 0
         self.rate_limit_until_global: float = 0.0
         self.rate_limit_until_by_channel: dict[str, float] = {}
         self.migration_notes: list[str] = []
@@ -1431,6 +1433,48 @@ class HouseFilter:
             "room_context": self.room_context_payload(event.channel_id, is_dm=event.is_dm, ts=stamp),
             "snapshot_id": uuid.uuid4().hex[:12],
         }
+        # Warm Chair B: attach actual recent lines from other enabled rooms strictly obeying
+        # the family privacy boundary (never leak #family-porch lines into non-family wakes!).
+        if not event.is_dm and self.config.is_warm_chair_enabled_for(event.channel_id):
+            origin_kind = self.room_kind(event.channel_id, is_dm=False)
+            origin_is_family = origin_kind == "family"
+            per_room_lim = max(1, int(self.config.warm_chair_max_messages_per_room))
+            warm_rooms: list[dict[str, Any]] = []
+            allowed_list = (
+                list(self.config.channel_policies.keys())
+                if self.config.channel_policies
+                else list(self.config.channel_whitelist_ids)
+            )
+            for other_cid in allowed_list:
+                if other_cid == event.channel_id:
+                    continue
+                if not self.config.is_warm_chair_enabled_for(other_cid):
+                    continue
+                other_kind = self.room_kind(other_cid, is_dm=False)
+                if not origin_is_family and other_kind == "family":
+                    continue  # Strict family privacy boundary.
+                other_room = self.rooms.get(other_cid)
+                if other_room is None or not other_room.history:
+                    continue
+                other_ctx = self.channel_contexts.get(other_cid)
+                warm_rooms.append(
+                    {
+                        "channel_id": other_cid,
+                        "channel_name": other_ctx.channel_name if other_ctx else None,
+                        "guild_id": other_ctx.guild_id if other_ctx else event.guild_id,
+                        "room_kind": other_kind,
+                        "listen_only": self.config.is_listen_only_for(other_cid),
+                        "messages": list(other_room.history[-per_room_lim:]),
+                    }
+                )
+            if warm_rooms:
+                payload["warm_room_contexts"] = warm_rooms
+            payload["warm_chair_seam"] = {
+                "boot_count": self.boot_count,
+                "last_wake_id": self.last_wake_id,
+                "last_outcome": self.last_outcome,
+                "no_identity_claim": True,
+            }
         if extra:
             payload.update(extra)
         return payload
@@ -1447,6 +1491,7 @@ class HouseFilter:
         wake_payload: dict[str, Any],
         *,
         target_channel_id: str,
+        allow_cross_room: bool = False,
         ts: float | None = None,
     ) -> tuple[bool, str]:
         """6-point pre-send re-verification to drop stale/late/disallowed answers."""
@@ -1454,39 +1499,43 @@ class HouseFilter:
         # 1. Still enabled
         if not self.is_effectively_enabled():
             return False, "disabled"
-        # 2. Target channel matches wake channel
+        # 2. Target channel matches wake channel (or explicitly authorized cross-room target)
         wake_cid = str(wake_payload.get("channel_id") or "")
-        if not target_channel_id or target_channel_id != wake_cid:
+        if not target_channel_id:
             return False, "channel_mismatch"
-        # 3. Still whitelisted & NOT listen_only
-        is_dm = bool(wake_payload.get("is_dm"))
-        if not is_dm and not self.config.is_channel_allowed(wake_cid):
+        is_cross_room = target_channel_id != wake_cid
+        if is_cross_room and not allow_cross_room:
+            return False, "channel_mismatch"
+        # 3. Target channel still whitelisted & NOT listen_only
+        is_dm = bool(wake_payload.get("is_dm")) and not is_cross_room
+        if not is_dm and not self.config.is_channel_allowed(target_channel_id):
             return False, "channel_not_whitelisted"
-        if not is_dm and self.config.is_listen_only_for(wake_cid):
+        if not is_dm and self.config.is_listen_only_for(target_channel_id):
             return False, "listen_only"
         if is_dm and not self.config.dm_enabled:
             return False, "dm_disabled"
-        # 4. Snapshot/ambient slot currency
+        # 4. Snapshot/ambient slot currency (checked on origin wake channel)
         reason = str(wake_payload.get("reason") or "")
         slot_id = str(wake_payload.get("slot_id") or "")
         wake_created = float(wake_payload.get("wake_created_at") or stamp)
-        room = self.room(wake_cid)
+        origin_room = self.room(wake_cid)
+        target_room = self.room(target_channel_id)
         if reason in ("ambient", "name_wake") and slot_id:
             active_slot = self.pending_ambient_slots.get(wake_cid)
             if active_slot is None or active_slot.slot_id != slot_id:
                 return False, "ambient_slot_invalidated"
-        # 5. No newer direct answer already sent in this channel during ambient wake
-        if reason in ("ambient", "ambient_time_sweep", "name_wake") and room.last_direct_sent_ts > wake_created:
+        # 5. No newer direct answer already sent in target/origin channel during ambient wake
+        if reason in ("ambient", "ambient_time_sweep", "name_wake") and origin_room.last_direct_sent_ts > wake_created:
             return False, "superseded_by_direct_answer"
         # 5b. Ambient/name/proactive must stay held during soft-cap sleep.
-        if reason in ("ambient", "ambient_time_sweep", "name_wake", "proactive_knock") and stamp < room.sleep_until:
+        if reason in ("ambient", "ambient_time_sweep", "name_wake", "proactive_knock") and stamp < target_room.sleep_until:
             return False, "sleeping"
         # 6. Caps, rate limits & sleep still allow
         self.sent_day = [t for t in self.sent_day if stamp - t < 86400.0]
         if len(self.sent_day) >= self.config.hard_cap_per_day:
             self.disable("hard_cap_per_day")
             return False, "hard_cap_per_day"
-        if stamp < self.rate_limit_until_global or stamp < self.rate_limit_until_by_channel.get(wake_cid, 0.0):
+        if stamp < self.rate_limit_until_global or stamp < self.rate_limit_until_by_channel.get(target_channel_id, 0.0):
             return False, "rate_limited"
         trigger_author = str((wake_payload.get("trigger") or {}).get("author_id") or "")
         sleep_exempt = trigger_author in self.config.sleep_exempt_user_ids()
@@ -1653,8 +1702,10 @@ class HouseFilter:
             "proactive_room_overrides": dict(self.proactive_room_overrides),
             "dropped_counts": dict(self.dropped_counts),
             "last_wake_at": self.last_wake_at,
+            "last_wake_id": self.last_wake_id,
             "last_outcome": self.last_outcome,
             "last_error": self.last_error,
+            "boot_count": self.boot_count,
         }
 
     def load_state(self, data: dict[str, Any]) -> None:
@@ -1711,8 +1762,10 @@ class HouseFilter:
         self.proactive_room_overrides = {str(k): bool(v) for k, v in (data.get("proactive_room_overrides") or {}).items()}
         self.dropped_counts = {str(k): int(v) for k, v in (data.get("dropped_counts") or {}).items()}
         self.last_wake_at = float(data.get("last_wake_at") or 0.0)
+        self.last_wake_id = str(data.get("last_wake_id") or "")
         self.last_outcome = str(data.get("last_outcome") or "")
         self.last_error = str(data.get("last_error") or self.config.config_error or "")
+        self.boot_count = int(data.get("boot_count") or 0)
 
     def save_state(self, path: str | Path) -> None:
         target = Path(path)

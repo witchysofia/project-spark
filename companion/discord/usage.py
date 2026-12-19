@@ -30,6 +30,7 @@ def _empty_period_bucket() -> dict[str, Any]:
         "priced_calls": 0,
         "unpriced_calls": 0,
         "prompt_tokens": 0,
+        "uncached_input_tokens": 0,
         "completion_tokens": 0,
         "thinking_tokens": 0,
         "cache_read_tokens": 0,
@@ -44,8 +45,14 @@ def _accumulate(bucket: dict[str, Any], ev: dict[str, Any], cost: dict[str, Any]
     ct = max(0, int(ev.get("completion_tokens") or 0))
     th = max(0, int(ev.get("thinking_tokens") or 0))
     cr = max(0, int(ev.get("cache_read_tokens") or 0))
+    ui = (
+        max(0, int(ev.get("uncached_input_tokens") or 0))
+        if ev.get("uncached_input_tokens") is not None
+        else max(0, pt - cr)
+    )
     bucket["calls"] += 1
     bucket["prompt_tokens"] += pt
+    bucket["uncached_input_tokens"] += ui
     bucket["completion_tokens"] += ct
     bucket["thinking_tokens"] += th
     bucket["cache_read_tokens"] += cr
@@ -138,6 +145,12 @@ def build_discord_usage_summary(
             "usage_known": ev.get("usage_known", True),
         }
 
+    fin_month = _finalize(month)
+    fin_today = _finalize(today)
+    m_pt = fin_month["prompt_tokens"]
+    m_cr = fin_month["cache_read_tokens"]
+    cache_hit_pct = round((m_cr / m_pt) * 100.0, 2) if m_pt > 0 else None
+
     return {
         "ledger_sources": [
             "data/stats/workload_budgets.json",
@@ -146,8 +159,21 @@ def build_discord_usage_summary(
         ],
         "day_utc": day_key,
         "month_utc": month_key,
-        "today_telemetry": _finalize(today),
-        "month_telemetry": _finalize(month),
+        "today_telemetry": fin_today,
+        "month_telemetry": fin_month,
+        "cache_efficiency": {
+            "month_prompt_tokens": m_pt,
+            "month_cache_read_tokens": m_cr,
+            "month_uncached_input_tokens": fin_month["uncached_input_tokens"],
+            "month_thinking_tokens": fin_month["thinking_tokens"],
+            "month_completion_tokens": fin_month["completion_tokens"],
+            "effective_cache_hit_pct": cache_hit_pct,
+            "note": (
+                "Measured from cache_telemetry.jsonl (no savings invented when cache_read_tokens=0)."
+                if m_pt > 0
+                else "No Discord telemetry calls recorded yet; measure after warm wakes."
+            ),
+        },
         "budget": {
             "workload_id": "discord_doorway",
             "mode": budget.mode,
