@@ -53,7 +53,7 @@ def _now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _scrub_log_value(val: Any) -> Any:
+def _scrub_log_value(val: Any, *, max_list_items: int = 25) -> Any:
     if isinstance(val, str):
         return redact_secrets(val)[:300]
     if isinstance(val, dict):
@@ -63,7 +63,7 @@ def _scrub_log_value(val: Any) -> Any:
             if str(k).strip().lower() not in _FORBIDDEN_LOG_KEYS
         }
     if isinstance(val, (list, tuple)):
-        return [_scrub_log_value(x) for x in val[:25]]
+        return [_scrub_log_value(x) for x in val[:max_list_items]]
     if isinstance(val, (int, float, bool)) or val is None:
         return val
     return redact_secrets(str(val))[:200]
@@ -105,7 +105,8 @@ class DoorwayMetadataLog:
             key = str(k).strip()
             if not key or key.lower() in _FORBIDDEN_LOG_KEYS:
                 continue
-            record[key] = _scrub_log_value(v)
+            max_items = 200 if key.endswith("_message_ids") else 25
+            record[key] = _scrub_log_value(v, max_list_items=max_items)
         line = json.dumps(record, sort_keys=True, ensure_ascii=False) + "\n"
         with self._lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)

@@ -135,12 +135,12 @@ def _format_one_message_line(msg: dict[str, Any], *, cfg: DiscordDoorwayConfig) 
     return f"{header} {safe_body}{att_meta}".rstrip()
 
 
-def build_discord_wake_user_message(
+def build_discord_wake_user_message_with_ids(
     wake_payload: dict[str, Any],
     *,
     cfg: DiscordDoorwayConfig,
-) -> str:
-    """Build bounded, EXTERNAL-fenced user prompt for one Discord wake."""
+) -> tuple[str, list[str]]:
+    """Build bounded, EXTERNAL-fenced user prompt and exact loaded message IDs (oldest first)."""
     reason = str(wake_payload.get("reason") or "unknown")
     channel_id = str(wake_payload.get("channel_id") or "")
     guild_id = str(wake_payload.get("guild_id") or "dm")
@@ -182,23 +182,43 @@ def build_discord_wake_user_message(
         f"mentions_allowed={bool(cfg.allow_mentions_outbound)}"
     )
 
-    raw_msgs = list(wake_payload.get("context") or [])[-cfg.context_max_messages :]
-    rendered_lines = [_format_one_message_line(m, cfg=cfg) for m in raw_msgs]
+    raw_msgs = [
+        m for m in list(wake_payload.get("context") or [])[-cfg.context_max_messages :]
+        if isinstance(m, dict)
+    ]
+    rendered_pairs = [
+        (str(m.get("message_id") or "").strip(), _format_one_message_line(m, cfg=cfg))
+        for m in raw_msgs
+    ]
 
     # Enforce context_max_chars by dropping older WHOLE lines cleanly.
-    kept_lines: list[str] = []
+    kept_pairs: list[tuple[str, str]] = []
     used_chars = 0
-    for line in reversed(rendered_lines):
+    for mid, line in reversed(rendered_pairs):
         cost = len(line) + 1
-        if kept_lines and used_chars + cost > cfg.context_max_chars:
+        if kept_pairs and used_chars + cost > cfg.context_max_chars:
             break
-        kept_lines.append(line)
+        kept_pairs.append((mid, line))
         used_chars += cost
-    kept_lines.reverse()
+    kept_pairs.reverse()
+
+    loaded_ids = [mid for mid, _ in kept_pairs if mid]
+    kept_lines = [line for _, line in kept_pairs]
 
     body = "\n".join(meta_lines) + "\n\nRecent channel messages (oldest first):\n" + ("\n".join(kept_lines) if kept_lines else "(none)")
-    return fence_external_data(
+    prompt = fence_external_data(
         body,
         source=f"discord:{guild_id}/{channel_id}",
         provenance="TOLD",
     )
+    return prompt, loaded_ids
+
+
+def build_discord_wake_user_message(
+    wake_payload: dict[str, Any],
+    *,
+    cfg: DiscordDoorwayConfig,
+) -> str:
+    """Build bounded, EXTERNAL-fenced user prompt for one Discord wake."""
+    prompt, _loaded_ids = build_discord_wake_user_message_with_ids(wake_payload, cfg=cfg)
+    return prompt

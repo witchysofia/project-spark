@@ -27,6 +27,7 @@ from companion.discord.config import (
 )
 from companion.discord.context import (
     build_discord_wake_user_message,
+    build_discord_wake_user_message_with_ids,
     load_discord_system_prompt,
 )
 from companion.discord.daemon import DiscordDoorwayDaemon, make_control_server
@@ -519,3 +520,208 @@ def test_fatal_gateway_codes_and_inspection_packet_and_admin_cli(tmp_path: Path)
             assert "c_test" in reloaded.channel_whitelist_ids
             log_rows = DoorwayMetadataLog(alpha.data_dir / "discord" / "doorway.jsonl").tail(10)
             assert any(r.get("event") == "admin_whitelist_add_channel" and r.get("actor") == "sofia" for r in log_rows)
+
+
+def test_read_provenance_considered_message_ids_all_outcomes(tmp_path: Path) -> None:
+    # 1. Exact loaded IDs after context_max_messages and context_max_chars whole-line truncation
+    cfg = _cfg(context_max_messages=4, context_max_chars=360)
+    msgs = [
+        {
+            "message_id": f"m_{i}",
+            "timestamp": "2026-12-19T12:00:00Z",
+            "author_id": "human_1",
+            "author_display_name": "Guest",
+            "author_kind": "human",
+            "content": f"SECRET_TEXT_{i} " + ("word " * 14),
+        }
+        for i in range(6)
+    ]
+    prompt, loaded_ids = build_discord_wake_user_message_with_ids(
+        {
+            "reason": "direct",
+            "guild_id": "guild_1",
+            "channel_id": "chan_family",
+            "room_context": {"status": "fresh"},
+            "context": msgs,
+        },
+        cfg=cfg,
+    )
+    assert "m_0" not in loaded_ids and "m_1" not in loaded_ids
+    assert loaded_ids[-1] == "m_5"
+    for mid in loaded_ids:
+        assert f"id={mid}" in prompt
+    for i in range(6):
+        if f"m_{i}" not in loaded_ids:
+            assert f"id=m_{i}" not in prompt
+
+    # 2. Metadata log preserves >25 considered_message_ids (up to 200) while keeping other lists capped at 25
+    big_log = DoorwayMetadataLog(tmp_path / "big_doorway.jsonl")
+    forty_ids = [f"100000000000000{i:03d}" for i in range(40)]
+    big_log.write(
+        "wake_outcome",
+        wake_id="w_big",
+        channel_id="chan_family",
+        outcome="completion_silence",
+        considered_message_ids=forty_ids,
+        sent_message_ids=[],
+        other_list=[f"x_{i}" for i in range(40)],
+    )
+    big_row = big_log.tail(1)[0]
+    assert len(big_row["considered_message_ids"]) == 40
+    assert big_row["considered_message_ids"] == forty_ids
+    assert len(big_row["other_list"]) == 25
+
+    # 3. Verify spoken, reacted, silence, waiting, and system cases in wake_outcome metadata
+    log = DoorwayMetadataLog(tmp_path / "doorway.jsonl")
+    sdir = tmp_path / "shelf"
+    sdir.mkdir()
+    (sdir / "format_discord.md").write_text("PORCH_OK", encoding="utf-8")
+
+    def _rest_handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST" and req.url.path.endswith("/messages"):
+            return httpx.Response(200, json={"id": "disc_sent_1"})
+        if req.method == "PUT" and "/reactions/" in req.url.path:
+            return httpx.Response(204)
+        return httpx.Response(404)
+
+    common_kwargs = {
+        "cfg": cfg,
+        "models_cfg": _models_cfg(),
+        "shelf_dir": sdir,
+        "stats_dir": tmp_path / "stats",
+        "switches_dir": tmp_path / "switches",
+        "logs_dir": tmp_path / "logs",
+    }
+
+    with httpx.Client(transport=httpx.MockTransport(_rest_handler)) as hc:
+        rest = DiscordRestClient("tok", http_client=hc)
+
+        # (a) spoken
+        hf_spoken = HouseFilter(cfg)
+        res_spoken = run_discord_wake(
+            {"wake_id": "w_spoken", "reason": "direct", "channel_id": "chan_family", "guild_id": "guild_1", "context": msgs},
+            house_filter=hf_spoken,
+            rest_client=rest,
+            metadata_log=log,
+            client=_ScriptedLLM((ToolCall("t1", "discord_speak", {"messages": ["hi there"]}),)),
+            now_ts=1000.0,
+            **common_kwargs,
+        )
+        assert res_spoken.outcome == "spoken"
+        assert res_spoken.sent_message_ids == ("disc_sent_1",)
+        assert res_spoken.considered_message_ids == tuple(loaded_ids)
+        assert all(mid in hf_spoken.room("chan_family").considered for mid in loaded_ids)
+        assert "m_0" not in hf_spoken.room("chan_family").considered
+
+        # (b) reacted
+        hf_react = HouseFilter(cfg)
+        res_react = run_discord_wake(
+            {"wake_id": "w_react", "reason": "direct", "channel_id": "chan_family", "guild_id": "guild_1", "context": msgs},
+            house_filter=hf_react,
+            rest_client=rest,
+            metadata_log=log,
+            client=_ScriptedLLM((ToolCall("t1", "discord_react", {"reactions": [{"message_id": "m_5", "emoji": "✨"}]}),)),
+            now_ts=1010.0,
+            **common_kwargs,
+        )
+        assert res_react.reacted is True
+        assert res_react.sent_message_ids == ()
+        assert res_react.considered_message_ids == tuple(loaded_ids)
+        assert all(mid in hf_react.room("chan_family").considered for mid in loaded_ids)
+
+        # (c) plain silence (completion_silence)
+        hf_sil = HouseFilter(cfg)
+        res_sil = run_discord_wake(
+            {"wake_id": "w_silence", "reason": "direct", "channel_id": "chan_family", "guild_id": "guild_1", "context": msgs},
+            house_filter=hf_sil,
+            rest_client=rest,
+            metadata_log=log,
+            client=_ScriptedLLM((ToolCall("t1", "discord_silence", {"kind": "completion_silence"}),)),
+            now_ts=1020.0,
+            **common_kwargs,
+        )
+        assert res_sil.outcome == "completion_silence"
+        assert res_sil.considered_message_ids == tuple(loaded_ids)
+        assert all(mid in hf_sil.room("chan_family").considered for mid in loaded_ids)
+
+        # (d) waiting_silence: metadata records what WAS loaded, room.considered stays empty!
+        hf_wait = HouseFilter(cfg)
+        res_wait = run_discord_wake(
+            {"wake_id": "w_wait", "reason": "direct", "channel_id": "chan_family", "guild_id": "guild_1", "context": msgs},
+            house_filter=hf_wait,
+            rest_client=rest,
+            metadata_log=log,
+            client=_ScriptedLLM((ToolCall("t1", "discord_silence", {"kind": "waiting_silence"}),)),
+            now_ts=1030.0,
+            **common_kwargs,
+        )
+        assert res_wait.outcome == "waiting_silence"
+        assert res_wait.considered_message_ids == tuple(loaded_ids)
+        assert res_wait.sent_message_ids == ()
+        assert hf_wait.room("chan_family").considered == {}
+
+        # (e1) system_silence before LLM prompt load (disabled) -> considered_message_ids == []
+        hf_off = HouseFilter(_cfg(enabled=False))
+        res_sys_pre = run_discord_wake(
+            {"wake_id": "w_sys_pre", "reason": "direct", "channel_id": "chan_family", "guild_id": "guild_1", "context": msgs},
+            cfg=_cfg(enabled=False),
+            house_filter=hf_off,
+            rest_client=None,
+            metadata_log=log,
+            client=_ScriptedLLM(),
+            models_cfg=_models_cfg(),
+            shelf_dir=sdir,
+            stats_dir=tmp_path / "stats",
+            switches_dir=tmp_path / "switches",
+            logs_dir=tmp_path / "logs",
+            now_ts=1040.0,
+        )
+        assert res_sys_pre.outcome == "system_silence"
+        assert res_sys_pre.considered_message_ids == ()
+
+        # (e2) system_silence after LLM prompt load (model error) -> records loaded IDs, leaves room state untouched
+        hf_err = HouseFilter(cfg)
+        hf_err.room("chan_family").unseen_message_ids = ["m_5"]
+        res_sys_post = run_discord_wake(
+            {"wake_id": "w_sys_post", "reason": "direct", "channel_id": "chan_family", "guild_id": "guild_1", "context": msgs},
+            house_filter=hf_err,
+            rest_client=None,
+            metadata_log=log,
+            client=_ScriptedLLM(raise_exc=RuntimeError("boom")),
+            now_ts=1050.0,
+            **common_kwargs,
+        )
+        assert res_sys_post.outcome == "system_silence"
+        assert res_sys_post.considered_message_ids == tuple(loaded_ids)
+        assert hf_err.room("chan_family").considered == {}
+        assert "m_5" in hf_err.room("chan_family").unseen_message_ids
+
+    by_wake = {r["wake_id"]: r for r in log.tail(20) if r.get("event") == "wake_outcome"}
+    assert by_wake["w_spoken"]["considered_message_ids"] == loaded_ids
+    assert by_wake["w_spoken"]["sent_message_ids"] == ["disc_sent_1"]
+    assert by_wake["w_spoken"]["channel_id"] == "chan_family"
+    assert by_wake["w_spoken"]["outcome"] == "spoken"
+
+    assert by_wake["w_react"]["considered_message_ids"] == loaded_ids
+    assert by_wake["w_react"]["sent_message_ids"] == []
+    assert by_wake["w_react"]["reacted"] is True
+
+    assert by_wake["w_silence"]["considered_message_ids"] == loaded_ids
+    assert by_wake["w_silence"]["sent_message_ids"] == []
+    assert by_wake["w_silence"]["outcome"] == "completion_silence"
+
+    assert by_wake["w_wait"]["considered_message_ids"] == loaded_ids
+    assert by_wake["w_wait"]["sent_message_ids"] == []
+    assert by_wake["w_wait"]["outcome"] == "waiting_silence"
+
+    assert by_wake["w_sys_pre"]["considered_message_ids"] == []
+    assert by_wake["w_sys_pre"]["sent_message_ids"] == []
+    assert by_wake["w_sys_pre"]["outcome"] == "system_silence"
+
+    assert by_wake["w_sys_post"]["considered_message_ids"] == loaded_ids
+    assert by_wake["w_sys_post"]["sent_message_ids"] == []
+    assert by_wake["w_sys_post"]["outcome"] == "system_silence"
+
+    raw_jsonl = (tmp_path / "doorway.jsonl").read_text(encoding="utf-8")
+    assert "SECRET_TEXT_" not in raw_jsonl
+    assert "hi there" not in raw_jsonl

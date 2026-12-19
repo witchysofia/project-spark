@@ -95,6 +95,11 @@ def build_resident_inspection_packet(
                 "spoke": False,
                 "reacted": False,
                 "sent_count": 0,
+                "sent_message_ids": [],
+                "considered_message_ids": [
+                    "900000000000000001",
+                    "900000000000000002",
+                ],
                 "system_silence": False,
             },
             sort_keys=True,

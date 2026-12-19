@@ -22,7 +22,7 @@ from typing import Any
 from companion.config import ModelsConfig, load_models_config
 from companion.discord.config import DiscordDoorwayConfig
 from companion.discord.context import (
-    build_discord_wake_user_message,
+    build_discord_wake_user_message_with_ids,
     load_discord_system_prompt,
 )
 from companion.discord.filter import (
@@ -185,6 +185,7 @@ class DiscordWakeResult:
     reacted: bool = False
     sent_count: int = 0
     sent_message_ids: tuple[str, ...] = ()
+    considered_message_ids: tuple[str, ...] = ()
     dropped_reason: str = ""
     llm_called: bool = False
     prompt_tokens: int = 0
@@ -216,12 +217,10 @@ def run_discord_wake(
     slot_id = str(wake_payload.get("slot_id") or "")
     is_dm = bool(wake_payload.get("is_dm"))
     trigger_author_id = str((wake_payload.get("trigger") or {}).get("author_id") or "")
-    considered_ids = [
-        str(m.get("message_id"))
-        for m in (wake_payload.get("context") or [])
-        if isinstance(m, dict) and m.get("message_id")
-    ]
     wake_id = str(wake_payload.get("wake_id") or "")
+    # Populated strictly with the message IDs actually kept inside the wake prompt
+    # after context_max_messages and context_max_chars whole-line truncation.
+    loaded_message_ids: list[str] = []
 
     def _finish_system_silence(err: str, *, llm_called: bool = False, pt: int = 0, ct: int = 0) -> DiscordWakeResult:
         house_filter.last_error = err
@@ -244,6 +243,8 @@ def run_discord_wake(
             channel_id=channel_id,
             reason=reason,
             outcome="system_silence",
+            sent_message_ids=[],
+            considered_message_ids=list(loaded_message_ids),
             system_silence=True,
             error_code=err,
             llm_called=llm_called,
@@ -252,6 +253,7 @@ def run_discord_wake(
         )
         return DiscordWakeResult(
             outcome="system_silence",
+            considered_message_ids=tuple(loaded_message_ids),
             llm_called=llm_called,
             prompt_tokens=pt,
             completion_tokens=ct,
@@ -292,7 +294,7 @@ def run_discord_wake(
         shelf_dir=shelf_dir,
         resident_name=cfg.display_name,
     )
-    user_msg = build_discord_wake_user_message(wake_payload, cfg=cfg)
+    user_msg, loaded_message_ids = build_discord_wake_user_message_with_ids(wake_payload, cfg=cfg)
 
     llm = client if client is not None else LLMClient()
     try:
@@ -503,6 +505,13 @@ def run_discord_wake(
         else:
             outcome = "system_silence"
 
+    # Read-provenance semantics:
+    # - metadata `wake_outcome.considered_message_ids` ALWAYS records the exact IDs loaded into
+    #   the wake prompt (after whole-line truncation), joined with `sent_message_ids`, `outcome`,
+    #   `channel_id`, and `wake_id`.
+    # - In room state (`house_filter.record_decision`), `waiting_silence` intentionally does NOT
+    #   mark those IDs considered so they remain unconsumed when more messages arrive, and
+    #   `system_silence` leaves unseen messages intact for recovery sweep.
     cap_res = house_filter.record_decision(
         channel_id=channel_id,
         reason=reason,
@@ -512,7 +521,7 @@ def run_discord_wake(
         sent_count=len(sent_ids),
         is_dm=is_dm,
         trigger_author_id=trigger_author_id,
-        considered=considered_ids,
+        considered=loaded_message_ids,
         slot_id=slot_id,
         ts=ts,
     )
@@ -526,6 +535,7 @@ def run_discord_wake(
         reacted=reacted,
         sent_count=len(sent_ids),
         sent_message_ids=sent_ids,
+        considered_message_ids=list(loaded_message_ids),
         dropped_reason=dropped_reason or None,
         system_silence=(outcome == "system_silence"),
         format_discord_adopted=fmt_adopted,
@@ -540,6 +550,7 @@ def run_discord_wake(
         reacted=reacted,
         sent_count=len(sent_ids),
         sent_message_ids=tuple(sent_ids),
+        considered_message_ids=tuple(loaded_message_ids),
         dropped_reason=dropped_reason,
         llm_called=True,
         prompt_tokens=pt,
