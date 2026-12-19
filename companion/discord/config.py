@@ -82,6 +82,51 @@ def _clamp_float(val: Any, default: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, num))
 
 
+def _as_optional_bool(raw: Any) -> bool | None:
+    if isinstance(raw, bool):
+        return raw
+    # Support explicit sentinel string e.g. "resident_specific_existing" / null -> inherit switch.
+    return None
+
+
+@dataclass(frozen=True)
+class ChannelPolicy:
+    channel_id: str
+    kind: str = "family"
+    author_mode: str = "allowlist"  # "allowlist" | "role"
+    author_allowlist_ids: tuple[str, ...] = ()
+    author_role_ids: tuple[str, ...] = ()
+    listen_only: bool = False
+    summary_enabled: bool | None = None
+    read_access_enabled: bool | None = None
+    reaction_visibility_enabled: bool | None = None
+    name_wake_enabled: bool | None = None
+
+
+def _parse_channel_policies(raw: Any) -> dict[str, ChannelPolicy]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, ChannelPolicy] = {}
+    for raw_cid, raw_pol in raw.items():
+        cid = str(raw_cid or "").strip()
+        if not cid or not isinstance(raw_pol, dict):
+            continue
+        mode = str(raw_pol.get("author_mode") or "allowlist").strip().lower()
+        out[cid] = ChannelPolicy(
+            channel_id=cid,
+            kind=str(raw_pol.get("kind") or "unknown").strip().lower() or "unknown",
+            author_mode=mode,
+            author_allowlist_ids=_as_str_tuple(raw_pol.get("author_allowlist_ids")),
+            author_role_ids=_as_str_tuple(raw_pol.get("author_role_ids")),
+            listen_only=bool(raw_pol.get("listen_only", False)),
+            summary_enabled=_as_optional_bool(raw_pol.get("summary_enabled")),
+            read_access_enabled=_as_optional_bool(raw_pol.get("read_access_enabled")),
+            reaction_visibility_enabled=_as_optional_bool(raw_pol.get("reaction_visibility_enabled")),
+            name_wake_enabled=_as_optional_bool(raw_pol.get("name_wake_enabled")),
+        )
+    return out
+
+
 @dataclass(frozen=True)
 class DiscordDoorwayConfig:
     # Master gate (strictly False by default).
@@ -203,6 +248,9 @@ class DiscordDoorwayConfig:
     name_wake_channel_ids: tuple[str, ...] = ()
     name_wake_names: tuple[str, ...] = ()
 
+    # Optional per-channel policy map (when non-empty, supersedes channel_whitelist_ids).
+    channel_policies: dict[str, ChannelPolicy] = field(default_factory=dict)
+
     # Retention & rotation.
     log_max_bytes: int = 2 * 1024 * 1024
     log_rotations: int = 3
@@ -238,6 +286,14 @@ class DiscordDoorwayConfig:
         for k, v in list(data.items()):
             if isinstance(v, tuple):
                 data[k] = list(v)
+        if isinstance(data.get("channel_policies"), dict):
+            data["channel_policies"] = {
+                cid: {
+                    pk: (list(pv) if isinstance(pv, tuple) else pv)
+                    for pk, pv in (pol.items() if isinstance(pol, dict) else asdict(pol).items())
+                }
+                for cid, pol in data["channel_policies"].items()
+            }
         return data
 
     def cap_exempt_user_ids(self) -> frozenset[str]:
@@ -250,20 +306,57 @@ class DiscordDoorwayConfig:
             return frozenset(self.sofia_user_ids)
         return frozenset()
 
+    def get_channel_policy(self, channel_id: str) -> ChannelPolicy | None:
+        cid = str(channel_id or "").strip()
+        if not cid or not self.channel_policies:
+            return None
+        return self.channel_policies.get(cid)
+
+    def is_channel_allowed(self, channel_id: str) -> bool:
+        cid = str(channel_id or "").strip()
+        if not cid:
+            return False
+        if self.channel_policies:
+            return cid in self.channel_policies
+        return cid in self.channel_whitelist_ids
+
+    def is_listen_only_for(self, channel_id: str) -> bool:
+        pol = self.get_channel_policy(channel_id)
+        return bool(pol.listen_only) if pol is not None else False
+
+    def channel_kind_for(self, channel_id: str) -> str:
+        cid = str(channel_id or "").strip()
+        pol = self.get_channel_policy(cid)
+        if pol is not None and pol.kind:
+            return pol.kind
+        return self.room_kinds.get(cid, "")
+
     def is_porch_summary_enabled_for(self, channel_id: str) -> bool:
         cid = str(channel_id or "").strip()
+        pol = self.get_channel_policy(cid)
+        if pol is not None and pol.summary_enabled is not None:
+            return bool(pol.summary_enabled)
         return bool(self.porch_summary_enabled and cid and cid in self.porch_summary_channel_ids)
 
     def is_porch_read_enabled_for(self, channel_id: str) -> bool:
         cid = str(channel_id or "").strip()
+        pol = self.get_channel_policy(cid)
+        if pol is not None and pol.read_access_enabled is not None:
+            return bool(pol.read_access_enabled)
         return bool(self.porch_read_access_enabled and cid and cid in self.porch_read_access_channel_ids)
 
     def is_reaction_visibility_enabled_for(self, channel_id: str) -> bool:
         cid = str(channel_id or "").strip()
+        pol = self.get_channel_policy(cid)
+        if pol is not None and pol.reaction_visibility_enabled is not None:
+            return bool(pol.reaction_visibility_enabled)
         return bool(self.reaction_visibility_enabled and cid and cid in self.reaction_visibility_channel_ids)
 
     def is_name_wake_enabled_for(self, channel_id: str) -> bool:
         cid = str(channel_id or "").strip()
+        pol = self.get_channel_policy(cid)
+        if pol is not None and pol.name_wake_enabled is not None:
+            return bool(pol.name_wake_enabled)
         return bool(self.name_wake_enabled and cid and cid in self.name_wake_channel_ids)
 
     def effective_name_wake_names(self) -> tuple[str, ...]:
@@ -399,6 +492,7 @@ def load_discord_config(cfg_path: str | Path | None = None) -> DiscordDoorwayCon
         name_wake_enabled=bool(raw.get("name_wake_enabled", False)),
         name_wake_channel_ids=_as_str_tuple(raw.get("name_wake_channel_ids")),
         name_wake_names=_as_str_tuple(raw.get("name_wake_names")),
+        channel_policies=_parse_channel_policies(raw.get("channel_policies")),
         log_max_bytes=_clamp_int(raw.get("log_max_bytes", 2 * 1024 * 1024), 2 * 1024 * 1024, 65536, 50 * 1024 * 1024),
         log_rotations=_clamp_int(raw.get("log_rotations", 3), 3, 1, 20),
         dedupe_max_ids_per_channel=_clamp_int(raw.get("dedupe_max_ids_per_channel", 500), 500, 50, 10000),
@@ -435,8 +529,11 @@ def validate_discord_config(
             problems.append("bot_user_id must be set when enabled")
         if not cfg.guild_whitelist_ids and not (cfg.dm_enabled and cfg.dm_whitelist_user_ids):
             problems.append("whitelist is empty (default deny): configure guild_whitelist_ids/channel_whitelist_ids")
-        if cfg.guild_whitelist_ids and not cfg.channel_whitelist_ids:
-            problems.append("channel_whitelist_ids must be non-empty when guild_whitelist_ids is set")
+        if cfg.guild_whitelist_ids and not cfg.channel_whitelist_ids and not cfg.channel_policies:
+            problems.append("channel_whitelist_ids (or channel_policies) must be non-empty when guild_whitelist_ids is set")
+        for cid, pol in cfg.channel_policies.items():
+            if pol.author_mode not in ("allowlist", "role"):
+                problems.append(f"channel_policies[{cid}].author_mode must be 'allowlist' or 'role'")
     if cfg.chip == "premium" and not cfg.allow_premium_chip:
         problems.append("chip='premium' requires allow_premium_chip=true")
     return problems

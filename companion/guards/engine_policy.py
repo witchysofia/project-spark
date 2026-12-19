@@ -217,6 +217,8 @@ _CONDITIONAL_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
     "mailbox": frozenset({"mailbox_enable_outbound_mode"}),
     "discord_doorway": frozenset(
         {
+            "discord_speak",
+            "discord_react",
             "discord_edit_own",
             "discord_propose_porch_summary",
             "discord_read_shelf",

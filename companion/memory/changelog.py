@@ -323,6 +323,19 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "reaction_visibility_channel_ids": list(raw.get("reaction_visibility_channel_ids") or []),
             "name_wake_enabled": bool(raw.get("name_wake_enabled", False)),
             "name_wake_channel_ids": list(raw.get("name_wake_channel_ids") or []),
+            "channel_policies": {
+                str(cid): {
+                    "kind": p.get("kind"),
+                    "author_mode": p.get("author_mode"),
+                    "listen_only": bool(p.get("listen_only", False)),
+                    "summary_enabled": p.get("summary_enabled"),
+                    "read_access_enabled": p.get("read_access_enabled"),
+                    "reaction_visibility_enabled": p.get("reaction_visibility_enabled"),
+                    "name_wake_enabled": p.get("name_wake_enabled"),
+                }
+                for cid, p in sorted((raw.get("channel_policies") or {}).items())
+                if isinstance(p, dict)
+            },
             "channel_soft_cap_per_hour": raw.get("channel_soft_cap_per_hour", 20),
             "dm_soft_cap_per_hour": raw.get("dm_soft_cap_per_hour", 40),
             "hard_cap_per_day": raw.get("hard_cap_per_day", 300),

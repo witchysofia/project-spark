@@ -96,6 +96,7 @@
   "name_wake_enabled": false,
   "name_wake_channel_ids": [],
   "name_wake_names": [],
+  "channel_policies": {},
   "log_max_bytes": 2097152,
   "log_rotations": 3,
   "dedupe_max_ids_per_channel": 500,
