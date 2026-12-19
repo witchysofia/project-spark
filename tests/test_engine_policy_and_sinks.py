@@ -55,6 +55,7 @@ def test_engine_tool_allowlists_cover_all_engines_and_exclude_house_write_tools(
         "mailbox",
         "nightmares",
         "audit_probe",
+        "discord_doorway",
     }
     assert set(ALLOWED_TOOLS.keys()) == expected_engines
     assert set(ALLOWED_WRITE_SINKS.keys()) == expected_engines
