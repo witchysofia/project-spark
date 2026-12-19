@@ -156,6 +156,15 @@ def record_cache_telemetry_event(
     call_id: str = "",
     call_duration_s: float | None = None,
     billing_tier: str = "",
+    surface: str = "",
+    entity_slug: str = "",
+    channel_id: str = "",
+    reason: str = "",
+    outcome: str = "",
+    spoke: bool | None = None,
+    reacted: bool | None = None,
+    error_code: str = "",
+    usage_known: bool | None = None,
     stats_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -228,6 +237,24 @@ def record_cache_telemetry_event(
     clean_billing_tier = str(billing_tier or "").strip().lower()
     if clean_billing_tier in ("free", "paid"):
         record["billing_tier"] = clean_billing_tier
+    if surface:
+        record["surface"] = str(surface).strip().lower()[:32]
+    if entity_slug:
+        record["entity_slug"] = str(entity_slug).strip().lower()[:48]
+    if channel_id:
+        record["channel_id"] = str(channel_id).strip()[:64]
+    if reason:
+        record["reason"] = str(reason).strip()[:64]
+    if outcome:
+        record["outcome"] = str(outcome).strip()[:64]
+    if spoke is not None:
+        record["spoke"] = bool(spoke)
+    if reacted is not None:
+        record["reacted"] = bool(reacted)
+    if error_code:
+        record["error_code"] = str(error_code).strip()[:128]
+    if usage_known is not None:
+        record["usage_known"] = bool(usage_known)
 
     log_path = resolve_cache_telemetry_path(stats_dir)
     line = json.dumps(record, ensure_ascii=False) + "\n"
@@ -249,6 +276,15 @@ def record_completion_cache_telemetry(
     round_index: int = 0,
     layout_version: str = "background",
     billing_tier: str = "",
+    surface: str = "",
+    entity_slug: str = "",
+    channel_id: str = "",
+    reason: str = "",
+    outcome: str = "",
+    spoke: bool | None = None,
+    reacted: bool | None = None,
+    error_code: str = "",
+    usage_known: bool | None = None,
     stats_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any] | None:
@@ -277,6 +313,15 @@ def record_completion_cache_telemetry(
             layout_version=layout_version,
             operation=operation,
             billing_tier=billing_tier,
+            surface=surface,
+            entity_slug=entity_slug,
+            channel_id=channel_id,
+            reason=reason,
+            outcome=outcome,
+            spoke=spoke,
+            reacted=reacted,
+            error_code=error_code,
+            usage_known=usage_known,
             stats_dir=stats_dir,
             now_utc=now_utc,
         )
