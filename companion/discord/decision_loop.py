@@ -4,25 +4,22 @@ Strict guarantees:
 - Calls `assert_engine_tool_allowlist("discord_doorway", mounted_tools)` before every LLM call.
 - Zero diary, letters, mailbox, scratchpad, private home chat, web, or house-write tools ever mounted.
 - Checks `workload_budgets` (`discord_doorway`) & `data/switches/discord_doorway.OFF` BEFORE any LLM call.
-- Optional porch summary (`porch_summary_enabled` + `porch_summary_channel_ids`) loads strictly before
-  recent messages as non-instruction `<porch_summary>`, and mounts `discord_propose_porch_summary`
-  (writes pending proposal ONLY, scoped to active resident+channel).
-- Optional read-only continuity access (`porch_read_access_enabled` + `porch_read_access_channel_ids`)
-  mounts `discord_read_shelf` and `discord_read_memory` (strictly read-only, bounded rounds,
-  fail-closed denylist, metadata-only audit log).
+- Configurable completion budget (`cfg.decision_max_tokens`, default `4096`) prevents 1024-token truncation.
+- Forces outcome tool selection (`tool_choice="required"`), strips read tools on final post-read round,
+  performs at most ONE bounded compact retry on `no_outcome_tool_call`, and safely salvages clean
+  plain-text replies ONLY after passing all outbound gates (never truncated, never leaking private data).
 - Records EVERY LLM call in BOTH `workload_budgets.json` AND `cache_telemetry.jsonl` (unified house
   spending ledger — zero duplicate ledgers, zero message bodies or prompts).
-- Runs 6-point pre-send re-verification (`house_filter.verify_send_allowed`) right before every
-  Discord REST call so late/stale/disabled answers are dropped cleanly.
-- Records delivery ONLY after Discord confirms a message ID.
-- Any error, timeout, missing token, or malformed output fails closed to `system_silence`
-  (never logged as resident choice, never invents speech).
+- Consistently logs `error_code`, `finish_reason`, `completion_budget`, `reads_used`,
+  `porch_summary_version`, `porch_summary_sha256_prefix`, `usage_known`, `retried`, and
+  `salvaged_plain_text` on every `wake_outcome`.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -54,11 +51,41 @@ from companion.guards.workload_budgets import check_workload_budget, record_work
 from companion.llm.client import LLMClient
 from companion.memory.cache_telemetry import record_completion_cache_telemetry
 
+_READ_TOOL_NAMES: frozenset[str] = frozenset({"discord_read_shelf", "discord_read_memory"})
+
+_PRIVATE_LEAK_RE = re.compile(
+    r"(data/diary|\.b64\b|discord_bot_token|discord_control_key|api_key|begin private key|"
+    r"<internal_record|<porch_summary|<external_data|opening_label:|closing_label:|"
+    r"\bscratchpad\b|\bsk-[a-z0-9_-]{12,}|\bwhc_[a-z0-9_-]{12,})",
+    re.IGNORECASE,
+)
+
+
+def _check_salvage_text_safety(raw_text: str, *, finish_reason: str) -> tuple[bool, str, str]:
+    """Validate plain-text salvage candidate strictly before any outbound Discord post.
+
+    Returns `(safe, scrubbed_text, refuse_reason)`.
+    """
+    text = str(raw_text or "").strip()
+    if not text:
+        return False, "", "salvage_refused_empty"
+    if str(finish_reason or "").strip().lower() == "length":
+        return False, "", "salvage_refused_truncated"
+    if _PRIVATE_LEAK_RE.search(text):
+        return False, "", "salvage_refused_private_leak"
+    scrubbed = scrub_outbound_discord_text(text)
+    if not scrubbed:
+        return False, "", "salvage_refused_empty_after_scrub"
+    if _PRIVATE_LEAK_RE.search(scrubbed):
+        return False, "", "salvage_refused_private_leak"
+    return True, scrubbed[:1900], ""
+
 
 def build_discord_tool_schemas(
     cfg: DiscordDoorwayConfig,
     *,
     channel_id: str = "",
+    include_read_tools: bool = True,
 ) -> list[dict[str, Any]]:
     schemas: list[dict[str, Any]] = [
         {
@@ -216,7 +243,7 @@ def build_discord_tool_schemas(
                 },
             }
         )
-    if channel_id and cfg.is_porch_read_enabled_for(channel_id):
+    if include_read_tools and channel_id and cfg.is_porch_read_enabled_for(channel_id):
         if cfg.porch_read_shelf_files:
             schemas.append(
                 {
@@ -279,6 +306,10 @@ class DiscordWakeResult:
     porch_summary_version: int | None = None
     porch_summary_sha256_prefix: str = ""
     reads_used: int = 0
+    retried: bool = False
+    salvaged_plain_text: bool = False
+    finish_reason: str = ""
+    completion_budget: int = 0
     error: str = ""
     extras: dict[str, Any] = field(default_factory=dict)
 
@@ -374,10 +405,15 @@ def run_discord_wake(
     # after context_max_messages and context_max_chars whole-line truncation.
     loaded_message_ids: list[str] = []
     porch_summary = None
+    fmt_adopted = False
     reads_used = 0
     total_pt = 0
     total_ct = 0
     total_th = 0
+    retried = False
+    salvaged_plain_text = False
+    last_finish_reason = ""
+    completion_budget = 0
 
     def _finish_system_silence(
         err: str,
@@ -387,8 +423,11 @@ def run_discord_wake(
         ct: int = 0,
         th: int = 0,
         usage_known: bool = True,
+        finish_reason: str = "",
     ) -> DiscordWakeResult:
-        house_filter.last_error = err
+        clean_err = str(err or "system_silence").strip()
+        fr = finish_reason or last_finish_reason
+        house_filter.last_error = clean_err
         house_filter.record_decision(
             channel_id=channel_id,
             reason=reason,
@@ -408,13 +447,21 @@ def run_discord_wake(
             channel_id=channel_id,
             reason=reason,
             outcome="system_silence",
+            spoke=False,
+            reacted=False,
+            sent_count=0,
             sent_message_ids=[],
             considered_message_ids=list(loaded_message_ids),
             porch_summary_version=porch_summary.version if porch_summary is not None else None,
             porch_summary_sha256_prefix=porch_summary.sha256_prefix if porch_summary is not None else "",
             reads_used=reads_used,
+            format_discord_adopted=fmt_adopted,
             system_silence=True,
-            error_code=err,
+            error_code=clean_err,
+            finish_reason=fr,
+            completion_budget=completion_budget,
+            retried=retried,
+            salvaged_plain_text=salvaged_plain_text,
             llm_called=llm_called,
             usage_known=usage_known,
             prompt_tokens=pt,
@@ -428,10 +475,15 @@ def run_discord_wake(
             prompt_tokens=pt,
             completion_tokens=ct,
             thinking_tokens=th,
+            format_discord_adopted=fmt_adopted,
             porch_summary_version=porch_summary.version if porch_summary is not None else None,
             porch_summary_sha256_prefix=porch_summary.sha256_prefix if porch_summary is not None else "",
             reads_used=reads_used,
-            error=err,
+            retried=retried,
+            salvaged_plain_text=salvaged_plain_text,
+            finish_reason=fr,
+            completion_budget=completion_budget,
+            error=clean_err,
         )
 
     # 1. Pre-flight enabled & workload budget / .OFF switch check (ZERO LLM calls when halted).
@@ -459,9 +511,13 @@ def run_discord_wake(
     except Exception as exc:
         return _finish_system_silence(f"chip_policy_error:{type(exc).__name__}")
 
-    # 3. Build closed toolset and enforce exact engine allowlist BEFORE any LLM call.
-    schemas = build_discord_tool_schemas(cfg, channel_id=channel_id)
-    assert_engine_tool_allowlist("discord_doorway", [s["name"] for s in schemas])
+    completion_budget = max(512, min(int(cfg.decision_max_tokens), int(tier.max_tokens)))
+
+    # 3. Build closed toolsets and enforce exact engine allowlist BEFORE any LLM call.
+    schemas_with_reads = build_discord_tool_schemas(cfg, channel_id=channel_id, include_read_tools=True)
+    schemas_outcome_only = build_discord_tool_schemas(cfg, channel_id=channel_id, include_read_tools=False)
+    assert_engine_tool_allowlist("discord_doorway", [s["name"] for s in schemas_with_reads])
+    assert_engine_tool_allowlist("discord_doorway", [s["name"] for s in schemas_outcome_only])
 
     # 4. Load optional porch summary strictly when switch+channel are enabled.
     if cfg.is_porch_summary_enabled_for(channel_id):
@@ -472,33 +528,52 @@ def run_discord_wake(
         shelf_dir=shelf_dir,
         resident_name=cfg.display_name,
     )
+    sys_prompt = (
+        sys_prompt
+        + "\n\nKeep internal deliberation brief and emit an outcome tool call promptly "
+        "(discord_speak, discord_react, discord_silence, discord_sleep, discord_expect_reply, "
+        "or discord_propose_porch_summary)."
+    )
     user_msg, loaded_message_ids = build_discord_wake_user_message_with_ids(
         wake_payload, cfg=cfg, porch_summary=porch_summary
     )
 
     llm = client if client is not None else LLMClient()
     messages: list[dict[str, Any]] = [{"role": "user", "content": user_msg}]
-    max_read_calls = max(1, int(cfg.porch_read_max_calls_per_wake)) if cfg.is_porch_read_enabled_for(channel_id) else 0
+    max_read_calls = (
+        max(1, int(cfg.porch_read_max_calls_per_wake))
+        if cfg.is_porch_read_enabled_for(channel_id)
+        else 0
+    )
     max_rounds = (max_read_calls + 1) if max_read_calls > 0 else 1
 
     pending_comp: Any = None
     pending_round = 0
     final_tcalls: list[Any] = []
+    initial_comp: Any = None
+    exhausted_reads = False
     extras: dict[str, Any] = {}
-    read_tool_names = frozenset({"discord_read_shelf", "discord_read_memory"})
 
-    for round_idx in range(max_rounds):
+    def _call_llm_safe(
+        round_messages: list[dict[str, Any]],
+        round_tools: list[dict[str, Any]],
+        *,
+        tool_choice: str | None = "required",
+    ) -> tuple[Any | None, DiscordWakeResult | None]:
+        nonlocal total_pt, total_ct, total_th, last_finish_reason
         try:
-            comp = llm.complete(
+            comp_obj = llm.complete(
                 tier,
                 system_prompt=sys_prompt,
-                messages=messages,
-                tools=schemas,
-                max_tokens=min(1024, tier.max_tokens),
+                messages=round_messages,
+                tools=round_tools,
+                tool_choice=tool_choice,
+                max_tokens=completion_budget,
                 temperature=tier.temperature,
             )
+            last_finish_reason = str(getattr(comp_obj, "finish_reason", "") or "")
+            return comp_obj, None
         except Exception as exc:
-            # If the exception carries measured usage, record it honestly; otherwise mark unknown.
             err_code = f"model_error:{type(exc).__name__}"
             exc_pt = getattr(exc, "prompt_tokens", None)
             exc_ct = getattr(exc, "completion_tokens", None)
@@ -519,20 +594,40 @@ def run_discord_wake(
                     )
                 except Exception:
                     pass
-                return _finish_system_silence(
+                return None, _finish_system_silence(
                     err_code, llm_called=True, pt=total_pt, ct=total_ct, th=total_th, usage_known=True
                 )
-            return _finish_system_silence(
+            return None, _finish_system_silence(
                 err_code, llm_called=True, pt=total_pt, ct=total_ct, th=total_th, usage_known=False
             )
 
-        tcalls = list(getattr(comp, "tool_calls", ()) or ())
-        read_calls = [tc for tc in tcalls if str(getattr(tc, "name", "") or "") in read_tool_names]
-        non_read_calls = [tc for tc in tcalls if str(getattr(tc, "name", "") or "") not in read_tool_names]
+    for round_idx in range(max_rounds):
+        allow_reads_this_round = (max_read_calls > 0) and (reads_used < max_read_calls) and (round_idx < max_rounds - 1)
+        round_tools = schemas_with_reads if allow_reads_this_round else schemas_outcome_only
+        if not allow_reads_this_round and round_idx > 0:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "Read budget complete. Emit your final outcome tool call now "
+                        "(discord_speak, discord_react, discord_silence, discord_sleep, "
+                        "discord_expect_reply, or discord_propose_porch_summary). Do not request more reads."
+                    ),
+                }
+            )
 
-        # If this round returned read-only continuity lookups AND we still have read rounds left,
-        # record telemetry for this read round, execute reads strictly fail-closed, and continue.
-        if read_calls and not non_read_calls and round_idx < max_rounds - 1:
+        comp, fatal_res = _call_llm_safe(messages, round_tools, tool_choice="required")
+        if fatal_res is not None:
+            return fatal_res
+        if initial_comp is None:
+            initial_comp = comp
+
+        tcalls = list(getattr(comp, "tool_calls", ()) or ())
+        read_calls = [tc for tc in tcalls if str(getattr(tc, "name", "") or "") in _READ_TOOL_NAMES]
+        non_read_calls = [tc for tc in tcalls if str(getattr(tc, "name", "") or "") not in _READ_TOOL_NAMES]
+
+        # Execute read-only continuity lookups if still within read rounds.
+        if read_calls and not non_read_calls and allow_reads_this_round:
             pt_r, ct_r, th_r = _record_call_usage_and_telemetry(
                 comp,
                 tier=tier,
@@ -606,38 +701,80 @@ def run_discord_wake(
                 )
             continue
 
-        # Final round (either has outcome tool calls, or out of read rounds, or empty).
+        # Final round: only keep non-read outcome calls!
         pending_comp = comp
         pending_round = round_idx
-        final_tcalls = non_read_calls if non_read_calls else tcalls
+        if non_read_calls:
+            final_tcalls = non_read_calls
+        else:
+            final_tcalls = []
+            exhausted_reads = bool(read_calls)
         break
 
-    if not final_tcalls:
-        # Fail closed: plain prose without an explicit outcome tool call is never auto-posted.
-        pt_f, ct_f, th_f = _record_call_usage_and_telemetry(
+    # 6. Single bounded compact retry on no_outcome_tool_call / exhausted read-only calls (NO loop!).
+    if not final_tcalls and cfg.retry_no_outcome_once:
+        prev_err = "exhausted_read_rounds_no_outcome" if exhausted_reads else "no_outcome_tool_call"
+        pt_p, ct_p, th_p = _record_call_usage_and_telemetry(
             pending_comp,
             tier=tier,
             wake_id=wake_id,
             channel_id=channel_id,
             reason=reason,
-            outcome="system_silence",
+            outcome="retry_no_outcome",
             spoke=False,
             reacted=False,
             round_index=pending_round,
             entity_slug=entity_slug,
-            error_code="no_outcome_tool_call",
+            error_code=prev_err,
             stats_dir=stats_dir,
             switches_dir=switches_dir,
             logs_dir=logs_dir,
             now_dt=now_dt,
         )
-        total_pt += pt_f
-        total_ct += ct_f
-        total_th += th_f
-        return _finish_system_silence(
-            "no_outcome_tool_call", llm_called=True, pt=total_pt, ct=total_ct, th=total_th
-        )
+        total_pt += pt_p
+        total_ct += ct_p
+        total_th += th_p
 
+        metadata_log.write(
+            "wake_retry",
+            wake_id=wake_id,
+            channel_id=channel_id,
+            reason=reason,
+            error_code=prev_err,
+            prev_finish_reason=last_finish_reason,
+            prev_completion_tokens=ct_p,
+            retry_max_tokens=completion_budget,
+        )
+        retried = True
+        compact_payload = dict(wake_payload)
+        compact_payload["context"] = list(wake_payload.get("context") or [])[-6:]
+        compact_cfg = cfg
+        compact_user_msg, _compact_ids = build_discord_wake_user_message_with_ids(
+            compact_payload, cfg=compact_cfg, porch_summary=porch_summary
+        )
+        retry_messages = [
+            {
+                "role": "user",
+                "content": (
+                    compact_user_msg[:2500]
+                    + "\n\n[FINAL ATTEMPT: No outcome tool call was received. Emit exactly one "
+                    "outcome tool call now (discord_speak, discord_react, discord_silence, "
+                    "discord_sleep, or discord_expect_reply). Keep thinking minimal.]"
+                ),
+            }
+        ]
+        retry_comp, fatal_res = _call_llm_safe(
+            retry_messages, schemas_outcome_only, tool_choice="required"
+        )
+        if fatal_res is not None:
+            return fatal_res
+        pending_comp = retry_comp
+        pending_round += 1
+        retry_tcalls = list(getattr(retry_comp, "tool_calls", ()) or ())
+        final_tcalls = [tc for tc in retry_tcalls if str(getattr(tc, "name", "") or "") not in _READ_TOOL_NAMES]
+        exhausted_reads = bool(retry_tcalls) and not final_tcalls
+
+    # 7. Safe plain-text salvage if STILL no outcome tool call (strictly outbound-gated).
     sent_ids: list[str] = []
     spoke = False
     reacted = False
@@ -646,6 +783,86 @@ def run_discord_wake(
     flag_consumed = False
     sleep_applied = False
     err_code_final = ""
+
+    if not final_tcalls:
+        no_call_err = "exhausted_read_rounds_no_outcome" if exhausted_reads else "no_outcome_tool_call"
+        if cfg.salvage_plain_text_enabled:
+            cand_text = str(getattr(pending_comp, "content", "") or "").strip()
+            cand_fr = str(getattr(pending_comp, "finish_reason", "") or "")
+            if not cand_text and initial_comp is not None and initial_comp is not pending_comp:
+                cand_text = str(getattr(initial_comp, "content", "") or "").strip()
+                cand_fr = str(getattr(initial_comp, "finish_reason", "") or "")
+            if cand_text:
+                safe, scrubbed, refuse_reason = _check_salvage_text_safety(
+                    cand_text, finish_reason=cand_fr
+                )
+                if not safe:
+                    err_code_final = refuse_reason
+                else:
+                    allowed, deny_reason = house_filter.verify_send_allowed(
+                        wake_payload, target_channel_id=channel_id, ts=ts
+                    )
+                    if not allowed:
+                        err_code_final = f"salvage_refused_gate:{deny_reason}"
+                    elif rest_client is None:
+                        err_code_final = "rest_client_unavailable"
+                    else:
+                        res = rest_client.send_message(
+                            channel_id,
+                            scrubbed,
+                            allow_mentions=False,  # Always suppress mentions on salvaged plain text.
+                        )
+                        if res.get("error") == "rate_limited":
+                            house_filter.apply_rate_limit(
+                                channel_id,
+                                float(res.get("retry_after") or 5.0),
+                                is_global=bool(res.get("is_global")),
+                                ts=ts,
+                            )
+                            err_code_final = "salvage_refused_gate:rate_limited"
+                        elif res.get("ok") and res.get("message_id"):
+                            mid = str(res["message_id"])
+                            sent_ids.append(mid)
+                            house_filter.record_own_message_id(channel_id, mid)
+                            spoke = True
+                            salvaged_plain_text = True
+                            outcome = "spoken"
+                        else:
+                            err_code_final = f"salvage_send_failed:{res.get('error') or 'unknown'}"
+            else:
+                err_code_final = no_call_err
+        else:
+            err_code_final = no_call_err
+
+        if not outcome:
+            pt_f, ct_f, th_f = _record_call_usage_and_telemetry(
+                pending_comp,
+                tier=tier,
+                wake_id=wake_id,
+                channel_id=channel_id,
+                reason=reason,
+                outcome="system_silence",
+                spoke=False,
+                reacted=False,
+                round_index=pending_round,
+                entity_slug=entity_slug,
+                error_code=err_code_final,
+                stats_dir=stats_dir,
+                switches_dir=switches_dir,
+                logs_dir=logs_dir,
+                now_dt=now_dt,
+            )
+            total_pt += pt_f
+            total_ct += ct_f
+            total_th += th_f
+            return _finish_system_silence(
+                err_code_final,
+                llm_called=True,
+                pt=total_pt,
+                ct=total_ct,
+                th=total_th,
+                finish_reason=str(getattr(pending_comp, "finish_reason", "") or ""),
+            )
 
     for tc in final_tcalls:
         tname = str(getattr(tc, "name", "") or "")
@@ -836,7 +1053,12 @@ def run_discord_wake(
         total_ct += ct_f
         total_th += th_f
         return _finish_system_silence(
-            err_code_final, llm_called=True, pt=total_pt, ct=total_ct, th=total_th
+            err_code_final,
+            llm_called=True,
+            pt=total_pt,
+            ct=total_ct,
+            th=total_th,
+            finish_reason=str(getattr(pending_comp, "finish_reason", "") or ""),
         )
 
     # One-shot expecting-reply flag clears by default if wake carried a flag and model didn't explicitly keep it.
@@ -844,6 +1066,7 @@ def run_discord_wake(
         er = wake_payload["expecting_reply"]
         house_filter.apply_flag_action(channel_id, str(er.get("person_id") or ""), "clear", ts=ts)
 
+    final_err_code = None
     if not outcome:
         if dropped_reason:
             outcome = "dropped_stale"
@@ -855,6 +1078,7 @@ def run_discord_wake(
             outcome = "sleep"
         else:
             outcome = "system_silence"
+            final_err_code = "no_effective_outcome"
 
     pt_f, ct_f, th_f = _record_call_usage_and_telemetry(
         pending_comp,
@@ -867,6 +1091,7 @@ def run_discord_wake(
         reacted=reacted,
         round_index=pending_round,
         entity_slug=entity_slug,
+        error_code=final_err_code or "",
         stats_dir=stats_dir,
         switches_dir=switches_dir,
         logs_dir=logs_dir,
@@ -876,13 +1101,6 @@ def run_discord_wake(
     total_ct += ct_f
     total_th += th_f
 
-    # Read-provenance semantics:
-    # - metadata `wake_outcome.considered_message_ids` ALWAYS records the exact IDs loaded into
-    #   the wake prompt (after whole-line truncation), joined with `sent_message_ids`, `outcome`,
-    #   `channel_id`, and `wake_id`.
-    # - In room state (`house_filter.record_decision`), `waiting_silence` intentionally does NOT
-    #   mark those IDs considered so they remain unconsumed when more messages arrive, and
-    #   `system_silence` leaves unseen messages intact for recovery sweep.
     cap_res = house_filter.record_decision(
         channel_id=channel_id,
         reason=reason,
@@ -896,6 +1114,7 @@ def run_discord_wake(
         slot_id=slot_id,
         ts=ts,
     )
+    final_fr = str(getattr(pending_comp, "finish_reason", "") or "")
     metadata_log.write(
         "wake_outcome",
         wake_id=wake_id,
@@ -911,6 +1130,11 @@ def run_discord_wake(
         porch_summary_sha256_prefix=porch_summary.sha256_prefix if porch_summary is not None else "",
         reads_used=reads_used,
         dropped_reason=dropped_reason or None,
+        error_code=final_err_code,
+        finish_reason=final_fr,
+        completion_budget=completion_budget,
+        retried=retried,
+        salvaged_plain_text=salvaged_plain_text,
         system_silence=(outcome == "system_silence"),
         format_discord_adopted=fmt_adopted,
         usage_known=True,
@@ -936,5 +1160,10 @@ def run_discord_wake(
         porch_summary_version=porch_summary.version if porch_summary is not None else None,
         porch_summary_sha256_prefix=porch_summary.sha256_prefix if porch_summary is not None else "",
         reads_used=reads_used,
+        retried=retried,
+        salvaged_plain_text=salvaged_plain_text,
+        finish_reason=final_fr,
+        completion_budget=completion_budget,
+        error=final_err_code or "",
         extras={**extras, "cap_result": cap_res},
     )
