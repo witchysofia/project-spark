@@ -725,3 +725,45 @@ def test_read_provenance_considered_message_ids_all_outcomes(tmp_path: Path) -> 
     raw_jsonl = (tmp_path / "doorway.jsonl").read_text(encoding="utf-8")
     assert "SECRET_TEXT_" not in raw_jsonl
     assert "hi there" not in raw_jsonl
+
+
+def test_shelf_policy_allows_format_discord_when_on_disk(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from companion.memory.shelf import active_shelf_filenames
+    from companion.memory.shelf_policy import ShelfPolicyRow, validate_shelf_policy_for_entity
+
+    assert "format_discord.md" not in active_shelf_filenames(include_format=True)
+
+    sdir = tmp_path / "shelf"
+    sdir.mkdir()
+    for fname in ("charter.md", "stance.md", "voice_anchors.md", "tryouts.md", "emotions.md", "format_discord.md"):
+        (sdir / fname).write_text("ok", encoding="utf-8")
+
+    cfg = SimpleNamespace(format_shelf_enabled=False, tryouts_draft_enabled=True)
+    rows = {
+        ("alpha", "charter.md"): ShelfPolicyRow("alpha", "charter.md", "d", "erosion", "draft_approval"),
+        ("alpha", "stance.md"): ShelfPolicyRow("alpha", "stance.md", "d", "erosion", "draft_approval"),
+        ("alpha", "voice_anchors.md"): ShelfPolicyRow("alpha", "voice_anchors.md", "d", "erosion", "reverse_only"),
+        ("alpha", "tryouts.md"): ShelfPolicyRow("alpha", "tryouts.md", "d", "loud", "draft_approval"),
+        ("alpha", "emotions.md"): ShelfPolicyRow("alpha", "emotions.md", "d", "silent", "direct"),
+        ("alpha", "format_discord.md"): ShelfPolicyRow("alpha", "format_discord.md", "d", "loud", "draft_approval"),
+    }
+    assert (
+        validate_shelf_policy_for_entity(
+            entity_slug="alpha",
+            shelf_dir=sdir,
+            companion_cfg=cfg,
+            policy_table=rows,
+        )
+        == []
+    )
+    missing = dict(rows)
+    missing.pop(("alpha", "format_discord.md"))
+    errs = validate_shelf_policy_for_entity(
+        entity_slug="alpha",
+        shelf_dir=sdir,
+        companion_cfg=cfg,
+        policy_table=missing,
+    )
+    assert any("format_discord.md" in e for e in errs)

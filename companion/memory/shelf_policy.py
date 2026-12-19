@@ -39,6 +39,8 @@ from companion.memory.shelf import (
     resolve_shelf_dir,
 )
 
+FORMAT_DISCORD_SHELF_FILENAME = "format_discord.md"
+
 SHELF_POLICY_FILENAME = "shelf_policy.json"
 
 VALID_POLICY_MODES: frozenset[str] = frozenset(
@@ -261,6 +263,8 @@ def validate_shelf_policy_for_entity(
     allowed_policy_files = set(loaded_set)
     if CUE_INDEX_FILENAME in disk_md_files:
         allowed_policy_files.add(CUE_INDEX_FILENAME)
+    if FORMAT_DISCORD_SHELF_FILENAME in disk_md_files:
+        allowed_policy_files.add(FORMAT_DISCORD_SHELF_FILENAME)
 
     entity_rows = {
         fname: row for (e_key, fname), row in policy_table.items() if e_key == ent
