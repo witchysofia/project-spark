@@ -116,6 +116,7 @@ class ChannelPolicy:
     read_access_enabled: bool | None = None
     reaction_visibility_enabled: bool | None = None
     name_wake_enabled: bool | None = None
+    warm_chair_enabled: bool | None = None
 
 
 def _parse_channel_policies(raw: Any) -> dict[str, ChannelPolicy]:
@@ -141,6 +142,7 @@ def _parse_channel_policies(raw: Any) -> dict[str, ChannelPolicy]:
             read_access_enabled=_as_optional_bool(raw_pol.get("read_access_enabled")),
             reaction_visibility_enabled=_as_optional_bool(raw_pol.get("reaction_visibility_enabled")),
             name_wake_enabled=_as_optional_bool(raw_pol.get("name_wake_enabled")),
+            warm_chair_enabled=_as_optional_bool(raw_pol.get("warm_chair_enabled")),
         )
     return out
 
@@ -274,6 +276,11 @@ class DiscordDoorwayConfig:
     # Optional per-channel policy map (when non-empty, supersedes channel_whitelist_ids).
     channel_policies: dict[str, ChannelPolicy] = field(default_factory=dict)
 
+    # Warm Chair B (event-sleeping multi-room context, safe-off default).
+    warm_chair_enabled: bool = False
+    warm_chair_max_messages_per_room: int = 8
+    warm_chair_max_total_chars: int = 4000
+
     # Retention & rotation.
     log_max_bytes: int = 2 * 1024 * 1024
     log_rotations: int = 3
@@ -405,6 +412,13 @@ class DiscordDoorwayConfig:
         if pol is not None and pol.name_wake_enabled is not None:
             return bool(pol.name_wake_enabled)
         return bool(self.name_wake_enabled and cid and cid in self.name_wake_channel_ids)
+
+    def is_warm_chair_enabled_for(self, channel_id: str) -> bool:
+        cid = str(channel_id or "").strip()
+        pol = self.get_channel_policy(cid)
+        if pol is not None and pol.warm_chair_enabled is not None:
+            return bool(pol.warm_chair_enabled)
+        return bool(self.warm_chair_enabled)
 
     def effective_name_wake_names(self) -> tuple[str, ...]:
         if self.name_wake_names:
@@ -557,6 +571,9 @@ def load_discord_config(cfg_path: str | Path | None = None) -> DiscordDoorwayCon
         name_wake_channel_ids=_as_str_tuple(raw.get("name_wake_channel_ids")),
         name_wake_names=_as_str_tuple(raw.get("name_wake_names")),
         channel_policies=_parse_channel_policies(raw.get("channel_policies")),
+        warm_chair_enabled=bool(raw.get("warm_chair_enabled", False)),
+        warm_chair_max_messages_per_room=_clamp_int(raw.get("warm_chair_max_messages_per_room", 8), 8, 1, 25),
+        warm_chair_max_total_chars=_clamp_int(raw.get("warm_chair_max_total_chars", 4000), 4000, 500, 16000),
         log_max_bytes=_clamp_int(raw.get("log_max_bytes", 2 * 1024 * 1024), 2 * 1024 * 1024, 65536, 50 * 1024 * 1024),
         log_rotations=_clamp_int(raw.get("log_rotations", 3), 3, 1, 20),
         dedupe_max_ids_per_channel=_clamp_int(raw.get("dedupe_max_ids_per_channel", 500), 500, 50, 10000),

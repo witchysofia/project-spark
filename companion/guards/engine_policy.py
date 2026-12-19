@@ -206,6 +206,7 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
             "discord_read_shelf",
             "discord_read_memory",
             "discord_knock_seed",
+            "discord_read_own_actions",
         }
     ),
 }
@@ -225,6 +226,7 @@ _CONDITIONAL_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
             "discord_read_shelf",
             "discord_read_memory",
             "discord_knock_seed",
+            "discord_read_own_actions",
         }
     ),
     "permanence": frozenset(
