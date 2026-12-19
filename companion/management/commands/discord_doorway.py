@@ -26,6 +26,31 @@ from companion.entities import entity_context
 from companion.management.entity_command import EntityScopedCommandMixin
 
 
+def _try_control_get(cfg: Any, path: str) -> dict[str, Any] | None:
+    if not cfg.control_port or cfg.control_port <= 0:
+        return None
+    key = cfg.resolve_control_key()
+    if not key:
+        return None
+    url = f"http://{cfg.control_host}:{cfg.control_port}{path}"
+    try:
+        with httpx.Client(timeout=3.0) as client:
+            resp = client.get(url, headers={"X-Doorway-Control-Key": key})
+            if resp.status_code == 200:
+                return resp.json()
+    except Exception:
+        return None
+    return None
+
+
+def _last_gateway_status(dlog: DoorwayMetadataLog) -> tuple[bool | None, str]:
+    rows = dlog.tail(limit=200)
+    for row in reversed(rows):
+        if row.get("event") == "gateway_status":
+            return bool(row.get("connected")), str(row.get("ts_utc") or "")
+    return None, ""
+
+
 def _try_control_post(cfg: Any, path: str, body: dict[str, Any]) -> dict[str, Any] | None:
     if not cfg.control_port or cfg.control_port <= 0:
         return None
@@ -103,14 +128,37 @@ class Command(EntityScopedCommandMixin, BaseCommand):
                 actor = str(options.get("actor") or "sofia").strip()
 
                 if subcmd in ("status", "health"):
-                    daemon = DiscordDoorwayDaemon(cfg, data_dir=ddir, cfg_path=cfg_path)
-                    try:
-                        snap = daemon.health_snapshot()
+                    live = _try_control_get(cfg, "/health")
+                    if isinstance(live, dict):
+                        live["entity"] = slug
+                        live.setdefault("health_source", "live_daemon")
+                        live.setdefault("connected_known", True)
+                        self.stdout.write(json.dumps(live, indent=2))
+                    else:
+                        daemon = DiscordDoorwayDaemon(cfg, data_dir=ddir, cfg_path=cfg_path)
+                        try:
+                            snap = daemon.health_snapshot()
+                        finally:
+                            if daemon.queue is not None:
+                                daemon.queue.close()
+                        last_conn, last_conn_ts = _last_gateway_status(dlog)
                         snap["entity"] = slug
+                        snap["health_source"] = "disk_snapshot"
+                        snap["connected_known"] = False
+                        snap["last_logged_gateway_connected"] = last_conn
+                        snap["last_logged_gateway_status_utc"] = last_conn_ts
+                        if int(cfg.control_port or 0) <= 0:
+                            snap["health_note"] = (
+                                "control_port=0: standalone daemon runs in a separate process, so CLI status "
+                                "reads disk state only (connected=false here does not mean the running daemon "
+                                "is disconnected). Check last_logged_gateway_connected or configure control_port."
+                            )
+                        else:
+                            snap["health_note"] = (
+                                f"control API on {cfg.control_host}:{cfg.control_port} unreachable; "
+                                "showing disk state only."
+                            )
                         self.stdout.write(json.dumps(snap, indent=2))
-                    finally:
-                        if daemon.queue is not None:
-                            daemon.queue.close()
                 elif subcmd == "validate":
                     problems = validate_discord_config(cfg, require_token=True)
                     self.stdout.write(
