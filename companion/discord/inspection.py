@@ -164,6 +164,15 @@ def build_resident_inspection_packet(
 - `config/model_rates.json` (dynamic spend lookup; unpriced calls reported honestly as unknown, never `$0.00`)
 - Inspect anytime via: `.\\.venv\\Scripts\\python.exe manage.py discord_doorway --entity {resident_slug} usage`
 
+### Room Visibility & Per-Channel Policy Status
+- **Visible != open:** resident Discord visibility is wider than the daemon whitelist. A channel is closed unless explicitly listed in `channel_policies` (or legacy `channel_whitelist_ids` when `channel_policies` is empty).
+- **Keeper role:** removed from resident bot accounts (verified).
+- **`#family-porch` (`1583886586372948049`):** active (`kind=family`, `author_mode=allowlist`, Sofia/Mochi/Azoth/Morgana only).
+- **`#residents` (`1583175149639696488`):** trial approved narrowly once conditions stated (`kind=residents`, `author_mode=role`: Resident/Keeper roles only; **not enabled yet**).
+- **`#humans` (`1583175151992963292`):** **listen-only** only (`kind=humans`, `author_mode=role`: Human/Keeper roles; `listen_only=true`; **not enabled yet**).
+- **`#general`:** **NOT enabled** (Commons later, Performance last).
+- **Configured `channel_policies`:** `{list(cfg.channel_policies.keys()) or ['(none — using legacy channel_whitelist_ids)']}`
+
 ## 3. Closed Toolset (`engine='discord_doorway'`)
 
 `{", ".join(tools_sorted)}`

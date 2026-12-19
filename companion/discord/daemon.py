@@ -256,6 +256,10 @@ class DiscordDoorwayDaemon:
                     user_id=rx.user_id,
                     emoji=rx.emoji,
                     to_own_message=bool(res.get("to_own_message")),
+                    author_mode=res.get("author_mode"),
+                    author_allowed=res.get("author_allowed"),
+                    listen_only=res.get("listen_only"),
+                    channel_kind=res.get("channel_kind"),
                     result_reason=res.get("reason"),
                 )
             return
@@ -286,6 +290,10 @@ class DiscordDoorwayDaemon:
                     "event_filtered",
                     channel_id=ev.channel_id,
                     reason=result.get("reason"),
+                    author_mode=result.get("author_mode"),
+                    author_allowed=result.get("author_allowed"),
+                    listen_only=result.get("listen_only"),
+                    channel_kind=result.get("channel_kind"),
                     system_silence=bool(result.get("system_silence")),
                 )
             self.filter.save_state(self.state_path)

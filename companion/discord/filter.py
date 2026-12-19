@@ -96,6 +96,7 @@ class DiscordEvent:
     edited_timestamp: str | None = None
     timestamp: str | None = None
     ts: float = field(default_factory=time.time)
+    author_role_ids: tuple[str, ...] = ()
 
 
 @dataclass
@@ -149,6 +150,7 @@ class ReactionEvent:
     is_dm: bool = False
     timestamp: str = ""
     ts: float = field(default_factory=time.time)
+    member_role_ids: tuple[str, ...] = ()
 
 
 _QUOTE_LINE_RE = re.compile(r"^\s*>")
@@ -228,6 +230,9 @@ def normalize_discord_reaction(
         user_display_name=display_name[:64],
         is_dm=is_dm,
         timestamp=str(payload.get("timestamp") or ""),
+        member_role_ids=tuple(
+            str(r).strip() for r in (member.get("roles") or []) if str(r).strip()
+        ),
     )
 
 
@@ -346,6 +351,9 @@ def normalize_discord_message(
         is_dm=is_dm,
         edited_timestamp=payload.get("edited_timestamp"),
         timestamp=payload.get("timestamp"),
+        author_role_ids=tuple(
+            str(r).strip() for r in (member.get("roles") or []) if str(r).strip()
+        ),
     )
 
 
@@ -456,24 +464,74 @@ class HouseFilter:
             return True, ""
         if not event.guild_id or event.guild_id not in self.config.guild_whitelist_ids:
             return False, "guild_not_whitelisted"
-        if event.channel_id not in self.config.channel_whitelist_ids:
+        if not self.config.is_channel_allowed(event.channel_id):
             return False, "channel_not_whitelisted"
         return True, ""
 
     def is_channel_whitelisted(self, channel_id: str, *, is_dm: bool = False) -> bool:
         if is_dm:
             return self.config.dm_enabled and channel_id in set((self.config.dm_channels or {}).values())
-        return channel_id in self.config.channel_whitelist_ids
+        return self.config.is_channel_allowed(channel_id)
+
+    def check_author_policy(
+        self,
+        channel_id: str,
+        author_id: str,
+        author_role_ids: tuple[str, ...] = (),
+        *,
+        is_dm: bool = False,
+    ) -> tuple[bool, str, str]:
+        """Evaluate per-channel author policy. Returns `(allowed, reason, author_mode)`.
+
+        - `author_blocklist_ids` ALWAYS wins.
+        - DMs stay strictly on Sofia-only `dm_whitelist_user_ids`.
+        - When `channel_policies` is non-empty, unknown channels fail closed.
+        - `author_mode='role'` fails closed on missing roles EXCEPT explicit `sofia_user_ids`
+          or `resident_bot_user_ids`.
+        """
+        cfg = self.config
+        if author_id in cfg.author_blocklist_ids:
+            pol = cfg.get_channel_policy(channel_id) if not is_dm else None
+            return False, "author_blocked", (pol.author_mode if pol is not None else "blocklist")
+        if is_dm:
+            if not cfg.dm_enabled:
+                return False, "dm_disabled", "dm_allowlist"
+            if author_id not in cfg.dm_whitelist_user_ids:
+                return False, "dm_not_whitelisted", "dm_allowlist"
+            return True, "", "dm_allowlist"
+        if cfg.channel_policies:
+            pol = cfg.get_channel_policy(channel_id)
+            if pol is None:
+                return False, "channel_not_in_policies", "unknown"
+            if pol.author_mode == "allowlist":
+                if author_id in pol.author_allowlist_ids:
+                    return True, "", "allowlist"
+                return False, "author_not_allowlisted", "allowlist"
+            if pol.author_mode == "role":
+                role_set = {str(r).strip() for r in (author_role_ids or ()) if str(r).strip()}
+                if not role_set:
+                    if author_id in cfg.sofia_user_ids or author_id in cfg.resident_bot_user_ids:
+                        return True, "", "role"
+                    return False, "author_roles_missing", "role"
+                allowed_roles = set(pol.author_role_ids)
+                if role_set & allowed_roles:
+                    return True, "", "role"
+                return False, "author_role_not_allowed", "role"
+            return False, "invalid_author_mode", pol.author_mode
+        # Backward compat when channel_policies absent: global author_allowlist_ids.
+        if cfg.author_allowlist_ids and author_id not in cfg.author_allowlist_ids:
+            return False, "author_not_allowlisted", "global_allowlist"
+        return True, "", "global_allowlist"
 
     # --- Room context cache (note on door) ---------------------------------
 
     def _context_allowed(self, channel_id: str) -> bool:
-        if channel_id in self.config.channel_whitelist_ids:
+        if self.config.is_channel_allowed(channel_id):
             return True
         if self.config.dm_enabled and channel_id in set((self.config.dm_channels or {}).values()):
             return True
         for known_id, ctx in self.channel_contexts.items():
-            if ctx.parent_id == channel_id and known_id in self.config.channel_whitelist_ids:
+            if ctx.parent_id == channel_id and self.config.is_channel_allowed(known_id):
                 return True
         return False
 
@@ -565,8 +623,9 @@ class HouseFilter:
                     self.guild_names[gid] = str(g["name"])[:200]
 
     def room_kind(self, channel_id: str, *, is_dm: bool = False) -> str:
-        if channel_id in self.config.room_kinds:
-            return self.config.room_kinds[channel_id]
+        pol_kind = self.config.channel_kind_for(channel_id)
+        if pol_kind:
+            return pol_kind
         if is_dm:
             return "dm"
         ctx = self.channel_contexts.get(channel_id)
@@ -798,13 +857,25 @@ class HouseFilter:
             self._bump_drop(deny_reason)
             return {"wake": False, "reason": deny_reason}
 
-        # Gate 3: author allowlist / blocklist
-        if event.author_id in cfg.author_blocklist_ids:
-            self._bump_drop("author_blocked")
-            return {"wake": False, "reason": "author_blocked"}
-        if cfg.author_allowlist_ids and event.author_id not in cfg.author_allowlist_ids:
-            self._bump_drop("author_not_allowlisted")
-            return {"wake": False, "reason": "author_not_allowlisted"}
+        # Gate 3: per-channel author allowlist / role policy (blocklist ALWAYS wins)
+        ch_kind = self.room_kind(event.channel_id, is_dm=event.is_dm)
+        listen_only = self.config.is_listen_only_for(event.channel_id)
+        auth_ok, auth_reason, auth_mode = self.check_author_policy(
+            event.channel_id,
+            event.author_id,
+            event.author_role_ids,
+            is_dm=event.is_dm,
+        )
+        if not auth_ok:
+            self._bump_drop(auth_reason)
+            return {
+                "wake": False,
+                "reason": auth_reason,
+                "author_mode": auth_mode,
+                "author_allowed": False,
+                "listen_only": listen_only,
+                "channel_kind": ch_kind,
+            }
 
         room = self.room(event.channel_id)
 
@@ -995,12 +1066,22 @@ class HouseFilter:
         if not allowed:
             self._bump_drop(deny)
             return {"wake": False, "reason": deny}
-        if rx.user_id in cfg.author_blocklist_ids:
-            self._bump_drop("author_blocked")
-            return {"wake": False, "reason": "author_blocked"}
-        if cfg.author_allowlist_ids and rx.user_id not in cfg.author_allowlist_ids:
-            self._bump_drop("author_not_allowlisted")
-            return {"wake": False, "reason": "author_not_allowlisted"}
+        auth_ok, auth_reason, auth_mode = self.check_author_policy(
+            rx.channel_id,
+            rx.user_id,
+            rx.member_role_ids,
+            is_dm=rx.is_dm,
+        )
+        if not auth_ok:
+            self._bump_drop(auth_reason)
+            return {
+                "wake": False,
+                "reason": auth_reason,
+                "author_mode": auth_mode,
+                "author_allowed": False,
+                "listen_only": self.config.is_listen_only_for(rx.channel_id),
+                "channel_kind": self.room_kind(rx.channel_id, is_dm=rx.is_dm),
+            }
         if rx.user_id == cfg.bot_user_id and cfg.bot_user_id:
             self._bump_drop("self_reaction")
             return {"wake": False, "reason": "self_reaction"}
@@ -1135,7 +1216,7 @@ class HouseFilter:
                     continue
                 if stamp < room.sleep_until or self.is_deliberate_sleeping(stamp):
                     continue
-                if cid not in self.config.channel_whitelist_ids:
+                if cid not in self.config.channel_whitelist_ids and not self.config.is_channel_allowed(cid):
                     continue
                 if not self._ambient_pacing_allows(room, stamp):
                     continue
@@ -1196,11 +1277,22 @@ class HouseFilter:
             limit = self.config.context_max_messages
         recent_rx = list(room.pending_reactions)
         room.pending_reactions = []
+        pol = self.config.get_channel_policy(event.channel_id)
+        if event.is_dm:
+            amode = "dm_allowlist"
+        elif pol is not None:
+            amode = pol.author_mode
+        else:
+            amode = "global_allowlist"
         payload: dict[str, Any] = {
             "reason": reason,
             "channel_id": event.channel_id,
             "guild_id": event.guild_id,
             "is_dm": event.is_dm,
+            "listen_only": self.config.is_listen_only_for(event.channel_id),
+            "channel_kind": self.room_kind(event.channel_id, is_dm=event.is_dm),
+            "author_mode": amode,
+            "author_allowed": True,
             "wake_created_at": stamp,
             "trigger": asdict(event),
             "context": room.history[-limit:],
@@ -1237,10 +1329,12 @@ class HouseFilter:
         wake_cid = str(wake_payload.get("channel_id") or "")
         if not target_channel_id or target_channel_id != wake_cid:
             return False, "channel_mismatch"
-        # 3. Still whitelisted
+        # 3. Still whitelisted & NOT listen_only
         is_dm = bool(wake_payload.get("is_dm"))
-        if not is_dm and wake_cid not in self.config.channel_whitelist_ids:
+        if not is_dm and not self.config.is_channel_allowed(wake_cid):
             return False, "channel_not_whitelisted"
+        if not is_dm and self.config.is_listen_only_for(wake_cid):
+            return False, "listen_only"
         if is_dm and not self.config.dm_enabled:
             return False, "dm_disabled"
         # 4. Snapshot/ambient slot currency

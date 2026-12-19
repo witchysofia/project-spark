@@ -87,69 +87,79 @@ def build_discord_tool_schemas(
     channel_id: str = "",
     include_read_tools: bool = True,
 ) -> list[dict[str, Any]]:
-    schemas: list[dict[str, Any]] = [
-        {
-            "name": "discord_speak",
-            "description": (
-                f"Send 1 to {cfg.max_speaks_per_wake} short Discord message(s) as yourself. "
-                "Do NOT include `<shadow>`, `<emotion>`, `<turn_open>`, `<turn_close>`, or `opened:`."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "messages": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "minItems": 1,
-                        "maxItems": cfg.max_speaks_per_wake,
-                    },
-                    "reply_to_message_id": {"type": "string"},
-                    "ping_user_ids": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "Only honored if allow_mentions_outbound is true.",
-                    },
-                    "internal_summary": {
-                        "type": "string",
-                        "description": "Optional short metadata summary (never sent to Discord).",
-                    },
-                },
-                "required": ["messages"],
-            },
-        },
-        {
-            "name": "discord_react",
-            "description": (
-                f"Add 1 to {cfg.max_reactions_per_wake} emoji reaction(s) to messages in this channel. "
-                "Valid as a complete turn with or without text."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "reactions": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": cfg.max_reactions_per_wake,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "message_id": {"type": "string"},
-                                "emoji": {"type": "string"},
-                            },
-                            "required": ["message_id", "emoji"],
+    listen_only = bool(channel_id and cfg.is_listen_only_for(channel_id))
+    react_allowed = (not listen_only) or bool(channel_id and cfg.is_reaction_visibility_enabled_for(channel_id))
+    schemas: list[dict[str, Any]] = []
+    if not listen_only:
+        schemas.append(
+            {
+                "name": "discord_speak",
+                "description": (
+                    f"Send 1 to {cfg.max_speaks_per_wake} short Discord message(s) as yourself. "
+                    "Do NOT include `<shadow>`, `<emotion>`, `<turn_open>`, `<turn_close>`, or `opened:`."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "messages": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "minItems": 1,
+                            "maxItems": cfg.max_speaks_per_wake,
+                        },
+                        "reply_to_message_id": {"type": "string"},
+                        "ping_user_ids": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Only honored if allow_mentions_outbound is true.",
+                        },
+                        "internal_summary": {
+                            "type": "string",
+                            "description": "Optional short metadata summary (never sent to Discord).",
                         },
                     },
-                    "silence_kind": {
-                        "type": "string",
-                        "enum": sorted(RESIDENT_DISCORD_SILENCE_KINDS),
-                        "description": "Optional silence kind when reacting without speaking (defaults to completion_silence).",
-                    },
+                    "required": ["messages"],
                 },
-                "required": ["reactions"],
-            },
-        },
-        {
-            "name": "discord_silence",
+            }
+        )
+    if react_allowed:
+        schemas.append(
+            {
+                "name": "discord_react",
+                "description": (
+                    f"Add 1 to {cfg.max_reactions_per_wake} emoji reaction(s) to messages in this channel. "
+                    "Valid as a complete turn with or without text."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "reactions": {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": cfg.max_reactions_per_wake,
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "message_id": {"type": "string"},
+                                    "emoji": {"type": "string"},
+                                },
+                                "required": ["message_id", "emoji"],
+                            },
+                        },
+                        "silence_kind": {
+                            "type": "string",
+                            "enum": sorted(RESIDENT_DISCORD_SILENCE_KINDS),
+                            "description": "Optional silence kind when reacting without speaking (defaults to completion_silence).",
+                        },
+                    },
+                    "required": ["reactions"],
+                },
+            }
+        )
+    schemas.extend(
+        [
+            {
+                "name": "discord_silence",
             "description": (
                 "End this wake silently (no speech owed). "
                 "Choose waiting_silence (expecting more), completion_silence (landed, nothing owed), "
@@ -204,8 +214,9 @@ def build_discord_tool_schemas(
                 "required": ["action", "person_id"],
             },
         },
-    ]
-    if cfg.allow_edit_own:
+        ]
+    )
+    if cfg.allow_edit_own and not listen_only:
         schemas.append(
             {
                 "name": "discord_edit_own",
@@ -224,7 +235,7 @@ def build_discord_tool_schemas(
                 },
             }
         )
-    if channel_id and cfg.is_porch_summary_enabled_for(channel_id):
+    if channel_id and not listen_only and cfg.is_porch_summary_enabled_for(channel_id):
         schemas.append(
             {
                 "name": "discord_propose_porch_summary",
@@ -401,6 +412,21 @@ def run_discord_wake(
     is_dm = bool(wake_payload.get("is_dm"))
     trigger_author_id = str((wake_payload.get("trigger") or {}).get("author_id") or "")
     wake_id = str(wake_payload.get("wake_id") or "")
+    listen_only = bool(wake_payload.get("listen_only") or cfg.is_listen_only_for(channel_id))
+    channel_kind = str(wake_payload.get("channel_kind") or house_filter.room_kind(channel_id, is_dm=is_dm))
+    author_mode = str(
+        wake_payload.get("author_mode")
+        or (
+            "dm_allowlist"
+            if is_dm
+            else (
+                cfg.get_channel_policy(channel_id).author_mode
+                if cfg.get_channel_policy(channel_id) is not None
+                else "global_allowlist"
+            )
+        )
+    )
+    author_allowed = bool(wake_payload.get("author_allowed", True))
     # Populated strictly with the message IDs actually kept inside the wake prompt
     # after context_max_messages and context_max_chars whole-line truncation.
     loaded_message_ids: list[str] = []
@@ -458,6 +484,10 @@ def run_discord_wake(
             format_discord_adopted=fmt_adopted,
             system_silence=True,
             error_code=clean_err,
+            author_mode=author_mode,
+            author_allowed=author_allowed,
+            listen_only=listen_only,
+            channel_kind=channel_kind,
             finish_reason=fr,
             completion_budget=completion_budget,
             retried=retried,
@@ -787,12 +817,16 @@ def run_discord_wake(
     if not final_tcalls:
         no_call_err = "exhausted_read_rounds_no_outcome" if exhausted_reads else "no_outcome_tool_call"
         if cfg.salvage_plain_text_enabled:
-            cand_text = str(getattr(pending_comp, "content", "") or "").strip()
+            if listen_only:
+                err_code_final = "listen_only"
+            cand_text = "" if listen_only else str(getattr(pending_comp, "content", "") or "").strip()
             cand_fr = str(getattr(pending_comp, "finish_reason", "") or "")
-            if not cand_text and initial_comp is not None and initial_comp is not pending_comp:
+            if not listen_only and not cand_text and initial_comp is not None and initial_comp is not pending_comp:
                 cand_text = str(getattr(initial_comp, "content", "") or "").strip()
                 cand_fr = str(getattr(initial_comp, "finish_reason", "") or "")
-            if cand_text:
+            if listen_only:
+                pass
+            elif cand_text:
                 safe, scrubbed, refuse_reason = _check_salvage_text_safety(
                     cand_text, finish_reason=cand_fr
                 )
@@ -869,6 +903,10 @@ def run_discord_wake(
         args = dict(getattr(tc, "arguments", {}) or {})
 
         if tname == "discord_speak":
+            if listen_only:
+                dropped_reason = "listen_only"
+                err_code_final = "listen_only"
+                continue
             allowed, deny_reason = house_filter.verify_send_allowed(
                 wake_payload, target_channel_id=channel_id, ts=ts
             )
@@ -1131,6 +1169,10 @@ def run_discord_wake(
         reads_used=reads_used,
         dropped_reason=dropped_reason or None,
         error_code=final_err_code,
+        author_mode=author_mode,
+        author_allowed=author_allowed,
+        listen_only=listen_only,
+        channel_kind=channel_kind,
         finish_reason=final_fr,
         completion_budget=completion_budget,
         retried=retried,
