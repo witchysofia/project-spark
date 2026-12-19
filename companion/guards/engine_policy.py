@@ -109,6 +109,8 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
             "read_suggestions",
             "mailbox_list",
             "mailbox_open_letter",
+            "read_discord_room",
+            "list_discord_proposals",
         }
     ),
     "diary": frozenset({"read_diary", "load_block", "search_archive"}),
@@ -207,6 +209,8 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
             "discord_read_memory",
             "discord_knock_seed",
             "discord_read_own_actions",
+            "discord_propose_memory",
+            "discord_list_proposals",
         }
     ),
 }
@@ -214,7 +218,9 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
 # Permanence conditionally mounts web_search/fetch_webpage and browser_*
 # based on config/web_search.json and config/browser.json.
 _CONDITIONAL_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
-    "self_reflection": frozenset({"mailbox_list", "mailbox_open_letter"}),
+    "self_reflection": frozenset(
+        {"mailbox_list", "mailbox_open_letter", "read_discord_room", "list_discord_proposals"}
+    ),
     "reach_out": frozenset({"store_read", "store_write"}),
     "mailbox": frozenset({"mailbox_enable_outbound_mode"}),
     "discord_doorway": frozenset(
@@ -227,6 +233,8 @@ _CONDITIONAL_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
             "discord_read_memory",
             "discord_knock_seed",
             "discord_read_own_actions",
+            "discord_propose_memory",
+            "discord_list_proposals",
         }
     ),
     "permanence": frozenset(
@@ -278,6 +286,7 @@ ALLOWED_WRITE_SINKS: dict[str, frozenset[str]] = {
             "flagged_change_response",
             "denied_draft_response",
             "reach_out",
+            "discord_proposal_audit",
         }
     ),
     "diary": frozenset({"diary"}),
@@ -314,7 +323,14 @@ ALLOWED_WRITE_SINKS: dict[str, frozenset[str]] = {
         }
     ),
     "audit_probe": frozenset({"audit_sqlite"}),
-    "discord_doorway": frozenset({"discord_doorway_state", "discord_porch_summary_proposal", "discord_knock_seed"}),
+    "discord_doorway": frozenset(
+        {
+            "discord_doorway_state",
+            "discord_porch_summary_proposal",
+            "discord_knock_seed",
+            "discord_memory_proposal",
+        }
+    ),
 }
 
 _VALID_THREAD_RESOLUTIONS: frozenset[str] = frozenset({"resolved", "dead", "superseded"})
@@ -700,6 +716,8 @@ def validate_write_sink_payload(
         "discord_doorway_state",
         "discord_porch_summary_proposal",
         "discord_knock_seed",
+        "discord_memory_proposal",
+        "discord_proposal_audit",
     ):
         if not payload:
             return False, f"{clean_sink} requires a non-empty payload object"

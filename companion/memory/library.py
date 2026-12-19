@@ -115,6 +115,8 @@ class Claim:
     clip_window: dict[str, Any] | None = None
     question_asked: str | None = None
     watch_thoughts: tuple[dict[str, Any], ...] = ()
+    # Optional structured provenance (e.g., Discord memory proposal audit link).
+    provenance: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         if self.entry_schema == "belief":
@@ -132,6 +134,8 @@ class Claim:
                 data["topic"] = self.topic
             if self.source_refs:
                 data["source_refs"] = list(self.source_refs)
+            if self.provenance:
+                data["provenance"] = dict(self.provenance)
             if self.correction is not None:
                 data["correction"] = self.correction.to_dict()
             return data
@@ -270,6 +274,8 @@ class Claim:
             data["trigger_type"] = self.trigger_type
         if self.behavioral_triggers:
             data["behavioral_triggers"] = list(self.behavioral_triggers)
+        if self.provenance:
+            data["provenance"] = dict(self.provenance)
         if self.correction is not None:
             data["correction"] = self.correction.to_dict()
         return data
@@ -600,6 +606,7 @@ def parse_library_block(
                     reaffirmed_on=tuple(reaffirmed_dates),
                     commits_to=commits_to.strip(),
                     abandonment_condition=abandonment_condition.strip(),
+                    provenance=(dict(item["provenance"]) if isinstance(item.get("provenance"), dict) else None),
                 )
             )
             continue
@@ -1074,6 +1081,7 @@ def parse_library_block(
                 supersedes_position_id=supersedes_pos_val,
                 trigger_type=trigger_type_val,
                 behavioral_triggers=btriggers_val,
+                provenance=(dict(item["provenance"]) if isinstance(item.get("provenance"), dict) else None),
             )
         )
 
