@@ -21,7 +21,15 @@ from companion.discord.config import (
 )
 from companion.discord.daemon import DiscordDoorwayDaemon
 from companion.discord.inspection import build_resident_inspection_packet
+from companion.discord.porch_summary import (
+    approve_porch_summary_proposal,
+    list_porch_summary_proposals,
+    load_porch_summary,
+    reject_porch_summary_proposal,
+    write_approved_porch_summary,
+)
 from companion.discord.state import DoorwayMetadataLog, resolve_discord_data_dir
+from companion.discord.usage import build_discord_usage_summary
 from companion.entities import entity_context
 from companion.management.entity_command import EntityScopedCommandMixin
 
@@ -114,6 +122,25 @@ class Command(EntityScopedCommandMixin, BaseCommand):
 
         p_ip = sub.add_parser("inspection-packet", help="Generate Resident Inspection Packet Markdown.")
         p_ip.add_argument("--out", default="", help="Optional output file path.")
+
+        sub.add_parser("usage", help="Show Discord tokens, spend, budget remaining, and last wake usage.")
+
+        p_ps = sub.add_parser("porch-switch", help="Enable/disable separate porch summary or read-access switch per channel.")
+        p_ps.add_argument("switch_kind", choices=["summary", "read"])
+        p_ps.add_argument("switch_action", choices=["enable", "disable"])
+        p_ps.add_argument("--channel", required=True)
+        p_ps.add_argument("--actor", default="sofia")
+        p_ps.add_argument("--resident-approved", action="store_true")
+
+        p_sum = sub.add_parser("summary", help="View, edit (approved), or resolve proposals for per-channel porch summary.")
+        p_sum.add_argument("summary_action", choices=["view", "set", "proposals", "approve", "reject"])
+        p_sum.add_argument("--channel", required=True)
+        p_sum.add_argument("--file", default="")
+        p_sum.add_argument("--proposal-id", default="")
+        p_sum.add_argument("--note", default="")
+        p_sum.add_argument("--reason", default="")
+        p_sum.add_argument("--actor", default="sofia")
+        p_sum.add_argument("--resident-approved", action="store_true")
 
     def handle(self, *args: Any, **options: Any) -> None:
         targets = self.resolve_entity_targets(options)
@@ -285,6 +312,121 @@ class Command(EntityScopedCommandMixin, BaseCommand):
                 elif subcmd == "logs":
                     rows = dlog.tail(limit=int(options["tail"]))
                     self.stdout.write(json.dumps({"entity": slug, "logs": rows}, indent=2))
+                elif subcmd == "usage":
+                    data_dir = get_data_dir()
+                    summary = build_discord_usage_summary(
+                        stats_dir=data_dir / "stats",
+                        switches_dir=data_dir / "switches",
+                    )
+                    summary["entity"] = slug
+                    self.stdout.write(json.dumps(summary, indent=2))
+                elif subcmd == "porch-switch":
+                    kind = str(options["switch_kind"])
+                    action = str(options["switch_action"])
+                    cid = str(options["channel"]).strip()
+                    if not cid:
+                        raise CommandError("--channel is required")
+                    flag_key = "porch_summary_enabled" if kind == "summary" else "porch_read_access_enabled"
+                    list_key = "porch_summary_channel_ids" if kind == "summary" else "porch_read_access_channel_ids"
+                    cur_list = list(getattr(cfg, list_key))
+                    if action == "enable":
+                        if not options.get("resident_approved"):
+                            raise CommandError(
+                                f"Refusing to enable porch {kind} switch without --resident-approved."
+                            )
+                        if cid not in cfg.channel_whitelist_ids:
+                            raise CommandError(
+                                f"Channel {cid} is not in channel_whitelist_ids for '{slug}'."
+                            )
+                        if cid not in cur_list:
+                            cur_list.append(cid)
+                        updates = {flag_key: True, list_key: cur_list}
+                    else:
+                        cur_list = [c for c in cur_list if c != cid]
+                        updates = {flag_key: bool(cur_list), list_key: cur_list}
+                    save_discord_config_updates(updates, cfg_path=cfg_path)
+                    dlog.write(
+                        "admin_porch_switch",
+                        actor=actor,
+                        entity=slug,
+                        switch_kind=kind,
+                        switch_action=action,
+                        channel_id=cid,
+                        enabled=bool(updates[flag_key]),
+                    )
+                    self.stdout.write(json.dumps({"entity": slug, "updated": updates}, indent=2))
+                elif subcmd == "summary":
+                    act = str(options["summary_action"])
+                    cid = str(options["channel"]).strip()
+                    if act == "view":
+                        rec = load_porch_summary(cid, discord_dir=ddir)
+                        if rec is None:
+                            self.stdout.write(json.dumps({"entity": slug, "channel_id": cid, "present": False}, indent=2))
+                        else:
+                            self.stdout.write(
+                                json.dumps(
+                                    {
+                                        "entity": slug,
+                                        "present": True,
+                                        "channel_id": rec.channel_id,
+                                        "version": rec.version,
+                                        "sha256": rec.sha256,
+                                        "sha256_prefix": rec.sha256_prefix,
+                                        "updated_at_utc": rec.updated_at_utc,
+                                        "updated_by": rec.updated_by,
+                                        "note": rec.note,
+                                        "content": rec.content,
+                                    },
+                                    indent=2,
+                                )
+                            )
+                    elif act == "set":
+                        if not options.get("resident_approved"):
+                            raise CommandError(
+                                "Refusing to overwrite porch summary without --resident-approved."
+                            )
+                        fpath = str(options.get("file") or "").strip()
+                        if not fpath:
+                            raise CommandError("--file is required for summary set")
+                        text = Path(fpath).read_text(encoding="utf-8")
+                        rec = write_approved_porch_summary(
+                            cid,
+                            text,
+                            actor=actor,
+                            note=str(options.get("note") or ""),
+                            discord_dir=ddir,
+                            metadata_log=dlog,
+                        )
+                        self.stdout.write(
+                            json.dumps(
+                                {
+                                    "entity": slug,
+                                    "channel_id": rec.channel_id,
+                                    "version": rec.version,
+                                    "sha256_prefix": rec.sha256_prefix,
+                                    "updated_by": rec.updated_by,
+                                },
+                                indent=2,
+                            )
+                        )
+                    elif act == "proposals":
+                        rows = list_porch_summary_proposals(cid, discord_dir=ddir, status="pending")
+                        self.stdout.write(json.dumps({"entity": slug, "channel_id": cid, "proposals": rows}, indent=2))
+                    elif act == "approve":
+                        pid = str(options.get("proposal_id") or "").strip()
+                        res = approve_porch_summary_proposal(cid, pid, actor=actor, discord_dir=ddir, metadata_log=dlog)
+                        self.stdout.write(json.dumps({"entity": slug, **res}, indent=2))
+                    elif act == "reject":
+                        pid = str(options.get("proposal_id") or "").strip()
+                        res = reject_porch_summary_proposal(
+                            cid,
+                            pid,
+                            actor=actor,
+                            reason=str(options.get("reason") or ""),
+                            discord_dir=ddir,
+                            metadata_log=dlog,
+                        )
+                        self.stdout.write(json.dumps({"entity": slug, **res}, indent=2))
                 elif subcmd == "inspection-packet":
                     try:
                         name = load_companion_config().effective_name

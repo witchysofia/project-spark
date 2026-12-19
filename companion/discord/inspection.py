@@ -8,6 +8,7 @@ from pathlib import Path
 from companion.config import get_base_dir
 from companion.discord.config import DiscordDoorwayConfig
 from companion.discord.context import build_discord_wake_user_message
+from companion.discord.read_access import EXCLUDED_PORCH_READ_SURFACES
 from companion.guards.engine_policy import ALLOWED_TOOLS, ALLOWED_WRITE_SINKS
 from companion.guards.workload_budgets import WORKLOAD_BUDGETS
 
@@ -100,6 +101,9 @@ def build_resident_inspection_packet(
                     "900000000000000001",
                     "900000000000000002",
                 ],
+                "porch_summary_version": 1,
+                "porch_summary_sha256_prefix": "example01234",
+                "reads_used": 0,
                 "system_silence": False,
             },
             sort_keys=True,
@@ -142,7 +146,23 @@ def build_resident_inspection_packet(
 - **Proactive knock-first:** `{cfg.proactive_enabled}` (off by default)
 - **Hallway indexing:** `{cfg.hallway_indexing_enabled}` (off by default)
 - **Edit own (`discord_edit_own`):** `{cfg.allow_edit_own}` (off by default)
+- **Porch summary switch (separate):** `enabled={cfg.porch_summary_enabled}`, channels=`{list(cfg.porch_summary_channel_ids)}`
+- **Porch read-only access switch (separate):** `enabled={cfg.porch_read_access_enabled}`, channels=`{list(cfg.porch_read_access_channel_ids)}`, max_calls/wake=`{cfg.porch_read_max_calls_per_wake}`
+- **Allowed read-only shelf files:** `{list(cfg.porch_read_shelf_files)}`
+- **Allowed read-only memory blocks:** `{list(cfg.porch_read_library_blocks)}`
 - **`format_discord.md` adopted:** `{format_discord_adopted}`
+
+### Excluded Read Surfaces (Hard-Denied from Discord)
+{chr(10).join(f"- {item}" for item in EXCLUDED_PORCH_READ_SURFACES)}
+
+### Proposed `format_discord.md` Line for Read Access (NOT silently installed)
+> "Use read access for continuity; do not recite shelf contents at the porch table."
+
+### Usage & Spending Ledger
+- `data/stats/workload_budgets.json` (`discord_doorway` daily/monthly caps)
+- `data/stats/cache_telemetry.jsonl` (`operation="discord_doorway"`, `surface="discord"`, per-round tokens, zero prose)
+- `config/model_rates.json` (dynamic spend lookup; unpriced calls reported honestly as unknown, never `$0.00`)
+- Inspect anytime via: `.\\.venv\\Scripts\\python.exe manage.py discord_doorway --entity {resident_slug} usage`
 
 ## 3. Closed Toolset (`engine='discord_doorway'`)
 

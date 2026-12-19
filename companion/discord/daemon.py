@@ -36,6 +36,7 @@ from companion.discord.state import (
     quarantine_corrupt_file,
     resolve_discord_data_dir,
 )
+from companion.discord.usage import build_discord_usage_summary
 from companion.entities import entity_context, get_active_entity
 
 
@@ -140,10 +141,12 @@ class DiscordDoorwayDaemon:
         data_dir: str | Path | None = None,
         cfg_path: str | Path | None = None,
         shelf_dir: str | Path | None = None,
+        library_dir: str | Path | None = None,
         stats_dir: str | Path | None = None,
         switches_dir: str | Path | None = None,
         logs_dir: str | Path | None = None,
         entity_ctx: Any = None,
+        entity_slug: str = "",
         rest_client: DiscordRestClient | None = None,
         llm_client: Any = None,
         models_cfg: Any = None,
@@ -154,10 +157,14 @@ class DiscordDoorwayDaemon:
         # Background worker threads in Python do NOT inherit contextvars, so relying on
         # lazy get_data_dir() inside _worker() falls back to the base scaffold.
         self._entity_ctx = entity_ctx if entity_ctx is not None else get_active_entity()
+        self._entity_slug = str(
+            entity_slug or getattr(self._entity_ctx, "slug", "") or "default"
+        ).strip().lower()
         with entity_context(self._entity_ctx):
             base_data_dir = get_data_dir()
             self.discord_dir = resolve_discord_data_dir(data_dir)
             self.shelf_dir = Path(shelf_dir) if shelf_dir is not None else (base_data_dir / "shelf")
+            self.library_dir = Path(library_dir) if library_dir is not None else (base_data_dir / "library")
             self.stats_dir = Path(stats_dir) if stats_dir is not None else (base_data_dir / "stats")
             self.switches_dir = Path(switches_dir) if switches_dir is not None else (base_data_dir / "switches")
             self.logs_dir = Path(logs_dir) if logs_dir is not None else (base_data_dir / "logs")
@@ -291,9 +298,12 @@ class DiscordDoorwayDaemon:
                     client=self._llm_client,
                     models_cfg=self._models_cfg,
                     shelf_dir=self.shelf_dir,
+                    library_dir=self.library_dir,
+                    discord_dir=self.discord_dir,
                     stats_dir=self.stats_dir,
                     switches_dir=self.switches_dir,
                     logs_dir=self.logs_dir,
+                    entity_slug=self._entity_slug,
                     now_ts=stamp,
                 )
             with self._lock:
@@ -371,7 +381,16 @@ class DiscordDoorwayDaemon:
             "active_expecting_flags": len(self.filter.expecting_flags),
             "dropped_counts": dict(self.filter.dropped_counts),
             "format_discord_adopted": (self.shelf_dir / "format_discord.md").is_file(),
+            "porch_summary_enabled": bool(self.cfg.porch_summary_enabled),
+            "porch_summary_channel_ids": list(self.cfg.porch_summary_channel_ids),
+            "porch_read_access_enabled": bool(self.cfg.porch_read_access_enabled),
+            "porch_read_access_channel_ids": list(self.cfg.porch_read_access_channel_ids),
             "control_port_configured": int(self.cfg.control_port or 0) > 0,
+            "usage": build_discord_usage_summary(
+                stats_dir=self.stats_dir,
+                switches_dir=self.switches_dir,
+                now_utc=dt.datetime.fromtimestamp(stamp, tz=dt.timezone.utc),
+            ),
             "last_error": self.filter.last_error,
         }
 

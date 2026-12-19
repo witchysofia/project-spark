@@ -73,6 +73,7 @@ class Command(EntityScopedCommandMixin, BaseCommand):
                 cfg,
                 data_dir=data_dir / "discord",
                 shelf_dir=data_dir / "shelf",
+                library_dir=data_dir / "library",
                 stats_dir=data_dir / "stats",
                 switches_dir=data_dir / "switches",
                 logs_dir=data_dir / "logs",
