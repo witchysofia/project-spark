@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from companion.config import get_data_dir
 from companion.discord.config import (
     DiscordDoorwayConfig,
     save_discord_config_updates,
@@ -35,6 +36,7 @@ from companion.discord.state import (
     quarantine_corrupt_file,
     resolve_discord_data_dir,
 )
+from companion.entities import entity_context, get_active_entity
 
 
 def _ts_to_iso(ts: float) -> str:
@@ -87,7 +89,10 @@ def make_control_server(
                 self._send_json(401, {"ok": False, "error": "unauthorized"})
                 return
             if self.path.split("?", 1)[0] == "/health":
-                self._send_json(200, daemon.health_snapshot())
+                snap = daemon.health_snapshot()
+                snap["health_source"] = "live_daemon"
+                snap["connected_known"] = True
+                self._send_json(200, snap)
                 return
             self._send_json(404, {"ok": False, "error": "not_found"})
 
@@ -138,13 +143,24 @@ class DiscordDoorwayDaemon:
         stats_dir: str | Path | None = None,
         switches_dir: str | Path | None = None,
         logs_dir: str | Path | None = None,
+        entity_ctx: Any = None,
         rest_client: DiscordRestClient | None = None,
         llm_client: Any = None,
         models_cfg: Any = None,
     ) -> None:
         self.cfg = cfg
         self.cfg_path = Path(cfg_path) if cfg_path is not None else None
-        self.discord_dir = resolve_discord_data_dir(data_dir)
+        # Capture entity context & resolve entity-scoped paths eagerly on the caller thread.
+        # Background worker threads in Python do NOT inherit contextvars, so relying on
+        # lazy get_data_dir() inside _worker() falls back to the base scaffold.
+        self._entity_ctx = entity_ctx if entity_ctx is not None else get_active_entity()
+        with entity_context(self._entity_ctx):
+            base_data_dir = get_data_dir()
+            self.discord_dir = resolve_discord_data_dir(data_dir)
+            self.shelf_dir = Path(shelf_dir) if shelf_dir is not None else (base_data_dir / "shelf")
+            self.stats_dir = Path(stats_dir) if stats_dir is not None else (base_data_dir / "stats")
+            self.switches_dir = Path(switches_dir) if switches_dir is not None else (base_data_dir / "switches")
+            self.logs_dir = Path(logs_dir) if logs_dir is not None else (base_data_dir / "logs")
         self.discord_dir.mkdir(parents=True, exist_ok=True)
         self.state_path = self.discord_dir / "state.json"
         self.queue_path = self.discord_dir / "wakes.sqlite3"
@@ -158,10 +174,6 @@ class DiscordDoorwayDaemon:
         self._lock = threading.Lock()
         self.stop_event = threading.Event()
         self.connected = False
-        self.shelf_dir = shelf_dir
-        self.stats_dir = stats_dir
-        self.switches_dir = switches_dir
-        self.logs_dir = logs_dir
         self._llm_client = llm_client
         self._models_cfg = models_cfg
         self._rest_client = rest_client
@@ -269,20 +281,21 @@ class DiscordDoorwayDaemon:
 
         for wake in due:
             wid = str(wake.get("wake_id") or "")
-            res = run_discord_wake(
-                wake,
-                cfg=self.cfg,
-                house_filter=self.filter,
-                rest_client=self._rest_client,
-                metadata_log=self.log,
-                client=self._llm_client,
-                models_cfg=self._models_cfg,
-                shelf_dir=self.shelf_dir,
-                stats_dir=self.stats_dir,
-                switches_dir=self.switches_dir,
-                logs_dir=self.logs_dir,
-                now_ts=stamp,
-            )
+            with entity_context(self._entity_ctx):
+                res = run_discord_wake(
+                    wake,
+                    cfg=self.cfg,
+                    house_filter=self.filter,
+                    rest_client=self._rest_client,
+                    metadata_log=self.log,
+                    client=self._llm_client,
+                    models_cfg=self._models_cfg,
+                    shelf_dir=self.shelf_dir,
+                    stats_dir=self.stats_dir,
+                    switches_dir=self.switches_dir,
+                    logs_dir=self.logs_dir,
+                    now_ts=stamp,
+                )
             with self._lock:
                 self.queue.ack(wid, {"outcome": res.outcome, "sent_count": res.sent_count})
                 self.filter.save_state(self.state_path)
@@ -357,6 +370,8 @@ class DiscordDoorwayDaemon:
             "whitelisted_channels_count": len(self.cfg.channel_whitelist_ids),
             "active_expecting_flags": len(self.filter.expecting_flags),
             "dropped_counts": dict(self.filter.dropped_counts),
+            "format_discord_adopted": (self.shelf_dir / "format_discord.md").is_file(),
+            "control_port_configured": int(self.cfg.control_port or 0) > 0,
             "last_error": self.filter.last_error,
         }
 
@@ -389,13 +404,14 @@ class DiscordDoorwayDaemon:
                 )
 
             def _worker() -> None:
-                while not self.stop_event.is_set():
-                    try:
-                        self.process_due_wakes()
-                    except Exception as exc:
-                        self.filter.last_error = f"worker_error:{type(exc).__name__}"
-                        self.log.write("worker_error", error_code=self.filter.last_error)
-                    self.stop_event.wait(timeout=2.0)
+                with entity_context(self._entity_ctx):
+                    while not self.stop_event.is_set():
+                        try:
+                            self.process_due_wakes()
+                        except Exception as exc:
+                            self.filter.last_error = f"worker_error:{type(exc).__name__}"
+                            self.log.write("worker_error", error_code=self.filter.last_error)
+                        self.stop_event.wait(timeout=2.0)
 
             threading.Thread(target=_worker, daemon=True).start()
             gw = GatewayClient(

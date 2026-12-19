@@ -12,6 +12,7 @@ from typing import Any
 
 from django.core.management.base import BaseCommand, CommandError
 
+from companion.config import get_data_dir
 from companion.discord.config import load_discord_config, validate_discord_config
 from companion.discord.daemon import DiscordDoorwayDaemon
 from companion.entities import entity_context
@@ -67,5 +68,14 @@ class Command(EntityScopedCommandMixin, BaseCommand):
                 raise CommandError(
                     f"Refusing to start Discord daemon for '{slug}': " + "; ".join(problems)
                 )
-            daemon = DiscordDoorwayDaemon(cfg)
+            data_dir = get_data_dir()
+            daemon = DiscordDoorwayDaemon(
+                cfg,
+                data_dir=data_dir / "discord",
+                shelf_dir=data_dir / "shelf",
+                stats_dir=data_dir / "stats",
+                switches_dir=data_dir / "switches",
+                logs_dir=data_dir / "logs",
+                entity_ctx=ctx,
+            )
             daemon.run_forever()

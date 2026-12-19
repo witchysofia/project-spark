@@ -767,3 +767,149 @@ def test_shelf_policy_allows_format_discord_when_on_disk(tmp_path: Path) -> None
         policy_table=missing,
     )
     assert any("format_discord.md" in e for e in errs)
+
+
+def test_daemon_worker_thread_preserves_entity_context_and_porch_format(tmp_path: Path) -> None:
+    alpha = create_entity_room("alpha", display_name="Alpha", base_dir=tmp_path)
+
+    # Plant a trap in base scaffold shelf so any contextvar leak loudly fails.
+    base_shelf = tmp_path / "data" / "shelf"
+    base_shelf.mkdir(parents=True, exist_ok=True)
+    (base_shelf / "charter.md").write_text("BASE_SCAFFOLD_CHARTER_WRONG", encoding="utf-8")
+
+    # Populate entity-scoped Tier 1A anchors, home format.md (must NOT load), and adopted format_discord.md.
+    alpha_shelf = alpha.data_dir / "shelf"
+    alpha_shelf.mkdir(parents=True, exist_ok=True)
+    (alpha_shelf / "charter.md").write_text("ALPHA_CHARTER_ANCHOR", encoding="utf-8")
+    (alpha_shelf / "stance.md").write_text("ALPHA_STANCE_ANCHOR", encoding="utf-8")
+    (alpha_shelf / "voice_anchors.md").write_text("ALPHA_VOICE_ANCHOR", encoding="utf-8")
+    (alpha_shelf / "format.md").write_text("ALPHA_HOME_FORMAT_MUST_NOT_LOAD", encoding="utf-8")
+    (alpha_shelf / "format_discord.md").write_text(
+        "§5 If a person asks what you are, answer in one plain, honest sentence.",
+        encoding="utf-8",
+    )
+
+    cfg = _cfg(display_name="Alpha")
+    llm = _ScriptedLLM((ToolCall("t1", "discord_silence", {"kind": "completion_silence"}),))
+
+    with override_settings(BASE_DIR=tmp_path):
+        # Create daemon inside entity_context WITHOUT explicitly passing shelf_dir/stats_dir.
+        with entity_context(alpha):
+            daemon = DiscordDoorwayDaemon(cfg, llm_client=llm, models_cfg=_models_cfg())
+        try:
+            assert daemon.queue is not None
+            daemon.queue.enqueue(
+                {
+                    "reason": "direct",
+                    "channel_id": "chan_family",
+                    "guild_id": "guild_1",
+                    "context": [
+                        {
+                            "message_id": "m_thread_1",
+                            "timestamp": "2026-12-19T17:41:39Z",
+                            "author_id": "sofia_1",
+                            "author_display_name": "Sofia",
+                            "author_kind": "human",
+                            "content": "ping",
+                        }
+                    ],
+                },
+                now=1000.0,
+            )
+
+            # Run process_due_wakes on a brand-new thread (NO inherited contextvars).
+            thread_results: list[Any] = []
+            thread_errors: list[BaseException] = []
+
+            def _worker_thread() -> None:
+                try:
+                    thread_results.extend(daemon.process_due_wakes(now=1000.0))
+                except BaseException as exc:
+                    thread_errors.append(exc)
+
+            t = threading.Thread(target=_worker_thread)
+            t.start()
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+            assert thread_errors == []
+            assert len(thread_results) == 1
+            res = thread_results[0]
+            assert res.format_discord_adopted is True
+            assert res.outcome == "completion_silence"
+
+            sys_prompt = llm.calls[0]["system_prompt"]
+            assert "ALPHA_CHARTER_ANCHOR" in sys_prompt
+            assert "ALPHA_STANCE_ANCHOR" in sys_prompt
+            assert "ALPHA_VOICE_ANCHOR" in sys_prompt
+            assert "one plain, honest sentence" in sys_prompt
+            assert "ALPHA_HOME_FORMAT_MUST_NOT_LOAD" not in sys_prompt
+            assert "BASE_SCAFFOLD_CHARTER_WRONG" not in sys_prompt
+
+            outcome_rows = [r for r in daemon.log.tail(10) if r.get("event") == "wake_outcome"]
+            assert outcome_rows[-1]["format_discord_adopted"] is True
+            assert outcome_rows[-1]["considered_message_ids"] == ["m_thread_1"]
+
+            # Ensure workload stats landed inside the entity dir, NOT base scaffold data/stats.
+            assert any((alpha.data_dir / "stats").iterdir())
+            assert not (tmp_path / "data" / "stats").exists()
+        finally:
+            if daemon.queue is not None:
+                daemon.queue.close()
+
+
+def test_status_cli_reports_disk_snapshot_and_live_daemon_health(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    alpha = create_entity_room("alpha", display_name="Alpha", base_dir=tmp_path)
+    (alpha.data_dir / "shelf").mkdir(parents=True, exist_ok=True)
+    (alpha.data_dir / "shelf" / "format_discord.md").write_text("ADOPTED", encoding="utf-8")
+    dlog = DoorwayMetadataLog(alpha.data_dir / "discord" / "doorway.jsonl")
+    dlog.write("gateway_status", connected=True)
+
+    with override_settings(BASE_DIR=tmp_path):
+        # 1. control_port=0 -> honest disk_snapshot + last_logged_gateway_connected
+        buf = io.StringIO()
+        call_command("discord_doorway", "--entity", "alpha", "status", stdout=buf)
+        snap = json.loads(buf.getvalue())
+        assert snap["health_source"] == "disk_snapshot"
+        assert snap["connected_known"] is False
+        assert snap["connected"] is False
+        assert snap["last_logged_gateway_connected"] is True
+        assert snap["format_discord_adopted"] is True
+        assert "control_port=0" in snap["health_note"]
+
+        # 2. Live control API configured -> queries /health and returns connected=true
+        monkeypatch.setenv("TEST_CTRL_KEY_ALPHA", "ctrl_live_secret_123")
+        with entity_context(alpha):
+            base_cfg = _cfg(control_port=0, control_key_env="TEST_CTRL_KEY_ALPHA")
+            live_daemon = DiscordDoorwayDaemon(base_cfg)
+        try:
+            live_daemon.connected = True
+            srv = make_control_server(
+                live_daemon, host="127.0.0.1", port=0, control_key="ctrl_live_secret_123"
+            )
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                cfg_path = alpha.config_dir / "discord.json"
+                raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+                raw["control_port"] = port
+                raw["control_key_env"] = "TEST_CTRL_KEY_ALPHA"
+                cfg_path.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+
+                buf2 = io.StringIO()
+                call_command("discord_doorway", "--entity", "alpha", "status", stdout=buf2)
+                live_snap = json.loads(buf2.getvalue())
+                assert live_snap["health_source"] == "live_daemon"
+                assert live_snap["connected_known"] is True
+                assert live_snap["connected"] is True
+                assert live_snap["format_discord_adopted"] is True
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        finally:
+            if live_daemon.queue is not None:
+                live_daemon.queue.close()
