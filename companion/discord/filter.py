@@ -119,6 +119,7 @@ class RoomState:
     considered: dict[str, float] = field(default_factory=dict)
     dedupe_ids: list[str] = field(default_factory=list)
     sent_timestamps: list[float] = field(default_factory=list)
+    spoken_wake_timestamps: list[float] = field(default_factory=list)
     ambient_check_timestamps: list[float] = field(default_factory=list)
     last_ambient_decision_ts: float = 0.0
     last_speak_ts: float = 0.0
@@ -135,6 +136,7 @@ class RoomState:
     consecutive_proactive_quiet: int = 0
     own_message_ids: list[str] = field(default_factory=list)
     pending_reactions: list[dict[str, Any]] = field(default_factory=list)
+    soft_cap_sleep_clamped: bool = False
 
 
 @dataclass(frozen=True)
@@ -382,6 +384,11 @@ class HouseFilter:
         self.last_error: str = config.config_error or ""
         self.rate_limit_until_global: float = 0.0
         self.rate_limit_until_by_channel: dict[str, float] = {}
+        self.migration_notes: list[str] = []
+        if config.soft_cap_sleep_clamped:
+            self.migration_notes.append(
+                f"soft_cap_sleep_hours clamped to max {config.soft_cap_sleep_max_hours}h (30min ceiling)"
+            )
 
     def _bump_drop(self, reason: str) -> None:
         self.dropped_counts[reason] = int(self.dropped_counts.get(reason, 0)) + 1
@@ -918,9 +925,10 @@ class HouseFilter:
         cap_exempt = event.author_id in cfg.cap_exempt_user_ids()
         sleep_exempt = event.author_id in cfg.sleep_exempt_user_ids()
         deliberate = self.is_deliberate_sleeping(event.ts)
-        room_sleeping = event.ts < room.sleep_until and event.ts > room.goodbye_until
-        # Sleep holds ambient always; holds direct unless author is explicitly sleep-exempt.
-        direct_sleep_hold = (deliberate and not sleep_exempt) or (room_sleeping and not cap_exempt)
+        room_soft_sleeping = event.ts < room.sleep_until and event.ts > room.goodbye_until
+        # Deliberate sleep stays sacred (direct held unless explicit deliberate sleep exemption).
+        # Soft-cap sleep holds ambient/name/reaction/proactive, NOT direct tags/replies from allowed authors!
+        direct_sleep_hold = deliberate and not sleep_exempt
 
         # Gate 7: direct vs ambient classification
         flag = self._match_flag(event)
@@ -935,8 +943,10 @@ class HouseFilter:
                     "wake": False,
                     "reason": "sleeping",
                     "system_silence": True,
-                    "deliberate_sleep": deliberate,
-                    "sleep_until": max(room.sleep_until, self.deliberate_sleep_until),
+                    "deliberate_sleep": True,
+                    "sleep_kind": "deliberate",
+                    "direct_through_soft_cap": False,
+                    "sleep_until": self.deliberate_sleep_until,
                 }
             # Bell-ringing cooldown after ignored/declining silence.
             bell_until = float(room.bell_ringing_until_by_author.get(event.author_id, 0.0))
@@ -963,8 +973,14 @@ class HouseFilter:
                 reason = "expecting_reply"
             else:
                 reason = "direct"
-            extra = self._trigger_flag(flag, event) if flag else None
-            payload = self.wake_payload(event, reason, extra=extra, now=event.ts)
+            direct_through_soft_cap = bool(room_soft_sleeping)
+            extra = dict(self._trigger_flag(flag, event) or {}) if flag else {}
+            if direct_through_soft_cap:
+                extra["direct_through_soft_cap"] = True
+                extra["sleep_kind"] = "soft_cap"
+            elif deliberate and sleep_exempt:
+                extra["sleep_kind"] = "deliberate"
+            payload = self.wake_payload(event, reason, extra=extra or None, now=event.ts)
             if invalidated_slot is not None:
                 payload["invalidated_ambient_slot_id"] = invalidated_slot.slot_id
             return {"wake": True, **payload}
@@ -976,12 +992,18 @@ class HouseFilter:
             if nw_kind == "match":
                 name_wake_match = nw_name
 
-        # Ambient path
+        # Ambient / name-wake path: held during both deliberate AND soft-cap sleep.
         if deliberate or event.ts < room.sleep_until:
             if event.message_id not in room.unseen_message_ids:
                 room.unseen_message_ids.append(event.message_id)
             self._bump_drop("sleeping")
-            return {"wake": False, "reason": "sleeping", "system_silence": True}
+            return {
+                "wake": False,
+                "reason": "sleeping",
+                "system_silence": True,
+                "sleep_kind": "deliberate" if deliberate else "soft_cap",
+                "direct_through_soft_cap": False,
+            }
 
         if event.message_id not in room.unseen_message_ids:
             room.unseen_message_ids.append(event.message_id)
@@ -1113,7 +1135,8 @@ class HouseFilter:
             self.disable("hard_cap_per_day")
             return {"wake": False, "reason": "hard_cap_per_day", "recorded": True, "to_own_message": to_own}
         if self.is_deliberate_sleeping(rx.ts) or rx.ts < room.sleep_until:
-            return {"wake": False, "reason": "sleeping", "recorded": True, "to_own_message": to_own}
+            sk = "deliberate" if self.is_deliberate_sleeping(rx.ts) else "soft_cap"
+            return {"wake": False, "reason": "sleeping", "recorded": True, "to_own_message": to_own, "sleep_kind": sk}
 
         # Direct reaction added to resident's own message is stronger (reserves ambient slot if pacing allows).
         # Reactions removed or on other messages coalesce quietly into the next wake.
@@ -1203,7 +1226,13 @@ class HouseFilter:
             due.append({"wake": True, **payload})
         return due
 
-    def sweep_due_wakes(self, *, now: float | None = None) -> list[dict[str, Any]]:
+    def sweep_due_wakes(
+        self,
+        *,
+        now: float | None = None,
+        discord_dir: str | Path | None = None,
+        metadata_log: Any = None,
+    ) -> list[dict[str, Any]]:
         stamp = now if now is not None else time.time()
         self.prune_expired_flags(stamp)
         if not self.is_effectively_enabled():
@@ -1257,6 +1286,106 @@ class HouseFilter:
                         ),
                     }
                 )
+        # Proactive knock-first sweep (respects deliberate & soft-cap sleep, caps, and seed_required).
+        if not self.proactive_paused and not self.is_deliberate_sleeping(stamp):
+            due.extend(
+                self.sweep_proactive_wakes(
+                    now=stamp,
+                    discord_dir=discord_dir,
+                    metadata_log=metadata_log,
+                )
+            )
+        return due
+
+    def sweep_proactive_wakes(
+        self,
+        *,
+        now: float | None = None,
+        discord_dir: str | Path | None = None,
+        metadata_log: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Emit due proactive knock wakes; if `proactive_seed_required`, consume oldest valid seed or stay silent."""
+        from companion.discord.knock_seeds import consume_oldest_knock_seed
+
+        stamp = now if now is not None else time.time()
+        cfg = self.config
+        if not self.is_effectively_enabled() or self.proactive_paused or self.is_deliberate_sleeping(stamp):
+            return []
+        candidate_channels: list[str] = []
+        seen: set[str] = set()
+        for cid in list(cfg.channel_policies.keys()) + list(cfg.proactive_channel_ids):
+            c = str(cid or "").strip()
+            if not c or c in seen:
+                continue
+            seen.add(c)
+            if not cfg.is_channel_allowed(c) or cfg.is_listen_only_for(c):
+                continue
+            override = self.proactive_room_overrides.get(c)
+            enabled = override if override is not None else cfg.is_proactive_enabled_for(c)
+            if enabled:
+                candidate_channels.append(c)
+
+        due: list[dict[str, Any]] = []
+        for cid in candidate_channels:
+            room = self.room(cid)
+            if stamp < room.sleep_until:
+                continue
+            if room.next_proactive_ts <= 0.0:
+                # Never auto-post on boot: schedule first proactive window forward.
+                delay = self.rng.uniform(cfg.proactive_min_interval_seconds, cfg.proactive_max_interval_seconds)
+                room.next_proactive_ts = stamp + delay
+                continue
+            if stamp < room.next_proactive_ts:
+                continue
+
+            # Advance next window with silence backoff before deciding.
+            room.last_proactive_ts = stamp
+            base_delay = self.rng.uniform(cfg.proactive_min_interval_seconds, cfg.proactive_max_interval_seconds)
+            backoff = cfg.proactive_silence_backoff_multiplier ** min(room.consecutive_proactive_quiet, 5)
+            room.next_proactive_ts = stamp + base_delay * backoff
+
+            seed_required = cfg.is_proactive_seed_required_for(cid)
+            seed: dict[str, Any] | None = None
+            if seed_required:
+                seed = consume_oldest_knock_seed(
+                    cid,
+                    discord_dir=discord_dir,
+                    metadata_log=metadata_log,
+                    ts=stamp,
+                )
+                if seed is None:
+                    self._bump_drop("proactive_no_seed")
+                    if metadata_log is not None:
+                        metadata_log.write(
+                            "proactive_skipped_no_seed",
+                            channel_id=cid,
+                            reason="proactive_knock",
+                            outcome="system_silence",
+                            error_code="no_knock_seed",
+                            channel_kind=self.room_kind(cid),
+                        )
+                    continue
+
+            ev = DiscordEvent(
+                kind="proactive_knock",
+                message_id=f"proactive_{uuid.uuid4().hex[:10]}",
+                author_id=cfg.bot_user_id or "self",
+                channel_id=cid,
+                guild_id=cfg.guild_whitelist_ids[0] if cfg.guild_whitelist_ids else None,
+                is_dm=False,
+                ts=stamp,
+            )
+            extra: dict[str, Any] = {"proactive_seed_required": seed_required}
+            if seed is not None:
+                extra["knock_seed"] = {
+                    "seed_id": seed.get("seed_id"),
+                    "provenance": seed.get("provenance", "resident_authored"),
+                    "text": seed.get("text", ""),
+                    "text_sha256_prefix": seed.get("text_sha256_prefix", ""),
+                    "created_at_utc": seed.get("created_at_utc", ""),
+                    "expires_at_utc": seed.get("expires_at_utc", ""),
+                }
+            due.append({"wake": True, **self.wake_payload(ev, "proactive_knock", extra=extra, now=stamp)})
         return due
 
     def wake_payload(
@@ -1349,6 +1478,9 @@ class HouseFilter:
         # 5. No newer direct answer already sent in this channel during ambient wake
         if reason in ("ambient", "ambient_time_sweep", "name_wake") and room.last_direct_sent_ts > wake_created:
             return False, "superseded_by_direct_answer"
+        # 5b. Ambient/name/proactive must stay held during soft-cap sleep.
+        if reason in ("ambient", "ambient_time_sweep", "name_wake", "proactive_knock") and stamp < room.sleep_until:
+            return False, "sleeping"
         # 6. Caps, rate limits & sleep still allow
         self.sent_day = [t for t in self.sent_day if stamp - t < 86400.0]
         if len(self.sent_day) >= self.config.hard_cap_per_day:
@@ -1419,8 +1551,18 @@ class HouseFilter:
             room.ambient_target = self.roll_ambient_target(room)
 
             # Cap accounting (only on confirmed Discord sends).
+            # Soft cap counts SPOKEN WAKES (not individual messages); sent_timestamps & sent_day stay message-level history/hard cap!
+            cap_limit = self.config.effective_channel_soft_cap(channel_id, is_dm=is_dm)
+            room.spoken_wake_timestamps = [t for t in room.spoken_wake_timestamps if stamp - t < 3600.0]
             if sent_count <= 0:
-                return {"soft_cap": False, "hard_cap": False}
+                return {
+                    "soft_cap": False,
+                    "hard_cap": False,
+                    "cap_count_unit": "wake",
+                    "cap_limit": cap_limit,
+                    "cap_used": len(room.spoken_wake_timestamps),
+                    "sleep_kind": "",
+                }
             cap_exempt = trigger_author_id in self.config.cap_exempt_user_ids()
             for _ in range(sent_count):
                 if not cap_exempt:
@@ -1428,21 +1570,57 @@ class HouseFilter:
                     room.sent_timestamps.append(stamp)
                 self.sent_day = [t for t in self.sent_day if stamp - t < 86400.0]
                 self.sent_day.append(stamp)
+            if not cap_exempt:
+                room.spoken_wake_timestamps.append(stamp)
+            cap_used = len(room.spoken_wake_timestamps)
             if len(self.sent_day) >= self.config.hard_cap_per_day:
                 self.disable("hard_cap_per_day")
-                return {"soft_cap": False, "hard_cap": True, "disabled": True}
+                return {
+                    "soft_cap": False,
+                    "hard_cap": True,
+                    "disabled": True,
+                    "cap_count_unit": "wake",
+                    "cap_limit": cap_limit,
+                    "cap_used": cap_used,
+                    "sleep_kind": "",
+                }
             if cap_exempt:
-                return {"soft_cap": False, "hard_cap": False, "cap_exempt": True}
-            cap = self.config.dm_soft_cap_per_hour if is_dm else self.config.channel_soft_cap_per_hour
-            if len(room.sent_timestamps) >= cap:
-                sleep_h = self.rng.uniform(
-                    self.config.soft_cap_sleep_min_hours,
-                    self.config.soft_cap_sleep_max_hours,
-                )
+                return {
+                    "soft_cap": False,
+                    "hard_cap": False,
+                    "cap_exempt": True,
+                    "cap_count_unit": "wake",
+                    "cap_limit": cap_limit,
+                    "cap_used": cap_used,
+                    "sleep_kind": "",
+                }
+            if cap_used >= cap_limit:
+                # Hard ceiling: soft-cap sleep max 30 min (0.5h).
+                max_h = min(float(self.config.soft_cap_sleep_max_hours), 0.5)
+                min_h = min(float(self.config.soft_cap_sleep_min_hours), max_h)
+                sleep_h = self.rng.uniform(min_h, max_h)
                 room.goodbye_until = stamp + self.config.goodbye_window_seconds
                 room.sleep_until = room.goodbye_until + sleep_h * 3600.0
-                return {"soft_cap": True, "hard_cap": False, "sleep_hours": sleep_h, "sleep_until": room.sleep_until}
-            return {"soft_cap": False, "hard_cap": False, "sent_last_hour": len(room.sent_timestamps)}
+                room.soft_cap_sleep_clamped = False
+                return {
+                    "soft_cap": True,
+                    "hard_cap": False,
+                    "sleep_hours": sleep_h,
+                    "sleep_until": room.sleep_until,
+                    "sleep_kind": "soft_cap",
+                    "cap_count_unit": "wake",
+                    "cap_limit": cap_limit,
+                    "cap_used": cap_used,
+                }
+            return {
+                "soft_cap": False,
+                "hard_cap": False,
+                "sent_last_hour": len(room.sent_timestamps),
+                "cap_count_unit": "wake",
+                "cap_limit": cap_limit,
+                "cap_used": cap_used,
+                "sleep_kind": "",
+            }
         finally:
             if slot_id or reason == "ambient":
                 self.release_slot(channel_id, slot_id)
@@ -1459,7 +1637,7 @@ class HouseFilter:
 
     def to_state(self) -> dict[str, Any]:
         return {
-            "version": 3,
+            "version": 4,
             "disabled": self.disabled,
             "disable_reason": self.disable_reason,
             "corrupt_state": self.corrupt_state,
@@ -1488,9 +1666,26 @@ class HouseFilter:
         self.corrupt_state = bool(data.get("corrupt_state", False))
         self.sent_day = [float(t) for t in (data.get("sent_day") or [])]
         self.rooms = {}
+        max_soft_sleep_s = min(float(self.config.soft_cap_sleep_max_hours), 0.5) * 3600.0
         for k, v in (data.get("rooms") or {}).items():
             if isinstance(v, dict):
-                self.rooms[str(k)] = RoomState(**{f: val for f, val in v.items() if f in RoomState.__dataclass_fields__})
+                room_obj = RoomState(**{f: val for f, val in v.items() if f in RoomState.__dataclass_fields__})
+                # Migration: clamp legacy >30min soft-cap sleep_until from identifiable start (`goodbye_until`).
+                if room_obj.sleep_until > 0:
+                    if room_obj.goodbye_until > 0:
+                        allowed_until = room_obj.goodbye_until + max_soft_sleep_s
+                        if room_obj.sleep_until > allowed_until:
+                            old_until = room_obj.sleep_until
+                            room_obj.sleep_until = allowed_until
+                            room_obj.soft_cap_sleep_clamped = True
+                            self.migration_notes.append(
+                                f"room {k}: clamped soft-cap sleep_until from {old_until:.0f} to {allowed_until:.0f} (max 30min)"
+                            )
+                    else:
+                        self.migration_notes.append(
+                            f"room {k}: sleep_until={room_obj.sleep_until:.0f} has no goodbye_until start; left unchanged"
+                        )
+                self.rooms[str(k)] = room_obj
         self.pending_ambient_slots = {}
         for k, v in (data.get("pending_ambient_slots") or {}).items():
             if isinstance(v, dict):
