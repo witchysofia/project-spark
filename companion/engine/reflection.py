@@ -322,6 +322,7 @@ REFLECTION_ACTIONS: tuple[str, ...] = (
     "endorse_dreams",
     "reach_out",
     "schedule_knock",
+    "discord_proposals",
 )
 _REFLECTION_ACTION_SET: frozenset[str] = frozenset(REFLECTION_ACTIONS)
 # Accept `"changes"` as a parser alias for `"position_changes"` (which targets
@@ -447,7 +448,11 @@ _TRIAGE_SYSTEM_SUFFIX = (
     "reach out to the primary host on concrete, verifiable grounds.\n"
     "- `schedule_knock`: Schedule a future reach-out knock opportunity in "
     "`data/scheduled_knocks.json` (max __MAX_PENDING_SCHEDULED_KNOCKS__ pending slots, >=15m lead, >=30m spacing, "
-    "with written `rationale`; never sends a message on your behalf).\n\n"
+    "with written `rationale`; never sends a message on your behalf).\n"
+    "- `discord_proposals`: Audit pending Discord-originated memory proposals (`positions`, "
+    "`beliefs`, `threads`, `wants`, `mistakes`). Only available when pending/edited proposals exist. "
+    "`wants` carry `audit_tier='hardest'`. Approve (writes with provenance), reject (mandatory reason "
+    "visible to resident; never writes), or edit.\n\n"
     "Read-only lookups during reflection:\n"
     "- You may optionally include `\"load_blocks\": [\"human\", \"people/lucas\", ...]` in your "
     "triage JSON so those Tier 2 library blocks are pre-loaded for free into Phase 2.\n"
@@ -455,7 +460,8 @@ _TRIAGE_SYSTEM_SUFFIX = (
     "rounds of read-only tool calls: `read_diary` (pass `include_source_turns=true` to "
     "cross-reference a past diary entry together with the exact original messages it was "
     "based on), `load_block`, `search_archive`, `list_sessions`, `read_session_turns`, "
-    "`read_logs`, `read_design_objections`, and `read_suggestions`.\n\n"
+    "`read_logs`, `read_design_objections`, and `read_suggestions`, plus read-only "
+    "`read_discord_room` and `list_discord_proposals`.\n\n"
     "Respond ONLY with a single JSON object of the form:\n"
     '{"actions": ["..."], "load_blocks": ["..."], "notes": {"<action>": "brief 1-sentence reason"}, '
     '"skip_reason": "required 1-sentence reason when actions is []"}\n'
@@ -575,6 +581,9 @@ def _build_reflection_readonly_tools(
     objections_dir: str | Path | None,
     suggestions_dir: str | Path | None,
     logs_dir: str | Path | None,
+    discord_dir: str | Path | None = None,
+    discord_cfg_path: str | Path | None = None,
+    allow_discord_family: bool = True,
     reflection_tick_id: str | None = None,
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Callable[[dict[str, Any]], dict[str, Any]]]]:
@@ -682,6 +691,69 @@ def _build_reflection_readonly_tools(
 
     handlers["mailbox_list"] = _refl_mailbox_list
     handlers["mailbox_open_letter"] = _refl_mailbox_open
+
+    from companion.discord.home_read import read_discord_room as _read_discord_room
+    from companion.discord.memory_proposals import (
+        format_proposals_for_context as _fmt_dprops,
+        list_memory_proposals as _list_dprops,
+    )
+
+    schemas.append(
+        {
+            "name": "read_discord_room",
+            "description": (
+                "Read-only verbatim actual lines from one allowed Discord channel "
+                "(author, channel, message_id, timestamp, reply, reactions; external-fenced)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "channel_id": {"type": "string"},
+                    "limit": {"type": "integer"},
+                    "since_hours": {"type": "number"},
+                },
+                "required": ["channel_id"],
+            },
+        }
+    )
+    schemas.append(
+        {
+            "name": "list_discord_proposals",
+            "description": (
+                "Read-only list of Discord-originated memory proposals (pending, edited, "
+                "approved, and rejected with rejection_reason)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "status": {"type": "string"},
+                    "target": {"type": "string"},
+                    "limit": {"type": "integer"},
+                },
+            },
+        }
+    )
+    handlers["read_discord_room"] = lambda args: _read_discord_room(
+        channel_id=str(args.get("channel_id") or ""),
+        discord_cfg_path=discord_cfg_path,
+        discord_dir=discord_dir,
+        allow_family=allow_discord_family,
+        limit=int(args.get("limit") or 25),
+        since_hours=args.get("since_hours"),
+    )
+    handlers["list_discord_proposals"] = lambda args: {
+        "ok": True,
+        "content": _fmt_dprops(
+            _list_dprops(
+                discord_dir=discord_dir,
+                status=str(args.get("status") or ""),
+                target=str(args.get("target") or ""),
+                include_family=allow_discord_family,
+                limit=int(args.get("limit") or 20),
+            ),
+            include_source_excerpt=True,
+        ),
+    }
 
     assert_engine_tool_allowlist("self_reflection", [s["name"] for s in schemas])
     assert_engine_tool_allowlist("self_reflection", list(handlers.keys()))
@@ -1203,6 +1275,7 @@ def parse_triage_selection(
     flagged_changes_available: bool = False,
     dream_candidates_available: bool = False,
     reach_out_available: bool = False,
+    discord_proposals_available: bool = False,
     max_actions: int = MAX_REFLECTION_ACTIONS_PER_CYCLE,
 ) -> tuple[list[str], dict[str, str]]:
     """Parse Phase-1 JSON triage selection, failing closed to `[]`."""
@@ -1231,6 +1304,8 @@ def parse_triage_selection(
         if name == "endorse_dreams" and not dream_candidates_available:
             continue
         if name == "reach_out" and not reach_out_available:
+            continue
+        if name == "discord_proposals" and not discord_proposals_available:
             continue
         if name in chosen:
             continue
@@ -3562,6 +3637,26 @@ def run_self_reflection(
             dreams_dir=effective_dreams_dir,
             now_utc=now_utc,
         )
+        effective_discord_dir = base_data_dir / "discord" if base_data_dir is not None else None
+        cand_discord_cfg = (
+            base_data_dir.parent / "config" / "discord.json"
+            if base_data_dir is not None
+            else None
+        )
+        effective_discord_cfg_path = (
+            cand_discord_cfg if (cand_discord_cfg is not None and cand_discord_cfg.is_file()) else None
+        )
+        discord_pending_count = 0
+        if effective_discord_dir is not None and effective_discord_dir.is_dir():
+            try:
+                from companion.discord.memory_proposals import list_memory_proposals as _list_dp
+
+                dp_rows = _list_dp(discord_dir=effective_discord_dir, limit=30)
+                discord_pending_count = sum(
+                    1 for p in dp_rows if str(p.get("status") or "") in ("pending", "edited")
+                )
+            except Exception:
+                discord_pending_count = 0
         if (
             not unreflected
             and diary_unrecorded_count == 0
@@ -3569,6 +3664,7 @@ def run_self_reflection(
             and not flagged_changes
             and not unseen_expired_knocks
             and not pending_dreams
+            and discord_pending_count == 0
         ):
             return SelfReflectionResult(
                 ran=False,
@@ -3748,6 +3844,22 @@ def run_self_reflection(
                 + "Permitted: `people/<user>` notes for non-primary speakers and origin-marked `diary` entries."
             )
 
+        discord_reflection_has_pending = False
+        if effective_discord_dir is not None and effective_discord_dir.is_dir():
+            try:
+                from companion.discord.home_read import build_discord_reflection_context
+
+                dctx = build_discord_reflection_context(
+                    discord_cfg_path=effective_discord_cfg_path,
+                    discord_dir=effective_discord_dir,
+                    allow_family=(not quarantined_non_primary),
+                )
+                if dctx.get("text"):
+                    overview_text = overview_text + "\n\n" + str(dctx["text"])
+                discord_reflection_has_pending = bool(dctx.get("has_pending_proposals"))
+            except Exception:
+                discord_reflection_has_pending = False
+
         if diary_unrecorded_count > 0:
             diary_backlog_text = _build_backlog_status_section(
                 total_unrecorded=diary_unrecorded_count,
@@ -3791,6 +3903,9 @@ def run_self_reflection(
             objections_dir=objections_dir,
             suggestions_dir=suggestions_dir,
             logs_dir=effective_logs_dir,
+            discord_dir=effective_discord_dir,
+            discord_cfg_path=effective_discord_cfg_path,
+            allow_discord_family=(not quarantined_non_primary),
             reflection_tick_id=refl_tick_id,
             now_fn=clock_fn,
         )
@@ -4046,6 +4161,7 @@ def run_self_reflection(
             and (a != "flagged_changes" or bool(flagged_changes))
             and (a != "endorse_dreams" or bool(pending_dreams))
             and (a != "reach_out" or effective_allow_reach_out)
+            and (a != "discord_proposals" or discord_reflection_has_pending)
             and (not quarantined_non_primary or a not in _H3_QUARANTINED_ACTIONS)
         ]
         raw_chosen, intent_notes = parse_triage_selection(
@@ -4055,6 +4171,7 @@ def run_self_reflection(
             flagged_changes_available=bool(flagged_changes),
             dream_candidates_available=bool(pending_dreams),
             reach_out_available=allow_reach_out,
+            discord_proposals_available=discord_reflection_has_pending,
         )
         quarantined_outcomes: list[dict[str, Any]] = []
         chosen: list[str] = []
@@ -4259,6 +4376,110 @@ def run_self_reflection(
                 total_prompt_tokens += pt
                 total_completion_tokens += ct
                 outcomes.append(out)
+            elif action == "discord_proposals":
+                from companion.discord.memory_proposals import (
+                    approve_memory_proposal as _approve_dp,
+                    edit_memory_proposal as _edit_dp,
+                    format_proposals_for_context as _fmt_dp,
+                    list_memory_proposals as _list_dp,
+                    reject_memory_proposal as _reject_dp,
+                )
+                from companion.discord.state import DoorwayMetadataLog as _DLog
+
+                dp_pending = [
+                    p
+                    for p in _list_dp(
+                        discord_dir=effective_discord_dir,
+                        include_family=(not quarantined_non_primary),
+                        limit=20,
+                    )
+                    if str(p.get("status") or "") in ("pending", "edited")
+                ]
+                if not dp_pending:
+                    outcomes.append({"action": "discord_proposals", "status": "none_pending"})
+                else:
+                    dp_sys = (
+                        phase2_shelf_text
+                        + "\n\n=== SELF-REFLECTION ACTION: AUDIT DISCORD MEMORY PROPOSALS ===\n"
+                        "Audit each pending Discord-originated memory proposal carefully against its actual "
+                        "source line. `wants` carry audit_tier='hardest'. Reply ONLY with JSON:\n"
+                        '{"decisions": [{"proposal_id": "dprop_...", "decision": "approve|reject|edit|defer", '
+                        '"reason": "...", "edited_text": "...", "commits_to": "...", "abandonment_condition": "..."}]}'
+                    )
+                    dp_user = _fmt_dp(dp_pending, include_source_excerpt=True)
+                    if note:
+                        dp_user += f"\n\nTriage note: {note}"
+                    dp_res = _complete_with_readonly_tools(
+                        llm=llm,
+                        tier=tier,
+                        system_prompt=dp_sys,
+                        messages=[{"role": "user", "content": dp_user}],
+                        tool_schemas=ro_schemas,
+                        tool_handlers=ro_handlers,
+                        scope="discord_proposals",
+                    )
+                    total_prompt_tokens += int(getattr(dp_res, "prompt_tokens", 0) or 0)
+                    total_completion_tokens += int(getattr(dp_res, "completion_tokens", 0) or 0)
+                    dp_obj = _extract_json_object(dp_res.content) or {}
+                    dp_log = (
+                        _DLog(effective_discord_dir / "doorway.jsonl")
+                        if effective_discord_dir is not None
+                        else None
+                    )
+                    dp_results: list[dict[str, Any]] = []
+                    for item in (dp_obj.get("decisions") or []):
+                        if not isinstance(item, dict):
+                            continue
+                        pid = str(item.get("proposal_id") or "").strip()
+                        dec = str(item.get("decision") or "").strip().lower()
+                        rsn = str(item.get("reason") or "").strip()
+                        if dec not in ("approve", "reject", "edit"):
+                            dp_results.append({"proposal_id": pid, "status": "deferred"})
+                            continue
+                        _assert_reflection_sink_valid(
+                            "discord_proposal_audit",
+                            {"proposal_id": pid, "decision": dec, "reason": rsn},
+                            library_dir=library_dir,
+                            shelf_dir=shelf_dir,
+                        )
+                        if dec == "approve":
+                            r = _approve_dp(
+                                pid,
+                                actor="self_reflection",
+                                reason=rsn,
+                                commits_to=str(item.get("commits_to") or "") or None,
+                                abandonment_condition=str(item.get("abandonment_condition") or "") or None,
+                                discord_dir=effective_discord_dir,
+                                library_dir=library_dir,
+                                archive_dir=effective_archive_dir,
+                                backups_dir=effective_backups_dir,
+                                changes_dir=effective_changes_dir,
+                                metadata_log=dp_log,
+                                now_utc=now_utc,
+                            )
+                        elif dec == "reject":
+                            r = _reject_dp(
+                                pid,
+                                actor="self_reflection",
+                                reason=rsn or "Rejected during self_reflection audit.",
+                                discord_dir=effective_discord_dir,
+                                metadata_log=dp_log,
+                                now_utc=now_utc,
+                            )
+                        else:
+                            r = _edit_dp(
+                                pid,
+                                edited_text=str(item.get("edited_text") or ""),
+                                actor="self_reflection",
+                                reason=rsn,
+                                commits_to=str(item.get("commits_to") or "") or None,
+                                abandonment_condition=str(item.get("abandonment_condition") or "") or None,
+                                discord_dir=effective_discord_dir,
+                                metadata_log=dp_log,
+                                now_utc=now_utc,
+                            )
+                        dp_results.append({"proposal_id": pid, "decision": dec, "ok": bool(r.get("ok")), "error_code": r.get("error_code", "")})
+                    outcomes.append({"action": "discord_proposals", "status": "audited", "results": dp_results})
             elif action == "review_suggestion":
                 out, pt, ct = _execute_review_suggestion_action(
                     llm=llm,

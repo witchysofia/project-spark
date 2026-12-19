@@ -2641,6 +2641,159 @@ def _make_default_tool_handlers(
             now_fn=now_fn,
         )
 
+        # Primary-only Discord room read & memory proposal audit tools (strictly excluded for guests).
+        _tl_data_dir = (
+            infer_data_dir_from_turns_db(turns_db_path)
+            if turns_db_path is not None
+            else (Path(library_dir).parent if library_dir is not None else None)
+        )
+        _tl_discord_dir = _tl_data_dir / "discord" if _tl_data_dir is not None else None
+        _tl_discord_cfg_cand = (
+            _tl_data_dir.parent / "config" / "discord.json" if _tl_data_dir is not None else None
+        )
+        _tl_discord_cfg_path = (
+            _tl_discord_cfg_cand
+            if (_tl_discord_cfg_cand is not None and _tl_discord_cfg_cand.is_file())
+            else None
+        )
+        if _tl_discord_dir is not None and _tl_discord_dir.is_dir():
+            from companion.discord.home_read import read_discord_room as _tl_read_discord_room
+            from companion.discord.memory_proposals import (
+                approve_memory_proposal as _tl_approve_dp,
+                edit_memory_proposal as _tl_edit_dp,
+                format_proposals_for_context as _tl_fmt_dp,
+                list_memory_proposals as _tl_list_dp,
+                reject_memory_proposal as _tl_reject_dp,
+            )
+            from companion.discord.state import DoorwayMetadataLog as _TL_DLog
+
+            schemas.append(
+                {
+                    "name": "read_discord_room",
+                    "description": (
+                        "Read-only verbatim actual lines from one allowed Discord channel "
+                        "(author, channel, message_id, timestamp, reply, reactions; external-fenced). "
+                        "Refuses unknown/#general rooms."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "channel_id": {"type": "string"},
+                            "limit": {"type": "integer"},
+                            "since_hours": {"type": "number"},
+                        },
+                        "required": ["channel_id"],
+                    },
+                }
+            )
+            schemas.append(
+                {
+                    "name": "list_discord_proposals",
+                    "description": (
+                        "List Discord-originated memory proposals with actual source lines "
+                        "(pending, edited, approved, rejected with rejection_reason)."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "status": {"type": "string"},
+                            "target": {"type": "string"},
+                            "limit": {"type": "integer"},
+                        },
+                    },
+                }
+            )
+            schemas.append(
+                {
+                    "name": "audit_discord_proposal",
+                    "description": (
+                        "Audit a pending Discord memory proposal: `approve` (writes library block "
+                        "with provenance), `reject` (requires reason visible to resident; never writes), "
+                        "or `edit` (stores visible edited_text). `wants` carry audit_tier='hardest'."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "proposal_id": {"type": "string"},
+                            "decision": {"type": "string", "enum": ["approve", "reject", "edit"]},
+                            "reason": {"type": "string"},
+                            "edited_text": {"type": "string"},
+                            "commits_to": {"type": "string"},
+                            "abandonment_condition": {"type": "string"},
+                        },
+                        "required": ["proposal_id", "decision"],
+                    },
+                }
+            )
+            handlers["read_discord_room"] = lambda args: _tl_read_discord_room(
+                channel_id=str(args.get("channel_id") or ""),
+                discord_cfg_path=_tl_discord_cfg_path,
+                discord_dir=_tl_discord_dir,
+                allow_family=True,
+                limit=int(args.get("limit") or 25),
+                since_hours=args.get("since_hours"),
+            )
+            handlers["list_discord_proposals"] = lambda args: {
+                "ok": True,
+                "content": _tl_fmt_dp(
+                    _tl_list_dp(
+                        discord_dir=_tl_discord_dir,
+                        status=str(args.get("status") or ""),
+                        target=str(args.get("target") or ""),
+                        include_family=True,
+                        limit=int(args.get("limit") or 20),
+                    ),
+                    include_source_excerpt=True,
+                ),
+            }
+
+            def _tl_audit_dp(args: dict[str, Any]) -> dict[str, Any]:
+                pid = str(args.get("proposal_id") or "").strip()
+                dec = str(args.get("decision") or "").strip().lower()
+                rsn = str(args.get("reason") or "").strip()
+                dlog = _TL_DLog(_tl_discord_dir / "doorway.jsonl")
+                ts_now = now_fn() if now_fn is not None else None
+                if dec == "approve":
+                    return _tl_approve_dp(
+                        pid,
+                        actor=speaker.username or "sofia",
+                        reason=rsn,
+                        edited_text=str(args.get("edited_text") or "") or None,
+                        commits_to=str(args.get("commits_to") or "") or None,
+                        abandonment_condition=str(args.get("abandonment_condition") or "") or None,
+                        discord_dir=_tl_discord_dir,
+                        library_dir=library_dir,
+                        archive_dir=archive_dir,
+                        backups_dir=backups_dir,
+                        changes_dir=changes_dir,
+                        metadata_log=dlog,
+                        now_utc=ts_now,
+                    )
+                if dec == "reject":
+                    return _tl_reject_dp(
+                        pid,
+                        actor=speaker.username or "sofia",
+                        reason=rsn,
+                        discord_dir=_tl_discord_dir,
+                        metadata_log=dlog,
+                        now_utc=ts_now,
+                    )
+                if dec == "edit":
+                    return _tl_edit_dp(
+                        pid,
+                        edited_text=str(args.get("edited_text") or ""),
+                        actor=speaker.username or "sofia",
+                        reason=rsn,
+                        commits_to=str(args.get("commits_to") or "") or None,
+                        abandonment_condition=str(args.get("abandonment_condition") or "") or None,
+                        discord_dir=_tl_discord_dir,
+                        metadata_log=dlog,
+                        now_utc=ts_now,
+                    )
+                return {"ok": False, "error_code": "invalid_decision", "error": f"unknown decision {dec!r}"}
+
+            handlers["audit_discord_proposal"] = _tl_audit_dp
+
         schemas.append(SELF_REFLECT_TOOL_SCHEMA)
         reflect_kwargs: dict[str, Any] = {
             "client": client,

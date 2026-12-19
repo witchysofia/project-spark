@@ -26,6 +26,13 @@ from companion.discord.knock_seeds import (
     list_knock_seeds,
     park_knock_seed,
 )
+from companion.discord.memory_proposals import (
+    approve_memory_proposal,
+    edit_memory_proposal,
+    list_memory_proposals,
+    load_memory_proposal,
+    reject_memory_proposal,
+)
 from companion.discord.porch_summary import (
     approve_porch_summary_proposal,
     list_porch_summary_proposals,
@@ -155,6 +162,17 @@ class Command(EntityScopedCommandMixin, BaseCommand):
         p_sd.add_argument("--ttl-days", type=float, default=7.0)
         p_sd.add_argument("--include-inactive", action="store_true")
         p_sd.add_argument("--actor", default="resident")
+
+        p_mp = sub.add_parser("proposals", help="List, view, approve, edit, or reject Discord memory proposals.")
+        p_mp.add_argument("prop_action", choices=["list", "view", "approve", "reject", "edit"])
+        p_mp.add_argument("--proposal-id", default="")
+        p_mp.add_argument("--status", default="")
+        p_mp.add_argument("--target", default="")
+        p_mp.add_argument("--edited-text", default="")
+        p_mp.add_argument("--reason", default="")
+        p_mp.add_argument("--commits-to", default="")
+        p_mp.add_argument("--abandonment-condition", default="")
+        p_mp.add_argument("--actor", default="sofia")
 
     def handle(self, *args: Any, **options: Any) -> None:
         targets = self.resolve_entity_targets(options)
@@ -474,6 +492,63 @@ class Command(EntityScopedCommandMixin, BaseCommand):
                             metadata_log=dlog,
                         )
                         self.stdout.write(json.dumps({"entity": slug, **res}, indent=2))
+                elif subcmd == "proposals":
+                    pact = str(options["prop_action"])
+                    actor = str(options.get("actor") or "sofia")
+                    data_root = get_data_dir()
+                    if pact == "list":
+                        rows = list_memory_proposals(
+                            discord_dir=ddir,
+                            status=str(options.get("status") or ""),
+                            target=str(options.get("target") or ""),
+                        )
+                        self.stdout.write(json.dumps({"entity": slug, "proposals": rows}, indent=2, ensure_ascii=False))
+                    elif pact == "view":
+                        pid = str(options.get("proposal_id") or "").strip()
+                        rec = load_memory_proposal(pid, discord_dir=ddir)
+                        if rec is None:
+                            raise CommandError(f"proposal {pid!r} not found")
+                        self.stdout.write(json.dumps({"entity": slug, "proposal": rec}, indent=2, ensure_ascii=False))
+                    elif pact == "edit":
+                        pid = str(options.get("proposal_id") or "").strip()
+                        res = edit_memory_proposal(
+                            pid,
+                            edited_text=str(options.get("edited_text") or ""),
+                            actor=actor,
+                            reason=str(options.get("reason") or ""),
+                            commits_to=str(options.get("commits_to") or "") or None,
+                            abandonment_condition=str(options.get("abandonment_condition") or "") or None,
+                            discord_dir=ddir,
+                            metadata_log=dlog,
+                        )
+                        self.stdout.write(json.dumps({"entity": slug, **res}, indent=2, ensure_ascii=False))
+                    elif pact == "approve":
+                        pid = str(options.get("proposal_id") or "").strip()
+                        res = approve_memory_proposal(
+                            pid,
+                            actor=actor,
+                            reason=str(options.get("reason") or ""),
+                            edited_text=str(options.get("edited_text") or "") or None,
+                            commits_to=str(options.get("commits_to") or "") or None,
+                            abandonment_condition=str(options.get("abandonment_condition") or "") or None,
+                            discord_dir=ddir,
+                            library_dir=data_root / "library",
+                            archive_dir=data_root / "archive",
+                            backups_dir=data_root / "backups",
+                            changes_dir=data_root / "changes",
+                            metadata_log=dlog,
+                        )
+                        self.stdout.write(json.dumps({"entity": slug, **res}, indent=2, ensure_ascii=False))
+                    elif pact == "reject":
+                        pid = str(options.get("proposal_id") or "").strip()
+                        res = reject_memory_proposal(
+                            pid,
+                            actor=actor,
+                            reason=str(options.get("reason") or ""),
+                            discord_dir=ddir,
+                            metadata_log=dlog,
+                        )
+                        self.stdout.write(json.dumps({"entity": slug, **res}, indent=2, ensure_ascii=False))
                 elif subcmd == "inspection-packet":
                     try:
                         name = load_companion_config().effective_name

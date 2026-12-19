@@ -40,6 +40,11 @@ from companion.discord.knock_seeds import (
     list_knock_seeds,
     park_knock_seed,
 )
+from companion.discord.memory_proposals import (
+    create_memory_proposal,
+    format_proposals_for_context,
+    list_memory_proposals,
+)
 from companion.discord.own_actions import read_own_actions, record_own_action
 from companion.discord.porch_summary import (
     create_porch_summary_proposal,
@@ -58,7 +63,12 @@ from companion.llm.client import LLMClient
 from companion.memory.cache_telemetry import record_completion_cache_telemetry
 
 _READ_TOOL_NAMES: frozenset[str] = frozenset(
-    {"discord_read_shelf", "discord_read_memory", "discord_read_own_actions"}
+    {
+        "discord_read_shelf",
+        "discord_read_memory",
+        "discord_read_own_actions",
+        "discord_list_proposals",
+    }
 )
 
 _FAMILY_LEAK_RE = re.compile(
@@ -278,6 +288,33 @@ def build_discord_tool_schemas(
     if channel_id and not listen_only:
         schemas.append(
             {
+                "name": "discord_propose_memory",
+                "description": (
+                    "Propose (NEVER write directly) a memory entry from Discord for house audit "
+                    "(`positions`, `beliefs`, `threads`, `wants`, `mistakes`). "
+                    "`source_message_id` MUST be a real Discord message ID from this wake/room "
+                    "(verbatim excerpt recorded, never paraphrase). `wants` carries audit_tier='hardest'. "
+                    "`diary` is strictly home-only and refused with error_code='diary_home_only'. "
+                    "For `beliefs`, `commits_to` and `abandonment_condition` are required."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "target": {"type": "string"},
+                        "text": {"type": "string"},
+                        "rationale": {"type": "string"},
+                        "source_message_id": {"type": "string"},
+                        "topic": {"type": "string"},
+                        "commits_to": {"type": "string"},
+                        "abandonment_condition": {"type": "string"},
+                        "correction_text": {"type": "string"},
+                    },
+                    "required": ["target", "text", "rationale", "source_message_id"],
+                },
+            }
+        )
+        schemas.append(
+            {
                 "name": "discord_knock_seed",
                 "description": (
                     "Manage your own resident-authored proactive knock seeds (park/list/drop). "
@@ -316,6 +353,24 @@ def build_discord_tool_schemas(
                         },
                         "limit": {"type": "integer"},
                         "since_hours": {"type": "number"},
+                    },
+                },
+            }
+        )
+        schemas.append(
+            {
+                "name": "discord_list_proposals",
+                "description": (
+                    "Read-only list of your own Discord memory proposals (pending, edited, "
+                    "approved, and rejected WITH rejection_reason so you can learn). "
+                    "Family-room proposals are hidden when queried from non-family rooms."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "status": {"type": "string"},
+                        "target": {"type": "string"},
+                        "limit": {"type": "integer"},
                     },
                 },
             }
@@ -803,6 +858,21 @@ def run_discord_wake(
                         wake_id=wake_id,
                         now_ts=ts,
                     )
+                elif tname == "discord_list_proposals":
+                    reads_used += 1
+                    cur_is_family = cfg.channel_kind_for(channel_id) == "family"
+                    prows = list_memory_proposals(
+                        discord_dir=discord_dir,
+                        status=str(args.get("status") or ""),
+                        target=str(args.get("target") or ""),
+                        include_family=cur_is_family,
+                        limit=int(args.get("limit") or 20),
+                    )
+                    result_obj = {
+                        "ok": True,
+                        "count": len(prows),
+                        "content": format_proposals_for_context(prows, include_source_excerpt=True),
+                    }
                 else:
                     reads_used += 1
                     result_obj = read_porch_memory_block(
@@ -1205,6 +1275,39 @@ def run_discord_wake(
                 )
             except ValueError as exc:
                 extras["porch_summary_proposal"] = {"ok": False, "error": str(exc)}
+
+        elif tname == "discord_propose_memory" and not listen_only:
+            wake_ctx_msgs = [m for m in (wake_payload.get("context") or []) if isinstance(m, dict)]
+            # Also include recent messages from other warm rooms only if family boundary allows.
+            cur_is_family = cfg.channel_kind_for(channel_id) == "family"
+            for wr in (wake_payload.get("warm_room_contexts") or []):
+                if isinstance(wr, dict):
+                    wkind = str(wr.get("room_kind") or cfg.channel_kind_for(str(wr.get("channel_id") or "")))
+                    if not cur_is_family and wkind == "family":
+                        continue
+                    for wm in (wr.get("messages") or []):
+                        if isinstance(wm, dict):
+                            wake_ctx_msgs.append(wm)
+            prop_res = create_memory_proposal(
+                target=str(args.get("target") or ""),
+                text=str(args.get("text") or ""),
+                rationale=str(args.get("rationale") or ""),
+                source_message_id=str(args.get("source_message_id") or ""),
+                wake_id=wake_id,
+                channel_id=channel_id,
+                cfg=cfg,
+                topic=str(args.get("topic") or ""),
+                commits_to=str(args.get("commits_to") or ""),
+                abandonment_condition=str(args.get("abandonment_condition") or ""),
+                correction_text=str(args.get("correction_text") or ""),
+                discord_dir=discord_dir,
+                wake_context_messages=wake_ctx_msgs,
+                metadata_log=metadata_log,
+                now_utc=now_dt,
+            )
+            extras["memory_proposal_result"] = prop_res
+            if not prop_res.get("ok"):
+                err_code_final = str(prop_res.get("error_code") or "proposal_refused")
 
         elif tname == "discord_knock_seed" and not listen_only:
             kact = str(args.get("action") or "").strip().lower()
