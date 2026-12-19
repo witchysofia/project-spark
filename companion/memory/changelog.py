@@ -328,6 +328,9 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
                     "kind": p.get("kind"),
                     "author_mode": p.get("author_mode"),
                     "listen_only": bool(p.get("listen_only", False)),
+                    "channel_soft_cap_per_hour": p.get("channel_soft_cap_per_hour"),
+                    "proactive_enabled": p.get("proactive_enabled"),
+                    "proactive_seed_required": p.get("proactive_seed_required"),
                     "summary_enabled": p.get("summary_enabled"),
                     "read_access_enabled": p.get("read_access_enabled"),
                     "reaction_visibility_enabled": p.get("reaction_visibility_enabled"),
@@ -336,6 +339,9 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
                 for cid, p in sorted((raw.get("channel_policies") or {}).items())
                 if isinstance(p, dict)
             },
+            "soft_cap_sleep_min_hours": raw.get("soft_cap_sleep_min_hours", 0.25),
+            "soft_cap_sleep_max_hours": raw.get("soft_cap_sleep_max_hours", 0.5),
+            "proactive_seed_required": bool(raw.get("proactive_seed_required", False)),
             "channel_soft_cap_per_hour": raw.get("channel_soft_cap_per_hour", 20),
             "dm_soft_cap_per_hour": raw.get("dm_soft_cap_per_hour", 40),
             "hard_cap_per_day": raw.get("hard_cap_per_day", 300),

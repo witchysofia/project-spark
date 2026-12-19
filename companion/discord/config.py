@@ -89,6 +89,18 @@ def _as_optional_bool(raw: Any) -> bool | None:
     return None
 
 
+def _as_optional_int(raw: Any, lo: int = 1, hi: int = 500) -> int | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        return max(lo, min(hi, int(raw)))
+    except (TypeError, ValueError):
+        return None
+
+
+HARD_MAX_SOFT_CAP_SLEEP_HOURS = 0.5  # 30 minutes hard ceiling for soft-cap sleep.
+
+
 @dataclass(frozen=True)
 class ChannelPolicy:
     channel_id: str
@@ -97,6 +109,9 @@ class ChannelPolicy:
     author_allowlist_ids: tuple[str, ...] = ()
     author_role_ids: tuple[str, ...] = ()
     listen_only: bool = False
+    channel_soft_cap_per_hour: int | None = None
+    proactive_enabled: bool | None = None
+    proactive_seed_required: bool | None = None
     summary_enabled: bool | None = None
     read_access_enabled: bool | None = None
     reaction_visibility_enabled: bool | None = None
@@ -119,6 +134,9 @@ def _parse_channel_policies(raw: Any) -> dict[str, ChannelPolicy]:
             author_allowlist_ids=_as_str_tuple(raw_pol.get("author_allowlist_ids")),
             author_role_ids=_as_str_tuple(raw_pol.get("author_role_ids")),
             listen_only=bool(raw_pol.get("listen_only", False)),
+            channel_soft_cap_per_hour=_as_optional_int(raw_pol.get("channel_soft_cap_per_hour")),
+            proactive_enabled=_as_optional_bool(raw_pol.get("proactive_enabled")),
+            proactive_seed_required=_as_optional_bool(raw_pol.get("proactive_seed_required")),
             summary_enabled=_as_optional_bool(raw_pol.get("summary_enabled")),
             read_access_enabled=_as_optional_bool(raw_pol.get("read_access_enabled")),
             reaction_visibility_enabled=_as_optional_bool(raw_pol.get("reaction_visibility_enabled")),
@@ -185,8 +203,9 @@ class DiscordDoorwayConfig:
     dm_soft_cap_per_hour: int = 40
     hard_cap_per_day: int = 300
     goodbye_window_seconds: float = 300.0
-    soft_cap_sleep_min_hours: float = 1.0
-    soft_cap_sleep_max_hours: float = 3.0
+    soft_cap_sleep_min_hours: float = 0.25
+    soft_cap_sleep_max_hours: float = 0.5
+    soft_cap_sleep_clamped: bool = False
     deliberate_sleep_min_hours: float = 0.25
     deliberate_sleep_max_hours: float = 12.0
 
@@ -195,6 +214,10 @@ class DiscordDoorwayConfig:
     expecting_reply_max_ttl_seconds: float = 604800.0
     proactive_enabled: bool = False
     proactive_channel_ids: tuple[str, ...] = ()
+    proactive_seed_required: bool = False
+    knock_seed_default_ttl_seconds: float = 604800.0
+    knock_seed_max_per_channel: int = 10
+    knock_seed_max_chars: int = 500
     proactive_min_interval_seconds: float = 21600.0
     proactive_max_interval_seconds: float = 86400.0
     proactive_silence_backoff_multiplier: float = 1.5
@@ -331,6 +354,30 @@ class DiscordDoorwayConfig:
             return pol.kind
         return self.room_kinds.get(cid, "")
 
+    def effective_channel_soft_cap(self, channel_id: str, *, is_dm: bool = False) -> int:
+        if is_dm:
+            return int(self.dm_soft_cap_per_hour)
+        pol = self.get_channel_policy(channel_id)
+        if pol is not None and pol.channel_soft_cap_per_hour is not None:
+            return int(pol.channel_soft_cap_per_hour)
+        return int(self.channel_soft_cap_per_hour)
+
+    def is_proactive_enabled_for(self, channel_id: str) -> bool:
+        cid = str(channel_id or "").strip()
+        if not cid:
+            return False
+        pol = self.get_channel_policy(cid)
+        if pol is not None and pol.proactive_enabled is not None:
+            return bool(pol.proactive_enabled)
+        return bool(self.proactive_enabled and cid in self.proactive_channel_ids)
+
+    def is_proactive_seed_required_for(self, channel_id: str) -> bool:
+        cid = str(channel_id or "").strip()
+        pol = self.get_channel_policy(cid)
+        if pol is not None and pol.proactive_seed_required is not None:
+            return bool(pol.proactive_seed_required)
+        return bool(self.proactive_seed_required)
+
     def is_porch_summary_enabled_for(self, channel_id: str) -> bool:
         cid = str(channel_id or "").strip()
         pol = self.get_channel_policy(cid)
@@ -387,8 +434,18 @@ def load_discord_config(cfg_path: str | Path | None = None) -> DiscordDoorwayCon
 
     amb_min = _clamp_int(raw.get("ambient_min_messages", 2), 2, 1, 50)
     amb_max = _clamp_int(raw.get("ambient_max_messages", 5), 5, amb_min, 100)
-    sc_min = _clamp_float(raw.get("soft_cap_sleep_min_hours", 1.0), 1.0, 0.05, 48.0)
-    sc_max = _clamp_float(raw.get("soft_cap_sleep_max_hours", 3.0), 3.0, sc_min, 72.0)
+    raw_sc_min = raw.get("soft_cap_sleep_min_hours", 0.25)
+    raw_sc_max = raw.get("soft_cap_sleep_max_hours", 0.5)
+    sc_min = _clamp_float(raw_sc_min, 0.25, 0.01, HARD_MAX_SOFT_CAP_SLEEP_HOURS)
+    sc_max = _clamp_float(raw_sc_max, 0.5, sc_min, HARD_MAX_SOFT_CAP_SLEEP_HOURS)
+    sc_clamped = False
+    try:
+        sc_clamped = (
+            float(raw_sc_min) > HARD_MAX_SOFT_CAP_SLEEP_HOURS
+            or float(raw_sc_max) > HARD_MAX_SOFT_CAP_SLEEP_HOURS
+        )
+    except (TypeError, ValueError):
+        sc_clamped = False
     ds_min = _clamp_float(raw.get("deliberate_sleep_min_hours", 0.25), 0.25, 0.05, 24.0)
     ds_max = _clamp_float(raw.get("deliberate_sleep_max_hours", 12.0), 12.0, ds_min, 72.0)
     pr_min = _clamp_float(raw.get("proactive_min_interval_seconds", 21600.0), 21600.0, 300.0, 604800.0)
@@ -450,12 +507,19 @@ def load_discord_config(cfg_path: str | Path | None = None) -> DiscordDoorwayCon
         goodbye_window_seconds=_clamp_float(raw.get("goodbye_window_seconds", 300.0), 300.0, 0.0, 3600.0),
         soft_cap_sleep_min_hours=sc_min,
         soft_cap_sleep_max_hours=sc_max,
+        soft_cap_sleep_clamped=sc_clamped,
         deliberate_sleep_min_hours=ds_min,
         deliberate_sleep_max_hours=ds_max,
         expecting_reply_default_ttl_seconds=exp_def,
         expecting_reply_max_ttl_seconds=exp_max,
         proactive_enabled=bool(raw.get("proactive_enabled", False)),
         proactive_channel_ids=_as_str_tuple(raw.get("proactive_channel_ids")),
+        proactive_seed_required=bool(raw.get("proactive_seed_required", False)),
+        knock_seed_default_ttl_seconds=_clamp_float(
+            raw.get("knock_seed_default_ttl_seconds", 604800.0), 604800.0, 300.0, 2592000.0
+        ),
+        knock_seed_max_per_channel=_clamp_int(raw.get("knock_seed_max_per_channel", 10), 10, 1, 100),
+        knock_seed_max_chars=_clamp_int(raw.get("knock_seed_max_chars", 500), 500, 40, 2000),
         proactive_min_interval_seconds=pr_min,
         proactive_max_interval_seconds=pr_max,
         proactive_silence_backoff_multiplier=_clamp_float(

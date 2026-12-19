@@ -205,6 +205,7 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
             "discord_propose_porch_summary",
             "discord_read_shelf",
             "discord_read_memory",
+            "discord_knock_seed",
         }
     ),
 }
@@ -223,6 +224,7 @@ _CONDITIONAL_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
             "discord_propose_porch_summary",
             "discord_read_shelf",
             "discord_read_memory",
+            "discord_knock_seed",
         }
     ),
     "permanence": frozenset(
@@ -310,7 +312,7 @@ ALLOWED_WRITE_SINKS: dict[str, frozenset[str]] = {
         }
     ),
     "audit_probe": frozenset({"audit_sqlite"}),
-    "discord_doorway": frozenset({"discord_doorway_state", "discord_porch_summary_proposal"}),
+    "discord_doorway": frozenset({"discord_doorway_state", "discord_porch_summary_proposal", "discord_knock_seed"}),
 }
 
 _VALID_THREAD_RESOLUTIONS: frozenset[str] = frozenset({"resolved", "dead", "superseded"})
@@ -695,6 +697,7 @@ def validate_write_sink_payload(
         "nightmares_sandbox_report",
         "discord_doorway_state",
         "discord_porch_summary_proposal",
+        "discord_knock_seed",
     ):
         if not payload:
             return False, f"{clean_sink} requires a non-empty payload object"
