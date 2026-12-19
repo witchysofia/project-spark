@@ -31,6 +31,7 @@
   </div>
   {% endif %}
   {% if user_turn.content %}<div class="msg-body">{{ user_turn.content|linebreaksbr }}</div>{% endif %}
+  <div class="msg-reactions" data-reactions-for="{{ user_turn.turn_id }}"></div>
 </article>
 
 <article
@@ -65,6 +66,7 @@
   <div class="msg-thinking-sink" sse-swap="thought" hx-swap="none" aria-hidden="true" hidden></div>
   {% endif %}
   <div class="msg-replay-sink" sse-swap="replay_reset" hx-swap="none" aria-hidden="true" hidden></div>
+  <div class="msg-reaction-sink" sse-swap="reaction" hx-swap="none" aria-hidden="true" hidden></div>
   <div class="msg-body" sse-swap="token" hx-swap="beforeend"></div>
   <div class="msg-emotion-slot" sse-swap="emotion" hx-swap="innerHTML"></div>
 </article>

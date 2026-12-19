@@ -87,6 +87,7 @@ _TURNS_SCHEMA_STATEMENTS: tuple[str, ...] = (
         typing_checked_at_utc    TEXT NOT NULL DEFAULT '',
         taint_sources_json       TEXT,
         tool_calls_json          TEXT NOT NULL DEFAULT '',
+        reactions_json           TEXT NOT NULL DEFAULT '',
         FOREIGN KEY (session_id) REFERENCES sessions(session_id)
     )
     """,
@@ -335,6 +336,8 @@ def _migrate_turns_schema(con: sqlite3.Connection) -> None:
             con.execute("ALTER TABLE turns ADD COLUMN taint_sources_json TEXT")
         if "tool_calls_json" not in turn_cols:
             con.execute("ALTER TABLE turns ADD COLUMN tool_calls_json TEXT NOT NULL DEFAULT ''")
+        if "reactions_json" not in turn_cols:
+            con.execute("ALTER TABLE turns ADD COLUMN reactions_json TEXT NOT NULL DEFAULT ''")
 
         # Backfill missing speaker & created_at_utc on existing rows cleanly.
         missing_rows = con.execute(
@@ -768,11 +771,96 @@ def create_turn(
     return get_turn(con, tid)  # type: ignore[return-value]
 
 
+def parse_reactions_json(raw: str | None) -> list[dict[str, Any]]:
+    """Parse stored `turns.reactions_json` into a clean list of reaction dicts."""
+    text = str(raw or "").strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        emoji = str(item.get("emoji") or "").strip()
+        if not emoji:
+            continue
+        out.append(
+            {
+                "emoji": emoji[:16],
+                "speaker": str(item.get("speaker") or "").strip()[:64],
+                "by_turn_id": str(item.get("by_turn_id") or "").strip()[:64],
+                "created_at_utc": str(item.get("created_at_utc") or "").strip()[:64],
+            }
+        )
+    return out
+
+
+def add_turn_reaction(
+    con: sqlite3.Connection,
+    target_turn_id: str,
+    *,
+    emoji: str,
+    speaker: str = "",
+    by_turn_id: str = "",
+    created_at_utc: str = "",
+) -> list[dict[str, Any]]:
+    """Atomically append an emoji reaction onto `target_turn_id`'s `reactions_json`."""
+    clean_emoji = str(emoji or "").strip()[:16]
+    if not clean_emoji:
+        raise ValueError("emoji must be non-empty")
+    clean_speaker = str(speaker or "").strip()[:64]
+    clean_by = str(by_turn_id or "").strip()[:64]
+    clean_ts = str(created_at_utc or "").strip() or format_epoch_utc(time.time())
+
+    con.execute("BEGIN IMMEDIATE")
+    try:
+        row = con.execute(
+            "SELECT reactions_json FROM turns WHERE turn_id = ?",
+            (str(target_turn_id),),
+        ).fetchone()
+        if row is None:
+            raise LookupError(f"target turn not found: {target_turn_id!r}")
+        existing = parse_reactions_json(row["reactions_json"])
+        already = any(
+            r["emoji"] == clean_emoji and r["speaker"].lower() == clean_speaker.lower()
+            for r in existing
+        )
+        if not already:
+            existing.append(
+                {
+                    "emoji": clean_emoji,
+                    "speaker": clean_speaker,
+                    "by_turn_id": clean_by,
+                    "created_at_utc": clean_ts,
+                }
+            )
+            con.execute(
+                "UPDATE turns SET reactions_json = ? WHERE turn_id = ?",
+                (json.dumps(existing, ensure_ascii=False), str(target_turn_id)),
+            )
+        con.execute("COMMIT")
+        return existing
+    except Exception:
+        if con.in_transaction:
+            con.execute("ROLLBACK")
+        raise
+
+
 def format_silence_turn_summary(row: dict[str, Any]) -> str:
     """Deterministic auditable one-line summary for a `status='read_no_reply'` turn row."""
-    parts = ["chose not to speak"]
+    reactions = parse_reactions_json(row.get("reactions_json"))
     kind = str(row.get("silence_kind") or "").strip()
     reason = " ".join(str(row.get("silence_reason") or "").split()).strip()
+    if reactions:
+        emojis = " ".join(r["emoji"] for r in reactions)
+        parts = [f"reacted {emojis}"]
+    else:
+        parts = ["chose not to speak"]
     if kind:
         parts.append(f"kind={kind}")
     if reason:

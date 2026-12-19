@@ -143,6 +143,7 @@ from companion.guards.db import (
     list_session_turns,
     list_sessions,
     open_turns_db,
+    parse_reactions_json,
     parse_tool_calls_json,
     set_meta,
     update_session_title,
@@ -1190,6 +1191,7 @@ def _enrich_turns_for_template(turns: list[dict[str, Any]]) -> list[dict[str, An
             t["initiative"] = None
         t["attachments"] = parse_attachments_json(t.get("attachments_json"))
         t["tool_calls"] = parse_tool_calls_json(t.get("tool_calls_json"))
+        t["reactions"] = parse_reactions_json(t.get("reactions_json"))
         emo_src = str(t.get("emotion_source") or "").strip()
         if emo_src == "live_inferred" and t.get("emotion"):
             t["emotion_display"] = f"{t['emotion']} (inferred)"
@@ -1214,12 +1216,15 @@ def _enrich_turns_for_template(turns: list[dict[str, Any]]) -> list[dict[str, An
                         next_asst = later
                     if (
                         next_asst.get("status") == "read_no_reply"
-                        and str(next_asst.get("silence_kind") or "") == "buffering"
+                        and str(next_asst.get("silence_kind") or "") in ("buffering", "waiting")
                         and later.get("status") == "done"
                     ):
                         resolved_done_after_buffer = later
                         break
-                    if next_asst.get("status") != "read_no_reply" or str(next_asst.get("silence_kind") or "") != "buffering":
+                    if (
+                        next_asst.get("status") != "read_no_reply"
+                        or str(next_asst.get("silence_kind") or "") not in ("buffering", "waiting")
+                    ):
                         break
                 elif later.get("role") == "user" and next_asst is not None:
                     break
@@ -1231,9 +1236,16 @@ def _enrich_turns_for_template(turns: list[dict[str, Any]]) -> list[dict[str, An
                     "read_at_utc": "",
                 }
             elif effective_asst.get("status") == "read_no_reply":
+                sk = str(effective_asst.get("silence_kind") or "").strip().lower()
+                if sk == "completion":
+                    rc_label = "✓✓ Read · complete"
+                elif sk in ("waiting", "buffering"):
+                    rc_label = "✓✓ Read · waiting"
+                else:
+                    rc_label = "✓✓ Read · no reply"
                 t["read_receipt"] = {
                     "state": "read_no_reply",
-                    "label": "✓✓ Read · no reply",
+                    "label": rc_label,
                     "read_at_utc": str(effective_asst.get("created_at_utc") or ""),
                 }
             elif effective_asst.get("status") == "error":
@@ -2102,6 +2114,8 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                                 ensure_ascii=False,
                             ),
                         )
+                elif ev.event == "reaction":
+                    yield format_sse_event("reaction", json.dumps(ev.data, ensure_ascii=False))
                 elif ev.event == "token":
                     chunk_html = _format_token_chunk_html(ev.data["text"])
                     if ev.data.get("replay"):
@@ -2111,7 +2125,7 @@ def stream_turn_view(request: HttpRequest, turn_id: str) -> StreamingHttpRespons
                     if ev.data.get("status") == "read_no_reply":
                         sk_val = str(ev.data.get("silence_kind") or "")
                         reassess_attr = ""
-                        if typing_enabled_for_turn and sk_val == "buffering":
+                        if typing_enabled_for_turn and sk_val in ("buffering", "waiting"):
                             from companion.engine.typing_state import schedule_buffering_reassessment
 
                             init_cnt = int(ev.data.get("typing_char_count") or 0)

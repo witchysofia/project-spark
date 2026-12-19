@@ -45,6 +45,11 @@
     </div>
     {% endif %}
     {% if turn.content %}<div class="msg-body">{{ turn.content|render_safe_markdown }}</div>{% endif %}
+    <div class="msg-reactions" data-reactions-for="{{ turn.turn_id }}">
+      {% for rx in turn.reactions %}
+      <span class="msg-reaction-pill" title="{{ rx.speaker }}{% if rx.created_at_utc %} at {{ rx.created_at_utc }}{% endif %}">{{ rx.emoji }}</span>
+      {% endfor %}
+    </div>
   </article>
   {% elif turn.role == "assistant" and turn.status == "error" %}
   <article class="msg msg-error" id="turn-{{ turn.turn_id }}" role="alert">

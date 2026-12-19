@@ -124,7 +124,7 @@ def build_block1_turn_protocol(
     if tool_turn_format_active:
         format_section = (
             "- Tool-based turn format (`turn_open` / `turn_close` — ZERO `<shadow>`, `opened:`, or `<emotion>` text tags in prose):\n"
-            "  1. Silent turn: if you choose not to reply, call `mark_read_no_reply` alone (no `turn_open` and no `turn_close`).\n"
+            "  1. Silent or reaction-only turn: if you choose not to reply, call `mark_read_no_reply` (kind: `waiting`/`buffering`, `completion`, `declining`, `ignored`) or `react_to_message(..., complete_with_silence_kind='completion')` — no `turn_open`, `turn_close`, shadow note, or emotion tag required.\n"
             "  2. Research first (optional): call any read/lookup tools you need BEFORE `turn_open` (no visible prose yet). Each tool output includes a 1-based `call_index`.\n"
             "  3. Open: call `turn_open` with ZERO visible prose in that message (`opening_label` from `emotions.md`, `opening_reason`, `note_prospective` or `'none'`, and `claim`: `'none'` or `[{kind: 'tool_call', call: <call_index>}]` + `checked` naming the reply sentence sustained).\n"
             "  4. Speak & close: on the next round, write your plain visible reply directly to "
@@ -289,7 +289,7 @@ def build_block1_reply_format(
             "(1) run research tools first if needed -> (2) call `turn_open` with ZERO visible prose -> "
             "(3) stream your plain visible reply with NO `<shadow>`, `opened:`, or `<emotion>` tags -> "
             "(4) call `turn_close` ALONE at the end (terminal). "
-            "On silent turns, call `mark_read_no_reply` alone (skipping both `turn_open` and `turn_close`).\n"
+            "On silent or reaction-only turns, call `mark_read_no_reply` or `react_to_message(..., complete_with_silence_kind=...)` (skipping `turn_open`, `turn_close`, shadow note, and emotion tag).\n"
             f"Allowed emotion labels from `emotions.md`: {labels_str}"
         )
     if format_shelf_active:

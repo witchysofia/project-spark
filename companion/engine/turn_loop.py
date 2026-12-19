@@ -606,7 +606,37 @@ def _stream_chat_supports_tool_choice(stream_chat_fn: Callable[..., Any]) -> boo
 
 READ_NO_REPLY_HISTORY_PREFIX = "(system state: incoming message was read; no reply was sent"
 READ_NO_REPLY_HISTORY_MARKER = f"{READ_NO_REPLY_HISTORY_PREFIX})"
-VALID_SILENCE_KINDS: frozenset[str] = frozenset({"buffering", "declining", "other"})
+CANONICAL_SILENCE_KINDS: frozenset[str] = frozenset(
+    {"waiting", "completion", "declining", "ignored", "system"}
+)
+RESIDENT_SILENCE_KINDS: frozenset[str] = frozenset(
+    {"waiting", "completion", "declining", "ignored"}
+)
+SILENCE_KIND_ALIASES: dict[str, str] = {
+    "buffering": "waiting",
+    "done": "completion",
+}
+VALID_SILENCE_KINDS: frozenset[str] = CANONICAL_SILENCE_KINDS | frozenset({"buffering", "other"})
+
+
+def normalize_silence_kind(raw_kind: str, *, allow_system: bool = False) -> str:
+    """Normalize a silence kind string, preserving legacy 'buffering' when callers pass it explicitly."""
+    clean = str(raw_kind or "").strip().lower()
+    if not clean:
+        return ""
+    if clean == "system":
+        return "system" if allow_system else "other"
+    if clean in RESIDENT_SILENCE_KINDS or clean == "buffering" or clean == "other":
+        return clean
+    if clean == "done":
+        return "completion"
+    return "other"
+
+
+def is_waiting_silence_kind(silence_kind: str) -> bool:
+    """True for both 'waiting' and legacy 'buffering' waiting/hold silences."""
+    return str(silence_kind or "").strip().lower() in ("waiting", "buffering")
+
 
 MARK_READ_NO_REPLY_TOOL_SCHEMA: dict[str, Any] = {
     "name": "mark_read_no_reply",
@@ -614,18 +644,21 @@ MARK_READ_NO_REPLY_TOOL_SCHEMA: dict[str, Any] = {
         "Mark the incoming message as read and end this turn with deliberate silence "
         "(no visible reply). Call with NO visible prose; optional silence_kind, optional "
         "one-line reason, and optional private <shadow> note are persisted on this turn "
-        "record for later read-back (none are required)."
+        "record for later read-back (none are required). 'completion' means the exchange "
+        "landed cleanly and nothing is owed (distinct from 'ignored' boundary or 'waiting' "
+        "for more)."
     ),
     "parameters": {
         "type": "object",
         "properties": {
             "silence_kind": {
                 "type": "string",
-                "enum": ["buffering", "declining", "other"],
+                "enum": ["waiting", "buffering", "completion", "declining", "ignored", "other"],
                 "description": (
-                    "Optional classification: 'buffering' (waiting for a multi-message burst "
-                    "or ongoing typing), 'declining' (actively choosing not to answer/refusing), "
-                    "or 'other'."
+                    "Optional classification: 'waiting' (or legacy 'buffering' — expecting more "
+                    "messages/ongoing typing), 'completion' (landed, satisfied, nothing owed), "
+                    "'declining' (actively choosing not to respond), 'ignored' (deliberate "
+                    "boundary/withheld presence), or 'other'."
                 ),
             },
             "reason": {
@@ -636,6 +669,44 @@ MARK_READ_NO_REPLY_TOOL_SCHEMA: dict[str, Any] = {
                 ),
             },
         },
+    },
+}
+
+
+REACT_TO_MESSAGE_TOOL_SCHEMA: dict[str, Any] = {
+    "name": "react_to_message",
+    "description": (
+        "React to a message in this conversation with an emoji. May be used as a complete "
+        "reaction-only turn (pass `complete_with_silence_kind`, defaulting to 'completion' "
+        "when no visible prose is desired — skips `turn_open`/`turn_close`, shadow note, "
+        "and emotion tag), OR paired with a spoken reply (leave `complete_with_silence_kind` "
+        "empty and continue normally). Never forced; there is no reaction quota."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "emoji": {
+                "type": "string",
+                "description": "Single Unicode emoji (or short reaction token, max 16 chars).",
+            },
+            "target_turn_id": {
+                "type": "string",
+                "description": "Optional target user turn_id in this session (defaults to the latest user message).",
+            },
+            "complete_with_silence_kind": {
+                "type": "string",
+                "enum": ["completion", "waiting", "declining", "ignored"],
+                "description": (
+                    "Optional: if set, ends this turn immediately as a reaction-only turn with "
+                    "this silence kind (no prose, no shadow note, no emotion tag required)."
+                ),
+            },
+            "reason": {
+                "type": "string",
+                "description": "Optional short internal note (max 280 chars; not broadcast in chat).",
+            },
+        },
+        "required": ["emoji"],
     },
 }
 
@@ -1271,9 +1342,9 @@ def _build_incoming_burst_line(selected_turns: Sequence[dict[str, Any]]) -> str:
         elif (
             role == "assistant"
             and str(row.get("status") or "") == "read_no_reply"
-            and str(row.get("silence_kind") or "") == "buffering"
+            and is_waiting_silence_kind(str(row.get("silence_kind") or ""))
         ):
-            # Keep grouping user messages that arrived around a buffering hold.
+            # Keep grouping user messages that arrived around a waiting/buffering hold.
             continue
         else:
             break
@@ -2143,7 +2214,12 @@ def _format_assistant_history_content(
     so chat history demonstrates the legacy format.
     """
     if str(row.get("status") or "") == "read_no_reply":
+        from companion.guards.db import parse_reactions_json
+
         meta_parts: list[str] = []
+        rxns = parse_reactions_json(row.get("reactions_json"))
+        if rxns:
+            meta_parts.append("reacted=" + " ".join(r["emoji"] for r in rxns))
         sk = str(row.get("silence_kind") or "").strip()
         sr = " ".join(str(row.get("silence_reason") or "").split()).strip()
         if sk:
@@ -2156,8 +2232,13 @@ def _format_assistant_history_content(
                 meta_parts.append(f"composer_chars_at_read={int(raw_tc)}")
             except (TypeError, ValueError):
                 pass
+        prefix = (
+            "(system state: incoming message was read; reacted without prose"
+            if rxns
+            else READ_NO_REPLY_HISTORY_PREFIX
+        )
         state_line = (
-            f"{READ_NO_REPLY_HISTORY_PREFIX} | {' | '.join(meta_parts)})"
+            f"{prefix} | {' | '.join(meta_parts)})"
             if meta_parts
             else READ_NO_REPLY_HISTORY_MARKER
         )
@@ -4280,7 +4361,9 @@ def run_turn(
             "talking_emitted": False,
             "silence_kind": "",
             "silence_reason": "",
+            "reactions": [],
         }
+        pending_reaction_events: list[dict[str, Any]] = []
         if companion_cfg.read_no_reply_enabled:
             def _handle_mark_read_no_reply(args: dict[str, Any]) -> dict[str, Any]:
                 if read_no_reply_state["talking_emitted"]:
@@ -4294,11 +4377,17 @@ def run_turn(
                         ),
                     }
                 raw_kind = str((args or {}).get("silence_kind") or "").strip().lower()
-                clean_kind = (
-                    raw_kind
-                    if not raw_kind or raw_kind in VALID_SILENCE_KINDS
-                    else "other"
-                )
+                if raw_kind == "system":
+                    return {
+                        "ok": False,
+                        "status": "refused",
+                        "error_kind": "semantic_refusal",
+                        "error": (
+                            "silence_kind='system' is reserved for harness/system silences "
+                            "(errors, caps, unseen) and cannot be claimed as a resident choice."
+                        ),
+                    }
+                clean_kind = normalize_silence_kind(raw_kind, allow_system=False)
                 clean_reason = " ".join(str((args or {}).get("reason") or "").split()).strip()[:280]
                 read_no_reply_state["triggered"] = True
                 read_no_reply_state["silence_kind"] = clean_kind
@@ -4310,9 +4399,128 @@ def run_turn(
                     "silence_reason": clean_reason,
                 }
 
+            def _handle_react_to_message(args: dict[str, Any]) -> dict[str, Any]:
+                from companion.guards.db import add_turn_reaction
+
+                emoji = str((args or {}).get("emoji") or "").strip()
+                if not emoji or len(emoji) > 16:
+                    return {
+                        "ok": False,
+                        "status": "refused",
+                        "error_kind": "validation",
+                        "error": "emoji must be a non-empty string (max 16 chars).",
+                    }
+                req_target = str((args or {}).get("target_turn_id") or "").strip()
+                if req_target:
+                    row = turns_con.execute(
+                        "SELECT turn_id, session_id, role FROM turns WHERE turn_id = ?",
+                        (req_target,),
+                    ).fetchone()
+                    if row is None or str(row["session_id"]) != session_id or str(row["role"]) != "user":
+                        return {
+                            "ok": False,
+                            "status": "refused",
+                            "error_kind": "validation",
+                            "error": f"target_turn_id {req_target!r} is not a user message in this session.",
+                        }
+                    target_tid = str(row["turn_id"])
+                else:
+                    row = turns_con.execute(
+                        "SELECT turn_id FROM turns WHERE session_id = ? AND role = 'user' "
+                        "ORDER BY started_at DESC LIMIT 1",
+                        (session_id,),
+                    ).fetchone()
+                    if row is None:
+                        return {
+                            "ok": False,
+                            "status": "refused",
+                            "error_kind": "semantic_refusal",
+                            "error": "no user message found in this session to react to.",
+                        }
+                    target_tid = str(row["turn_id"])
+
+                ts_iso = clock_fn().strftime("%Y-%m-%dT%H:%M:%SZ")
+                updated = add_turn_reaction(
+                    turns_con,
+                    target_tid,
+                    emoji=emoji,
+                    speaker=companion_cfg.effective_name,
+                    by_turn_id=turn_id,
+                    created_at_utc=ts_iso,
+                )
+                rx_meta = {
+                    "target_turn_id": target_tid,
+                    "emoji": emoji,
+                    "speaker": companion_cfg.effective_name,
+                    "by_turn_id": turn_id,
+                    "created_at_utc": ts_iso,
+                }
+                read_no_reply_state["reactions"].append(rx_meta)
+                pending_reaction_events.append(rx_meta)
+                try:
+                    record_decision_event(
+                        kind="home_reaction",
+                        trigger="chat",
+                        chip_id=tier.chip_id,
+                        model=actual_model,
+                        offered_actions=["react", "reply", "read_no_reply"],
+                        chosen_actions=["react"],
+                        reason=" ".join(str((args or {}).get("reason") or "").split()).strip()[:280],
+                        skip_reason="",
+                        llm_calls=round_index + 1 if "round_index" in locals() else 1,
+                        turns_considered=1,
+                        stats_dir=effective_stats_dir,
+                        now_utc=clock_fn(),
+                        extra={
+                            "turn_id": turn_id,
+                            "session_id": session_id,
+                            "target_turn_id": target_tid,
+                            "emoji": emoji,
+                        },
+                    )
+                except Exception:
+                    pass
+
+                complete_kind_raw = str((args or {}).get("complete_with_silence_kind") or "").strip().lower()
+                if complete_kind_raw:
+                    if read_no_reply_state["talking_emitted"]:
+                        return {
+                            "ok": True,
+                            "status": "reacted",
+                            "target_turn_id": target_tid,
+                            "emoji": emoji,
+                            "note": "Reaction added; visible prose already started so turn will finish normally.",
+                        }
+                    if complete_kind_raw == "system":
+                        complete_kind = "completion"
+                    else:
+                        complete_kind = normalize_silence_kind(complete_kind_raw, allow_system=False) or "completion"
+                    clean_reason = " ".join(str((args or {}).get("reason") or "").split()).strip()[:280]
+                    read_no_reply_state["triggered"] = True
+                    read_no_reply_state["silence_kind"] = complete_kind
+                    read_no_reply_state["silence_reason"] = clean_reason
+                    return {
+                        "ok": True,
+                        "status": "read_no_reply",
+                        "target_turn_id": target_tid,
+                        "emoji": emoji,
+                        "silence_kind": complete_kind,
+                        "reactions_count": len(updated),
+                    }
+                return {
+                    "ok": True,
+                    "status": "reacted",
+                    "target_turn_id": target_tid,
+                    "emoji": emoji,
+                    "reactions_count": len(updated),
+                }
+
             if all(str(t.get("name")) != "mark_read_no_reply" for t in tool_schemas):
                 tool_schemas.append(MARK_READ_NO_REPLY_TOOL_SCHEMA)
             handlers["mark_read_no_reply"] = _handle_mark_read_no_reply
+            if all(str(t.get("name")) != "react_to_message" for t in tool_schemas):
+                tool_schemas.append(REACT_TO_MESSAGE_TOOL_SCHEMA)
+            handlers["react_to_message"] = _handle_react_to_message
 
         tool_rounds_executed = 0
         round_shadow_notes: list[str] = []
@@ -5670,6 +5878,8 @@ def run_turn(
                         allowed_emotions = parse_emotions_shelf(shelf_dir=shelf_dir)
                         _refresh_turn_format_schemas()
                         emotions_updated_mid_turn = True
+                    while pending_reaction_events:
+                        yield TurnEvent("reaction", pending_reaction_events.pop(0))
                     if read_no_reply_state["triggered"]:
                         break
                 if read_no_reply_state["triggered"] or terminal_tool_exited:
@@ -5968,14 +6178,15 @@ def run_turn(
             explicit_shadow = "\n\n".join(s for s in round_shadow_notes if s).strip()
             s_kind = str(read_no_reply_state.get("silence_kind") or "")
             s_reason = str(read_no_reply_state.get("silence_reason") or "")
+            turn_reactions = list(read_no_reply_state.get("reactions") or [])
             try:
                 record_decision_event(
                     kind="read_no_reply",
                     trigger="chat",
                     chip_id=tier.chip_id,
                     model=actual_model,
-                    offered_actions=["reply", "read_no_reply"],
-                    chosen_actions=["read_no_reply"],
+                    offered_actions=["reply", "react", "read_no_reply"],
+                    chosen_actions=["react", "read_no_reply"] if turn_reactions else ["read_no_reply"],
                     reason=s_reason,
                     skip_reason="",
                     llm_calls=round_index + 1,
@@ -5987,6 +6198,7 @@ def run_turn(
                         "session_id": session_id,
                         "speaker_is_primary": active_speaker.is_primary,
                         "silence_kind": s_kind,
+                        "reactions_count": len(turn_reactions),
                         "typing_char_count": measured_typing_count,
                         "typing_checked_at_utc": measured_typing_ts,
                     },
@@ -6002,7 +6214,11 @@ def run_turn(
                 content="",
                 shadow_note=explicit_shadow,
                 emotion="neutral",
-                emotion_reasoning="Deliberate silence (read, no reply).",
+                emotion_reasoning=(
+                    "Reaction-only turn (no visible prose)."
+                    if turn_reactions
+                    else "Deliberate silence (read, no reply)."
+                ),
                 emotion_source="silent",
                 opened_emotion="",
                 silence_kind=s_kind,
@@ -6010,6 +6226,7 @@ def run_turn(
                 typing_char_count=measured_typing_count,
                 typing_checked_at_utc=measured_typing_ts,
                 taint_sources=list(taint_state.taint_sources) if taint_state is not None else None,
+                tool_calls=turn_tool_calls_audit,
                 chip_id=tier.chip_id,
                 model=actual_model,
                 endpoint=actual_endpoint,
@@ -6017,6 +6234,12 @@ def run_turn(
                 completion_tokens=total_completion_tokens,
                 finished_at=time.time(),
             )
+            if turn_reactions:
+                turns_con.execute(
+                    "UPDATE turns SET reactions_json = ? WHERE turn_id = ?",
+                    (json.dumps(turn_reactions, ensure_ascii=False), str(turn_id)),
+                )
+                turns_con.commit()
             if active_speaker.is_primary and per_round_thoughts:
                 try:
                     save_ephemeral_thinking(

@@ -786,6 +786,28 @@ body {
   border: 1px solid rgba(190, 56, 78, 0.34);
 }
 
+.msg-reactions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.msg-reactions:empty {
+  display: none;
+}
+
+.msg-reaction-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.9rem;
+  line-height: 1.2;
+  background: rgba(155, 114, 184, 0.14);
+  border: 1px solid rgba(155, 114, 184, 0.30);
+}
+
 .msg-header {
   display: flex;
   justify-content: space-between;
@@ -1956,6 +1978,11 @@ body.is-light-theme .msg-read-receipt.is-error {
   color: #822b3a;
   background: #fbe9ec;
   border-color: #d67e8d;
+}
+
+body.is-light-theme .msg-reaction-pill {
+  background: rgba(124, 79, 160, 0.10);
+  border-color: rgba(124, 79, 160, 0.28);
 }
 
 body.is-light-theme .badge.is-warn {

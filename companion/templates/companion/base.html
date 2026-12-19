@@ -437,12 +437,20 @@
           return;
         }
         if (isSilent) {
+          var skMatch = htmlStr.match(/data-silence-kind="([^"]*)"/);
+          var skVal = skMatch ? skMatch[1] : "";
+          var silentLabel = "\u2713\u2713 Read \u00b7 no reply";
+          if (skVal === "completion") {
+            silentLabel = "\u2713\u2713 Read \u00b7 complete";
+          } else if (skVal === "waiting" || skVal === "buffering") {
+            silentLabel = "\u2713\u2713 Read \u00b7 waiting";
+          }
           if (receiptEl) {
             receiptEl.className = "msg-read-receipt is-read_no_reply";
             receiptEl.setAttribute("data-read-state", "read_no_reply");
-            receiptEl.textContent = "\u2713\u2713 Read \u00b7 no reply";
+            receiptEl.textContent = silentLabel;
           }
-          updatePrecedingPendingReceipts(ctrl.article, "read_no_reply", "\u2713\u2713 Read \u00b7 no reply");
+          updatePrecedingPendingReceipts(ctrl.article, "read_no_reply", silentLabel);
           var reassessMatch = htmlStr.match(/data-reassess-ms="(\d+)"/);
           if (reassessMatch) {
             startBufferingReassessPoll(parseInt(reassessMatch[1], 10));
@@ -744,6 +752,26 @@
         if (swapType === "replay_reset") {
           ev.preventDefault();
           resetTypewriterController(ctrl);
+          return;
+        }
+
+        if (swapType === "reaction") {
+          ev.preventDefault();
+          try {
+            var rxData = JSON.parse(String(sseEvent.data || "{}"));
+            if (rxData && rxData.target_turn_id && rxData.emoji) {
+              var rxBox = document.querySelector('[data-reactions-for="' + rxData.target_turn_id + '"]');
+              if (rxBox) {
+                var pill = document.createElement("span");
+                pill.className = "msg-reaction-pill";
+                pill.textContent = String(rxData.emoji);
+                if (rxData.speaker) {
+                  pill.title = String(rxData.speaker);
+                }
+                rxBox.appendChild(pill);
+              }
+            }
+          } catch (_rxErr) {}
           return;
         }
 
