@@ -24,8 +24,8 @@ from urllib.parse import urlparse
 
 from companion.discord.config import DiscordDoorwayConfig
 
-# GUILDS | GUILD_MESSAGES | DIRECT_MESSAGES | MESSAGE_CONTENT
-INTENTS = (1 << 0) | (1 << 9) | (1 << 12) | (1 << 15)
+# GUILDS | GUILD_MESSAGES | GUILD_MESSAGE_REACTIONS | DIRECT_MESSAGES | DIRECT_MESSAGE_REACTIONS | MESSAGE_CONTENT
+INTENTS = (1 << 0) | (1 << 9) | (1 << 10) | (1 << 12) | (1 << 13) | (1 << 15)
 
 OP_DISPATCH = 0
 OP_HEARTBEAT = 1

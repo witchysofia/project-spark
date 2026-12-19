@@ -26,7 +26,11 @@ from companion.discord.config import (
     save_discord_config_updates,
 )
 from companion.discord.decision_loop import DiscordWakeResult, run_discord_wake
-from companion.discord.filter import HouseFilter, normalize_discord_message
+from companion.discord.filter import (
+    HouseFilter,
+    normalize_discord_message,
+    normalize_discord_reaction,
+)
 from companion.discord.gateway import GatewayClient
 from companion.discord.rest import DiscordRestClient
 from companion.discord.state import (
@@ -237,6 +241,25 @@ class DiscordDoorwayDaemon:
             self.log.write("gateway_event", event_type=event_type.lower())
             return
 
+        if event_type in ("MESSAGE_REACTION_ADD", "MESSAGE_REACTION_REMOVE"):
+            rx_action = "remove" if event_type == "MESSAGE_REACTION_REMOVE" else "add"
+            rx = normalize_discord_reaction(data, self.cfg, action=rx_action)
+            with self._lock:
+                res = self.filter.handle_reaction_event(rx)
+                self.filter.save_state(self.state_path)
+            if res.get("recorded") or res.get("reason") not in ("reaction_visibility_disabled",):
+                self.log.write(
+                    "reaction_event",
+                    action=rx_action,
+                    channel_id=rx.channel_id,
+                    message_id=rx.message_id,
+                    user_id=rx.user_id,
+                    emoji=rx.emoji,
+                    to_own_message=bool(res.get("to_own_message")),
+                    result_reason=res.get("reason"),
+                )
+            return
+
         if event_type not in ("MESSAGE_CREATE", "MESSAGE_UPDATE"):
             return
         kind = "message_create" if event_type == "MESSAGE_CREATE" else "message_update"
@@ -282,6 +305,8 @@ class DiscordDoorwayDaemon:
                     channel_id=payload["channel_id"],
                     reason=payload["reason"],
                     slot_id=payload.get("slot_id"),
+                    matched_name=payload.get("matched_name"),
+                    trigger_message_id=payload.get("trigger_message_id"),
                 )
             due = self.queue.fetch_due(limit=5, now=stamp)
             self.filter.save_state(self.state_path)

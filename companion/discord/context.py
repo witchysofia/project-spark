@@ -223,6 +223,16 @@ def build_discord_wake_user_message_with_ids(
     kept_lines = [line for _, line in kept_pairs]
 
     body = "\n".join(meta_lines) + "\n\nRecent channel messages (oldest first):\n" + ("\n".join(kept_lines) if kept_lines else "(none)")
+    recent_rx = [r for r in (wake_payload.get("recent_reactions") or []) if isinstance(r, dict)]
+    if recent_rx:
+        rx_lines = [
+            f"[reaction {r.get('action', 'add')} | {r.get('timestamp') or 'unknown-time'} | "
+            f"{escape_untrusted_tags(str(r.get('user_display_name') or r.get('user_id') or 'unknown'))} "
+            f"(uid={r.get('user_id', '?')}) | emoji={escape_untrusted_tags(str(r.get('emoji') or '?'))} | "
+            f"target_id={r.get('message_id', '?')} to_your_message={bool(r.get('to_own_message'))}]"
+            for r in recent_rx[-15:]
+        ]
+        body += "\n\nRecent reactions (metadata only — receipt, never obligation):\n" + "\n".join(rx_lines)
     prompt = fence_external_data(
         body,
         source=f"discord:{guild_id}/{channel_id}",

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import re
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -132,6 +133,102 @@ class RoomState:
     last_proactive_ts: float = 0.0
     consecutive_proactive_quiet: int = 0
     own_message_ids: list[str] = field(default_factory=list)
+    pending_reactions: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ReactionEvent:
+    action: str  # "add" | "remove"
+    channel_id: str
+    guild_id: str | None
+    message_id: str
+    user_id: str
+    emoji: str
+    target_author_id: str = ""
+    user_display_name: str = ""
+    is_dm: bool = False
+    timestamp: str = ""
+    ts: float = field(default_factory=time.time)
+
+
+_QUOTE_LINE_RE = re.compile(r"^\s*>")
+_QUOTED_SPAN_RE = re.compile(r'("[^"\n]*"|\'[^\'\n]*\'|“[^”\n]*”|`[^`\n]*`)')
+_REPORTED_VERB_RE = re.compile(
+    r"\b(said|asked|quoted|mentioned|told|wrote|replied|about|whether|if)\b[^.!?\n]{0,40}$",
+    re.IGNORECASE,
+)
+
+
+def match_plain_name_wake(content: str, names: tuple[str, ...] | list[str]) -> tuple[str, str]:
+    """Classify plain-name occurrence into `('match' | 'quoted_or_reported' | 'none', matched_name)`.
+
+    - Exact word-boundary match only (never substring like 'azothian' or 'morganatic').
+    - Blockquote lines (`> ...`), quoted spans (`"..."`, `'...'`, `` `...` ``), and reported speech
+      clauses (`said ... Azoth`, `asked about Morgana`) downgrade to `'quoted_or_reported'`.
+    """
+    text = str(content or "")
+    clean_names = [str(n or "").strip() for n in names if str(n or "").strip()]
+    if not text or not clean_names:
+        return "none", ""
+    saw_downgraded = ""
+    for name in clean_names:
+        pat = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)", re.IGNORECASE)
+        for line in text.splitlines():
+            if not pat.search(line):
+                continue
+            if _QUOTE_LINE_RE.match(line):
+                saw_downgraded = saw_downgraded or name
+                continue
+            # Check matches outside quoted spans first.
+            unquoted = _QUOTED_SPAN_RE.sub(lambda m: " " * len(m.group(0)), line)
+            matches = list(pat.finditer(unquoted))
+            if not matches:
+                saw_downgraded = saw_downgraded or name
+                continue
+            for m in matches:
+                prefix = unquoted[: m.start()]
+                if _REPORTED_VERB_RE.search(prefix):
+                    saw_downgraded = saw_downgraded or name
+                    continue
+                return "match", name
+    if saw_downgraded:
+        return "quoted_or_reported", saw_downgraded
+    return "none", ""
+
+
+def normalize_discord_reaction(
+    payload: dict[str, Any],
+    cfg: DiscordDoorwayConfig,
+    *,
+    action: str = "add",
+) -> ReactionEvent:
+    emoji_obj = payload.get("emoji") or {}
+    emoji_name = str(emoji_obj.get("name") or "").strip()
+    emoji_id = str(emoji_obj.get("id") or "").strip()
+    emoji_str = f":{emoji_name}:{emoji_id}" if emoji_id else emoji_name
+    guild_id = payload.get("guild_id")
+    channel_id = str(payload.get("channel_id") or "")
+    dm_channel_ids = set((cfg.dm_channels or {}).values())
+    is_dm = guild_id is None or channel_id in dm_channel_ids
+    member = payload.get("member") or {}
+    user_obj = member.get("user") or {}
+    display_name = (
+        str(member.get("nick") or "").strip()
+        or str(user_obj.get("global_name") or "").strip()
+        or str(user_obj.get("username") or "").strip()
+    )
+    return ReactionEvent(
+        action="remove" if action == "remove" else "add",
+        channel_id=channel_id,
+        guild_id=str(guild_id) if guild_id else None,
+        message_id=str(payload.get("message_id") or ""),
+        user_id=str(payload.get("user_id") or ""),
+        emoji=emoji_str[:64],
+        target_author_id=str(payload.get("message_author_id") or ""),
+        user_display_name=display_name[:64],
+        is_dm=is_dm,
+        timestamp=str(payload.get("timestamp") or ""),
+    )
 
 
 @dataclass
@@ -801,6 +898,13 @@ class HouseFilter:
                 payload["invalidated_ambient_slot_id"] = invalidated_slot.slot_id
             return {"wake": True, **payload}
 
+        # Soft plain-name wake check (per-channel opt-in, coalesced ambient tier, silence valid).
+        name_wake_match = ""
+        if cfg.is_name_wake_enabled_for(event.channel_id):
+            nw_kind, nw_name = match_plain_name_wake(event.content, cfg.effective_name_wake_names())
+            if nw_kind == "match":
+                name_wake_match = nw_name
+
         # Ambient path
         if deliberate or event.ts < room.sleep_until:
             if event.message_id not in room.unseen_message_ids:
@@ -817,21 +921,25 @@ class HouseFilter:
             if event.message_id not in existing_slot.snapshot_message_ids:
                 existing_slot.snapshot_message_ids.append(event.message_id)
             existing_slot.trigger_event = asdict(event)
+            if name_wake_match:
+                existing_slot.trigger_event["_name_wake_matched"] = name_wake_match
             return {
                 "wake": False,
                 "reason": "ambient_coalesced",
                 "slot_id": existing_slot.slot_id,
                 "settle_until": existing_slot.settle_until,
+                "name_wake_matched": name_wake_match or None,
             }
 
-        room.ambient_counter += 1
-        if room.ambient_counter < room.ambient_target:
-            return {
-                "wake": False,
-                "reason": "ambient_waiting",
-                "counter": room.ambient_counter,
-                "target": room.ambient_target,
-            }
+        if not name_wake_match:
+            room.ambient_counter += 1
+            if room.ambient_counter < room.ambient_target:
+                return {
+                    "wake": False,
+                    "reason": "ambient_waiting",
+                    "counter": room.ambient_counter,
+                    "target": room.ambient_target,
+                }
 
         # Check rolling ambient safety limits before reserving slot.
         if not self._ambient_pacing_allows(room, event.ts):
@@ -841,21 +949,124 @@ class HouseFilter:
         room.ambient_counter = 0
         slot_id = f"slot_{uuid.uuid4().hex[:12]}"
         settle_until = event.ts + cfg.ambient_settle_wait_seconds
+        trig_dict = asdict(event)
+        if name_wake_match:
+            trig_dict["_name_wake_matched"] = name_wake_match
         slot = PendingAmbientSlot(
             slot_id=slot_id,
             channel_id=event.channel_id,
             created_at=event.ts,
             settle_until=settle_until,
             snapshot_message_ids=list(room.unseen_message_ids),
-            trigger_event=asdict(event),
+            trigger_event=trig_dict,
         )
         self.pending_ambient_slots[event.channel_id] = slot
         return {
             "wake": False,
-            "reason": "ambient_slot_reserved",
+            "reason": "name_wake_slot_reserved" if name_wake_match else "ambient_slot_reserved",
             "slot_id": slot_id,
             "settle_until": settle_until,
+            "name_wake_matched": name_wake_match or None,
         }
+
+    def handle_reaction_event(self, rx: ReactionEvent) -> dict[str, Any]:
+        """Gate & coalesce reaction add/remove metadata (never an obligation; silence valid)."""
+        cfg = self.config
+        if not self.is_effectively_enabled():
+            self._bump_drop("disabled")
+            return {"wake": False, "reason": "disabled"}
+        if not rx.channel_id or not rx.message_id or not rx.user_id or not rx.emoji:
+            self._bump_drop("malformed_reaction")
+            return {"wake": False, "reason": "malformed_reaction"}
+        if not cfg.is_reaction_visibility_enabled_for(rx.channel_id):
+            self._bump_drop("reaction_visibility_disabled")
+            return {"wake": False, "reason": "reaction_visibility_disabled"}
+        # Reuse guild/channel/DM whitelist (default deny).
+        dummy = DiscordEvent(
+            kind="reaction",
+            message_id=rx.message_id,
+            author_id=rx.user_id,
+            channel_id=rx.channel_id,
+            guild_id=rx.guild_id,
+            is_dm=rx.is_dm,
+            ts=rx.ts,
+        )
+        allowed, deny = self.is_whitelisted_event(dummy)
+        if not allowed:
+            self._bump_drop(deny)
+            return {"wake": False, "reason": deny}
+        if rx.user_id in cfg.author_blocklist_ids:
+            self._bump_drop("author_blocked")
+            return {"wake": False, "reason": "author_blocked"}
+        if cfg.author_allowlist_ids and rx.user_id not in cfg.author_allowlist_ids:
+            self._bump_drop("author_not_allowlisted")
+            return {"wake": False, "reason": "author_not_allowlisted"}
+        if rx.user_id == cfg.bot_user_id and cfg.bot_user_id:
+            self._bump_drop("self_reaction")
+            return {"wake": False, "reason": "self_reaction"}
+
+        room = self.room(rx.channel_id)
+        to_own = bool(
+            (rx.target_author_id and rx.target_author_id == cfg.bot_user_id)
+            or self.is_own_message_id(rx.channel_id, rx.message_id)
+        )
+        entry: dict[str, Any] = {
+            "action": rx.action,
+            "channel_id": rx.channel_id,
+            "message_id": rx.message_id,
+            "user_id": rx.user_id,
+            "user_display_name": rx.user_display_name or rx.user_id,
+            "target_author_id": rx.target_author_id,
+            "to_own_message": to_own,
+            "emoji": rx.emoji,
+            "timestamp": rx.timestamp,
+            "ts": rx.ts,
+        }
+        room.pending_reactions.append(entry)
+        if len(room.pending_reactions) > 20:
+            room.pending_reactions = room.pending_reactions[-20:]
+
+        # Sleep / hard-cap hold reaction visibility without waking.
+        self.sent_day = [t for t in self.sent_day if rx.ts - t < 86400.0]
+        if len(self.sent_day) >= cfg.hard_cap_per_day:
+            self.disable("hard_cap_per_day")
+            return {"wake": False, "reason": "hard_cap_per_day", "recorded": True, "to_own_message": to_own}
+        if self.is_deliberate_sleeping(rx.ts) or rx.ts < room.sleep_until:
+            return {"wake": False, "reason": "sleeping", "recorded": True, "to_own_message": to_own}
+
+        # Direct reaction added to resident's own message is stronger (reserves ambient slot if pacing allows).
+        # Reactions removed or on other messages coalesce quietly into the next wake.
+        if to_own and rx.action == "add" and rx.channel_id not in self.pending_ambient_slots:
+            if self._ambient_pacing_allows(room, rx.ts):
+                slot_id = f"slot_rx_{uuid.uuid4().hex[:10]}"
+                settle_until = rx.ts + cfg.ambient_settle_wait_seconds
+                trig_ev = {
+                    "kind": "reaction",
+                    "message_id": rx.message_id,
+                    "author_id": rx.user_id,
+                    "channel_id": rx.channel_id,
+                    "guild_id": rx.guild_id,
+                    "author_display_name": rx.user_display_name,
+                    "is_dm": rx.is_dm,
+                    "ts": rx.ts,
+                    "_reaction_to_own": True,
+                }
+                self.pending_ambient_slots[rx.channel_id] = PendingAmbientSlot(
+                    slot_id=slot_id,
+                    channel_id=rx.channel_id,
+                    created_at=rx.ts,
+                    settle_until=settle_until,
+                    snapshot_message_ids=list(room.unseen_message_ids),
+                    trigger_event=trig_ev,
+                )
+                return {
+                    "wake": False,
+                    "reason": "reaction_slot_reserved",
+                    "slot_id": slot_id,
+                    "recorded": True,
+                    "to_own_message": True,
+                }
+        return {"wake": False, "reason": "reaction_coalesced", "recorded": True, "to_own_message": to_own}
 
     def _ambient_pacing_allows(self, room: RoomState, ts: float) -> bool:
         cfg = self.config
@@ -891,15 +1102,21 @@ class HouseFilter:
             event = DiscordEvent(
                 **{k: v for k, v in slot.trigger_event.items() if k in DiscordEvent.__dataclass_fields__}
             )
+            nw_matched = str(slot.trigger_event.get("_name_wake_matched") or "")
+            wake_reason = "name_wake" if nw_matched else "ambient"
             heat = self.ambient_heat(cid, stamp)
+            extra_fields: dict[str, Any] = {
+                "slot_id": slot.slot_id,
+                "snapshot_message_ids": list(slot.snapshot_message_ids),
+                "heat": heat,
+            }
+            if nw_matched:
+                extra_fields["matched_name"] = nw_matched
+                extra_fields["trigger_message_id"] = event.message_id
             payload = self.wake_payload(
                 event,
-                "ambient",
-                extra={
-                    "slot_id": slot.slot_id,
-                    "snapshot_message_ids": list(slot.snapshot_message_ids),
-                    "heat": heat,
-                },
+                wake_reason,
+                extra=extra_fields,
                 now=stamp,
             )
             due.append({"wake": True, **payload})
@@ -977,6 +1194,8 @@ class HouseFilter:
             limit = self.config.direct_context_messages
         else:
             limit = self.config.context_max_messages
+        recent_rx = list(room.pending_reactions)
+        room.pending_reactions = []
         payload: dict[str, Any] = {
             "reason": reason,
             "channel_id": event.channel_id,
@@ -985,6 +1204,7 @@ class HouseFilter:
             "wake_created_at": stamp,
             "trigger": asdict(event),
             "context": room.history[-limit:],
+            "recent_reactions": recent_rx,
             "max_speaks_per_wake": self.config.max_speaks_per_wake,
             "max_reactions_per_wake": self.config.max_reactions_per_wake,
             "room_context": self.room_context_payload(event.channel_id, is_dm=event.is_dm, ts=stamp),
@@ -1028,12 +1248,12 @@ class HouseFilter:
         slot_id = str(wake_payload.get("slot_id") or "")
         wake_created = float(wake_payload.get("wake_created_at") or stamp)
         room = self.room(wake_cid)
-        if reason == "ambient" and slot_id:
+        if reason in ("ambient", "name_wake") and slot_id:
             active_slot = self.pending_ambient_slots.get(wake_cid)
             if active_slot is None or active_slot.slot_id != slot_id:
                 return False, "ambient_slot_invalidated"
         # 5. No newer direct answer already sent in this channel during ambient wake
-        if reason in ("ambient", "ambient_time_sweep") and room.last_direct_sent_ts > wake_created:
+        if reason in ("ambient", "ambient_time_sweep", "name_wake") and room.last_direct_sent_ts > wake_created:
             return False, "superseded_by_direct_answer"
         # 6. Caps, rate limits & sleep still allow
         self.sent_day = [t for t in self.sent_day if stamp - t < 86400.0]
