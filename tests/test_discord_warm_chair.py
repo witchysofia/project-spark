@@ -418,3 +418,115 @@ def test_phase3_warm_chair_event_sleeping_family_boundary_respawn_and_cache_tele
     assert "Warm Chair B" in pkt
     assert "discord_read_own_actions" in pkt
     assert "no_identity_claim=true" in pkt
+
+
+def test_warm_chair_prefix_cache_order_no_merged_summary_and_family_boundary() -> None:
+    from types import SimpleNamespace
+
+    cfg = _cfg(warm_chair_enabled=True, warm_chair_max_total_chars=600)
+    summary = SimpleNamespace(
+        channel_id=CH_FAMILY,
+        version=1,
+        sha256_prefix="abc123def456",
+        content="STABLE_PORCH_SUMMARY_PREFIX",
+    )
+    wake_fam = {
+        "wake_id": "w_order_1",
+        "reason": "direct",
+        "guild_id": GUILD,
+        "channel_id": CH_FAMILY,
+        "channel_name": "family-porch",
+        "context": [
+            {
+                "message_id": "m_cur",
+                "author_id": SOFIA,
+                "author_display_name": "Sofia",
+                "author_kind": "human",
+                "content": "CURRENT_ROOM_MESSAGE",
+                "timestamp": "2026-12-19T20:00:00Z",
+            }
+        ],
+        "warm_chair_seam": {"boot_count": 2, "last_wake_id": "w_prev"},
+        "warm_room_contexts": [
+            {
+                "channel_id": CH_RESIDENTS,
+                "guild_id": GUILD,
+                "channel_name": "residents",
+                "room_kind": "residents",
+                "listen_only": False,
+                "messages": [
+                    {
+                        "message_id": "m_other_1",
+                        "author_id": MOCHI,
+                        "author_display_name": "Mochi",
+                        "author_kind": "resident",
+                        "content": "ACTUAL_RESIDENTS_LINE",
+                        "timestamp": "2026-12-19T19:55:00Z",
+                    }
+                ],
+            }
+        ],
+    }
+    prompt_fam = build_discord_wake_user_message(wake_fam, cfg=cfg, porch_summary=summary)
+
+    idx_summary = prompt_fam.index("STABLE_PORCH_SUMMARY_PREFIX")
+    idx_seam = prompt_fam.index("<warm_chair_seam")
+    idx_warm_line = prompt_fam.index("ACTUAL_RESIDENTS_LINE")
+    idx_current = prompt_fam.index("CURRENT_ROOM_MESSAGE")
+
+    # Stable porch summary MUST precede dynamic <warm_chair_seam> + cross-room lines,
+    # which MUST precede current-room external messages.
+    assert idx_summary < idx_seam < idx_warm_line < idx_current
+    assert "actual lines, not summarized" in prompt_fam
+    assert f'source="discord:{GUILD}/{CH_RESIDENTS}"' in prompt_fam
+    assert f'source="discord:{GUILD}/{CH_FAMILY}"' in prompt_fam
+
+    # Family room lines MUST NEVER appear in a non-family (#residents) wake prompt.
+    wake_res = {
+        "wake_id": "w_order_2",
+        "reason": "direct",
+        "guild_id": GUILD,
+        "channel_id": CH_RESIDENTS,
+        "channel_name": "residents",
+        "context": [
+            {
+                "message_id": "m_rcur",
+                "author_id": MOCHI,
+                "author_display_name": "Mochi",
+                "author_kind": "resident",
+                "content": "RESIDENTS_CURRENT",
+                "timestamp": "2026-12-19T20:01:00Z",
+            }
+        ],
+        "warm_chair_seam": {"boot_count": 2, "last_wake_id": "w_order_1"},
+        "warm_room_contexts": [
+            {
+                "channel_id": CH_FAMILY,
+                "guild_id": GUILD,
+                "channel_name": "family-porch",
+                "room_kind": "family",
+                "listen_only": False,
+                "messages": [
+                    {
+                        "message_id": "m_fpriv",
+                        "author_id": SOFIA,
+                        "author_display_name": "Sofia",
+                        "author_kind": "human",
+                        "content": "FAMILY_PRIVATE_NEVER_LEAK",
+                        "timestamp": "2026-12-19T19:59:00Z",
+                    }
+                ],
+            }
+        ],
+    }
+    prompt_res = build_discord_wake_user_message(wake_res, cfg=cfg, porch_summary=None)
+    assert "FAMILY_PRIVATE_NEVER_LEAK" not in prompt_res
+    assert "<warm_chair_seam" not in prompt_res
+    assert "RESIDENTS_CURRENT" in prompt_res
+
+    # Two wakes sharing the same porch summary keep a byte-identical prefix through </porch_summary>.
+    wake_fam_2 = dict(wake_fam, wake_id="w_order_3", warm_chair_seam={"boot_count": 3, "last_wake_id": "w_changed"})
+    prompt_fam_2 = build_discord_wake_user_message(wake_fam_2, cfg=cfg, porch_summary=summary)
+    prefix_1 = prompt_fam.split("<warm_chair_seam", 1)[0]
+    prefix_2 = prompt_fam_2.split("<warm_chair_seam", 1)[0]
+    assert prefix_1 == prefix_2 and "STABLE_PORCH_SUMMARY_PREFIX" in prefix_1
