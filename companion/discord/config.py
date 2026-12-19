@@ -191,6 +191,18 @@ class DiscordDoorwayConfig:
     porch_read_max_calls_per_wake: int = 3
     porch_read_max_chars_per_result: int = 4000
 
+    # Completion budget, retry & safe plain-text salvage (fixes 1024-token exhaustion).
+    decision_max_tokens: int = 4096
+    retry_no_outcome_once: bool = True
+    salvage_plain_text_enabled: bool = True
+
+    # Next-pass optional wake visibility (per-channel opt-in, safe-off defaults).
+    reaction_visibility_enabled: bool = False
+    reaction_visibility_channel_ids: tuple[str, ...] = ()
+    name_wake_enabled: bool = False
+    name_wake_channel_ids: tuple[str, ...] = ()
+    name_wake_names: tuple[str, ...] = ()
+
     # Retention & rotation.
     log_max_bytes: int = 2 * 1024 * 1024
     log_rotations: int = 3
@@ -245,6 +257,20 @@ class DiscordDoorwayConfig:
     def is_porch_read_enabled_for(self, channel_id: str) -> bool:
         cid = str(channel_id or "").strip()
         return bool(self.porch_read_access_enabled and cid and cid in self.porch_read_access_channel_ids)
+
+    def is_reaction_visibility_enabled_for(self, channel_id: str) -> bool:
+        cid = str(channel_id or "").strip()
+        return bool(self.reaction_visibility_enabled and cid and cid in self.reaction_visibility_channel_ids)
+
+    def is_name_wake_enabled_for(self, channel_id: str) -> bool:
+        cid = str(channel_id or "").strip()
+        return bool(self.name_wake_enabled and cid and cid in self.name_wake_channel_ids)
+
+    def effective_name_wake_names(self) -> tuple[str, ...]:
+        if self.name_wake_names:
+            return self.name_wake_names
+        dn = (self.display_name or "").strip()
+        return (dn,) if dn else ()
 
 
 def load_discord_config(cfg_path: str | Path | None = None) -> DiscordDoorwayConfig:
@@ -365,6 +391,14 @@ def load_discord_config(cfg_path: str | Path | None = None) -> DiscordDoorwayCon
         porch_read_max_chars_per_result=_clamp_int(
             raw.get("porch_read_max_chars_per_result", 4000), 4000, 200, 12000
         ),
+        decision_max_tokens=_clamp_int(raw.get("decision_max_tokens", 4096), 4096, 512, 16384),
+        retry_no_outcome_once=bool(raw.get("retry_no_outcome_once", True)),
+        salvage_plain_text_enabled=bool(raw.get("salvage_plain_text_enabled", True)),
+        reaction_visibility_enabled=bool(raw.get("reaction_visibility_enabled", False)),
+        reaction_visibility_channel_ids=_as_str_tuple(raw.get("reaction_visibility_channel_ids")),
+        name_wake_enabled=bool(raw.get("name_wake_enabled", False)),
+        name_wake_channel_ids=_as_str_tuple(raw.get("name_wake_channel_ids")),
+        name_wake_names=_as_str_tuple(raw.get("name_wake_names")),
         log_max_bytes=_clamp_int(raw.get("log_max_bytes", 2 * 1024 * 1024), 2 * 1024 * 1024, 65536, 50 * 1024 * 1024),
         log_rotations=_clamp_int(raw.get("log_rotations", 3), 3, 1, 20),
         dedupe_max_ids_per_channel=_clamp_int(raw.get("dedupe_max_ids_per_channel", 500), 500, 50, 10000),
