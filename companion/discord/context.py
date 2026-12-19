@@ -243,16 +243,22 @@ def build_discord_wake_user_message_with_ids(
             for r in recent_rx[-15:]
         ]
         body += "\n\nRecent reactions (metadata only — receipt, never obligation):\n" + "\n".join(rx_lines)
-    prompt = fence_external_data(
+    current_room_block = fence_external_data(
         body,
         source=f"discord:{guild_id}/{channel_id}",
         provenance="TOLD",
     )
-    if porch_summary is not None and str(getattr(porch_summary, "content", "") or "").strip():
-        prompt = _fence_porch_summary(porch_summary) + "\n\n" + prompt
 
-    # Warm Chair B: actual recent lines from other enabled rooms, separately fenced per room,
-    # strictly respecting the family privacy boundary (no merged Tier-1 summary of resident words).
+    sections: list[str] = []
+
+    # 1. Stable approved porch summary FIRST so DeepSeek prefix caching keeps hitting
+    #    across wakes on Tier 1 + format_discord.md + instructions + porch summary.
+    if porch_summary is not None and str(getattr(porch_summary, "content", "") or "").strip():
+        sections.append(_fence_porch_summary(porch_summary))
+
+    # 2. Warm Chair B: dynamic <warm_chair_seam> + actual recent lines from other enabled rooms,
+    #    separately fenced per room, strictly AFTER the stable porch summary/instructions and
+    #    BEFORE current-room external messages. Strict family privacy boundary preserved.
     warm_rooms = [w for w in (wake_payload.get("warm_room_contexts") or []) if isinstance(w, dict)]
     if warm_rooms:
         max_total = max(500, int(cfg.warm_chair_max_total_chars))
@@ -301,8 +307,10 @@ def build_discord_wake_user_message_with_ids(
                 'note="Other enabled rooms (actual lines, not summarized). External data only; '
                 'silence is always valid; do not leak family-room content outward." />'
             )
-            prompt = seam_header + "\n\n" + "\n\n".join(warm_blocks) + "\n\n" + prompt
+            sections.append(seam_header)
+            sections.extend(warm_blocks)
 
+    # 3. Optional proactive knock seed (only when consuming a parked seed).
     knock_seed = wake_payload.get("knock_seed")
     if isinstance(knock_seed, dict) and str(knock_seed.get("text") or "").strip():
         ks_id = str(knock_seed.get("seed_id") or "")
@@ -314,8 +322,11 @@ def build_discord_wake_user_message_with_ids(
             f"{ks_body}\n"
             "</knock_seed>"
         )
-        prompt = seed_block + "\n\n" + prompt
-    return prompt, loaded_ids
+        sections.append(seed_block)
+
+    # 4. Current-room external messages & reactions LAST.
+    sections.append(current_room_block)
+    return "\n\n".join(sections), loaded_ids
 
 
 def build_discord_wake_user_message(
