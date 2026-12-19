@@ -159,6 +159,38 @@ class DiscordDoorwayConfig:
     hallway_indexing_enabled: bool = False
     hallway_indexed_channel_ids: tuple[str, ...] = ()
 
+    # Separate per-resident / per-channel porch continuity switches (safe-off defaults).
+    porch_summary_enabled: bool = False
+    porch_summary_channel_ids: tuple[str, ...] = ()
+    porch_read_access_enabled: bool = False
+    porch_read_access_channel_ids: tuple[str, ...] = ()
+    porch_read_shelf_files: tuple[str, ...] = (
+        "charter.md",
+        "stance.md",
+        "voice_anchors.md",
+        "emotions.md",
+        "tryouts.md",
+        "cue_index.md",
+        "format_discord.md",
+    )
+    porch_read_library_blocks: tuple[str, ...] = (
+        "interests",
+        "positions",
+        "beliefs",
+        "origin",
+        "project",
+        "threads",
+        "mistakes",
+        "questions",
+        "wants",
+        "regrets",
+        "changes",
+        "reading_log",
+        "watching_log",
+    )
+    porch_read_max_calls_per_wake: int = 3
+    porch_read_max_chars_per_result: int = 4000
+
     # Retention & rotation.
     log_max_bytes: int = 2 * 1024 * 1024
     log_rotations: int = 3
@@ -205,6 +237,14 @@ class DiscordDoorwayConfig:
         if self.sofia_exempt_deliberate_sleep:
             return frozenset(self.sofia_user_ids)
         return frozenset()
+
+    def is_porch_summary_enabled_for(self, channel_id: str) -> bool:
+        cid = str(channel_id or "").strip()
+        return bool(self.porch_summary_enabled and cid and cid in self.porch_summary_channel_ids)
+
+    def is_porch_read_enabled_for(self, channel_id: str) -> bool:
+        cid = str(channel_id or "").strip()
+        return bool(self.porch_read_access_enabled and cid and cid in self.porch_read_access_channel_ids)
 
 
 def load_discord_config(cfg_path: str | Path | None = None) -> DiscordDoorwayConfig:
@@ -305,6 +345,26 @@ def load_discord_config(cfg_path: str | Path | None = None) -> DiscordDoorwayCon
         room_context_stale_seconds=_clamp_float(raw.get("room_context_stale_seconds", 86400.0), 86400.0, 60.0, 2592000.0),
         hallway_indexing_enabled=bool(raw.get("hallway_indexing_enabled", False)),
         hallway_indexed_channel_ids=_as_str_tuple(raw.get("hallway_indexed_channel_ids")),
+        porch_summary_enabled=bool(raw.get("porch_summary_enabled", False)),
+        porch_summary_channel_ids=_as_str_tuple(raw.get("porch_summary_channel_ids")),
+        porch_read_access_enabled=bool(raw.get("porch_read_access_enabled", False)),
+        porch_read_access_channel_ids=_as_str_tuple(raw.get("porch_read_access_channel_ids")),
+        porch_read_shelf_files=(
+            _as_str_tuple(raw.get("porch_read_shelf_files"))
+            if "porch_read_shelf_files" in raw
+            else DiscordDoorwayConfig.porch_read_shelf_files
+        ),
+        porch_read_library_blocks=(
+            _as_str_tuple(raw.get("porch_read_library_blocks"))
+            if "porch_read_library_blocks" in raw
+            else DiscordDoorwayConfig.porch_read_library_blocks
+        ),
+        porch_read_max_calls_per_wake=_clamp_int(
+            raw.get("porch_read_max_calls_per_wake", 3), 3, 1, 10
+        ),
+        porch_read_max_chars_per_result=_clamp_int(
+            raw.get("porch_read_max_chars_per_result", 4000), 4000, 200, 12000
+        ),
         log_max_bytes=_clamp_int(raw.get("log_max_bytes", 2 * 1024 * 1024), 2 * 1024 * 1024, 65536, 50 * 1024 * 1024),
         log_rotations=_clamp_int(raw.get("log_rotations", 3), 3, 1, 20),
         dedupe_max_ids_per_channel=_clamp_int(raw.get("dedupe_max_ids_per_channel", 500), 500, 50, 10000),

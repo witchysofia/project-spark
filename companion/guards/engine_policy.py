@@ -192,7 +192,8 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
     ),
     # Build 1 offline audit probe harness: strictly tool-free (zero live reads or writes).
     "audit_probe": frozenset(),
-    # Per-resident Discord doorway: strictly conversation-only, zero shelf/house/memory/web tools.
+    # Per-resident Discord doorway: conversation tools plus strictly gated optional
+    # porch summary proposal and read-only shelf/library continuity access (zero house/diary/letter writes).
     "discord_doorway": frozenset(
         {
             "discord_speak",
@@ -201,6 +202,9 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
             "discord_sleep",
             "discord_expect_reply",
             "discord_edit_own",
+            "discord_propose_porch_summary",
+            "discord_read_shelf",
+            "discord_read_memory",
         }
     ),
 }
@@ -211,7 +215,14 @@ _CONDITIONAL_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
     "self_reflection": frozenset({"mailbox_list", "mailbox_open_letter"}),
     "reach_out": frozenset({"store_read", "store_write"}),
     "mailbox": frozenset({"mailbox_enable_outbound_mode"}),
-    "discord_doorway": frozenset({"discord_edit_own"}),
+    "discord_doorway": frozenset(
+        {
+            "discord_edit_own",
+            "discord_propose_porch_summary",
+            "discord_read_shelf",
+            "discord_read_memory",
+        }
+    ),
     "permanence": frozenset(
         {
             "permanence_enter_read_only",
@@ -297,7 +308,7 @@ ALLOWED_WRITE_SINKS: dict[str, frozenset[str]] = {
         }
     ),
     "audit_probe": frozenset({"audit_sqlite"}),
-    "discord_doorway": frozenset({"discord_doorway_state"}),
+    "discord_doorway": frozenset({"discord_doorway_state", "discord_porch_summary_proposal"}),
 }
 
 _VALID_THREAD_RESOLUTIONS: frozenset[str] = frozenset({"resolved", "dead", "superseded"})
@@ -681,6 +692,7 @@ def validate_write_sink_payload(
         "housemate_people_notes",
         "nightmares_sandbox_report",
         "discord_doorway_state",
+        "discord_porch_summary_proposal",
     ):
         if not payload:
             return False, f"{clean_sink} requires a non-empty payload object"
