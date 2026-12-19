@@ -41,7 +41,7 @@ _LOG_WRITE_LOCK = threading.Lock()
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(sk-[A-Za-z0-9_-]{12,})\b"), "[REDACTED_API_KEY]"),
     (re.compile(r"\b(whc_[A-Za-z0-9_-]{16,})\b"), "[REDACTED_CORRESPONDENT_TOKEN]"),
-    (re.compile(r"\b([A-Za-z0-9_-]{24,28}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,})\b"), "[REDACTED_DISCORD_TOKEN]"),
+    (re.compile(r"\b([A-Za-z0-9_-]{24,36}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,})\b"), "[REDACTED_DISCORD_TOKEN]"),
     (re.compile(r"\b(AIza[0-9A-Za-z_-]{20,})\b"), "[REDACTED_GEMINI_KEY]"),
     (re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/-]{12,}"), r"\1[REDACTED_TOKEN]"),
     (re.compile(r"([?&]k=)([^&\s'\",;}{]+)"), r"\1[REDACTED]"),

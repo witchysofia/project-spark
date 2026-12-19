@@ -1,0 +1,378 @@
+"""Fail-closed per-resident Discord doorway configuration (`config/discord.json`).
+
+Security invariants:
+- Default `enabled: false`.
+- Missing file, malformed JSON, non-object JSON, or non-boolean `enabled` fail closed
+  to a disabled config with `config_error` populated (never raises into a live send path).
+- Bot tokens and localhost control keys are referenced ONLY by environment variable name;
+  plaintext secrets are never stored in config files or serialized into logs/packets.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import uuid
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+from companion.config import get_config_dir
+
+DISCORD_CONFIG_FILENAME = "discord.json"
+
+
+def resolve_discord_config_path(cfg_path: str | Path | None = None) -> Path:
+    if cfg_path is not None:
+        return Path(cfg_path)
+    return get_config_dir() / DISCORD_CONFIG_FILENAME
+
+
+def _as_str_tuple(raw: Any) -> tuple[str, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        val = str(item or "").strip()
+        if val and val not in seen:
+            seen.add(val)
+            out.append(val)
+    return tuple(out)
+
+
+def _as_str_dict(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(k).strip(): str(v).strip()
+        for k, v in raw.items()
+        if str(k).strip() and str(v).strip()
+    }
+
+
+def _as_float_dict(raw: Any) -> dict[str, float]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, float] = {}
+    for k, v in raw.items():
+        key = str(k).strip()
+        if not key:
+            continue
+        try:
+            out[key] = float(v)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _clamp_int(val: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, num))
+
+
+def _clamp_float(val: Any, default: float, lo: float, hi: float) -> float:
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, num))
+
+
+@dataclass(frozen=True)
+class DiscordDoorwayConfig:
+    # Master gate (strictly False by default).
+    enabled: bool = False
+    chip: str = "cheap"
+    allow_premium_chip: bool = False
+
+    # Identity (env var name ONLY — never plaintext token).
+    bot_token_env: str = "DISCORD_BOT_TOKEN"
+    application_id: str = ""
+    bot_user_id: str = ""
+    display_name: str = ""
+
+    # Whitelists (default deny).
+    guild_whitelist_ids: tuple[str, ...] = ()
+    channel_whitelist_ids: tuple[str, ...] = ()
+    dm_enabled: bool = False
+    dm_whitelist_user_ids: tuple[str, ...] = ()
+    dm_channels: dict[str, str] = field(default_factory=dict)
+    author_allowlist_ids: tuple[str, ...] = ()
+    author_blocklist_ids: tuple[str, ...] = ()
+    resident_bot_user_ids: tuple[str, ...] = ()
+    sofia_user_ids: tuple[str, ...] = ()
+    sofia_exempt_soft_cap: bool = True
+    sofia_exempt_deliberate_sleep: bool = False
+    room_kinds: dict[str, str] = field(default_factory=dict)
+
+    # Context bounds.
+    context_max_messages: int = 50
+    direct_context_messages: int = 15
+    dm_context_messages: int = 25
+    context_max_chars: int = 8000
+
+    # Ambient waking, settle wait, heat & pacing.
+    ambient_min_messages: int = 2
+    ambient_max_messages: int = 5
+    ambient_settle_wait_seconds: float = 15.0
+    ambient_time_sweep_seconds: float = 3600.0
+    ambient_heat_enabled: bool = True
+    ambient_heat_floor_seconds: float = 180.0
+    ambient_heat_window_seconds: float = 1800.0
+    ambient_heat_bot_weight: float = 0.35
+    ambient_heat_room_kind_weights: dict[str, float] = field(default_factory=dict)
+    ambient_max_checks_per_10min: int = 8
+    ambient_min_decision_interval_seconds: float = 45.0
+    post_speak_cooldown_seconds: float = 15.0
+    per_person_direct_cooldown_seconds: float = 15.0
+    bell_ringing_cooldown_seconds: float = 300.0
+
+    # Outbound behavior & safety caps.
+    max_speaks_per_wake: int = 2
+    max_reactions_per_wake: int = 3
+    allow_mentions_outbound: bool = False
+    allow_edit_own: bool = False
+    channel_soft_cap_per_hour: int = 20
+    dm_soft_cap_per_hour: int = 40
+    hard_cap_per_day: int = 300
+    goodbye_window_seconds: float = 300.0
+    soft_cap_sleep_min_hours: float = 1.0
+    soft_cap_sleep_max_hours: float = 3.0
+    deliberate_sleep_min_hours: float = 0.25
+    deliberate_sleep_max_hours: float = 12.0
+
+    # Expecting-reply flags & proactive knock-first (default off).
+    expecting_reply_default_ttl_seconds: float = 86400.0
+    expecting_reply_max_ttl_seconds: float = 604800.0
+    proactive_enabled: bool = False
+    proactive_channel_ids: tuple[str, ...] = ()
+    proactive_min_interval_seconds: float = 21600.0
+    proactive_max_interval_seconds: float = 86400.0
+    proactive_silence_backoff_multiplier: float = 1.5
+    room_context_stale_seconds: float = 86400.0
+
+    # Optional hallway indexing (v1 off by default).
+    hallway_indexing_enabled: bool = False
+    hallway_indexed_channel_ids: tuple[str, ...] = ()
+
+    # Retention & rotation.
+    log_max_bytes: int = 2 * 1024 * 1024
+    log_rotations: int = 3
+    dedupe_max_ids_per_channel: int = 500
+
+    # Gateway & localhost-only control API.
+    presence_status: str = "online"
+    presence_text: str = "present, may stay silent"
+    gateway_url: str = "wss://gateway.discord.gg/?v=10&encoding=json"
+    control_host: str = "127.0.0.1"
+    control_port: int = 0
+    control_key_env: str = "DISCORD_CONTROL_KEY"
+
+    # Fail-closed diagnostic (never written back to JSON).
+    config_error: str = ""
+
+    def resolve_bot_token(self) -> str:
+        env_name = (self.bot_token_env or "").strip()
+        if not env_name:
+            return ""
+        return (os.environ.get(env_name) or "").strip()
+
+    def resolve_control_key(self) -> str:
+        env_name = (self.control_key_env or "").strip()
+        if not env_name:
+            return ""
+        return (os.environ.get(env_name) or "").strip()
+
+    def to_public_dict(self) -> dict[str, Any]:
+        """Serialize non-secret config fields cleanly (zero tokens or resolved secrets)."""
+        data = asdict(self)
+        data.pop("config_error", None)
+        for k, v in list(data.items()):
+            if isinstance(v, tuple):
+                data[k] = list(v)
+        return data
+
+    def cap_exempt_user_ids(self) -> frozenset[str]:
+        if self.sofia_exempt_soft_cap:
+            return frozenset(self.sofia_user_ids)
+        return frozenset()
+
+    def sleep_exempt_user_ids(self) -> frozenset[str]:
+        if self.sofia_exempt_deliberate_sleep:
+            return frozenset(self.sofia_user_ids)
+        return frozenset()
+
+
+def load_discord_config(cfg_path: str | Path | None = None) -> DiscordDoorwayConfig:
+    """Load and validate `config/discord.json`, strictly failing closed on any error."""
+    path = resolve_discord_config_path(cfg_path)
+    if not path.is_file():
+        return DiscordDoorwayConfig(enabled=False, config_error=f"missing config file: {path.name}")
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return DiscordDoorwayConfig(enabled=False, config_error=f"invalid config JSON: {exc}")
+    if not isinstance(raw, dict):
+        return DiscordDoorwayConfig(enabled=False, config_error="config root must be a JSON object")
+
+    raw_enabled = raw.get("enabled", False)
+    if not isinstance(raw_enabled, bool):
+        return DiscordDoorwayConfig(
+            enabled=False,
+            config_error="config 'enabled' must be a strict JSON boolean",
+        )
+
+    amb_min = _clamp_int(raw.get("ambient_min_messages", 2), 2, 1, 50)
+    amb_max = _clamp_int(raw.get("ambient_max_messages", 5), 5, amb_min, 100)
+    sc_min = _clamp_float(raw.get("soft_cap_sleep_min_hours", 1.0), 1.0, 0.05, 48.0)
+    sc_max = _clamp_float(raw.get("soft_cap_sleep_max_hours", 3.0), 3.0, sc_min, 72.0)
+    ds_min = _clamp_float(raw.get("deliberate_sleep_min_hours", 0.25), 0.25, 0.05, 24.0)
+    ds_max = _clamp_float(raw.get("deliberate_sleep_max_hours", 12.0), 12.0, ds_min, 72.0)
+    pr_min = _clamp_float(raw.get("proactive_min_interval_seconds", 21600.0), 21600.0, 300.0, 604800.0)
+    pr_max = _clamp_float(raw.get("proactive_max_interval_seconds", 86400.0), 86400.0, pr_min, 1209600.0)
+    exp_def = _clamp_float(raw.get("expecting_reply_default_ttl_seconds", 86400.0), 86400.0, 60.0, 604800.0)
+    exp_max = _clamp_float(raw.get("expecting_reply_max_ttl_seconds", 604800.0), 604800.0, exp_def, 2592000.0)
+
+    return DiscordDoorwayConfig(
+        enabled=raw_enabled,
+        chip=str(raw.get("chip") or "cheap").strip() or "cheap",
+        allow_premium_chip=bool(raw.get("allow_premium_chip", False)),
+        bot_token_env=str(raw.get("bot_token_env") or "DISCORD_BOT_TOKEN").strip(),
+        application_id=str(raw.get("application_id") or "").strip(),
+        bot_user_id=str(raw.get("bot_user_id") or "").strip(),
+        display_name=str(raw.get("display_name") or "").strip(),
+        guild_whitelist_ids=_as_str_tuple(raw.get("guild_whitelist_ids")),
+        channel_whitelist_ids=_as_str_tuple(raw.get("channel_whitelist_ids")),
+        dm_enabled=bool(raw.get("dm_enabled", False)),
+        dm_whitelist_user_ids=_as_str_tuple(raw.get("dm_whitelist_user_ids")),
+        dm_channels=_as_str_dict(raw.get("dm_channels")),
+        author_allowlist_ids=_as_str_tuple(raw.get("author_allowlist_ids")),
+        author_blocklist_ids=_as_str_tuple(raw.get("author_blocklist_ids")),
+        resident_bot_user_ids=_as_str_tuple(raw.get("resident_bot_user_ids")),
+        sofia_user_ids=_as_str_tuple(raw.get("sofia_user_ids")),
+        sofia_exempt_soft_cap=bool(raw.get("sofia_exempt_soft_cap", True)),
+        sofia_exempt_deliberate_sleep=bool(raw.get("sofia_exempt_deliberate_sleep", False)),
+        room_kinds=_as_str_dict(raw.get("room_kinds")),
+        context_max_messages=_clamp_int(raw.get("context_max_messages", 50), 50, 1, 200),
+        direct_context_messages=_clamp_int(raw.get("direct_context_messages", 15), 15, 1, 200),
+        dm_context_messages=_clamp_int(raw.get("dm_context_messages", 25), 25, 1, 200),
+        context_max_chars=_clamp_int(raw.get("context_max_chars", 8000), 8000, 500, 32000),
+        ambient_min_messages=amb_min,
+        ambient_max_messages=amb_max,
+        ambient_settle_wait_seconds=_clamp_float(raw.get("ambient_settle_wait_seconds", 15.0), 15.0, 0.0, 120.0),
+        ambient_time_sweep_seconds=_clamp_float(raw.get("ambient_time_sweep_seconds", 3600.0), 3600.0, 0.0, 86400.0),
+        ambient_heat_enabled=bool(raw.get("ambient_heat_enabled", True)),
+        ambient_heat_floor_seconds=_clamp_float(raw.get("ambient_heat_floor_seconds", 180.0), 180.0, 30.0, 3600.0),
+        ambient_heat_window_seconds=_clamp_float(raw.get("ambient_heat_window_seconds", 1800.0), 1800.0, 60.0, 86400.0),
+        ambient_heat_bot_weight=_clamp_float(raw.get("ambient_heat_bot_weight", 0.35), 0.35, 0.05, 1.0),
+        ambient_heat_room_kind_weights=_as_float_dict(raw.get("ambient_heat_room_kind_weights")),
+        ambient_max_checks_per_10min=_clamp_int(raw.get("ambient_max_checks_per_10min", 8), 8, 1, 60),
+        ambient_min_decision_interval_seconds=_clamp_float(
+            raw.get("ambient_min_decision_interval_seconds", 45.0), 45.0, 0.0, 3600.0
+        ),
+        post_speak_cooldown_seconds=_clamp_float(raw.get("post_speak_cooldown_seconds", 15.0), 15.0, 0.0, 3600.0),
+        per_person_direct_cooldown_seconds=_clamp_float(
+            raw.get("per_person_direct_cooldown_seconds", 15.0), 15.0, 0.0, 3600.0
+        ),
+        bell_ringing_cooldown_seconds=_clamp_float(
+            raw.get("bell_ringing_cooldown_seconds", 300.0), 300.0, 0.0, 86400.0
+        ),
+        max_speaks_per_wake=_clamp_int(raw.get("max_speaks_per_wake", 2), 2, 1, 5),
+        max_reactions_per_wake=_clamp_int(raw.get("max_reactions_per_wake", 3), 3, 1, 10),
+        allow_mentions_outbound=bool(raw.get("allow_mentions_outbound", False)),
+        allow_edit_own=bool(raw.get("allow_edit_own", False)),
+        channel_soft_cap_per_hour=_clamp_int(raw.get("channel_soft_cap_per_hour", 20), 20, 1, 500),
+        dm_soft_cap_per_hour=_clamp_int(raw.get("dm_soft_cap_per_hour", 40), 40, 1, 500),
+        hard_cap_per_day=_clamp_int(raw.get("hard_cap_per_day", 300), 300, 1, 5000),
+        goodbye_window_seconds=_clamp_float(raw.get("goodbye_window_seconds", 300.0), 300.0, 0.0, 3600.0),
+        soft_cap_sleep_min_hours=sc_min,
+        soft_cap_sleep_max_hours=sc_max,
+        deliberate_sleep_min_hours=ds_min,
+        deliberate_sleep_max_hours=ds_max,
+        expecting_reply_default_ttl_seconds=exp_def,
+        expecting_reply_max_ttl_seconds=exp_max,
+        proactive_enabled=bool(raw.get("proactive_enabled", False)),
+        proactive_channel_ids=_as_str_tuple(raw.get("proactive_channel_ids")),
+        proactive_min_interval_seconds=pr_min,
+        proactive_max_interval_seconds=pr_max,
+        proactive_silence_backoff_multiplier=_clamp_float(
+            raw.get("proactive_silence_backoff_multiplier", 1.5), 1.5, 1.0, 5.0
+        ),
+        room_context_stale_seconds=_clamp_float(raw.get("room_context_stale_seconds", 86400.0), 86400.0, 60.0, 2592000.0),
+        hallway_indexing_enabled=bool(raw.get("hallway_indexing_enabled", False)),
+        hallway_indexed_channel_ids=_as_str_tuple(raw.get("hallway_indexed_channel_ids")),
+        log_max_bytes=_clamp_int(raw.get("log_max_bytes", 2 * 1024 * 1024), 2 * 1024 * 1024, 65536, 50 * 1024 * 1024),
+        log_rotations=_clamp_int(raw.get("log_rotations", 3), 3, 1, 20),
+        dedupe_max_ids_per_channel=_clamp_int(raw.get("dedupe_max_ids_per_channel", 500), 500, 50, 10000),
+        presence_status=str(raw.get("presence_status") or "online").strip() or "online",
+        presence_text=str(raw.get("presence_text") or "").strip()[:128],
+        gateway_url=str(raw.get("gateway_url") or "wss://gateway.discord.gg/?v=10&encoding=json").strip(),
+        control_host=str(raw.get("control_host") or "127.0.0.1").strip() or "127.0.0.1",
+        control_port=_clamp_int(raw.get("control_port", 0), 0, 0, 65535),
+        control_key_env=str(raw.get("control_key_env") or "DISCORD_CONTROL_KEY").strip(),
+    )
+
+
+def validate_discord_config(
+    cfg: DiscordDoorwayConfig,
+    *,
+    require_token: bool = False,
+) -> list[str]:
+    """Return a list of config problems (never containing plaintext tokens)."""
+    problems: list[str] = []
+    if cfg.config_error:
+        problems.append(cfg.config_error)
+    if cfg.control_host not in ("127.0.0.1", "localhost", "::1"):
+        problems.append("control_host must be localhost (127.0.0.1, localhost, or ::1)")
+    if cfg.control_port > 0 and not cfg.resolve_control_key():
+        problems.append(
+            f"control_port={cfg.control_port} requires non-empty env var {cfg.control_key_env!r}"
+        )
+    if cfg.enabled or require_token:
+        if not cfg.bot_token_env:
+            problems.append("bot_token_env must be configured")
+        elif not cfg.resolve_bot_token():
+            problems.append(f"bot token env var {cfg.bot_token_env!r} is missing or empty")
+        if not cfg.bot_user_id:
+            problems.append("bot_user_id must be set when enabled")
+        if not cfg.guild_whitelist_ids and not (cfg.dm_enabled and cfg.dm_whitelist_user_ids):
+            problems.append("whitelist is empty (default deny): configure guild_whitelist_ids/channel_whitelist_ids")
+        if cfg.guild_whitelist_ids and not cfg.channel_whitelist_ids:
+            problems.append("channel_whitelist_ids must be non-empty when guild_whitelist_ids is set")
+    if cfg.chip == "premium" and not cfg.allow_premium_chip:
+        problems.append("chip='premium' requires allow_premium_chip=true")
+    return problems
+
+
+def save_discord_config_updates(
+    updates: dict[str, Any],
+    *,
+    cfg_path: str | Path | None = None,
+) -> Path:
+    """Atomically apply host/admin updates to `config/discord.json` (never writes secrets)."""
+    path = resolve_discord_config_path(cfg_path)
+    if path.is_file():
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError("existing discord.json is not a JSON object")
+    else:
+        raw = DiscordDoorwayConfig().to_public_dict()
+    forbidden = {"bot_token", "token", "discord_bot_token", "control_key", "secret"}
+    for key in updates:
+        if str(key).strip().lower() in forbidden:
+            raise ValueError(f"refusing to write secret field {key!r} into discord.json")
+    raw.update(updates)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        raise
+    return path

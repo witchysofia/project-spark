@@ -1,0 +1,259 @@
+"""Admin CLI for the per-resident Discord doorway (`manage.py discord_doorway ...`).
+
+Every state-changing admin action logs `actor` into `data/discord/doorway.jsonl` (metadata-only).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+from django.core.management.base import BaseCommand, CommandError
+
+from companion.config import get_data_dir, load_companion_config
+from companion.discord.config import (
+    load_discord_config,
+    resolve_discord_config_path,
+    save_discord_config_updates,
+    validate_discord_config,
+)
+from companion.discord.daemon import DiscordDoorwayDaemon
+from companion.discord.inspection import build_resident_inspection_packet
+from companion.discord.state import DoorwayMetadataLog, resolve_discord_data_dir
+from companion.entities import entity_context
+from companion.management.entity_command import EntityScopedCommandMixin
+
+
+def _try_control_post(cfg: Any, path: str, body: dict[str, Any]) -> dict[str, Any] | None:
+    if not cfg.control_port or cfg.control_port <= 0:
+        return None
+    key = cfg.resolve_control_key()
+    if not key:
+        return None
+    url = f"http://{cfg.control_host}:{cfg.control_port}{path}"
+    try:
+        with httpx.Client(timeout=3.0) as client:
+            resp = client.post(url, headers={"X-Doorway-Control-Key": key}, json=body)
+            if resp.status_code == 200:
+                return resp.json()
+    except Exception:
+        return None
+    return None
+
+
+class Command(EntityScopedCommandMixin, BaseCommand):
+    help = "Manage per-resident Discord doorway config, caps, sleep, queue, logs, and inspection packets."
+
+    def add_arguments(self, parser: Any) -> None:
+        self.add_entity_arguments(parser)
+        sub = parser.add_subparsers(dest="subcommand", required=True)
+
+        sub.add_parser("status", help="Show metadata-only doorway health snapshot.")
+        sub.add_parser("health", help="Alias for status.")
+        sub.add_parser("validate", help="Validate config/discord.json and token env presence.")
+
+        p_en = sub.add_parser("enable", help="Enable doorway (requires --resident-approved).")
+        p_en.add_argument("--actor", default="sofia")
+        p_en.add_argument("--resident-approved", action="store_true")
+
+        p_dis = sub.add_parser("disable", help="Disable doorway immediately and cancel pending wakes.")
+        p_dis.add_argument("--actor", default="sofia")
+        p_dis.add_argument("--reason", default="admin_disabled")
+
+        p_wl = sub.add_parser("whitelist", help="Manage guild/channel whitelist.")
+        p_wl.add_argument("wl_action", choices=["list", "add-guild", "add-channel", "remove-channel"])
+        p_wl.add_argument("target_id", nargs="?", default="")
+        p_wl.add_argument("--actor", default="sofia")
+
+        p_caps = sub.add_parser("caps", help="View or update soft/hard caps.")
+        p_caps.add_argument("caps_action", choices=["view", "set"])
+        p_caps.add_argument("--channel-per-hour", type=int)
+        p_caps.add_argument("--dm-per-hour", type=int)
+        p_caps.add_argument("--hard-per-day", type=int)
+        p_caps.add_argument("--actor", default="sofia")
+
+        p_sl = sub.add_parser("sleep", help="Set deliberate sleep duration in hours.")
+        p_sl.add_argument("--hours", type=float, required=True)
+        p_sl.add_argument("--actor", default="sofia")
+
+        p_wk = sub.add_parser("wake", help="Wake early from deliberate sleep.")
+        p_wk.add_argument("--actor", default="sofia")
+
+        p_q = sub.add_parser("queue", help="Inspect pending wake queue (metadata only).")
+        p_q.add_argument("--limit", type=int, default=25)
+
+        p_lg = sub.add_parser("logs", help="Tail metadata-only doorway.jsonl.")
+        p_lg.add_argument("--tail", type=int, default=30)
+
+        p_ip = sub.add_parser("inspection-packet", help="Generate Resident Inspection Packet Markdown.")
+        p_ip.add_argument("--out", default="", help="Optional output file path.")
+
+    def handle(self, *args: Any, **options: Any) -> None:
+        targets = self.resolve_entity_targets(options)
+        subcmd = str(options["subcommand"])
+        for ctx in targets:
+            slug = ctx.slug if ctx is not None else "default"
+            with entity_context(ctx):
+                cfg = load_discord_config()
+                cfg_path = resolve_discord_config_path()
+                ddir = resolve_discord_data_dir()
+                dlog = DoorwayMetadataLog(ddir / "doorway.jsonl")
+                actor = str(options.get("actor") or "sofia").strip()
+
+                if subcmd in ("status", "health"):
+                    daemon = DiscordDoorwayDaemon(cfg, data_dir=ddir, cfg_path=cfg_path)
+                    try:
+                        snap = daemon.health_snapshot()
+                        snap["entity"] = slug
+                        self.stdout.write(json.dumps(snap, indent=2))
+                    finally:
+                        if daemon.queue is not None:
+                            daemon.queue.close()
+                elif subcmd == "validate":
+                    problems = validate_discord_config(cfg, require_token=True)
+                    self.stdout.write(
+                        json.dumps({"entity": slug, "ok": not problems, "problems": problems}, indent=2)
+                    )
+                elif subcmd == "enable":
+                    if not options.get("resident_approved"):
+                        raise CommandError(
+                            "Refusing to enable without --resident-approved after resident inspection."
+                        )
+                    save_discord_config_updates({"enabled": True}, cfg_path=cfg_path)
+                    daemon = DiscordDoorwayDaemon(load_discord_config(cfg_path), data_dir=ddir, cfg_path=cfg_path)
+                    try:
+                        daemon.filter.enable()
+                        daemon.filter.save_state(daemon.state_path)
+                    finally:
+                        if daemon.queue is not None:
+                            daemon.queue.close()
+                    dlog.write("admin_enable", actor=actor, entity=slug)
+                    self.stdout.write(f"Enabled Discord doorway for '{slug}' (actor={actor}).")
+                elif subcmd == "disable":
+                    reason = str(options.get("reason") or "admin_disabled")
+                    save_discord_config_updates({"enabled": False}, cfg_path=cfg_path)
+                    daemon = DiscordDoorwayDaemon(load_discord_config(cfg_path), data_dir=ddir, cfg_path=cfg_path)
+                    try:
+                        res = daemon.disable(actor=actor, reason=reason)
+                    finally:
+                        if daemon.queue is not None:
+                            daemon.queue.close()
+                    _try_control_post(cfg, "/control/disable", {"actor": actor, "reason": reason})
+                    self.stdout.write(json.dumps({"entity": slug, **res}, indent=2))
+                elif subcmd == "whitelist":
+                    act = options["wl_action"]
+                    tid = str(options.get("target_id") or "").strip()
+                    if act == "list":
+                        self.stdout.write(
+                            json.dumps(
+                                {
+                                    "entity": slug,
+                                    "guild_whitelist_ids": list(cfg.guild_whitelist_ids),
+                                    "channel_whitelist_ids": list(cfg.channel_whitelist_ids),
+                                    "dm_enabled": cfg.dm_enabled,
+                                    "dm_whitelist_user_ids": list(cfg.dm_whitelist_user_ids),
+                                },
+                                indent=2,
+                            )
+                        )
+                    elif act == "add-guild":
+                        if not tid:
+                            raise CommandError("guild ID required")
+                        guilds = list(cfg.guild_whitelist_ids)
+                        if tid not in guilds:
+                            guilds.append(tid)
+                        save_discord_config_updates({"guild_whitelist_ids": guilds}, cfg_path=cfg_path)
+                        dlog.write("admin_whitelist_add_guild", actor=actor, guild_id=tid)
+                        self.stdout.write(f"Added guild {tid} to '{slug}'.")
+                    elif act == "add-channel":
+                        if not tid:
+                            raise CommandError("channel ID required")
+                        chans = list(cfg.channel_whitelist_ids)
+                        if tid not in chans:
+                            chans.append(tid)
+                        save_discord_config_updates({"channel_whitelist_ids": chans}, cfg_path=cfg_path)
+                        dlog.write("admin_whitelist_add_channel", actor=actor, channel_id=tid)
+                        self.stdout.write(f"Added channel {tid} to '{slug}'.")
+                    elif act == "remove-channel":
+                        chans = [c for c in cfg.channel_whitelist_ids if c != tid]
+                        save_discord_config_updates({"channel_whitelist_ids": chans}, cfg_path=cfg_path)
+                        dlog.write("admin_whitelist_remove_channel", actor=actor, channel_id=tid)
+                        self.stdout.write(f"Removed channel {tid} from '{slug}'.")
+                elif subcmd == "caps":
+                    if options["caps_action"] == "view":
+                        self.stdout.write(
+                            json.dumps(
+                                {
+                                    "entity": slug,
+                                    "channel_soft_cap_per_hour": cfg.channel_soft_cap_per_hour,
+                                    "dm_soft_cap_per_hour": cfg.dm_soft_cap_per_hour,
+                                    "hard_cap_per_day": cfg.hard_cap_per_day,
+                                },
+                                indent=2,
+                            )
+                        )
+                    else:
+                        updates: dict[str, Any] = {}
+                        if options.get("channel_per_hour") is not None:
+                            updates["channel_soft_cap_per_hour"] = int(options["channel_per_hour"])
+                        if options.get("dm_per_hour") is not None:
+                            updates["dm_soft_cap_per_hour"] = int(options["dm_per_hour"])
+                        if options.get("hard_per_day") is not None:
+                            updates["hard_cap_per_day"] = int(options["hard_per_day"])
+                        if not updates:
+                            raise CommandError("Provide at least one cap flag to set.")
+                        save_discord_config_updates(updates, cfg_path=cfg_path)
+                        dlog.write("admin_caps_set", actor=actor, updates=updates)
+                        self.stdout.write(json.dumps({"entity": slug, "updated": updates}, indent=2))
+                elif subcmd == "sleep":
+                    hrs = float(options["hours"])
+                    daemon = DiscordDoorwayDaemon(cfg, data_dir=ddir, cfg_path=cfg_path)
+                    try:
+                        res = daemon.sleep(duration_hours=hrs, actor=actor)
+                    finally:
+                        if daemon.queue is not None:
+                            daemon.queue.close()
+                    _try_control_post(cfg, "/control/sleep", {"actor": actor, "duration_hours": hrs})
+                    self.stdout.write(json.dumps({"entity": slug, **res}, indent=2))
+                elif subcmd == "wake":
+                    daemon = DiscordDoorwayDaemon(cfg, data_dir=ddir, cfg_path=cfg_path)
+                    try:
+                        res = daemon.wake(actor=actor)
+                    finally:
+                        if daemon.queue is not None:
+                            daemon.queue.close()
+                    _try_control_post(cfg, "/control/wake", {"actor": actor})
+                    self.stdout.write(json.dumps({"entity": slug, **res}, indent=2))
+                elif subcmd == "queue":
+                    daemon = DiscordDoorwayDaemon(cfg, data_dir=ddir, cfg_path=cfg_path)
+                    try:
+                        rows = daemon.queue.fetch_pending_metadata(limit=int(options["limit"])) if daemon.queue else []
+                    finally:
+                        if daemon.queue is not None:
+                            daemon.queue.close()
+                    self.stdout.write(json.dumps({"entity": slug, "pending": rows}, indent=2))
+                elif subcmd == "logs":
+                    rows = dlog.tail(limit=int(options["tail"]))
+                    self.stdout.write(json.dumps({"entity": slug, "logs": rows}, indent=2))
+                elif subcmd == "inspection-packet":
+                    try:
+                        name = load_companion_config().effective_name
+                    except Exception:
+                        name = slug
+                    adopted = (get_data_dir() / "shelf" / "format_discord.md").is_file()
+                    packet = build_resident_inspection_packet(
+                        resident_slug=slug,
+                        resident_name=name,
+                        cfg=cfg,
+                        format_discord_adopted=adopted,
+                    )
+                    out_path = str(options.get("out") or "").strip()
+                    if out_path:
+                        p = Path(out_path)
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        p.write_text(packet, encoding="utf-8")
+                        self.stdout.write(f"Wrote inspection packet for '{slug}' to {p}")
+                    else:
+                        self.stdout.write(packet)

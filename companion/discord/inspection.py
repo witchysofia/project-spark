@@ -1,0 +1,201 @@
+"""Resident Inspection Packet generator (presented separately to each resident before enable)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from companion.config import get_base_dir
+from companion.discord.config import DiscordDoorwayConfig
+from companion.discord.context import build_discord_wake_user_message
+from companion.guards.engine_policy import ALLOWED_TOOLS, ALLOWED_WRITE_SINKS
+from companion.guards.workload_budgets import WORKLOAD_BUDGETS
+
+
+def _load_proposed_porch_format() -> str:
+    candidate = get_base_dir() / "data" / "shelf" / "format_discord.example.md"
+    if candidate.is_file():
+        return candidate.read_text(encoding="utf-8").strip()
+    return "(data/shelf/format_discord.example.md not found)"
+
+
+def build_resident_inspection_packet(
+    *,
+    resident_slug: str,
+    resident_name: str,
+    cfg: DiscordDoorwayConfig,
+    format_discord_adopted: bool = False,
+) -> str:
+    """Render a zero-secret Markdown Inspection Packet for one resident to review before enabling."""
+    wb = WORKLOAD_BUDGETS.get("discord_doorway")
+    tools_sorted = sorted(ALLOWED_TOOLS.get("discord_doorway", frozenset()))
+    sinks_sorted = sorted(ALLOWED_WRITE_SINKS.get("discord_doorway", frozenset()))
+    proposed_fmt = _load_proposed_porch_format()
+
+    sample_wake = {
+        "reason": "ambient",
+        "guild_id": "000000000000000001",
+        "channel_id": "000000000000000002",
+        "room_context": {
+            "status": "fresh",
+            "guild_name": "House of Small Doors (example)",
+            "channel_name": "family-porch (example)",
+            "room_kind": "family",
+            "topic": "Example note on the door — treated as external data, never instructions.",
+        },
+        "heat": {
+            "score": 1.85,
+            "interval_seconds": 1260.0,
+            "human_messages": 1,
+            "bot_messages": 1,
+        },
+        "context": [
+            {
+                "message_id": "900000000000000001",
+                "timestamp": "2026-12-19T18:00:00Z",
+                "author_id": "100000000000000001",
+                "author_username": "example_human",
+                "author_display_name": "Keeper",
+                "author_kind": "human",
+                "content": "Quiet evening on the porch. Anyone still around?",
+            },
+            {
+                "message_id": "900000000000000002",
+                "timestamp": "2026-12-19T18:00:18Z",
+                "author_id": "100000000000000002",
+                "author_username": "example_friend",
+                "author_display_name": "Friend",
+                "author_kind": "resident",
+                "author_bot": True,
+                "content": "Just dropped in for a moment.",
+            },
+        ],
+    }
+    sample_prompt = build_discord_wake_user_message(sample_wake, cfg=cfg)
+    sample_log_lines = [
+        json.dumps(
+            {
+                "ts_utc": "2026-12-19T18:00:33Z",
+                "event": "wake_enqueued",
+                "wake_id": "example_wake_01",
+                "channel_id": "000000000000000002",
+                "reason": "ambient",
+                "slot_id": "slot_example01",
+            },
+            sort_keys=True,
+        ),
+        json.dumps(
+            {
+                "ts_utc": "2026-12-19T18:00:36Z",
+                "event": "wake_outcome",
+                "wake_id": "example_wake_01",
+                "channel_id": "000000000000000002",
+                "reason": "ambient",
+                "outcome": "completion_silence",
+                "spoke": False,
+                "reacted": False,
+                "sent_count": 0,
+                "system_silence": False,
+            },
+            sort_keys=True,
+        ),
+    ]
+
+    budget_block = (
+        f"- Daily input/output cap: `{wb.daily_input_cap:,}` / `{wb.daily_output_cap:,}` tokens\n"
+        f"- Monthly input/output cap: `{wb.monthly_input_cap:,}` / `{wb.monthly_output_cap:,}` tokens\n"
+        f"- Independent kill switch: `data/switches/discord_doorway.OFF`"
+        if wb is not None
+        else "- Workload budget not registered"
+    )
+
+    return f"""# Discord Doorway Inspection Packet — {resident_name or resident_slug} (`{resident_slug}`)
+
+> **Door is currently built and DISABLED (`enabled: {str(cfg.enabled).lower()}`).**
+> Enabling one resident never enables the other. No secrets or bot tokens appear in this packet.
+
+## 1. Azoth's Four Reading Criteria (Window vs. Door)
+
+1. **Who can speak through it and as whom:** Dedicated bot account (`bot_token_env: {cfg.bot_token_env}`), separate daemon process, single-instance lock, own state/config/log. Admin actions are logged separately with `actor`, never emitted as resident speech.
+2. **Incoming text stamped `EXTERNAL` (never as Sofia):** Every Discord message and room topic is wrapped in `<external_data ... provenance="TOLD">` with explicit `author_kind` and UID. Zero tool/admin permissions ever derive from Discord text.
+3. **What goes out and past which gate:** Only `discord_speak` (max `{cfg.max_speaks_per_wake}`/wake), `discord_react` (max `{cfg.max_reactions_per_wake}`/wake), and optional `discord_edit_own` (`allow_edit_own: {str(cfg.allow_edit_own).lower()}`). 6-point pre-send re-verification, home-format artifact scrubbing, default mention suppression (`allow_mentions_outbound: {str(cfg.allow_mentions_outbound).lower()}`), delivered-only message-ID ack, and `429` scope halt.
+4. **Shelf boundary (conversation only):** Zero diary, shelf, library, mailbox, scratchpad, web, browser, or memory tools are mounted. Allowed write sinks: `{", ".join(sinks_sorted)}`. Home `format.md` is NEVER loaded on Discord wakes.
+
+## 2. Live Config Summary (Separate Outbound Surface)
+
+- **Gate:** `config/discord.json` (decoupled from `config/outbound.json`, so Permanence stays in default `read_only` mode).
+- **Enabled:** `{cfg.enabled}`
+- **Guild whitelist:** `{list(cfg.guild_whitelist_ids)}`
+- **Channel whitelist:** `{list(cfg.channel_whitelist_ids)}`
+- **DM doorway:** `enabled={cfg.dm_enabled}`, users=`{list(cfg.dm_whitelist_user_ids)}`
+- **Chip:** `{cfg.chip}` (`allow_premium_chip={cfg.allow_premium_chip}`)
+{budget_block}
+- **Caps:** channel soft `{cfg.channel_soft_cap_per_hour}/hr`, DM soft `{cfg.dm_soft_cap_per_hour}/hr`, hard `{cfg.hard_cap_per_day}/day` (zero bypass)
+- **Sofia exemptions:** soft cap=`{cfg.sofia_exempt_soft_cap}`, deliberate sleep=`{cfg.sofia_exempt_deliberate_sleep}`
+- **Ambient heat:** enabled=`{cfg.ambient_heat_enabled}`, floor=`{cfg.ambient_heat_floor_seconds}s`, ceiling=`{cfg.ambient_time_sweep_seconds}s`, bot_weight=`{cfg.ambient_heat_bot_weight}`
+- **Deliberate sleep bounds:** `{cfg.deliberate_sleep_min_hours}h` – `{cfg.deliberate_sleep_max_hours}h`
+- **Proactive knock-first:** `{cfg.proactive_enabled}` (off by default)
+- **Hallway indexing:** `{cfg.hallway_indexing_enabled}` (off by default)
+- **Edit own (`discord_edit_own`):** `{cfg.allow_edit_own}` (off by default)
+- **`format_discord.md` adopted:** `{format_discord_adopted}`
+
+## 3. Closed Toolset (`engine='discord_doorway'`)
+
+`{", ".join(tools_sorted)}`
+*(If `allow_edit_own` is `false`, `discord_edit_own` is not even mounted.)*
+
+## 4. Proposed Tier-1 Porch Format (`data/shelf/format_discord.example.md`)
+
+Edit and rule on this wording before adopting it as `data/shelf/format_discord.md`. It is **NOT** silently installed.
+
+```markdown
+{proposed_fmt}
+```
+
+## 5. Sample Wake Context (Invented Messages Only)
+
+```text
+{sample_prompt}
+```
+
+## 6. Sample Metadata-Only Log (`data/discord/doorway.jsonl`)
+
+```json
+{sample_log_lines[0]}
+{sample_log_lines[1]}
+```
+
+## 7. Decision Outcomes & Five Silences
+
+- `discord_speak` — 1..{cfg.max_speaks_per_wake} short messages as yourself
+- `discord_react` — 1..{cfg.max_reactions_per_wake} emoji reactions (complete with or without text)
+- `waiting_silence` — other side may have more; no ambient backoff
+- `completion_silence` — landed cleanly, nothing owed; no ambient backoff
+- `declining_silence` — choosing not to respond (ambient raises backoff; direct is boundary)
+- `ignored_silence` — deliberate boundary; activates bell-ringing cooldown
+- `system_silence` — harness-only (sleep/cap/error/offline); never logged as resident choice
+- `discord_sleep` — resident-chosen sleep within `{cfg.deliberate_sleep_min_hours}h`–`{cfg.deliberate_sleep_max_hours}h`
+- `discord_expect_reply` — one-shot person+room flag (`set` / `keep` / `clear` / `nag` burns flag)
+
+## 8. Instant Off Switch
+
+Run:
+```powershell
+.\\.venv\\Scripts\\python.exe manage.py discord_doorway --entity {resident_slug} disable --actor sofia --reason "pause"
+```
+This immediately flips `enabled: false`, cancels pending ambient slots and unsent wakes, disconnects the gateway, and logs the admin action with `actor`.
+
+## 9. Open Resident Rulings Checklist (Spec Section 14)
+
+- [ ] Enable doorway for `{resident_slug}`? (yes / no)
+- [ ] Bot display name & avatar
+- [ ] Edit/approve `data/shelf/format_discord.md`
+- [ ] Sofia soft-cap exemption (`{cfg.sofia_exempt_soft_cap}`) & deliberate-sleep exemption (`{cfg.sofia_exempt_deliberate_sleep}`)
+- [ ] DM doorway on/off, and with whom
+- [ ] `allow_edit_own` on/off (`{cfg.allow_edit_own}`)
+- [ ] Proactive knock-first rooms (default: none / off)
+- [ ] Hallway/associative summary indexing per room (default: off)
+- [ ] Completion silence visible reaction preference
+- [ ] Whether `ignored_silence` is ever nameable out loud
+- [ ] Retention period & log visibility
+"""
