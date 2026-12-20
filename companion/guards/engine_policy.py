@@ -211,6 +211,7 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
             "discord_read_own_actions",
             "discord_propose_memory",
             "discord_list_proposals",
+            "discord_view_attachment",
         }
     ),
 }
@@ -235,6 +236,7 @@ _CONDITIONAL_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
             "discord_read_own_actions",
             "discord_propose_memory",
             "discord_list_proposals",
+            "discord_view_attachment",
         }
     ),
     "permanence": frozenset(
@@ -329,6 +331,7 @@ ALLOWED_WRITE_SINKS: dict[str, frozenset[str]] = {
             "discord_porch_summary_proposal",
             "discord_knock_seed",
             "discord_memory_proposal",
+            "discord_attachment_description",
         }
     ),
 }
@@ -718,6 +721,7 @@ def validate_write_sink_payload(
         "discord_knock_seed",
         "discord_memory_proposal",
         "discord_proposal_audit",
+        "discord_attachment_description",
     ):
         if not payload:
             return False, f"{clean_sink} requires a non-empty payload object"

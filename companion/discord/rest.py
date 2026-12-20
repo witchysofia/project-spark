@@ -23,6 +23,9 @@ from companion.memory.format_failures import strip_literal_control_markup_for_di
 
 DISCORD_API_BASE = "https://discord.com/api/v10"
 DISCORD_MAX_MESSAGE_CHARS = 2000
+ALLOWED_ATTACHMENT_HOSTS: frozenset[str] = frozenset(
+    {"cdn.discordapp.com", "media.discordapp.net"}
+)
 
 _SHADOW_BLOCK_RE = re.compile(r"<shadow>.*?</shadow>", re.IGNORECASE | re.DOTALL)
 _EMOTION_BLOCK_RE = re.compile(r"<emotion>.*?</emotion>", re.IGNORECASE | re.DOTALL)
@@ -238,6 +241,108 @@ class DiscordRestClient:
             return {"ok": True, "message_id": str(message_id), "channel_id": str(channel_id)}
         except (httpx.HTTPError, ValueError) as exc:
             return {"ok": False, "error": f"transport_error:{type(exc).__name__}"}
+        finally:
+            if should_close:
+                client.close()
+
+    def get_message(self, channel_id: str, message_id: str) -> dict[str, Any]:
+        """Fetch one Discord message (used ephemerally to resolve fresh attachment URLs)."""
+        msg_url = (
+            f"{self._api_base}/channels/{quote(str(channel_id), safe='')}"
+            f"/messages/{quote(str(message_id), safe='')}"
+        )
+        client, should_close = self._get_client()
+        try:
+            resp = client.get(msg_url, headers=self._headers())
+            if resp.status_code == 429:
+                return self._handle_rate_limit(resp, str(channel_id))
+            if resp.status_code >= 400:
+                return {"ok": False, "error": "http_error", "status_code": resp.status_code}
+            data = resp.json()
+            if not isinstance(data, dict):
+                return {"ok": False, "error": "invalid_response"}
+            return {"ok": True, "message": data}
+        except (httpx.HTTPError, ValueError) as exc:
+            return {"ok": False, "error": f"transport_error:{type(exc).__name__}"}
+        finally:
+            if should_close:
+                client.close()
+
+    def fetch_attachment_bytes(
+        self,
+        url: str,
+        *,
+        max_bytes: int = 8 * 1024 * 1024,
+        allowed_hosts: frozenset[str] = ALLOWED_ATTACHMENT_HOSTS,
+    ) -> dict[str, Any]:
+        """Fetch bounded attachment bytes strictly from allowed HTTPS Discord CDN hosts.
+
+        NEVER logs or returns the signed URL. Streams chunks and aborts cleanly if over `max_bytes`.
+        """
+        from urllib.parse import urlparse
+
+        raw_url = str(url or "").strip()
+        if not raw_url:
+            return {"ok": False, "error_code": "fetch_failed", "error": "empty attachment URL"}
+        parsed = urlparse(raw_url)
+        host = str(parsed.hostname or "").strip().lower()
+        if parsed.scheme != "https" or host not in allowed_hosts:
+            return {
+                "ok": False,
+                "error_code": "fetch_failed",
+                "error": f"disallowed attachment host or scheme: {host or 'none'}",
+            }
+        limit = max(1024, int(max_bytes))
+        client, should_close = self._get_client()
+        try:
+            with client.stream(
+                "GET",
+                raw_url,
+                headers={"User-Agent": "project-spark-discord-doorway (1.0)"},
+                follow_redirects=False,
+            ) as resp:
+                if resp.status_code >= 400 or resp.status_code in (301, 302, 303, 307, 308):
+                    return {
+                        "ok": False,
+                        "error_code": "fetch_failed",
+                        "error": f"attachment CDN returned HTTP {resp.status_code}",
+                        "status_code": resp.status_code,
+                    }
+                cl = resp.headers.get("Content-Length")
+                if cl is not None:
+                    try:
+                        if int(cl) > limit:
+                            return {
+                                "ok": False,
+                                "error_code": "attachment_too_large",
+                                "error": f"attachment exceeds max_bytes ({limit})",
+                            }
+                    except ValueError:
+                        pass
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_bytes():
+                    total += len(chunk)
+                    if total > limit:
+                        return {
+                            "ok": False,
+                            "error_code": "attachment_too_large",
+                            "error": f"attachment stream exceeded max_bytes ({limit})",
+                        }
+                    chunks.append(chunk)
+                return {
+                    "ok": True,
+                    "data": b"".join(chunks),
+                    "size": total,
+                    "url_host": host,
+                    "content_type": str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower(),
+                }
+        except httpx.HTTPError as exc:
+            return {
+                "ok": False,
+                "error_code": "fetch_failed",
+                "error": f"transport_error:{type(exc).__name__}",
+            }
         finally:
             if should_close:
                 client.close()

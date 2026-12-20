@@ -336,6 +336,7 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
                     "reaction_visibility_enabled": p.get("reaction_visibility_enabled"),
                     "name_wake_enabled": p.get("name_wake_enabled"),
                     "warm_chair_enabled": p.get("warm_chair_enabled"),
+                    "attachment_vision_enabled": p.get("attachment_vision_enabled"),
                 }
                 for cid, p in sorted((raw.get("channel_policies") or {}).items())
                 if isinstance(p, dict)
@@ -344,6 +345,9 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "soft_cap_sleep_max_hours": raw.get("soft_cap_sleep_max_hours", 0.5),
             "proactive_seed_required": bool(raw.get("proactive_seed_required", False)),
             "warm_chair_enabled": bool(raw.get("warm_chair_enabled", False)),
+            "attachment_vision_enabled": bool(raw.get("attachment_vision_enabled", False)),
+            "attachment_vision_channel_ids": list(raw.get("attachment_vision_channel_ids") or []),
+            "attachment_max_views_per_wake": raw.get("attachment_max_views_per_wake", 3),
             "channel_soft_cap_per_hour": raw.get("channel_soft_cap_per_hour", 20),
             "dm_soft_cap_per_hour": raw.get("dm_soft_cap_per_hour", 40),
             "hard_cap_per_day": raw.get("hard_cap_per_day", 300),

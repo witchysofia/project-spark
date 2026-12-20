@@ -117,6 +117,7 @@ class ChannelPolicy:
     reaction_visibility_enabled: bool | None = None
     name_wake_enabled: bool | None = None
     warm_chair_enabled: bool | None = None
+    attachment_vision_enabled: bool | None = None
 
 
 def _parse_channel_policies(raw: Any) -> dict[str, ChannelPolicy]:
@@ -143,6 +144,7 @@ def _parse_channel_policies(raw: Any) -> dict[str, ChannelPolicy]:
             reaction_visibility_enabled=_as_optional_bool(raw_pol.get("reaction_visibility_enabled")),
             name_wake_enabled=_as_optional_bool(raw_pol.get("name_wake_enabled")),
             warm_chair_enabled=_as_optional_bool(raw_pol.get("warm_chair_enabled")),
+            attachment_vision_enabled=_as_optional_bool(raw_pol.get("attachment_vision_enabled")),
         )
     return out
 
@@ -280,6 +282,15 @@ class DiscordDoorwayConfig:
     warm_chair_enabled: bool = False
     warm_chair_max_messages_per_room: int = 8
     warm_chair_max_total_chars: int = 4000
+
+    # Attachment vision + GIF frame sampling (safe-off default per resident/channel).
+    attachment_vision_enabled: bool = False
+    attachment_vision_channel_ids: tuple[str, ...] = ()
+    attachment_vision_chip: str = ""
+    attachment_max_views_per_wake: int = 3
+    attachment_max_bytes: int = 8 * 1024 * 1024
+    attachment_max_dimension: int = 1024
+    attachment_gif_frames: int = 3
 
     # Retention & rotation.
     log_max_bytes: int = 2 * 1024 * 1024
@@ -419,6 +430,17 @@ class DiscordDoorwayConfig:
         if pol is not None and pol.warm_chair_enabled is not None:
             return bool(pol.warm_chair_enabled)
         return bool(self.warm_chair_enabled)
+
+    def is_attachment_vision_enabled_for(self, channel_id: str) -> bool:
+        cid = str(channel_id or "").strip()
+        if not cid:
+            return False
+        pol = self.get_channel_policy(cid)
+        if pol is not None and pol.attachment_vision_enabled is not None:
+            return bool(pol.attachment_vision_enabled)
+        if self.attachment_vision_channel_ids:
+            return bool(self.attachment_vision_enabled and cid in self.attachment_vision_channel_ids)
+        return bool(self.attachment_vision_enabled)
 
     def effective_name_wake_names(self) -> tuple[str, ...]:
         if self.name_wake_names:
@@ -574,6 +596,15 @@ def load_discord_config(cfg_path: str | Path | None = None) -> DiscordDoorwayCon
         warm_chair_enabled=bool(raw.get("warm_chair_enabled", False)),
         warm_chair_max_messages_per_room=_clamp_int(raw.get("warm_chair_max_messages_per_room", 8), 8, 1, 25),
         warm_chair_max_total_chars=_clamp_int(raw.get("warm_chair_max_total_chars", 4000), 4000, 500, 16000),
+        attachment_vision_enabled=bool(raw.get("attachment_vision_enabled", False)),
+        attachment_vision_channel_ids=_as_str_tuple(raw.get("attachment_vision_channel_ids")),
+        attachment_vision_chip=str(raw.get("attachment_vision_chip") or "").strip(),
+        attachment_max_views_per_wake=_clamp_int(raw.get("attachment_max_views_per_wake", 3), 3, 1, 5),
+        attachment_max_bytes=_clamp_int(
+            raw.get("attachment_max_bytes", 8 * 1024 * 1024), 8 * 1024 * 1024, 65536, 25 * 1024 * 1024
+        ),
+        attachment_max_dimension=_clamp_int(raw.get("attachment_max_dimension", 1024), 1024, 256, 2048),
+        attachment_gif_frames=_clamp_int(raw.get("attachment_gif_frames", 3), 3, 2, 6),
         log_max_bytes=_clamp_int(raw.get("log_max_bytes", 2 * 1024 * 1024), 2 * 1024 * 1024, 65536, 50 * 1024 * 1024),
         log_rotations=_clamp_int(raw.get("log_rotations", 3), 3, 1, 20),
         dedupe_max_ids_per_channel=_clamp_int(raw.get("dedupe_max_ids_per_channel", 500), 500, 50, 10000),

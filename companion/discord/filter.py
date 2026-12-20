@@ -268,24 +268,51 @@ class ExpectingReplyFlag:
     trigger_message_id: str = ""
 
 
+def _extract_url_host(raw_url: Any) -> str:
+    """Return ONLY the lowercase hostname of an attachment URL (never query/signature/path)."""
+    val = str(raw_url or "").strip()
+    if not val:
+        return ""
+    try:
+        from urllib.parse import urlparse
+
+        parsed = urlparse(val)
+        return str(parsed.hostname or "").strip().lower()[:120]
+    except Exception:
+        return ""
+
+
 def _normalize_attachments(payload: dict[str, Any]) -> list[dict[str, Any]]:
-    """Attachment metadata only (no auto-fetch; signed URLs never written to logs)."""
+    """Attachment metadata only (no auto-fetch; signed URLs never stored or logged)."""
     out: list[dict[str, Any]] = []
-    for raw in (payload.get("attachments") or [])[:10]:
+    for idx, raw in enumerate((payload.get("attachments") or [])[:10]):
         if not isinstance(raw, dict):
             continue
-        out.append(
-            {
-                "id": str(raw.get("id") or ""),
-                "filename": str(raw.get("filename") or "")[:200],
-                "content_type": str(raw.get("content_type") or "")[:120],
-                "size": raw.get("size"),
-                "width": raw.get("width"),
-                "height": raw.get("height"),
-                "description": str(raw.get("description") or "")[:300],
-                "spoiler": bool(int(raw.get("flags") or 0) & 8),
-            }
-        )
+        fname = str(raw.get("filename") or "")[:200]
+        try:
+            flags = int(raw.get("flags") or 0)
+        except (TypeError, ValueError):
+            flags = 0
+        spoiler = bool(flags & 8) or fname.upper().startswith("SPOILER_")
+        url_host = _extract_url_host(raw.get("url") or raw.get("proxy_url"))
+        entry: dict[str, Any] = {
+            "id": str(raw.get("id") or ""),
+            "attachment_index": idx,
+            "filename": fname,
+            "content_type": str(raw.get("content_type") or "")[:120],
+            "size": raw.get("size"),
+            "width": raw.get("width"),
+            "height": raw.get("height"),
+            "description": str(raw.get("description") or "")[:300],
+            "spoiler": spoiler,
+            "url_host": url_host,
+        }
+        if raw.get("duration_secs") is not None:
+            try:
+                entry["duration_secs"] = round(float(raw["duration_secs"]), 3)
+            except (TypeError, ValueError):
+                pass
+        out.append(entry)
     return out
 
 
