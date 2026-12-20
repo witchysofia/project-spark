@@ -2552,14 +2552,19 @@ def _make_default_tool_handlers(
         changes_dir=changes_dir,
     )
 
-    # Independent read-only associative status, deliberate search (opt-in), & people lookup/proposals.
+    # Independent read-only associative status, deliberate search, & people lookup/proposals.
+    # Strict merge neutrality: ALL default to False until explicitly opted in per resident.
     _eff_comp_cfg = (
         companion_cfg
         if companion_cfg is not None
         else load_companion_config(companion_cfg_path)
     )
     _resident_slug = str(getattr(_eff_comp_cfg, "slug", "") or "").strip().lower()
-    if bool(getattr(_eff_comp_cfg, "associative_status_enabled", True)):
+    _assoc_status_on = bool(getattr(_eff_comp_cfg, "associative_status_enabled", False))
+    _assoc_search_on = bool(getattr(_eff_comp_cfg, "associative_deliberate_search_enabled", False))
+    _people_lookup_on = bool(getattr(_eff_comp_cfg, "people_memory_lookup_enabled", False))
+    _people_proposals_on = bool(getattr(_eff_comp_cfg, "people_memory_proposals_enabled", False))
+    if _assoc_status_on:
         schemas.append(ASSOCIATIVE_MEMORY_STATUS_TOOL_SCHEMA)
         handlers["associative_memory_status"] = make_associative_status_tool_handler(
             speaker=speaker,
@@ -2574,7 +2579,7 @@ def _make_default_tool_handlers(
             logs_dir=logs_dir,
             now_fn=now_fn,
         )
-    if bool(getattr(_eff_comp_cfg, "associative_deliberate_search_enabled", False)):
+    if _assoc_search_on:
         schemas.append(SEARCH_ASSOCIATIVE_MEMORY_TOOL_SCHEMA)
         handlers["search_associative_memory"] = make_search_associative_memory_tool_handler(
             speaker=speaker,
@@ -2589,7 +2594,7 @@ def _make_default_tool_handlers(
             logs_dir=logs_dir,
             now_fn=now_fn,
         )
-    if bool(getattr(_eff_comp_cfg, "people_memory_lookup_enabled", False)):
+    if _people_lookup_on:
         schemas.append(LOOKUP_PEOPLE_MEMORY_TOOL_SCHEMA)
         handlers["lookup_people_memory"] = make_lookup_people_memory_tool_handler(
             speaker=speaker,
@@ -2599,7 +2604,7 @@ def _make_default_tool_handlers(
             stats_dir=stats_dir,
             now_fn=now_fn,
         )
-    if bool(getattr(_eff_comp_cfg, "people_memory_proposals_enabled", True)):
+    if _people_proposals_on:
         schemas.append(PROPOSE_PEOPLE_MEMORY_TOOL_SCHEMA)
         handlers["propose_people_memory"] = make_propose_people_memory_tool_handler(
             speaker=speaker,
@@ -2614,7 +2619,7 @@ def _make_default_tool_handlers(
             speaker=speaker,
             library_dir=library_dir,
         )
-    if speaker.is_primary:
+    if speaker.is_primary and (_people_proposals_on or _people_lookup_on):
         schemas.append(AUDIT_PEOPLE_PROPOSAL_TOOL_SCHEMA)
         handlers["audit_people_proposal"] = make_audit_people_proposal_tool_handler(
             speaker=speaker,

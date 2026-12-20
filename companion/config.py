@@ -162,14 +162,14 @@ class CompanionSettings:
     associative_warm_turns: int = 6
     associative_dim_turns: int = 20
     associative_deliberate_search_enabled: bool = False
-    associative_status_enabled: bool = True
+    associative_status_enabled: bool = False
     associative_search_max_limit: int = 12
     associative_search_default_limit: int = 8
     associative_search_min_cosine_floor: float = 0.55
     associative_search_include_lexical_default: bool = False
     associative_log_raw_query: bool = False
     people_memory_lookup_enabled: bool = False
-    people_memory_proposals_enabled: bool = True
+    people_memory_proposals_enabled: bool = False
     shadow_claim_anchor_trial: bool = False
     guest_readable_human_profile: bool = False
     typewriter_enabled: bool = True
@@ -483,7 +483,7 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     if not isinstance(assoc_deliberate_search, bool):
         raise ConfigError("companion.json 'associative_deliberate_search_enabled' must be a boolean")
 
-    assoc_status_enabled = raw.get("associative_status_enabled", True)
+    assoc_status_enabled = raw.get("associative_status_enabled", False)
     if not isinstance(assoc_status_enabled, bool):
         raise ConfigError("companion.json 'associative_status_enabled' must be a boolean")
 
@@ -529,7 +529,7 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     if not isinstance(people_lookup_enabled, bool):
         raise ConfigError("companion.json 'people_memory_lookup_enabled' must be a boolean")
 
-    people_proposals_enabled = raw.get("people_memory_proposals_enabled", True)
+    people_proposals_enabled = raw.get("people_memory_proposals_enabled", False)
     if not isinstance(people_proposals_enabled, bool):
         raise ConfigError("companion.json 'people_memory_proposals_enabled' must be a boolean")
 

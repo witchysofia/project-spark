@@ -1250,7 +1250,7 @@ def make_lookup_people_memory_tool_handler(
 def make_propose_people_memory_tool_handler(
     *,
     speaker: SpeakerIdentity,
-    enabled: bool = True,
+    enabled: bool = False,
     resident_slug: str = "",
     library_dir: str | Path | None = None,
     proposals_dir: str | Path | None = None,

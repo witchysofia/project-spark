@@ -1051,7 +1051,7 @@ def get_associative_memory_status(
     )
     mode = resolve_recall_mode(cfg)
     delib_enabled = bool(getattr(cfg, "associative_deliberate_search_enabled", False))
-    status_enabled = bool(getattr(cfg, "associative_status_enabled", True))
+    status_enabled = bool(getattr(cfg, "associative_status_enabled", False))
     provenance = resolve_associative_config_provenance(
         cfg_path=companion_cfg_path,
         shared_cfg_path=shared_cfg_path,
