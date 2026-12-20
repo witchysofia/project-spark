@@ -142,6 +142,7 @@ class NremConsolidationResult:
     llm_calls: int
     prompt_tokens: int
     completion_tokens: int
+    observability: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -154,6 +155,7 @@ class RemSynthesisResult:
     llm_calls: int
     prompt_tokens: int
     completion_tokens: int
+    observability: dict[str, Any] | None = None
     note: str = ""
 
 
@@ -170,6 +172,7 @@ class BiologicalSleepResult:
     llm_calls: int
     prompt_tokens: int
     completion_tokens: int
+    observability: dict[str, Any] | None = None
 
 
 def _utc_now(now_utc: dt.datetime | None = None) -> dt.datetime:
@@ -574,10 +577,43 @@ def _run_nrem_consolidation(
     ltm_promoted = 0
     ltm_reinforced = 0
     ltm_superseded = 0
+    supersede_links_upserted = 0
     contradictions_linked = 0
     llm_calls = 0
     total_pt = 0
     total_ct = 0
+
+    # Morgana's invariant: model intent, parser acceptance, and database write are
+    # three separate facts and MUST NEVER be collapsed into a single counter.
+    # Zero private memory excerpts are retained here — operation tokens, counts,
+    # and redacted structural metadata/hashes only.
+    model_ops_actions: dict[str, int] = {
+        "PROMOTE_SEMANTIC": 0,
+        "PROMOTE_EPISODIC": 0,
+        "REINFORCE_OR_LINK": 0,
+        "LET_DECAY": 0,
+        "UNKNOWN_ACTION": 0,
+    }
+    model_ops_relations: dict[str, int] = {
+        "SUPERSEDE": 0,
+        "LINK_CONTRADICTION": 0,
+        "KEEP_AS_IS": 0,
+        "UNKNOWN_RELATION": 0,
+    }
+    parser_stats: dict[str, int] = {
+        "json_parsed": 0,
+        "json_parse_failed": 0,
+        "action_accepted": 0,
+        "action_rejected_unknown": 0,
+        "relation_accepted": 0,
+        "relation_rejected_unknown": 0,
+        "target_id_valid": 0,
+        "target_id_missing_or_unmatched": 0,
+        "summary_empty_rejected": 0,
+        "relation_dropped_non_promote": 0,
+        "relation_dropped_no_target": 0,
+    }
+    redacted_samples: list[dict[str, Any]] = []
 
     sys_prompt = shelf_text + clock_block + _NREM_SYSTEM_SUFFIX + RETRIEVED_RECORDS_CLOCK_CLAUSE
 
@@ -684,21 +720,63 @@ def _run_nrem_consolidation(
                 now_utc=now_utc,
             )
 
-            obj = _extract_json_object(res.content or "")
+            raw_content = str(res.content or "")
+            resp_hash = hashlib.sha256(raw_content.encode("utf-8")).hexdigest()[:16]
+            obj = _extract_json_object(raw_content)
             if obj is None:
+                parser_stats["json_parse_failed"] += 1
+                redacted_samples.append(
+                    {
+                        "cluster_index": clusters_evaluated,
+                        "owner_scope": scope,
+                        "response_sha256_prefix": resp_hash,
+                        "json_keys": [],
+                        "raw_action": "",
+                        "raw_relation": "",
+                        "target_ltm_id_present": False,
+                        "target_ltm_id_matched": False,
+                        "summary_chars": 0,
+                        "parser_verdict": "json_parse_failed",
+                        "drop_reason": "json_parse_failed",
+                        "db_write_effect": "none",
+                    }
+                )
                 continue
 
-            action = str(obj.get("action") or "LET_DECAY").strip().upper()
-            if action not in _VALID_NREM_ACTIONS:
+            parser_stats["json_parsed"] += 1
+            raw_action = str(obj.get("action") or "LET_DECAY").strip().upper()
+            if raw_action in _VALID_NREM_ACTIONS:
+                model_ops_actions[raw_action] += 1
+                parser_stats["action_accepted"] += 1
+                action = raw_action
+            else:
+                model_ops_actions["UNKNOWN_ACTION"] += 1
+                parser_stats["action_rejected_unknown"] += 1
                 action = "LET_DECAY"
-            relation = str(obj.get("relation_to_existing") or "KEEP_AS_IS").strip().upper()
-            if relation not in _VALID_NREM_RELATIONS:
+
+            raw_relation = str(obj.get("relation_to_existing") or "KEEP_AS_IS").strip().upper()
+            if raw_relation in _VALID_NREM_RELATIONS:
+                model_ops_relations[raw_relation] += 1
+                parser_stats["relation_accepted"] += 1
+                relation = raw_relation
+            else:
+                model_ops_relations["UNKNOWN_RELATION"] += 1
+                parser_stats["relation_rejected_unknown"] += 1
                 relation = "KEEP_AS_IS"
-            target_ltm_id = str(obj.get("target_ltm_id") or "").strip()
+
+            raw_target_ltm_id = str(obj.get("target_ltm_id") or "").strip()
             valid_neighbor_ids = {
                 str(nb.get("ltm_id") or nb.get("id") or "") for nb in neighbors
             }
-            if target_ltm_id and target_ltm_id not in valid_neighbor_ids:
+            target_matched = bool(raw_target_ltm_id and raw_target_ltm_id in valid_neighbor_ids)
+            if raw_target_ltm_id:
+                if target_matched:
+                    parser_stats["target_id_valid"] += 1
+                    target_ltm_id = raw_target_ltm_id
+                else:
+                    parser_stats["target_id_missing_or_unmatched"] += 1
+                    target_ltm_id = ""
+            else:
                 target_ltm_id = ""
             summary_text = str(obj.get("summary_text") or "").strip()
             confidence = max(0.0, min(1.0, float(obj.get("confidence") or 0.7)))
@@ -735,6 +813,10 @@ def _run_nrem_consolidation(
                 now_utc=now_utc,
             )
 
+            parser_verdict = "accepted"
+            drop_reason = ""
+            db_write_effect = "none"
+
             if action in ("PROMOTE_SEMANTIC", "PROMOTE_EPISODIC") and summary_text:
                 vec = _embed_text_or_fallback(
                     summary_text,
@@ -758,51 +840,116 @@ def _run_nrem_consolidation(
                     now_utc=now_utc,
                 )
                 ltm_promoted += 1
+                db_write_effect = f"promoted_{ltm_kind}"
 
-                if relation == "SUPERSEDE" and target_ltm_id:
-                    supersede_ltm_memory(
-                        vectors_con,
-                        old_ltm_id=target_ltm_id,
-                        new_ltm_id=new_ltm_id,
-                        now_utc=now_utc,
-                    )
-                    upsert_ltm_link(
-                        vectors_con,
-                        source_ltm_id=new_ltm_id,
-                        target_ltm_id=target_ltm_id,
-                        link_type="supersedes",
-                        weight=1.0,
-                        created_by="dream_nrem",
-                        now_utc=now_utc,
-                    )
-                    ltm_superseded += 1
-                elif relation == "LINK_CONTRADICTION" and target_ltm_id:
-                    # Keep BOTH dated LTM rows active; link with `contradicts`!
-                    upsert_ltm_link(
-                        vectors_con,
-                        source_ltm_id=new_ltm_id,
-                        target_ltm_id=target_ltm_id,
-                        link_type="contradicts",
-                        weight=confidence,
-                        created_by="dream_nrem",
-                        now_utc=now_utc,
-                    )
-                    contradictions_linked += 1
+                if relation == "SUPERSEDE":
+                    if target_ltm_id:
+                        sup_ok = supersede_ltm_memory(
+                            vectors_con,
+                            old_ltm_id=target_ltm_id,
+                            new_ltm_id=new_ltm_id,
+                            now_utc=now_utc,
+                        )
+                        upsert_ltm_link(
+                            vectors_con,
+                            source_ltm_id=new_ltm_id,
+                            target_ltm_id=target_ltm_id,
+                            link_type="supersedes",
+                            weight=1.0,
+                            created_by="dream_nrem",
+                            now_utc=now_utc,
+                        )
+                        supersede_links_upserted += 1
+                        if sup_ok:
+                            ltm_superseded += 1
+                            db_write_effect = f"{db_write_effect}+superseded+link_supersedes"
+                        else:
+                            drop_reason = "supersede_target_not_updated"
+                            db_write_effect = f"{db_write_effect}+link_supersedes_only"
+                    else:
+                        parser_stats["relation_dropped_no_target"] += 1
+                        drop_reason = (
+                            "target_ltm_id_unmatched"
+                            if raw_target_ltm_id
+                            else "target_ltm_id_missing"
+                        )
+                elif relation == "LINK_CONTRADICTION":
+                    if target_ltm_id:
+                        # Keep BOTH dated LTM rows active; link with `contradicts`!
+                        upsert_ltm_link(
+                            vectors_con,
+                            source_ltm_id=new_ltm_id,
+                            target_ltm_id=target_ltm_id,
+                            link_type="contradicts",
+                            weight=confidence,
+                            created_by="dream_nrem",
+                            now_utc=now_utc,
+                        )
+                        contradictions_linked += 1
+                        db_write_effect = f"{db_write_effect}+link_contradicts"
+                    else:
+                        parser_stats["relation_dropped_no_target"] += 1
+                        drop_reason = (
+                            "target_ltm_id_unmatched"
+                            if raw_target_ltm_id
+                            else "target_ltm_id_missing"
+                        )
 
-            elif action == "REINFORCE_OR_LINK" and target_ltm_id:
-                vectors_con.execute("BEGIN IMMEDIATE")
-                try:
-                    vectors_con.execute(
-                        "UPDATE ltm_memories SET recall_count = COALESCE(recall_count, 0) + 1 "
-                        "WHERE id = ? OR ltm_id = ?",
-                        (target_ltm_id, target_ltm_id),
+            elif action in ("PROMOTE_SEMANTIC", "PROMOTE_EPISODIC") and not summary_text:
+                parser_stats["summary_empty_rejected"] += 1
+                parser_verdict = "rejected"
+                drop_reason = "summary_text_empty"
+
+            elif action == "REINFORCE_OR_LINK":
+                if relation in ("SUPERSEDE", "LINK_CONTRADICTION"):
+                    parser_stats["relation_dropped_non_promote"] += 1
+                    drop_reason = f"relation_{relation.lower()}_ignored_on_reinforce"
+                if target_ltm_id:
+                    vectors_con.execute("BEGIN IMMEDIATE")
+                    try:
+                        vectors_con.execute(
+                            "UPDATE ltm_memories SET recall_count = COALESCE(recall_count, 0) + 1 "
+                            "WHERE id = ? OR ltm_id = ?",
+                            (target_ltm_id, target_ltm_id),
+                        )
+                        vectors_con.execute("COMMIT")
+                    except Exception:
+                        if vectors_con.in_transaction:
+                            vectors_con.execute("ROLLBACK")
+                        raise
+                    ltm_reinforced += 1
+                    db_write_effect = "reinforced_recall_count"
+                else:
+                    parser_verdict = "rejected"
+                    drop_reason = (
+                        "target_ltm_id_unmatched"
+                        if raw_target_ltm_id
+                        else "target_ltm_id_missing"
                     )
-                    vectors_con.execute("COMMIT")
-                except Exception:
-                    if vectors_con.in_transaction:
-                        vectors_con.execute("ROLLBACK")
-                    raise
-                ltm_reinforced += 1
+            else:
+                if relation in ("SUPERSEDE", "LINK_CONTRADICTION"):
+                    parser_stats["relation_dropped_non_promote"] += 1
+                    drop_reason = f"relation_{relation.lower()}_ignored_on_{action.lower()}"
+                elif raw_action not in _VALID_NREM_ACTIONS:
+                    parser_verdict = "rejected_unknown_action"
+                    drop_reason = "unknown_action_coerced_to_let_decay"
+
+            redacted_samples.append(
+                {
+                    "cluster_index": clusters_evaluated,
+                    "owner_scope": scope,
+                    "response_sha256_prefix": resp_hash,
+                    "json_keys": sorted(str(k) for k in obj.keys()),
+                    "raw_action": raw_action,
+                    "raw_relation": raw_relation,
+                    "target_ltm_id_present": bool(raw_target_ltm_id),
+                    "target_ltm_id_matched": target_matched,
+                    "summary_chars": len(summary_text),
+                    "parser_verdict": parser_verdict,
+                    "drop_reason": drop_reason,
+                    "db_write_effect": db_write_effect,
+                }
+            )
 
             if has_consolidated:
                 stm_ids = [
@@ -826,6 +973,24 @@ def _run_nrem_consolidation(
                         raise
 
     stm_pruned = _prune_decayed_stm(vectors_con, now_utc=now_utc)
+    links_upserted_total = supersede_links_upserted + contradictions_linked
+    observability: dict[str, Any] = {
+        "model_ops": {
+            "actions": model_ops_actions,
+            "relations": model_ops_relations,
+        },
+        "parser_stats": parser_stats,
+        "db_writes": {
+            "ltm_created": ltm_promoted,
+            "ltm_reinforced": ltm_reinforced,
+            "ltm_superseded": ltm_superseded,
+            "supersede_links_upserted": supersede_links_upserted,
+            "contradiction_links_upserted": contradictions_linked,
+            "links_upserted_total": links_upserted_total,
+            "stm_pruned": stm_pruned,
+        },
+        "redacted_samples": redacted_samples,
+    }
 
     record_consolidation_run(
         vectors_con,
@@ -835,6 +1000,7 @@ def _run_nrem_consolidation(
         promoted_count=ltm_promoted,
         reinforced_count=ltm_reinforced,
         superseded_count=ltm_superseded,
+        links_upserted=links_upserted_total,
         contradictions_linked=contradictions_linked,
         stm_pruned=stm_pruned,
         meta={
@@ -845,7 +1011,21 @@ def _run_nrem_consolidation(
             "promoted_count": ltm_promoted,
             "contradictions_linked": contradictions_linked,
             "stm_pruned": stm_pruned,
+            "observability": observability,
         },
+        now_utc=now_utc,
+    )
+    log_companion_event(
+        category="dream",
+        level="info",
+        message=(
+            f"NREM observability (clusters={clusters_evaluated}): "
+            f"model_ops={model_ops_actions}/{model_ops_relations}; "
+            f"db_writes=created:{ltm_promoted},reinf:{ltm_reinforced},"
+            f"sup:{ltm_superseded},links:{links_upserted_total},pruned:{stm_pruned}"
+        ),
+        detail=observability,
+        logs_dir=logs_dir,
         now_utc=now_utc,
     )
 
@@ -862,6 +1042,7 @@ def _run_nrem_consolidation(
         llm_calls=llm_calls,
         prompt_tokens=total_pt,
         completion_tokens=total_ct,
+        observability=observability,
     )
 
 
