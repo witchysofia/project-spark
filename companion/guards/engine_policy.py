@@ -212,6 +212,7 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
             "discord_propose_memory",
             "discord_list_proposals",
             "discord_view_attachment",
+            "discord_summarize_attachment",
         }
     ),
 }
@@ -237,6 +238,7 @@ _CONDITIONAL_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
             "discord_propose_memory",
             "discord_list_proposals",
             "discord_view_attachment",
+            "discord_summarize_attachment",
         }
     ),
     "permanence": frozenset(
