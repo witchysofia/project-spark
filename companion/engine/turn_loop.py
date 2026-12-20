@@ -213,10 +213,26 @@ from companion.memory.objections import (
     make_file_design_objection_tool_handler,
     make_read_design_objections_tool_handler,
 )
+from companion.memory.associative_search import (
+    ASSOCIATIVE_MEMORY_STATUS_TOOL_SCHEMA,
+    SEARCH_ASSOCIATIVE_MEMORY_TOOL_SCHEMA,
+    make_associative_status_tool_handler,
+    make_search_associative_memory_tool_handler,
+)
 from companion.memory.people import (
     UPDATE_PERSON_NOTES_TOOL_SCHEMA,
     make_update_person_notes_tool_handler,
     person_profile_exists,
+)
+from companion.memory.people_lookup import (
+    AUDIT_PEOPLE_PROPOSAL_TOOL_SCHEMA,
+    LIST_PEOPLE_PROPOSALS_TOOL_SCHEMA,
+    LOOKUP_PEOPLE_MEMORY_TOOL_SCHEMA,
+    PROPOSE_PEOPLE_MEMORY_TOOL_SCHEMA,
+    make_audit_people_proposal_tool_handler,
+    make_list_people_proposals_tool_handler,
+    make_lookup_people_memory_tool_handler,
+    make_propose_people_memory_tool_handler,
 )
 from companion.memory.promotion import (
     LIST_DRAFTS_TOOL_SCHEMA,
@@ -2454,6 +2470,7 @@ def _make_default_tool_handlers(
     repo_dir: str | Path | None = None,
     scheduled_knocks_path: str | Path | None = None,
     vectors_db_path: str | Path | None = None,
+    embedding_client: Any = None,
     browser_cfg_path: str | Path | None = None,
     browser_backend: Any = None,
     browser_state_path: str | Path | None = None,
@@ -2534,6 +2551,80 @@ def _make_default_tool_handlers(
         backups_dir=backups_dir,
         changes_dir=changes_dir,
     )
+
+    # Independent read-only associative status, deliberate search (opt-in), & people lookup/proposals.
+    _eff_comp_cfg = (
+        companion_cfg
+        if companion_cfg is not None
+        else load_companion_config(companion_cfg_path)
+    )
+    _resident_slug = str(getattr(_eff_comp_cfg, "slug", "") or "").strip().lower()
+    if bool(getattr(_eff_comp_cfg, "associative_status_enabled", True)):
+        schemas.append(ASSOCIATIVE_MEMORY_STATUS_TOOL_SCHEMA)
+        handlers["associative_memory_status"] = make_associative_status_tool_handler(
+            speaker=speaker,
+            companion_cfg=_eff_comp_cfg,
+            companion_cfg_path=companion_cfg_path,
+            models_cfg=models_cfg,
+            embedding_client=embedding_client,
+            vectors_db_path=vectors_db_path,
+            turns_db_path=turns_db_path,
+            changelog_path=changelog_path,
+            stats_dir=stats_dir,
+            logs_dir=logs_dir,
+            now_fn=now_fn,
+        )
+    if bool(getattr(_eff_comp_cfg, "associative_deliberate_search_enabled", False)):
+        schemas.append(SEARCH_ASSOCIATIVE_MEMORY_TOOL_SCHEMA)
+        handlers["search_associative_memory"] = make_search_associative_memory_tool_handler(
+            speaker=speaker,
+            companion_cfg=_eff_comp_cfg,
+            companion_cfg_path=companion_cfg_path,
+            models_cfg=models_cfg,
+            embedding_client=embedding_client,
+            vectors_db_path=vectors_db_path,
+            turns_db_path=turns_db_path,
+            archive_dir=archive_dir,
+            stats_dir=stats_dir,
+            logs_dir=logs_dir,
+            now_fn=now_fn,
+        )
+    if bool(getattr(_eff_comp_cfg, "people_memory_lookup_enabled", False)):
+        schemas.append(LOOKUP_PEOPLE_MEMORY_TOOL_SCHEMA)
+        handlers["lookup_people_memory"] = make_lookup_people_memory_tool_handler(
+            speaker=speaker,
+            enabled=True,
+            resident_slug=_resident_slug,
+            library_dir=library_dir,
+            stats_dir=stats_dir,
+            now_fn=now_fn,
+        )
+    if bool(getattr(_eff_comp_cfg, "people_memory_proposals_enabled", True)):
+        schemas.append(PROPOSE_PEOPLE_MEMORY_TOOL_SCHEMA)
+        handlers["propose_people_memory"] = make_propose_people_memory_tool_handler(
+            speaker=speaker,
+            enabled=True,
+            resident_slug=_resident_slug,
+            library_dir=library_dir,
+            stats_dir=stats_dir,
+            now_fn=now_fn,
+        )
+        schemas.append(LIST_PEOPLE_PROPOSALS_TOOL_SCHEMA)
+        handlers["list_people_proposals"] = make_list_people_proposals_tool_handler(
+            speaker=speaker,
+            library_dir=library_dir,
+        )
+    if speaker.is_primary:
+        schemas.append(AUDIT_PEOPLE_PROPOSAL_TOOL_SCHEMA)
+        handlers["audit_people_proposal"] = make_audit_people_proposal_tool_handler(
+            speaker=speaker,
+            library_dir=library_dir,
+            archive_dir=archive_dir,
+            backups_dir=backups_dir,
+            changes_dir=changes_dir,
+            stats_dir=stats_dir,
+            now_fn=now_fn,
+        )
 
     schemas.append(MANAGE_THREADS_TOOL_SCHEMA)
     handlers["manage_threads"] = make_manage_threads_tool_handler(
@@ -4483,6 +4574,7 @@ def run_turn(
             repo_dir=repo_dir,
             scheduled_knocks_path=effective_scheduled_knocks_path,
             vectors_db_path=effective_vectors_db_path,
+            embedding_client=embedding_client,
             nightmares_dir=effective_nightmares_dir,
             nightmares_cfg_path=nightmares_cfg_path,
             companion_cfg=companion_cfg,

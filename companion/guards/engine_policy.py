@@ -58,6 +58,8 @@ INTERACTIVE_HOUSE_WRITE_TOOLS: frozenset[str] = frozenset(
         "self_reflect",
         "manage_scratchpad",
         "resolve_carryover_thought",
+        "propose_people_memory",
+        "audit_people_proposal",
     }
 )
 
@@ -214,6 +216,11 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
             "discord_view_attachment",
             "discord_summarize_attachment",
             "watch_youtube",
+            "discord_associative_status",
+            "discord_search_associative_memory",
+            "discord_lookup_people_memory",
+            "discord_propose_people_memory",
+            "discord_list_people_proposals",
         }
     ),
 }
@@ -241,6 +248,11 @@ _CONDITIONAL_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
             "discord_view_attachment",
             "discord_summarize_attachment",
             "watch_youtube",
+            "discord_associative_status",
+            "discord_search_associative_memory",
+            "discord_lookup_people_memory",
+            "discord_propose_people_memory",
+            "discord_list_people_proposals",
         }
     ),
     "permanence": frozenset(
@@ -336,6 +348,7 @@ ALLOWED_WRITE_SINKS: dict[str, frozenset[str]] = {
             "discord_knock_seed",
             "discord_memory_proposal",
             "discord_attachment_description",
+            "discord_people_proposal",
         }
     ),
 }
@@ -726,6 +739,7 @@ def validate_write_sink_payload(
         "discord_memory_proposal",
         "discord_proposal_audit",
         "discord_attachment_description",
+        "discord_people_proposal",
     ):
         if not payload:
             return False, f"{clean_sink} requires a non-empty payload object"
