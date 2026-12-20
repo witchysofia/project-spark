@@ -19,6 +19,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
 import sqlite3
 import uuid
 from collections import deque
@@ -103,6 +104,14 @@ STM_PRUNE_AGE_DAYS = 14
 STM_PRUNE_CONSOLIDATED_DAYS = 3
 STM_PRUNE_LOW_SALIENCE = 0.50
 
+# Bounded operator-local retention for per-cluster Stage 1 NREM parser verification.
+# Stored ONLY under `data/logs/raw_model_logs/nrem_audit/<run_id>.json` — never in
+# resident-facing status, never in `companion.jsonl`, never in Discord logs.
+NREM_RAW_AUDIT_SUBDIR = "nrem_audit"
+NREM_RAW_AUDIT_MAX_RUNS = 3
+NREM_RAW_AUDIT_TTL_DAYS = 7
+NREM_RAW_AUDIT_MAX_RAW_CHARS = 4000
+
 REM_TURN_WINDOW_HOURS = 36.0
 REM_CREATIVE_COSINE_LOW = 0.40
 REM_CREATIVE_COSINE_HIGH = 0.68
@@ -180,6 +189,140 @@ def _utc_now(now_utc: dt.datetime | None = None) -> dt.datetime:
     if ts.tzinfo is None:
         return ts.replace(tzinfo=dt.timezone.utc)
     return ts.astimezone(dt.timezone.utc)
+
+
+def resolve_nrem_raw_audit_dir(logs_dir: str | Path | None = None) -> Path:
+    """Resolve the operator-local `raw_model_logs/nrem_audit/` directory."""
+    from companion.logging_store import resolve_logs_dir
+
+    return resolve_logs_dir(logs_dir) / "raw_model_logs" / NREM_RAW_AUDIT_SUBDIR
+
+
+def _write_nrem_raw_audit_record(
+    *,
+    run_id: str,
+    chip_id: str,
+    model: str,
+    model_ops: dict[str, Any],
+    parser_stats: dict[str, Any],
+    db_writes: dict[str, Any],
+    clusters: list[dict[str, Any]],
+    logs_dir: str | Path | None,
+    now_utc: dt.datetime,
+    max_runs: int = NREM_RAW_AUDIT_MAX_RUNS,
+    ttl_days: int = NREM_RAW_AUDIT_TTL_DAYS,
+) -> Path | None:
+    """Persist bounded per-cluster NREM audit JSON and prune expired/excess files.
+
+    Access boundary: local host/operator filesystem only (`raw_model_logs/nrem_audit/`).
+    Never surfaced in resident-facing status, general logs, or Discord doorway logs.
+    """
+    if not clusters:
+        return None
+    audit_dir = resolve_nrem_raw_audit_dir(logs_dir)
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    ts_utc = _utc_now(now_utc)
+    payload: dict[str, Any] = {
+        "run_id": str(run_id or f"run_{uuid.uuid4().hex[:12]}"),
+        "recorded_at": ts_utc.timestamp(),
+        "recorded_at_utc": ts_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "chip_id": str(chip_id or ""),
+        "model": str(model or ""),
+        "retention_policy": {
+            "operator_only": True,
+            "max_runs": int(max(1, max_runs)),
+            "ttl_days": int(max(1, ttl_days)),
+            "raw_text_pruned": False,
+            "raw_text_pruned_at_utc": "",
+        },
+        "model_ops": model_ops,
+        "parser_stats": parser_stats,
+        "db_writes": db_writes,
+        "clusters": clusters,
+    }
+    target = audit_dir / f"{payload['run_id']}.json"
+    tmp = audit_dir / f".{target.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+    except Exception:
+        if tmp.exists():
+            tmp.unlink(missing_ok=True)
+        return None
+
+    # Enforce short retention automatically: delete files older than TTL or beyond max_runs.
+    cutoff_epoch = ts_utc.timestamp() - (max(1, int(ttl_days)) * 86400.0)
+    surviving: list[tuple[float, Path]] = []
+    for fpath in sorted(audit_dir.glob("*.json")):
+        rec_ts = fpath.stat().st_mtime
+        try:
+            doc = json.loads(fpath.read_text(encoding="utf-8"))
+            if isinstance(doc, dict) and doc.get("recorded_at") is not None:
+                rec_ts = float(doc["recorded_at"])
+        except (OSError, ValueError):
+            pass
+        if rec_ts < cutoff_epoch and fpath != target:
+            fpath.unlink(missing_ok=True)
+        else:
+            surviving.append((rec_ts, fpath))
+
+    surviving.sort(key=lambda item: item[0], reverse=True)
+    keep = max(1, int(max_runs))
+    for _ts, stale_path in surviving[keep:]:
+        if stale_path != target:
+            stale_path.unlink(missing_ok=True)
+    return target
+
+
+def prune_nrem_raw_audit_text(
+    *,
+    logs_dir: str | Path | None = None,
+    run_id: str | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Strip raw per-cluster response text after inspection while retaining hashes, verdicts, and counts."""
+    audit_dir = resolve_nrem_raw_audit_dir(logs_dir)
+    if not audit_dir.is_dir():
+        return {"ok": True, "files_pruned": 0, "clusters_scrubbed": 0}
+    ts_iso = _utc_now(now_utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    targets = (
+        [audit_dir / f"{run_id}.json"]
+        if run_id
+        else sorted(audit_dir.glob("*.json"))
+    )
+    files_pruned = 0
+    clusters_scrubbed = 0
+    for fpath in targets:
+        if not fpath.is_file():
+            continue
+        try:
+            doc = json.loads(fpath.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        changed = False
+        for cl in doc.get("clusters") or []:
+            if isinstance(cl, dict) and "raw_response" in cl:
+                cl.pop("raw_response", None)
+                clusters_scrubbed += 1
+                changed = True
+        rp = doc.get("retention_policy")
+        if isinstance(rp, dict):
+            if not rp.get("raw_text_pruned"):
+                rp["raw_text_pruned"] = True
+                rp["raw_text_pruned_at_utc"] = ts_iso
+                changed = True
+        if changed:
+            tmp = fpath.parent / f".{fpath.name}.{uuid.uuid4().hex}.tmp"
+            try:
+                tmp.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                os.replace(tmp, fpath)
+                files_pruned += 1
+            except Exception:
+                if tmp.exists():
+                    tmp.unlink(missing_ok=True)
+    return {"ok": True, "files_pruned": files_pruned, "clusters_scrubbed": clusters_scrubbed}
 
 
 def _assert_dream_policy() -> None:
@@ -614,6 +757,7 @@ def _run_nrem_consolidation(
         "relation_dropped_no_target": 0,
     }
     redacted_samples: list[dict[str, Any]] = []
+    raw_audit_clusters: list[dict[str, Any]] = []
 
     sys_prompt = shelf_text + clock_block + _NREM_SYSTEM_SUFFIX + RETRIEVED_RECORDS_CLOCK_CLAUSE
 
@@ -725,21 +869,23 @@ def _run_nrem_consolidation(
             obj = _extract_json_object(raw_content)
             if obj is None:
                 parser_stats["json_parse_failed"] += 1
-                redacted_samples.append(
-                    {
-                        "cluster_index": clusters_evaluated,
-                        "owner_scope": scope,
-                        "response_sha256_prefix": resp_hash,
-                        "json_keys": [],
-                        "raw_action": "",
-                        "raw_relation": "",
-                        "target_ltm_id_present": False,
-                        "target_ltm_id_matched": False,
-                        "summary_chars": 0,
-                        "parser_verdict": "json_parse_failed",
-                        "drop_reason": "json_parse_failed",
-                        "db_write_effect": "none",
-                    }
+                sample_fail = {
+                    "cluster_index": clusters_evaluated,
+                    "owner_scope": scope,
+                    "response_sha256_prefix": resp_hash,
+                    "json_keys": [],
+                    "raw_action": "",
+                    "raw_relation": "",
+                    "target_ltm_id_present": False,
+                    "target_ltm_id_matched": False,
+                    "summary_chars": 0,
+                    "parser_verdict": "json_parse_failed",
+                    "drop_reason": "json_parse_failed",
+                    "db_write_effect": "none",
+                }
+                redacted_samples.append(sample_fail)
+                raw_audit_clusters.append(
+                    {**sample_fail, "raw_response": raw_content[:NREM_RAW_AUDIT_MAX_RAW_CHARS]}
                 )
                 continue
 
@@ -934,21 +1080,23 @@ def _run_nrem_consolidation(
                     parser_verdict = "rejected_unknown_action"
                     drop_reason = "unknown_action_coerced_to_let_decay"
 
-            redacted_samples.append(
-                {
-                    "cluster_index": clusters_evaluated,
-                    "owner_scope": scope,
-                    "response_sha256_prefix": resp_hash,
-                    "json_keys": sorted(str(k) for k in obj.keys()),
-                    "raw_action": raw_action,
-                    "raw_relation": raw_relation,
-                    "target_ltm_id_present": bool(raw_target_ltm_id),
-                    "target_ltm_id_matched": target_matched,
-                    "summary_chars": len(summary_text),
-                    "parser_verdict": parser_verdict,
-                    "drop_reason": drop_reason,
-                    "db_write_effect": db_write_effect,
-                }
+            sample_ok = {
+                "cluster_index": clusters_evaluated,
+                "owner_scope": scope,
+                "response_sha256_prefix": resp_hash,
+                "json_keys": sorted(str(k) for k in obj.keys()),
+                "raw_action": raw_action,
+                "raw_relation": raw_relation,
+                "target_ltm_id_present": bool(raw_target_ltm_id),
+                "target_ltm_id_matched": target_matched,
+                "summary_chars": len(summary_text),
+                "parser_verdict": parser_verdict,
+                "drop_reason": drop_reason,
+                "db_write_effect": db_write_effect,
+            }
+            redacted_samples.append(sample_ok)
+            raw_audit_clusters.append(
+                {**sample_ok, "raw_response": raw_content[:NREM_RAW_AUDIT_MAX_RAW_CHARS]}
             )
 
             if has_consolidated:
@@ -992,7 +1140,7 @@ def _run_nrem_consolidation(
         "redacted_samples": redacted_samples,
     }
 
-    record_consolidation_run(
+    run_rec = record_consolidation_run(
         vectors_con,
         stage="nrem",
         scopes=scopes_processed,
@@ -1013,6 +1161,17 @@ def _run_nrem_consolidation(
             "stm_pruned": stm_pruned,
             "observability": observability,
         },
+        now_utc=now_utc,
+    )
+    _write_nrem_raw_audit_record(
+        run_id=str(run_rec.get("run_id") or ""),
+        chip_id=getattr(tier, "chip_id", "cheap"),
+        model=getattr(tier, "model", ""),
+        model_ops=observability["model_ops"],
+        parser_stats=observability["parser_stats"],
+        db_writes=observability["db_writes"],
+        clusters=raw_audit_clusters,
+        logs_dir=logs_dir,
         now_utc=now_utc,
     )
     log_companion_event(
