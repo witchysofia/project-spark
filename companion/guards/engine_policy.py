@@ -213,6 +213,7 @@ ALLOWED_TOOLS: dict[str, frozenset[str]] = {
             "discord_list_proposals",
             "discord_view_attachment",
             "discord_summarize_attachment",
+            "watch_youtube",
         }
     ),
 }
@@ -239,6 +240,7 @@ _CONDITIONAL_OPTIONAL_TOOLS: dict[str, frozenset[str]] = {
             "discord_list_proposals",
             "discord_view_attachment",
             "discord_summarize_attachment",
+            "watch_youtube",
         }
     ),
     "permanence": frozenset(

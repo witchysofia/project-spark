@@ -118,6 +118,7 @@ class ChannelPolicy:
     name_wake_enabled: bool | None = None
     warm_chair_enabled: bool | None = None
     attachment_vision_enabled: bool | None = None
+    youtube_watch_enabled: bool | None = None
 
 
 def _parse_channel_policies(raw: Any) -> dict[str, ChannelPolicy]:
@@ -145,6 +146,7 @@ def _parse_channel_policies(raw: Any) -> dict[str, ChannelPolicy]:
             name_wake_enabled=_as_optional_bool(raw_pol.get("name_wake_enabled")),
             warm_chair_enabled=_as_optional_bool(raw_pol.get("warm_chair_enabled")),
             attachment_vision_enabled=_as_optional_bool(raw_pol.get("attachment_vision_enabled")),
+            youtube_watch_enabled=_as_optional_bool(raw_pol.get("youtube_watch_enabled")),
         )
     return out
 
@@ -291,6 +293,11 @@ class DiscordDoorwayConfig:
     attachment_max_bytes: int = 8 * 1024 * 1024
     attachment_max_dimension: int = 1024
     attachment_gif_frames: int = 3
+
+    # YouTube direct watch (`watch_youtube`, separate whitelist, safe-off default).
+    youtube_watch_enabled: bool = False
+    youtube_watch_channel_ids: tuple[str, ...] = ()
+    youtube_watch_max_calls_per_wake: int = 1
 
     # Retention & rotation.
     log_max_bytes: int = 2 * 1024 * 1024
@@ -441,6 +448,17 @@ class DiscordDoorwayConfig:
         if self.attachment_vision_channel_ids:
             return bool(self.attachment_vision_enabled and cid in self.attachment_vision_channel_ids)
         return bool(self.attachment_vision_enabled)
+
+    def is_youtube_watch_enabled_for(self, channel_id: str) -> bool:
+        cid = str(channel_id or "").strip()
+        if not cid:
+            return False
+        pol = self.get_channel_policy(cid)
+        if pol is not None and pol.youtube_watch_enabled is not None:
+            return bool(pol.youtube_watch_enabled)
+        if self.youtube_watch_channel_ids:
+            return bool(self.youtube_watch_enabled and cid in self.youtube_watch_channel_ids)
+        return bool(self.youtube_watch_enabled)
 
     def effective_name_wake_names(self) -> tuple[str, ...]:
         if self.name_wake_names:
@@ -605,6 +623,9 @@ def load_discord_config(cfg_path: str | Path | None = None) -> DiscordDoorwayCon
         ),
         attachment_max_dimension=_clamp_int(raw.get("attachment_max_dimension", 1024), 1024, 256, 2048),
         attachment_gif_frames=_clamp_int(raw.get("attachment_gif_frames", 3), 3, 2, 6),
+        youtube_watch_enabled=bool(raw.get("youtube_watch_enabled", False)),
+        youtube_watch_channel_ids=_as_str_tuple(raw.get("youtube_watch_channel_ids")),
+        youtube_watch_max_calls_per_wake=_clamp_int(raw.get("youtube_watch_max_calls_per_wake", 1), 1, 1, 3),
         log_max_bytes=_clamp_int(raw.get("log_max_bytes", 2 * 1024 * 1024), 2 * 1024 * 1024, 65536, 50 * 1024 * 1024),
         log_rotations=_clamp_int(raw.get("log_rotations", 3), 3, 1, 20),
         dedupe_max_ids_per_channel=_clamp_int(raw.get("dedupe_max_ids_per_channel", 500), 500, 50, 10000),
