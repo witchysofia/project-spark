@@ -192,8 +192,8 @@ def build_resident_inspection_packet(
   - **Rollback:** set `"attachment_vision_enabled": false` globally or per channel in `channel_policies` and restart daemon.
 - **YouTube direct watch (`youtube_watch_enabled: {cfg.youtube_watch_enabled}` — separate whitelist, safe-off default):**
   - Mounts `watch_youtube` ONLY on channels explicitly enabled in `channel_policies[channel_id].youtube_watch_enabled` (or `youtube_watch_channel_ids`) AND when `data/switches/watch_youtube.OFF` is absent.
-  - Strictly **Free Tier ONLY** (`GEMINI_API_KEY_FREE`, zero Paid Tier fallback) on non-premium Discord chips (`cheap` / `deepseek-flash`). Single-round ephemeral video handoff (dropped right after that round; never re-billed or persisted across wakes). Max `{cfg.youtube_watch_max_calls_per_wake}` call(s)/wake; metadata-only log (`discord_youtube_watch`: `video_id`, `billing_tier`, `outcome`, `error_code`).
-  - **Rollback:** set `"youtube_watch_enabled": false` globally or per channel in `channel_policies` and restart daemon.
+  - Strictly **Free Tier first** (`GEMINI_API_KEY_FREE`, `$0.00`). Free -> Paid escalation (`GEMINI_API_KEY_PAID`, HTTP `429` / `RESOURCE_EXHAUSTED` **only**) is gated separately by `youtube_watch_allow_paid_fallback` (default `false`; other errors propagate immediately without Paid Tier spend). Single-round ephemeral video handoff (dropped right after that round; never re-billed or persisted across wakes). Max `{cfg.youtube_watch_max_calls_per_wake}` call(s)/wake; metadata-only log (`discord_youtube_watch`, `discord_youtube_watch_escalation`).
+  - **Rollback:** set `"youtube_watch_enabled": false` (or `"youtube_watch_allow_paid_fallback": false`) globally or per channel in `channel_policies` and restart daemon.
 
 ## 3. Closed Toolset (`engine='discord_doorway'`)
 

@@ -338,6 +338,7 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
                     "warm_chair_enabled": p.get("warm_chair_enabled"),
                     "attachment_vision_enabled": p.get("attachment_vision_enabled"),
                     "youtube_watch_enabled": p.get("youtube_watch_enabled"),
+                    "youtube_watch_allow_paid_fallback": p.get("youtube_watch_allow_paid_fallback"),
                 }
                 for cid, p in sorted((raw.get("channel_policies") or {}).items())
                 if isinstance(p, dict)
@@ -352,6 +353,7 @@ def _sanitize_config_snapshot(filename: str, raw: dict[str, Any]) -> dict[str, A
             "youtube_watch_enabled": bool(raw.get("youtube_watch_enabled", False)),
             "youtube_watch_channel_ids": list(raw.get("youtube_watch_channel_ids") or []),
             "youtube_watch_max_calls_per_wake": raw.get("youtube_watch_max_calls_per_wake", 1),
+            "youtube_watch_allow_paid_fallback": bool(raw.get("youtube_watch_allow_paid_fallback", False)),
             "channel_soft_cap_per_hour": raw.get("channel_soft_cap_per_hour", 20),
             "dm_soft_cap_per_hour": raw.get("dm_soft_cap_per_hour", 40),
             "hard_cap_per_day": raw.get("hard_cap_per_day", 300),

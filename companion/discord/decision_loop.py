@@ -814,7 +814,10 @@ def run_discord_wake(
     attachments_viewed = 0
     youtube_calls_used = 0
     pending_video_tier: Any = None
+    pending_video_base_tier: Any = None
+    pending_video_key_cascade: list[tuple[str, str, str]] = []
     pending_video_billing_tier = ""
+    pending_video_id = ""
     base_reads = (
         max(1, int(cfg.porch_read_max_calls_per_wake))
         if cfg.is_porch_read_enabled_for(channel_id)
@@ -917,13 +920,48 @@ def run_discord_wake(
             tool_choice="required",
             round_tier=(pending_video_tier if pending_video_tier is not None else None),
         )
+        # Single Free -> Paid escalation retry strictly on HTTP 429 / RESOURCE_EXHAUSTED when opted in.
+        if (
+            fatal_res is not None
+            and pending_video_tier is not None
+            and fatal_res.error == "youtube_quota_exceeded"
+            and used_billing_this_round == "free"
+            and len(pending_video_key_cascade) > 1
+            and pending_video_base_tier is not None
+        ):
+            paid_bt, paid_env, _pk = pending_video_key_cascade[1]
+            paid_tier = (
+                replace(pending_video_base_tier, api_key_env=paid_env)
+                if paid_env and paid_env != getattr(pending_video_base_tier, "api_key_env", "")
+                else pending_video_base_tier
+            )
+            metadata_log.write(
+                "discord_youtube_watch_escalation",
+                wake_id=wake_id,
+                channel_id=channel_id,
+                video_id=pending_video_id,
+                from_tier="free",
+                to_tier=paid_bt,
+                reason="quota_429",
+            )
+            used_tier_this_round = paid_tier
+            used_billing_this_round = paid_bt
+            comp, fatal_res = _call_llm_safe(
+                messages,
+                round_tools,
+                tool_choice="required",
+                round_tier=paid_tier,
+            )
         # Drop ephemeral video streams immediately after their single handoff round (never re-billed!).
         if pending_video_tier is not None:
             for _m in messages:
                 if isinstance(_m, dict) and _m.get("videos"):
                     _m.pop("videos", None)
             pending_video_tier = None
+            pending_video_base_tier = None
+            pending_video_key_cascade = []
             pending_video_billing_tier = ""
+            pending_video_id = ""
         if fatal_res is not None:
             return fatal_res
         if initial_comp is None:
@@ -1088,9 +1126,8 @@ def run_discord_wake(
                             and getattr(tier, "supports_video", False)
                         )
                         allow_paid = bool(
-                            is_native_gemini_vid
-                            and cfg.chip == "premium"
-                            and cfg.allow_premium_chip
+                            cfg.is_youtube_paid_fallback_allowed_for(channel_id)
+                            or (is_native_gemini_vid and cfg.chip == "premium" and cfg.allow_premium_chip)
                         )
                         vid_tier = tier if is_native_gemini_vid else mcfg.get_video_tier()
                         keys = resolve_youtube_gemini_api_keys(allow_paid_fallback=allow_paid)
@@ -1098,7 +1135,7 @@ def run_discord_wake(
                             result_obj = {"ok": False, "error_code": "video_not_supported", "error": "no Gemini video-capable tier configured."}
                             metadata_log.write("discord_youtube_watch", wake_id=wake_id, channel_id=channel_id, outcome="error", error_code="video_not_supported")
                         elif not keys:
-                            result_obj = {"ok": False, "error_code": "youtube_free_key_missing", "error": "GEMINI_API_KEY_FREE is missing and Paid Tier fallback is disabled on non-premium Discord chips."}
+                            result_obj = {"ok": False, "error_code": "youtube_free_key_missing", "error": "GEMINI_API_KEY_FREE is missing and Paid Tier fallback is disabled for this channel."}
                             metadata_log.write("discord_youtube_watch", wake_id=wake_id, channel_id=channel_id, outcome="error", error_code="youtube_free_key_missing")
                         else:
                             yt_res = prepare_direct_youtube_watch(
@@ -1119,6 +1156,9 @@ def run_discord_wake(
                                 pending_direct_videos.append(iv)
                                 pending_direct_video_captions.append(str(iv.get("caption") or yt_res.get("notice") or ""))
                                 b_tier, key_env, _k = keys[0]
+                                pending_video_base_tier = vid_tier
+                                pending_video_key_cascade = list(keys)
+                                pending_video_id = str(yt_res.get("video_id") or "")
                                 pending_video_tier = (
                                     replace(vid_tier, api_key_env=key_env)
                                     if key_env and key_env != getattr(vid_tier, "api_key_env", "")
@@ -1129,12 +1169,14 @@ def run_discord_wake(
                                     "discord_youtube_watch",
                                     wake_id=wake_id,
                                     channel_id=channel_id,
-                                    video_id=str(yt_res.get("video_id") or ""),
+                                    video_id=pending_video_id,
                                     billing_tier=b_tier,
+                                    allow_paid_fallback=allow_paid,
                                     outcome="ok",
                                 )
                                 result_obj = {k: v for k, v in yt_res.items() if k != "_inline_video"}
                                 result_obj["billing_tier"] = b_tier
+                                result_obj["allow_paid_fallback"] = allow_paid
                             else:
                                 ec = str(yt_res.get("error_code") or "youtube_watch_failed")
                                 metadata_log.write("discord_youtube_watch", wake_id=wake_id, channel_id=channel_id, outcome="refused", error_code=ec)

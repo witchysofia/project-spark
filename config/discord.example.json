@@ -114,6 +114,7 @@
   "youtube_watch_enabled": false,
   "youtube_watch_channel_ids": [],
   "youtube_watch_max_calls_per_wake": 1,
+  "youtube_watch_allow_paid_fallback": false,
   "log_max_bytes": 2097152,
   "log_rotations": 3,
   "dedupe_max_ids_per_channel": 500,

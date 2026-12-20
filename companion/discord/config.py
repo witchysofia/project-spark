@@ -119,6 +119,7 @@ class ChannelPolicy:
     warm_chair_enabled: bool | None = None
     attachment_vision_enabled: bool | None = None
     youtube_watch_enabled: bool | None = None
+    youtube_watch_allow_paid_fallback: bool | None = None
 
 
 def _parse_channel_policies(raw: Any) -> dict[str, ChannelPolicy]:
@@ -147,6 +148,7 @@ def _parse_channel_policies(raw: Any) -> dict[str, ChannelPolicy]:
             warm_chair_enabled=_as_optional_bool(raw_pol.get("warm_chair_enabled")),
             attachment_vision_enabled=_as_optional_bool(raw_pol.get("attachment_vision_enabled")),
             youtube_watch_enabled=_as_optional_bool(raw_pol.get("youtube_watch_enabled")),
+            youtube_watch_allow_paid_fallback=_as_optional_bool(raw_pol.get("youtube_watch_allow_paid_fallback")),
         )
     return out
 
@@ -298,6 +300,7 @@ class DiscordDoorwayConfig:
     youtube_watch_enabled: bool = False
     youtube_watch_channel_ids: tuple[str, ...] = ()
     youtube_watch_max_calls_per_wake: int = 1
+    youtube_watch_allow_paid_fallback: bool = False
 
     # Retention & rotation.
     log_max_bytes: int = 2 * 1024 * 1024
@@ -459,6 +462,13 @@ class DiscordDoorwayConfig:
         if self.youtube_watch_channel_ids:
             return bool(self.youtube_watch_enabled and cid in self.youtube_watch_channel_ids)
         return bool(self.youtube_watch_enabled)
+
+    def is_youtube_paid_fallback_allowed_for(self, channel_id: str) -> bool:
+        cid = str(channel_id or "").strip()
+        pol = self.get_channel_policy(cid) if cid else None
+        if pol is not None and pol.youtube_watch_allow_paid_fallback is not None:
+            return bool(pol.youtube_watch_allow_paid_fallback)
+        return bool(self.youtube_watch_allow_paid_fallback)
 
     def effective_name_wake_names(self) -> tuple[str, ...]:
         if self.name_wake_names:
@@ -626,6 +636,7 @@ def load_discord_config(cfg_path: str | Path | None = None) -> DiscordDoorwayCon
         youtube_watch_enabled=bool(raw.get("youtube_watch_enabled", False)),
         youtube_watch_channel_ids=_as_str_tuple(raw.get("youtube_watch_channel_ids")),
         youtube_watch_max_calls_per_wake=_clamp_int(raw.get("youtube_watch_max_calls_per_wake", 1), 1, 1, 3),
+        youtube_watch_allow_paid_fallback=bool(raw.get("youtube_watch_allow_paid_fallback", False)),
         log_max_bytes=_clamp_int(raw.get("log_max_bytes", 2 * 1024 * 1024), 2 * 1024 * 1024, 65536, 50 * 1024 * 1024),
         log_rotations=_clamp_int(raw.get("log_rotations", 3), 3, 1, 20),
         dedupe_max_ids_per_channel=_clamp_int(raw.get("dedupe_max_ids_per_channel", 500), 500, 50, 10000),
