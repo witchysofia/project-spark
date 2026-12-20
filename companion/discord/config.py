@@ -120,6 +120,10 @@ class ChannelPolicy:
     attachment_vision_enabled: bool | None = None
     youtube_watch_enabled: bool | None = None
     youtube_watch_allow_paid_fallback: bool | None = None
+    associative_status_enabled: bool | None = None
+    associative_search_enabled: bool | None = None
+    people_lookup_enabled: bool | None = None
+    people_proposals_enabled: bool | None = None
 
 
 def _parse_channel_policies(raw: Any) -> dict[str, ChannelPolicy]:
@@ -149,6 +153,10 @@ def _parse_channel_policies(raw: Any) -> dict[str, ChannelPolicy]:
             attachment_vision_enabled=_as_optional_bool(raw_pol.get("attachment_vision_enabled")),
             youtube_watch_enabled=_as_optional_bool(raw_pol.get("youtube_watch_enabled")),
             youtube_watch_allow_paid_fallback=_as_optional_bool(raw_pol.get("youtube_watch_allow_paid_fallback")),
+            associative_status_enabled=_as_optional_bool(raw_pol.get("associative_status_enabled")),
+            associative_search_enabled=_as_optional_bool(raw_pol.get("associative_search_enabled")),
+            people_lookup_enabled=_as_optional_bool(raw_pol.get("people_lookup_enabled")),
+            people_proposals_enabled=_as_optional_bool(raw_pol.get("people_proposals_enabled")),
         )
     return out
 
@@ -301,6 +309,12 @@ class DiscordDoorwayConfig:
     youtube_watch_channel_ids: tuple[str, ...] = ()
     youtube_watch_max_calls_per_wake: int = 1
     youtube_watch_allow_paid_fallback: bool = False
+
+    # Separately gated doorway memory access (safe-off defaults; public rooms denied by default).
+    associative_status_enabled: bool = False
+    associative_search_enabled: bool = False
+    people_lookup_enabled: bool = False
+    people_proposals_enabled: bool = False
 
     # Retention & rotation.
     log_max_bytes: int = 2 * 1024 * 1024
@@ -470,6 +484,35 @@ class DiscordDoorwayConfig:
             return bool(pol.youtube_watch_allow_paid_fallback)
         return bool(self.youtube_watch_allow_paid_fallback)
 
+    def is_doorway_memory_tool_enabled_for(self, channel_id: str, tool_kind: str) -> bool:
+        """Per-resident, per-channel allowlist for doorway memory tools; denies public rooms by default."""
+        cid = str(channel_id or "").strip()
+        if not cid or not self.is_channel_allowed(cid):
+            return False
+        kind = self.channel_kind_for(cid).strip().lower()
+        # Public / general / commons rooms NEVER inherit global memory exposure.
+        is_public = kind in ("public", "general", "commons", "performance")
+        pol = self.get_channel_policy(cid)
+        attr_map = {
+            "associative_status": "associative_status_enabled",
+            "associative_search": "associative_search_enabled",
+            "people_lookup": "people_lookup_enabled",
+            "people_proposals": "people_proposals_enabled",
+        }
+        attr = attr_map.get(str(tool_kind or "").strip().lower())
+        if not attr:
+            return False
+        if is_public:
+            return False
+        if pol is not None:
+            pol_val = getattr(pol, attr, None)
+            if pol_val is not None:
+                return bool(pol_val)
+        # Only private family/DM rooms may inherit a resident-level flag; non-family rooms require explicit ChannelPolicy opt-in.
+        if kind not in ("family", "dm"):
+            return False
+        return bool(getattr(self, attr, False))
+
     def effective_name_wake_names(self) -> tuple[str, ...]:
         if self.name_wake_names:
             return self.name_wake_names
@@ -637,6 +680,10 @@ def load_discord_config(cfg_path: str | Path | None = None) -> DiscordDoorwayCon
         youtube_watch_channel_ids=_as_str_tuple(raw.get("youtube_watch_channel_ids")),
         youtube_watch_max_calls_per_wake=_clamp_int(raw.get("youtube_watch_max_calls_per_wake", 1), 1, 1, 3),
         youtube_watch_allow_paid_fallback=bool(raw.get("youtube_watch_allow_paid_fallback", False)),
+        associative_status_enabled=bool(raw.get("associative_status_enabled", False)),
+        associative_search_enabled=bool(raw.get("associative_search_enabled", False)),
+        people_lookup_enabled=bool(raw.get("people_lookup_enabled", False)),
+        people_proposals_enabled=bool(raw.get("people_proposals_enabled", False)),
         log_max_bytes=_clamp_int(raw.get("log_max_bytes", 2 * 1024 * 1024), 2 * 1024 * 1024, 65536, 50 * 1024 * 1024),
         log_rotations=_clamp_int(raw.get("log_rotations", 3), 3, 1, 20),
         dedupe_max_ids_per_channel=_clamp_int(raw.get("dedupe_max_ids_per_channel", 500), 500, 50, 10000),

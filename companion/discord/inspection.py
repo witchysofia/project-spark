@@ -194,6 +194,11 @@ def build_resident_inspection_packet(
   - Mounts `watch_youtube` ONLY on channels explicitly enabled in `channel_policies[channel_id].youtube_watch_enabled` (or `youtube_watch_channel_ids`) AND when `data/switches/watch_youtube.OFF` is absent.
   - Strictly **Free Tier first** (`GEMINI_API_KEY_FREE`, `$0.00`). Free -> Paid escalation (`GEMINI_API_KEY_PAID`, HTTP `429` / `RESOURCE_EXHAUSTED` **only**) is gated separately by `youtube_watch_allow_paid_fallback` (default `false`; other errors propagate immediately without Paid Tier spend). Single-round ephemeral video handoff (dropped right after that round; never re-billed or persisted across wakes). Max `{cfg.youtube_watch_max_calls_per_wake}` call(s)/wake; metadata-only log (`discord_youtube_watch`, `discord_youtube_watch_escalation`).
   - **Rollback:** set `"youtube_watch_enabled": false` (or `"youtube_watch_allow_paid_fallback": false`) globally or per channel in `channel_policies` and restart daemon.
+- **Associative memory status/search & people-memory lookup/proposals (ALL safe-off by default; hard-denied on public/general/commons rooms):**
+  - Global defaults: `associative_status_enabled={cfg.associative_status_enabled}`, `associative_search_enabled={cfg.associative_search_enabled}`, `people_lookup_enabled={cfg.people_lookup_enabled}`, `people_proposals_enabled={cfg.people_proposals_enabled}`.
+  - Each tool is gated independently per resident AND per non-public channel (`channel_policies[cid]`); `public`, `general`, `commons`, and `performance` rooms are hard-denied even if a global flag is toggled.
+  - Strictly read-only status & deliberate search (`PRAGMA query_only=ON`, zero LTP/retention mutations, zero mode flips, zero diary/letters/cross-resident leaks). People lookup reads ONLY own `people/*.json` with honest `read` vs `told` vs `pending_correction` labels; proposals remain strictly `pending` (stamped `TOLD`, `hallway_indexing=false`) until audited at home.
+  - `doorway.jsonl` logs metadata only (zero excerpts, zero raw queries, zero person prose).
 
 ## 3. Closed Toolset (`engine='discord_doorway'`)
 

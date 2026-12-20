@@ -172,6 +172,13 @@ class DiscordDoorwayDaemon:
             self.stats_dir = Path(stats_dir) if stats_dir is not None else (base_data_dir / "stats")
             self.switches_dir = Path(switches_dir) if switches_dir is not None else (base_data_dir / "switches")
             self.logs_dir = Path(logs_dir) if logs_dir is not None else (base_data_dir / "logs")
+            self.vectors_db_path = base_data_dir / "db" / "memory_vectors.sqlite"
+            self.turns_db_path = base_data_dir / "db" / "turns.sqlite"
+            self.companion_cfg_path = (
+                self.cfg_path.parent / "companion.json"
+                if self.cfg_path is not None
+                else (base_data_dir.parent / "config" / "companion.json")
+            )
         self.discord_dir.mkdir(parents=True, exist_ok=True)
         self.state_path = self.discord_dir / "state.json"
         self.queue_path = self.discord_dir / "wakes.sqlite3"
@@ -356,6 +363,9 @@ class DiscordDoorwayDaemon:
                     stats_dir=self.stats_dir,
                     switches_dir=self.switches_dir,
                     logs_dir=self.logs_dir,
+                    vectors_db_path=self.vectors_db_path,
+                    turns_db_path=self.turns_db_path,
+                    companion_cfg_path=self.companion_cfg_path,
                     entity_slug=self._entity_slug,
                     now_ts=stamp,
                 )

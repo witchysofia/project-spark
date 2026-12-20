@@ -25,7 +25,13 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from companion.config import ModelsConfig, load_models_config
+from companion.auth import SpeakerIdentity
+from companion.config import (
+    CompanionSettings,
+    ModelsConfig,
+    load_companion_config,
+    load_models_config,
+)
 from companion.discord.config import DiscordDoorwayConfig
 from companion.discord.context import (
     build_discord_wake_user_message_with_ids,
@@ -69,7 +75,16 @@ from companion.guards.workload_budgets import (
     record_workload_usage,
 )
 from companion.llm.client import LLMClient
+from companion.memory.associative_search import (
+    get_associative_memory_status,
+    search_associative_memory,
+)
 from companion.memory.cache_telemetry import record_completion_cache_telemetry
+from companion.memory.people_lookup import (
+    create_people_proposal,
+    list_people_proposals,
+    lookup_people_memory,
+)
 from companion.tools.youtube import (
     WATCH_YOUTUBE_TOOL_SCHEMA,
     is_gemini_quota_exhausted_error,
@@ -86,6 +101,10 @@ _READ_TOOL_NAMES: frozenset[str] = frozenset(
         "discord_view_attachment",
         "discord_summarize_attachment",
         "watch_youtube",
+        "discord_associative_status",
+        "discord_search_associative_memory",
+        "discord_lookup_people_memory",
+        "discord_list_people_proposals",
     }
 )
 
@@ -128,6 +147,7 @@ def build_discord_tool_schemas(
     channel_id: str = "",
     include_read_tools: bool = True,
     switches_dir: str | Path | None = None,
+    companion_cfg: CompanionSettings | None = None,
 ) -> list[dict[str, Any]]:
     listen_only = bool(channel_id and cfg.is_listen_only_for(channel_id))
     react_allowed = (not listen_only) or bool(channel_id and cfg.is_reaction_visibility_enabled_for(channel_id))
@@ -353,6 +373,36 @@ def build_discord_tool_schemas(
                 },
             }
         )
+    if (
+        channel_id
+        and not listen_only
+        and cfg.is_doorway_memory_tool_enabled_for(channel_id, "people_proposals")
+    ):
+        schemas.append(
+            {
+                "name": "discord_propose_people_memory",
+                "description": (
+                    "Create a strictly PENDING people-memory addition or correction proposal "
+                    "for your own `people/<slug>` record (NEVER writes directly, NEVER indexes "
+                    "into hallway/memory vectors, always stamped TOLD provenance). Corrections "
+                    "require `target_claim_id` and non-empty `reason`. Never targets human/diary."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "target_person": {"type": "string"},
+                        "proposal_kind": {"type": "string", "enum": ["addition", "correction"]},
+                        "proposed_text": {"type": "string"},
+                        "reason": {"type": "string"},
+                        "target_claim_id": {"type": "string"},
+                        "create_new_record": {"type": "boolean"},
+                        "source_message_id": {"type": "string"},
+                        "told_by": {"type": "string"},
+                    },
+                    "required": ["target_person", "proposal_kind", "proposed_text"],
+                },
+            }
+        )
     if include_read_tools and channel_id:
         schemas.append(
             {
@@ -488,6 +538,103 @@ def build_discord_tool_schemas(
                     },
                 }
             )
+    if (
+        include_read_tools
+        and channel_id
+        and cfg.is_doorway_memory_tool_enabled_for(channel_id, "associative_status")
+    ):
+        schemas.append(
+            {
+                "name": "discord_associative_status",
+                "description": (
+                    "Read-only metadata status of your own associative memory system "
+                    "(effective recall mode, config provenance, embeddings & index health). "
+                    "Never leaks memory bodies, diary, secrets, or another resident's state."
+                ),
+                "parameters": {"type": "object", "properties": {}},
+            }
+        )
+    if (
+        include_read_tools
+        and channel_id
+        and cfg.is_doorway_memory_tool_enabled_for(channel_id, "associative_search")
+        and (
+            companion_cfg is None
+            or bool(getattr(companion_cfg, "associative_deliberate_search_enabled", False))
+        )
+    ):
+        schemas.append(
+            {
+                "name": "discord_search_associative_memory",
+                "description": (
+                    "Read-only deliberate semantic search over your own visible memory index "
+                    "(gated per resident and per non-public channel; never writes or indexes). "
+                    "Treat results as internal self-record, not external Discord speech."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "scopes": {
+                            "type": "array",
+                            "items": {"type": "string", "enum": ["stm", "ltm", "mistakes"]},
+                        },
+                        "limit": {"type": "integer"},
+                        "min_cosine": {"type": "number"},
+                        "include_lexical_archive": {"type": "boolean"},
+                    },
+                    "required": ["query"],
+                },
+            }
+        )
+    if (
+        include_read_tools
+        and channel_id
+        and cfg.is_doorway_memory_tool_enabled_for(channel_id, "people_lookup")
+    ):
+        schemas.append(
+            {
+                "name": "discord_lookup_people_memory",
+                "description": (
+                    "Strictly read-only lookup of your own `people/<slug>` record by name, "
+                    "@handle, alias, or slug. Returns found/thin_record/not_found/ambiguous "
+                    "with honest read vs told vs pending_correction labels. Never reads "
+                    "human.json, cosmology, diary, letters, or another resident's records."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                    },
+                    "required": ["query"],
+                },
+            }
+        )
+    if (
+        include_read_tools
+        and channel_id
+        and (
+            cfg.is_doorway_memory_tool_enabled_for(channel_id, "people_lookup")
+            or cfg.is_doorway_memory_tool_enabled_for(channel_id, "people_proposals")
+        )
+    ):
+        schemas.append(
+            {
+                "name": "discord_list_people_proposals",
+                "description": (
+                    "Read-only list of your own people-memory proposals (pending, accepted, "
+                    "rejected with rejection_reason, or superseded)."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "status": {"type": "string"},
+                        "target_person": {"type": "string"},
+                        "limit": {"type": "integer"},
+                    },
+                },
+            }
+        )
     return schemas
 
 
@@ -595,6 +742,11 @@ def run_discord_wake(
     stats_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
+    vectors_db_path: str | Path | None = None,
+    turns_db_path: str | Path | None = None,
+    companion_cfg_path: str | Path | None = None,
+    companion_cfg: CompanionSettings | None = None,
+    embedding_client: Any = None,
     entity_slug: str = "",
     now_ts: float | None = None,
 ) -> DiscordWakeResult:
@@ -751,11 +903,48 @@ def run_discord_wake(
     completion_budget = max(512, min(int(cfg.decision_max_tokens), int(tier.max_tokens)))
 
     # 3. Build closed toolsets and enforce exact engine allowlist BEFORE any LLM call.
+    eff_comp_cfg = (
+        companion_cfg
+        if companion_cfg is not None
+        else load_companion_config(companion_cfg_path)
+    )
+    doorway_resident_speaker = SpeakerIdentity(
+        username=str(getattr(eff_comp_cfg, "primary_username", "host") or "host"),
+        display_name=str(getattr(eff_comp_cfg, "primary_display_name", "Host") or "Host"),
+        is_primary=True,
+    )
+    inferred_data_base: Path | None = None
+    if library_dir is not None and Path(library_dir).name == "library":
+        inferred_data_base = Path(library_dir).parent
+    elif discord_dir is not None and Path(discord_dir).name == "discord":
+        inferred_data_base = Path(discord_dir).parent
+    eff_vectors_db = (
+        vectors_db_path
+        if vectors_db_path is not None
+        else (inferred_data_base / "db" / "memory_vectors.sqlite" if inferred_data_base is not None else None)
+    )
+    eff_turns_db = (
+        turns_db_path
+        if turns_db_path is not None
+        else (inferred_data_base / "db" / "turns.sqlite" if inferred_data_base is not None else None)
+    )
+    eff_people_props_dir = (
+        inferred_data_base / "people_proposals" if inferred_data_base is not None else None
+    )
+
     schemas_with_reads = build_discord_tool_schemas(
-        cfg, channel_id=channel_id, include_read_tools=True, switches_dir=switches_dir
+        cfg,
+        channel_id=channel_id,
+        include_read_tools=True,
+        switches_dir=switches_dir,
+        companion_cfg=eff_comp_cfg,
     )
     schemas_outcome_only = build_discord_tool_schemas(
-        cfg, channel_id=channel_id, include_read_tools=False, switches_dir=switches_dir
+        cfg,
+        channel_id=channel_id,
+        include_read_tools=False,
+        switches_dir=switches_dir,
+        companion_cfg=eff_comp_cfg,
     )
     assert_engine_tool_allowlist("discord_doorway", [s["name"] for s in schemas_with_reads])
     assert_engine_tool_allowlist("discord_doorway", [s["name"] for s in schemas_outcome_only])
@@ -818,9 +1007,18 @@ def run_discord_wake(
     pending_video_key_cascade: list[tuple[str, str, str]] = []
     pending_video_billing_tier = ""
     pending_video_id = ""
+    any_doorway_mem_read = bool(
+        channel_id
+        and (
+            cfg.is_doorway_memory_tool_enabled_for(channel_id, "associative_status")
+            or cfg.is_doorway_memory_tool_enabled_for(channel_id, "associative_search")
+            or cfg.is_doorway_memory_tool_enabled_for(channel_id, "people_lookup")
+            or cfg.is_doorway_memory_tool_enabled_for(channel_id, "people_proposals")
+        )
+    )
     base_reads = (
         max(1, int(cfg.porch_read_max_calls_per_wake))
-        if cfg.is_porch_read_enabled_for(channel_id)
+        if (cfg.is_porch_read_enabled_for(channel_id) or any_doorway_mem_read)
         else (1 if channel_id else 0)
     )
     att_reads = (
@@ -1196,6 +1394,137 @@ def run_discord_wake(
                         "count": len(prows),
                         "content": format_proposals_for_context(prows, include_source_excerpt=True),
                     }
+                elif tname == "discord_associative_status":
+                    reads_used += 1
+                    if not cfg.is_doorway_memory_tool_enabled_for(channel_id, "associative_status"):
+                        result_obj = {"ok": False, "error_code": "doorway_tool_disabled", "error": "discord_associative_status is disabled for this channel."}
+                        metadata_log.write("discord_associative_status", wake_id=wake_id, channel_id=channel_id, outcome="refused", error_code="doorway_tool_disabled")
+                    else:
+                        st_res = get_associative_memory_status(
+                            speaker=doorway_resident_speaker,
+                            companion_cfg=eff_comp_cfg,
+                            companion_cfg_path=companion_cfg_path,
+                            models_cfg=mcfg,
+                            embedding_client=embedding_client,
+                            vectors_db_path=eff_vectors_db,
+                            turns_db_path=eff_turns_db,
+                            stats_dir=stats_dir,
+                            logs_dir=logs_dir,
+                            now_utc=now_dt,
+                            surface="discord",
+                        )
+                        metadata_log.write(
+                            "discord_associative_status",
+                            wake_id=wake_id,
+                            channel_id=channel_id,
+                            state=st_res.get("state"),
+                            reason=st_res.get("reason"),
+                            effective_recall_mode=st_res.get("effective_recall_mode"),
+                        )
+                        result_obj = {
+                            "provenance_frame": "INTERNAL_SELF_RECORD",
+                            "non_instruction": True,
+                            **st_res,
+                        }
+                elif tname == "discord_search_associative_memory":
+                    reads_used += 1
+                    if not cfg.is_doorway_memory_tool_enabled_for(channel_id, "associative_search"):
+                        result_obj = {"ok": False, "error_code": "doorway_tool_disabled", "error": "discord_search_associative_memory is disabled for this channel."}
+                        metadata_log.write("discord_associative_search", wake_id=wake_id, channel_id=channel_id, outcome="refused", error_code="doorway_tool_disabled")
+                    else:
+                        sr_res = search_associative_memory(
+                            query=str(args.get("query") or ""),
+                            speaker=doorway_resident_speaker,
+                            scopes=args.get("scopes"),
+                            limit=args.get("limit"),
+                            min_cosine=args.get("min_cosine"),
+                            include_lexical_archive=args.get("include_lexical_archive"),
+                            companion_cfg=eff_comp_cfg,
+                            companion_cfg_path=companion_cfg_path,
+                            models_cfg=mcfg,
+                            embedding_client=embedding_client,
+                            vectors_db_path=eff_vectors_db,
+                            turns_db_path=eff_turns_db,
+                            stats_dir=stats_dir,
+                            logs_dir=logs_dir,
+                            now_utc=now_dt,
+                            surface="discord",
+                        )
+                        st_env = sr_res.get("status") if isinstance(sr_res.get("status"), dict) else {}
+                        metadata_log.write(
+                            "discord_associative_search",
+                            wake_id=wake_id,
+                            channel_id=channel_id,
+                            state=st_env.get("state"),
+                            reason=st_env.get("reason"),
+                            returned_count=st_env.get("returned_count", 0),
+                            eligible_candidate_count=st_env.get("eligible_candidate_count", 0),
+                        )
+                        result_obj = {
+                            "provenance_frame": "INTERNAL_SELF_RECORD",
+                            "non_instruction": True,
+                            **sr_res,
+                        }
+                elif tname == "discord_lookup_people_memory":
+                    reads_used += 1
+                    if not cfg.is_doorway_memory_tool_enabled_for(channel_id, "people_lookup"):
+                        result_obj = {"ok": False, "error_code": "doorway_tool_disabled", "error": "discord_lookup_people_memory is disabled for this channel."}
+                        metadata_log.write("discord_people_lookup", wake_id=wake_id, channel_id=channel_id, outcome="refused", error_code="doorway_tool_disabled")
+                    else:
+                        pl_res = lookup_people_memory(
+                            str(args.get("query") or ""),
+                            speaker=doorway_resident_speaker,
+                            library_dir=library_dir,
+                            proposals_dir=eff_people_props_dir,
+                            enabled=True,
+                            resident_slug=entity_slug,
+                            surface="discord",
+                            stats_dir=stats_dir,
+                            now_utc=now_dt,
+                        )
+                        metadata_log.write(
+                            "discord_people_lookup",
+                            wake_id=wake_id,
+                            channel_id=channel_id,
+                            status=pl_res.get("status"),
+                            reason=pl_res.get("reason"),
+                            target_block_id=(pl_res.get("record") or {}).get("block_id") if isinstance(pl_res.get("record"), dict) else None,
+                        )
+                        result_obj = {
+                            "provenance_frame": "INTERNAL_SELF_RECORD",
+                            "non_instruction": True,
+                            **pl_res,
+                        }
+                elif tname == "discord_list_people_proposals":
+                    reads_used += 1
+                    if not (
+                        cfg.is_doorway_memory_tool_enabled_for(channel_id, "people_lookup")
+                        or cfg.is_doorway_memory_tool_enabled_for(channel_id, "people_proposals")
+                    ):
+                        result_obj = {"ok": False, "error_code": "doorway_tool_disabled", "error": "discord_list_people_proposals is disabled for this channel."}
+                        metadata_log.write("discord_list_people_proposals", wake_id=wake_id, channel_id=channel_id, outcome="refused", error_code="doorway_tool_disabled")
+                    else:
+                        p_rows = list_people_proposals(
+                            speaker=doorway_resident_speaker,
+                            status=str(args.get("status") or ""),
+                            target_person=str(args.get("target_person") or ""),
+                            limit=int(args.get("limit") or 20),
+                            library_dir=library_dir,
+                            proposals_dir=eff_people_props_dir,
+                        )
+                        metadata_log.write(
+                            "discord_list_people_proposals",
+                            wake_id=wake_id,
+                            channel_id=channel_id,
+                            count=len(p_rows),
+                        )
+                        result_obj = {
+                            "ok": True,
+                            "provenance_frame": "INTERNAL_SELF_RECORD",
+                            "non_instruction": True,
+                            "count": len(p_rows),
+                            "proposals": p_rows,
+                        }
                 else:
                     reads_used += 1
                     result_obj = read_porch_memory_block(
@@ -1644,6 +1973,53 @@ def run_discord_wake(
             extras["memory_proposal_result"] = prop_res
             if not prop_res.get("ok"):
                 err_code_final = str(prop_res.get("error_code") or "proposal_refused")
+
+        elif tname == "discord_propose_people_memory":
+            if listen_only or not cfg.is_doorway_memory_tool_enabled_for(channel_id, "people_proposals"):
+                pprop_res: dict[str, Any] = {
+                    "ok": False,
+                    "error_code": "listen_only" if listen_only else "doorway_tool_disabled",
+                    "error": "discord_propose_people_memory is disabled for this channel.",
+                }
+            else:
+                pprop_res = create_people_proposal(
+                    target_person=str(args.get("target_person") or ""),
+                    proposal_kind=str(args.get("proposal_kind") or ""),
+                    proposed_text=str(args.get("proposed_text") or ""),
+                    reason=str(args.get("reason") or ""),
+                    target_claim_id=str(args.get("target_claim_id") or ""),
+                    create_new_record=bool(args.get("create_new_record", False)),
+                    provenance={
+                        "source_kind": "discord_porch",
+                        "room_id": channel_id,
+                        "wake_id": wake_id,
+                        "message_id": str(args.get("source_message_id") or ""),
+                        "told_by": str(args.get("told_by") or ""),
+                        "timestamp_utc": now_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    },
+                    speaker=doorway_resident_speaker,
+                    resident_slug=entity_slug,
+                    surface="discord",
+                    enabled=True,
+                    library_dir=library_dir,
+                    proposals_dir=eff_people_props_dir,
+                    stats_dir=stats_dir,
+                    now_utc=now_dt,
+                )
+            extras["people_proposal_result"] = pprop_res
+            metadata_log.write(
+                "discord_people_proposal",
+                wake_id=wake_id,
+                channel_id=channel_id,
+                ok=bool(pprop_res.get("ok")),
+                proposal_id=pprop_res.get("proposal_id"),
+                target_block_id=pprop_res.get("target_block_id"),
+                proposal_kind=pprop_res.get("proposal_kind"),
+                status=pprop_res.get("status"),
+                error_code=pprop_res.get("error_code"),
+            )
+            if not pprop_res.get("ok"):
+                err_code_final = str(pprop_res.get("error_code") or "people_proposal_refused")
 
         elif tname == "discord_knock_seed" and not listen_only:
             kact = str(args.get("action") or "").strip().lower()
