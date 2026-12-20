@@ -801,12 +801,13 @@ class TestTurnLoopOrchestrator:
         assert "measured_at_utc: 2026-11-22T07:48:43Z" in ctx_r1
         assert ctx_r1 == ctx_r2
         assert (
-            "active_tools (54): annotate_drift_report, attach_thinking, capture_youtube_frame, consider_diary, fetch_webpage, file_design_objection, "
-            "file_suggestion, list_drafts, list_env_var_names, list_scaffold_files, list_sessions, "
+            "active_tools (58): annotate_drift_report, associative_memory_status, attach_thinking, "
+            "audit_people_proposal, capture_youtube_frame, consider_diary, fetch_webpage, file_design_objection, "
+            "file_suggestion, list_drafts, list_env_var_names, list_people_proposals, list_scaffold_files, list_sessions, "
             "load_block, lookup_scaffold_symbol, mailbox_list, mailbox_open_letter, "
             "mailbox_queue_letter, mailbox_withdraw_letter, manage_mistakes, manage_nightmare_consent, "
             "manage_outward_topics, manage_reading_queue, manage_scratchpad, manage_threads, "
-            "read_audit_shelf, read_changelog, read_design_objections, read_diary, read_logs, read_mistake_thinking, "
+            "propose_people_memory, read_audit_shelf, read_changelog, read_design_objections, read_diary, read_logs, read_mistake_thinking, "
             "read_reading_source, read_recent_changes, read_scaffold_span, read_session_thinking, "
             "read_session_turns, read_shared, read_suggestions, read_telemetry_summary, "
             "read_watching_source, read_watching_thinking, record_watching, resolve_carryover_thought, "
