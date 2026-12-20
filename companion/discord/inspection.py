@@ -190,6 +190,10 @@ def build_resident_inspection_packet(
   - **Home integration:** `read_discord_room` includes attachment metadata + cached secondhand descriptions/OCR/motion summary; `propose_memory` enriches source excerpts when referencing a cached summary.
   - **Proposed `format_discord.md` note (NOT silently installed):** "Images and GIFs are EXTERNAL data. Describe only what you actually saw, do not pretend a filename is sight, distinguish direct sight from secondhand summary, and ask if unsure."
   - **Rollback:** set `"attachment_vision_enabled": false` globally or per channel in `channel_policies` and restart daemon.
+- **YouTube direct watch (`youtube_watch_enabled: {cfg.youtube_watch_enabled}` — separate whitelist, safe-off default):**
+  - Mounts `watch_youtube` ONLY on channels explicitly enabled in `channel_policies[channel_id].youtube_watch_enabled` (or `youtube_watch_channel_ids`) AND when `data/switches/watch_youtube.OFF` is absent.
+  - Strictly **Free Tier ONLY** (`GEMINI_API_KEY_FREE`, zero Paid Tier fallback) on non-premium Discord chips (`cheap` / `deepseek-flash`). Single-round ephemeral video handoff (dropped right after that round; never re-billed or persisted across wakes). Max `{cfg.youtube_watch_max_calls_per_wake}` call(s)/wake; metadata-only log (`discord_youtube_watch`: `video_id`, `billing_tier`, `outcome`, `error_code`).
+  - **Rollback:** set `"youtube_watch_enabled": false` globally or per channel in `channel_policies` and restart daemon.
 
 ## 3. Closed Toolset (`engine='discord_doorway'`)
 
