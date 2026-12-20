@@ -123,12 +123,28 @@ def _format_one_message_line(msg: dict[str, Any], *, cfg: DiscordDoorwayConfig) 
     atts = msg.get("attachments") or []
     att_meta = ""
     if atts:
-        desc_parts = [
-            f"{a.get('filename', 'file')} ({a.get('content_type', 'unknown')}, {a.get('size', '?')}B"
-            f"{', spoiler' if a.get('spoiler') else ''})"
-            for a in atts[:5]
-            if isinstance(a, dict)
-        ]
+        desc_parts: list[str] = []
+        for idx, a in enumerate(atts[:5]):
+            if not isinstance(a, dict):
+                continue
+            a_idx = a.get("attachment_index", idx)
+            a_id = str(a.get("id") or "")
+            dims = f", {a['width']}x{a['height']}" if a.get("width") and a.get("height") else ""
+            host = f", host={a['url_host']}" if a.get("url_host") else ""
+            dur = f", {a['duration_secs']}s" if a.get("duration_secs") is not None else ""
+            spoiler_note = (
+                ", SPOILER — metadata only; call discord_view_attachment(confirm_spoiler=true) to view"
+                if a.get("spoiler")
+                else ""
+            )
+            cached_note = ""
+            if a.get("cached_description"):
+                cached_note = f", cached_view={escape_untrusted_tags(str(a['cached_description'])[:120])}"
+            id_part = f"id={a_id}, " if a_id else ""
+            desc_parts.append(
+                f"#{a_idx} {id_part}{a.get('filename', 'file')} "
+                f"({a.get('content_type', 'unknown')}, {a.get('size', '?')}B{dims}{dur}{host}{spoiler_note}{cached_note})"
+            )
         if desc_parts:
             att_meta = f" [attachments: {'; '.join(desc_parts)}]"
     header = f"[{ts or 'unknown-time'} | id={msg_id} | {author_name} ({author_kind}, uid={author_id}){flag_str}]"

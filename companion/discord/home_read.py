@@ -125,12 +125,37 @@ def read_discord_room(
         rx_list = rx_by_msg.get(mid) or []
         rx_bit = f" reactions=[{', '.join(escape_untrusted_tags(x) for x in rx_list)}]" if rx_list else ""
         text = escape_untrusted_tags(str(m.get("content") or ""))
-        if not m.get("guild_id"):
-            pass
-        else:
+        atts = [a for a in (m.get("attachments") or []) if isinstance(a, dict)]
+        att_bit = ""
+        if atts:
+            from companion.discord.attachments import lookup_cached_descriptions_for_message
+
+            cached_map = lookup_cached_descriptions_for_message(
+                cid, mid, discord_dir=discord_dir, allow_family=allow_family
+            )
+            att_parts: list[str] = []
+            for a_i, a in enumerate(atts[:5]):
+                a_idx = int(a.get("attachment_index", a_i))
+                dims = f", {a['width']}x{a['height']}" if a.get("width") and a.get("height") else ""
+                host = f", host={a['url_host']}" if a.get("url_host") else ""
+                sp = ", spoiler" if a.get("spoiler") else ""
+                desc_part = ""
+                if a_idx in cached_map:
+                    c_rec = cached_map[a_idx]
+                    c_desc = escape_untrusted_tags(str(c_rec.get("description") or "")[:300])
+                    c_sha = str(c_rec.get("sha256_prefix") or "")
+                    c_motion = f"; motion={escape_untrusted_tags(str(c_rec.get('motion_summary'))[:160])}" if c_rec.get("motion_summary") else ""
+                    c_ocr = f"; ocr={escape_untrusted_tags(str(c_rec.get('ocr_text'))[:160])}" if c_rec.get("ocr_text") else ""
+                    desc_part = f" | viewed_sha256={c_sha}: {c_desc}{c_motion}{c_ocr}"
+                att_parts.append(
+                    f"#{a_idx} {escape_untrusted_tags(str(a.get('filename') or 'file'))} "
+                    f"({a.get('content_type', 'unknown')}, {a.get('size', '?')}B{dims}{host}{sp}){desc_part}"
+                )
+            att_bit = f" [attachments: {'; '.join(att_parts)}]"
+        if m.get("guild_id"):
             gid = str(m.get("guild_id"))
         lines.append(
-            f"[{ts} | ch={cid} | msg={mid} | {author_name} ({author_id}, {author_kind}){reply_bit}{rx_bit}] {text}"
+            f"[{ts} | ch={cid} | msg={mid} | {author_name} ({author_id}, {author_kind}){reply_bit}{rx_bit}] {text}{att_bit}"
         )
 
     body = (

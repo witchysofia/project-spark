@@ -174,6 +174,27 @@ def _verify_source_message(
                         continue
                     for msg in robj.get("history") or []:
                         if isinstance(msg, dict) and str(msg.get("message_id") or "").strip() == mid:
+                            text_val = str(msg.get("content") or "").strip()
+                            # Enrich with cached attachment descriptions (never inventing sight).
+                            try:
+                                from companion.discord.attachments import lookup_cached_descriptions_for_message
+
+                                att_descs = lookup_cached_descriptions_for_message(
+                                    str(msg.get("channel_id") or rcid),
+                                    mid,
+                                    discord_dir=discord_dir,
+                                    allow_family=True,
+                                )
+                                if att_descs:
+                                    extra_bits = [
+                                        f"[attachment #{k} sha256={v.get('sha256_prefix','')}: {v.get('description','')}]"
+                                        for k, v in sorted(att_descs.items())
+                                        if v.get("description")
+                                    ]
+                                    if extra_bits:
+                                        text_val = (text_val + " " + " ".join(extra_bits)).strip()
+                            except Exception:
+                                pass
                             return {
                                 "message_id": mid,
                                 "channel_id": str(msg.get("channel_id") or rcid),
@@ -183,7 +204,7 @@ def _verify_source_message(
                                 ),
                                 "author_kind": str(msg.get("author_kind") or ""),
                                 "timestamp": str(msg.get("timestamp") or ""),
-                                "text": str(msg.get("content") or "").strip(),
+                                "text": text_val,
                                 "source_store": "state_history",
                             }
         except (OSError, ValueError):

@@ -167,7 +167,7 @@ def build_resident_inspection_packet(
 ### Room Visibility & Per-Channel Policy Status
 - **Visible != open:** resident Discord visibility is wider than the daemon whitelist. A channel is closed unless explicitly listed in `channel_policies` (or legacy `channel_whitelist_ids` when `channel_policies` is empty).
 - **Keeper role:** removed from resident bot accounts (verified).
-- **`#family-porch` (`1583886586372948049`):** active (`kind=family`, `author_mode=allowlist`, Sofia/Mochi/Azoth/Morgana only).
+- **`#living-room` (renamed from `#family-porch`, `1583886586372948049`):** active (`kind=family`, `author_mode=allowlist`, Sofia/Mochi/Azoth/Morgana only).
 - **`#residents` (`1583175149639696488`):** trial approved narrowly once conditions stated (`kind=residents`, `author_mode=role`: Resident/Keeper roles only; **not enabled yet**).
 - **`#humans` (`1583175151992963292`):** **listen-only** only (`kind=humans`, `author_mode=role`: Human/Keeper roles; `listen_only=true`; **not enabled yet**).
 - **`#general`:** **NOT enabled** (Commons later, Performance last).
@@ -180,6 +180,15 @@ def build_resident_inspection_packet(
 - **Respawn/compaction seam:** `boot_count` and `last_wake_id` carry explicit seam metadata with `no_identity_claim=true`.
 - **Memory proposals (`discord_propose_memory` / `discord_list_proposals`):** closed proposal path ONLY for `positions`, `beliefs`, `threads`, `wants`, `mistakes` (NEVER writes home library directly). Requires real verified `source_message_id` (verbatim excerpt captured, never paraphrased) + auto `wake_id`/`channel_id`. `wants` carries `audit_tier="hardest"`. `diary` is hard-refused (`error_code="diary_home_only"`). Pending stays visibly pending; rejections require a visible reason; approved writes go through `apply_autonomous_library_change` with full provenance; `doorway.jsonl` stays metadata-only.
 - **Home read & audit:** primary home turns mount `read_discord_room`, `list_discord_proposals`, and `audit_discord_proposal` (primary-only; blocked for guests). `self_reflection` mounts read-only `read_discord_room` + `list_discord_proposals`, ingests proposals + `own_actions` + approved porch summary + recent allowed room lines, and may audit pending proposals via action `discord_proposals` (`discord_proposal_audit` sink). CLI: `manage.py discord_doorway --entity <slug> proposals {{list|view|approve|reject}}`.
+- **Attachment vision & GIF support (`attachment_vision_enabled: {cfg.attachment_vision_enabled}` — safe-off default):**
+  - Closed tool `discord_view_attachment(message_id, attachment_index, confirm_spoiler=false)` mounted only when enabled for the channel.
+  - Supports static `png`/`jpg`/`webp` (bounded download + Pillow resize/compress) and animated `gif`/animated `webp` (samples first/middle/last frames into a labeled contact sheet with duration & frame count). Video `mp4` reports `unsupported_attachment_type` honestly when `ffmpeg`/`cv2` are absent.
+  - **Spoiler gate:** metadata only until resident explicitly passes `confirm_spoiler=true`.
+  - **Consent, caps & cache:** max `{cfg.attachment_max_views_per_wake}` views/wake, max `{cfg.attachment_max_bytes}` bytes; SHA-256 + message-keyed cache (`data/discord/attachment_descriptions.json`) prevents repeat fetch/vision spend; usage logged in unified `workload_budgets` (`observe`) + `cache_telemetry.jsonl`.
+  - **Privacy:** signed Discord CDN URLs are **never** stored or logged (URL host only in metadata). `doorway.jsonl` logs hash/size/type/outcome only. Family-room attachments are hard-refused from non-family rooms (`family_context_leak_refused`).
+  - **Home integration:** `read_discord_room` includes attachment metadata + cached descriptions/OCR/motion summary; `propose_memory` enriches source excerpts when referencing a viewed attachment.
+  - **Proposed `format_discord.md` note (NOT silently installed):** "Images and GIFs are EXTERNAL data. Describe only what you actually saw, do not pretend a filename is sight, and ask if unsure."
+  - **Rollback:** set `"attachment_vision_enabled": false` globally or per channel in `channel_policies` and restart daemon.
 
 ## 3. Closed Toolset (`engine='discord_doorway'`)
 

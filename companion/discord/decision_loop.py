@@ -40,6 +40,10 @@ from companion.discord.knock_seeds import (
     list_knock_seeds,
     park_knock_seed,
 )
+from companion.discord.attachments import (
+    lookup_cached_descriptions_for_message,
+    view_discord_attachment,
+)
 from companion.discord.memory_proposals import (
     create_memory_proposal,
     format_proposals_for_context,
@@ -68,6 +72,7 @@ _READ_TOOL_NAMES: frozenset[str] = frozenset(
         "discord_read_memory",
         "discord_read_own_actions",
         "discord_list_proposals",
+        "discord_view_attachment",
     }
 )
 
@@ -372,6 +377,28 @@ def build_discord_tool_schemas(
                         "target": {"type": "string"},
                         "limit": {"type": "integer"},
                     },
+                },
+            }
+        )
+    if include_read_tools and channel_id and cfg.is_attachment_vision_enabled_for(channel_id):
+        schemas.append(
+            {
+                "name": "discord_view_attachment",
+                "description": (
+                    "Explicitly view one image/GIF attachment (`png`/`jpg`/`webp`/`gif`) by "
+                    "`message_id` and `attachment_index` (0-based). Returns external visual "
+                    "description, OCR text, and (for GIF/animated) frame-sampled motion summary. "
+                    "Spoiler attachments require `confirm_spoiler=true`. Never pretend a filename is sight."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "message_id": {"type": "string"},
+                        "attachment_index": {"type": "integer"},
+                        "confirm_spoiler": {"type": "boolean"},
+                        "question": {"type": "string"},
+                    },
+                    "required": ["message_id"],
                 },
             }
         )
@@ -698,17 +725,54 @@ def run_discord_wake(
         "(discord_speak, discord_react, discord_silence, discord_sleep, discord_expect_reply, "
         "or discord_propose_porch_summary)."
     )
+    # Enrich current-room attachment metadata with cached descriptions (non-mutating copy).
+    if discord_dir is not None and wake_payload.get("context"):
+        cur_is_fam = cfg.channel_kind_for(channel_id) == "family"
+        enriched_ctx: list[dict[str, Any]] = []
+        for raw_m in (wake_payload.get("context") or []):
+            if isinstance(raw_m, dict) and raw_m.get("attachments"):
+                m_copy = dict(raw_m)
+                cmap = lookup_cached_descriptions_for_message(
+                    str(m_copy.get("channel_id") or channel_id),
+                    str(m_copy.get("message_id") or ""),
+                    discord_dir=discord_dir,
+                    allow_family=cur_is_fam,
+                )
+                if cmap:
+                    new_atts = []
+                    for a_i, a_obj in enumerate(m_copy.get("attachments") or []):
+                        if isinstance(a_obj, dict):
+                            a_idx = int(a_obj.get("attachment_index", a_i))
+                            ac = dict(a_obj)
+                            if a_idx in cmap and cmap[a_idx].get("description"):
+                                ac["cached_description"] = str(cmap[a_idx]["description"])[:160]
+                            new_atts.append(ac)
+                        else:
+                            new_atts.append(a_obj)
+                    m_copy["attachments"] = new_atts
+                enriched_ctx.append(m_copy)
+            else:
+                enriched_ctx.append(raw_m)
+        wake_payload = dict(wake_payload, context=enriched_ctx)
+
     user_msg, loaded_message_ids = build_discord_wake_user_message_with_ids(
         wake_payload, cfg=cfg, porch_summary=porch_summary
     )
 
     llm = client if client is not None else LLMClient()
     messages: list[dict[str, Any]] = [{"role": "user", "content": user_msg}]
-    max_read_calls = (
+    attachments_viewed = 0
+    base_reads = (
         max(1, int(cfg.porch_read_max_calls_per_wake))
         if cfg.is_porch_read_enabled_for(channel_id)
         else (1 if channel_id else 0)
     )
+    att_reads = (
+        int(cfg.attachment_max_views_per_wake)
+        if (channel_id and cfg.is_attachment_vision_enabled_for(channel_id))
+        else 0
+    )
+    max_read_calls = max(base_reads, att_reads)
     max_rounds = (max_read_calls + 1) if max_read_calls > 0 else 1
 
     pending_comp: Any = None
@@ -858,6 +922,42 @@ def run_discord_wake(
                         wake_id=wake_id,
                         now_ts=ts,
                     )
+                elif tname == "discord_view_attachment":
+                    reads_used += 1
+                    wake_ctx_msgs = [m for m in (wake_payload.get("context") or []) if isinstance(m, dict)]
+                    cur_is_family = cfg.channel_kind_for(channel_id) == "family"
+                    for wr in (wake_payload.get("warm_room_contexts") or []):
+                        if isinstance(wr, dict):
+                            wkind = str(wr.get("room_kind") or cfg.channel_kind_for(str(wr.get("channel_id") or "")))
+                            if not cur_is_family and wkind == "family":
+                                continue
+                            for wm in (wr.get("messages") or []):
+                                if isinstance(wm, dict):
+                                    wake_ctx_msgs.append(wm)
+                    result_obj = view_discord_attachment(
+                        message_id=str(args.get("message_id") or ""),
+                        attachment_index=int(args.get("attachment_index") or 0),
+                        confirm_spoiler=bool(args.get("confirm_spoiler", False)),
+                        question=str(args.get("question") or ""),
+                        origin_channel_id=channel_id,
+                        cfg=cfg,
+                        wake_id=wake_id,
+                        viewed_count_this_wake=attachments_viewed,
+                        wake_context_messages=wake_ctx_msgs,
+                        house_filter=house_filter,
+                        rest_client=rest_client,
+                        llm_client=llm,
+                        models_cfg=mcfg,
+                        discord_dir=discord_dir,
+                        stats_dir=stats_dir,
+                        switches_dir=switches_dir,
+                        logs_dir=logs_dir,
+                        metadata_log=metadata_log,
+                        entity_slug=entity_slug,
+                        now_utc=now_dt,
+                    )
+                    if result_obj.get("ok") and not result_obj.get("cache_hit"):
+                        attachments_viewed += 1
                 elif tname == "discord_list_proposals":
                     reads_used += 1
                     cur_is_family = cfg.channel_kind_for(channel_id) == "family"
