@@ -900,28 +900,70 @@ def test_home_turn_loop_mounts_memory_tools_strictly_by_config_gates(tmp_path: P
         assert set(s["name"] for s in schemas) == set(handlers.keys())
         return set(handlers.keys())
 
-    # Default safe-off gates: status & proposals mounted; deliberate search & people lookup OFF; audit primary-only.
+    # Strict merge-neutral defaults: ALL 4 home flags default False; ZERO new tools mount on merge!
+    from companion.config import load_companion_config
+    from companion.discord.config import DiscordDoorwayConfig
+
+    ex_cfg = load_companion_config(Path("config/companion.example.json"))
+    assert ex_cfg.associative_status_enabled is False
+    assert ex_cfg.associative_deliberate_search_enabled is False
+    assert ex_cfg.people_memory_lookup_enabled is False
+    assert ex_cfg.people_memory_proposals_enabled is False
+
     default_primary = _build(_make_comp_cfg(), _primary())
-    assert "associative_memory_status" in default_primary
-    assert "search_associative_memory" not in default_primary
-    assert "lookup_people_memory" not in default_primary
-    assert "propose_people_memory" in default_primary
-    assert "audit_people_proposal" in default_primary
+    for tool_name in (
+        "associative_memory_status",
+        "search_associative_memory",
+        "lookup_people_memory",
+        "propose_people_memory",
+        "list_people_proposals",
+        "audit_people_proposal",
+    ):
+        assert tool_name not in default_primary
 
     default_guest = _build(_make_comp_cfg(), _guest("sasha"))
-    assert "associative_memory_status" in default_guest
-    assert "audit_people_proposal" not in default_guest
+    for tool_name in (
+        "associative_memory_status",
+        "search_associative_memory",
+        "lookup_people_memory",
+        "propose_people_memory",
+        "list_people_proposals",
+        "audit_people_proposal",
+    ):
+        assert tool_name not in default_guest
 
-    # Opt-in enabled mounts deliberate search & people lookup cleanly.
-    opted_in = _build(
-        _make_comp_cfg(
-            associative_deliberate_search_enabled=True,
-            people_memory_lookup_enabled=True,
-        ),
-        _primary(),
+    # Paired home opt-in mounts status + deliberate search + lookup + proposals + primary-only audit,
+    # while Discord doorway flags & hallway indexing remain strictly False!
+    paired_cfg = _make_comp_cfg(
+        associative_status_enabled=True,
+        associative_deliberate_search_enabled=True,
+        people_memory_lookup_enabled=True,
+        people_memory_proposals_enabled=True,
     )
-    assert "search_associative_memory" in opted_in
-    assert "lookup_people_memory" in opted_in
+    opted_primary = _build(paired_cfg, _primary())
+    for tool_name in (
+        "associative_memory_status",
+        "search_associative_memory",
+        "lookup_people_memory",
+        "propose_people_memory",
+        "list_people_proposals",
+        "audit_people_proposal",
+    ):
+        assert tool_name in opted_primary
+
+    opted_guest = _build(paired_cfg, _guest("sasha"))
+    assert "associative_memory_status" in opted_guest
+    assert "search_associative_memory" in opted_guest
+    assert "lookup_people_memory" in opted_guest
+    assert "propose_people_memory" in opted_guest
+    assert "audit_people_proposal" not in opted_guest
+
+    disc_default = DiscordDoorwayConfig()
+    assert disc_default.associative_status_enabled is False
+    assert disc_default.associative_search_enabled is False
+    assert disc_default.people_lookup_enabled is False
+    assert disc_default.people_proposals_enabled is False
+    assert disc_default.hallway_indexing_enabled is False
 
 
 def test_in_memory_ttl_query_embedding_cache_reuses_vector_across_scope_changes(

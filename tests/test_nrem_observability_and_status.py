@@ -26,7 +26,13 @@ import pytest
 
 from companion.auth import SpeakerIdentity
 from companion.config import CompanionSettings, EmbeddingConfig, ModelTierConfig, ModelsConfig
-from companion.engine.dream import _run_nrem_consolidation
+from companion.engine.dream import (
+    NREM_RAW_AUDIT_MAX_RUNS,
+    _run_nrem_consolidation,
+    _write_nrem_raw_audit_record,
+    prune_nrem_raw_audit_text,
+    resolve_nrem_raw_audit_dir,
+)
 from companion.guards.workload_budgets import check_workload_budget
 from companion.memory.associative_search import (
     clear_query_embedding_cache,
@@ -471,12 +477,62 @@ def test_nrem_synthetic_supersede_and_link_observability_and_side_by_side_view(t
 
     # 3. consolidation_runs DB row records ltm_superseded=1 AND links_upserted=2 (supersedes + contradicts!).
     run_row = con.execute(
-        "SELECT ltm_created, ltm_superseded, links_upserted, detail_json FROM consolidation_runs WHERE stage='nrem'"
+        "SELECT run_id, ltm_created, ltm_superseded, links_upserted, detail_json FROM consolidation_runs WHERE stage='nrem'"
     ).fetchone()
+    run_id = str(run_row["run_id"])
     assert int(run_row["ltm_created"]) == 3
     assert int(run_row["ltm_superseded"]) == 1
     assert int(run_row["links_upserted"]) == 2
     assert "observability" in json.loads(run_row["detail_json"])
+
+    # 3b. Verify bounded operator-local raw NREM audit file written & NEVER leaked into general logs!
+    audit_dir = resolve_nrem_raw_audit_dir(tmp_path / "logs")
+    audit_file = audit_dir / f"{run_id}.json"
+    assert audit_file.is_file()
+    audit_doc = json.loads(audit_file.read_text(encoding="utf-8"))
+    assert audit_doc["run_id"] == run_id
+    assert audit_doc["retention_policy"]["operator_only"] is True
+    assert audit_doc["retention_policy"]["max_runs"] == NREM_RAW_AUDIT_MAX_RUNS
+    assert audit_doc["retention_policy"]["raw_text_pruned"] is False
+    assert len(audit_doc["clusters"]) == 3
+    assert "NEW_FACT_TEXT" in audit_doc["clusters"][0]["raw_response"]
+    assert audit_doc["clusters"][2]["drop_reason"] == "target_ltm_id_unmatched"
+
+    # General companion.jsonl MUST NOT contain private memory prose from raw NREM outputs!
+    clog_path = tmp_path / "logs" / "companion.jsonl"
+    if clog_path.is_file():
+        clog_text = clog_path.read_text(encoding="utf-8")
+        assert "NEW_FACT_TEXT" not in clog_text
+        assert "OLD_FACT_TEXT" not in clog_text
+        assert "SUPER_PRIVATE_STM_EXCERPT" not in clog_text
+
+    # Post-inspection scrubbing removes raw_response while preserving hash, verdict, drop_reason, & counts!
+    scrub = prune_nrem_raw_audit_text(logs_dir=tmp_path / "logs", run_id=run_id, now_utc=now)
+    assert scrub["files_pruned"] == 1
+    assert scrub["clusters_scrubbed"] == 3
+    scrubbed_doc = json.loads(audit_file.read_text(encoding="utf-8"))
+    assert scrubbed_doc["retention_policy"]["raw_text_pruned"] is True
+    assert all("raw_response" not in cl for cl in scrubbed_doc["clusters"])
+    assert scrubbed_doc["clusters"][0]["response_sha256_prefix"] == samples[0]["response_sha256_prefix"]
+    assert scrubbed_doc["clusters"][2]["drop_reason"] == "target_ltm_id_unmatched"
+    assert scrubbed_doc["db_writes"]["ltm_superseded"] == 1
+
+    # Retention cap automatically prunes files beyond max_runs=3!
+    for i in range(5):
+        _write_nrem_raw_audit_record(
+            run_id=f"run_cap_{i:02d}",
+            chip_id="cheap",
+            model="deepseek-flash",
+            model_ops={},
+            parser_stats={},
+            db_writes={},
+            clusters=[{"cluster_index": 1, "raw_response": "{}"}],
+            logs_dir=tmp_path / "logs",
+            now_utc=now + dt.timedelta(minutes=i + 1),
+        )
+    remaining = sorted(p.name for p in audit_dir.glob("*.json"))
+    assert len(remaining) == NREM_RAW_AUDIT_MAX_RUNS
+    assert remaining == ["run_cap_02.json", "run_cap_03.json", "run_cap_04.json"]
 
     # 4. Both tension rows remain active with `contradicts` edge; old superseded row preserved intact!
     tension_row = con.execute("SELECT status FROM ltm_memories WHERE id = ?", (ltm_tension["id"],)).fetchone()
