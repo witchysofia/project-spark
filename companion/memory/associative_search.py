@@ -152,6 +152,8 @@ MAX_QUERY_CHARS: int = 1000
 _NEAR_MISS_MIN_COSINE: float = 0.35
 _NEAR_MISS_BAND: float = 0.22
 _STALE_INDEX_SECONDS: float = 7.0 * 86400.0
+_NREM_STM_RETENTION_DAYS: int = 14
+_NREM_STALE_RUN_SECONDS: float = 72.0 * 3600.0  # > 2x max 36h sleep interval
 _MAX_EXCERPT_CHARS: int = 360
 _MAX_TOTAL_EXCERPT_CHARS: int = 4200
 _RRF_K: float = 60.0
@@ -374,36 +376,24 @@ def _count_pending_turns_readonly(
     *,
     turns_db_path: str | Path | None,
     vectors_con: sqlite3.Connection | None,
-) -> tuple[int, float | None]:
-    """Count indexable done turns (`status='done'`, `>= MIN_INDEX_TEXT_CHARS`) missing from `stm_memories`.
+) -> tuple[int, int, float | None, int]:
+    """Count indexable done turns missing from `stm_memories`, separating NREM-pruned history.
+
+    Returns `(pending_in_window, pruned_or_consolidated_count, latest_indexable_ts, stm_pruned_total)`.
 
     Strictly excludes non-indexable sources (`read_no_reply`, short `<25 char` turns, and
-    off-DB Discord/hallway turns) so `index_stale` never triggers falsely when hallway indexing is off.
+    off-DB Discord/hallway turns). When NREM consolidation has deterministically pruned STM
+    rows older than `_NREM_STM_RETENTION_DAYS` (14d), pre-cutoff turns are counted under
+    `pruned_or_consolidated_count` rather than `pending_in_window` so pruned history is
+    never misrepresented as unexplained missing or never-indexed memory.
     """
     tpath = (
         Path(turns_db_path)
         if turns_db_path is not None
         else get_data_dir() / "db" / "turns.sqlite"
     )
-    if not tpath.is_file():
-        return 0, None
-    tcon = None
-    try:
-        tcon = sqlite3.connect(str(tpath), isolation_level=None, timeout=10.0)
-        tcon.execute("PRAGMA busy_timeout=5000")
-        tcon.execute("PRAGMA query_only=ON")
-        rows = tcon.execute(
-            "SELECT turn_id, started_at, LENGTH(COALESCE(content, '')) "
-            "FROM turns WHERE status = 'done'"
-        ).fetchall()
-    except Exception:
-        return 0, None
-    finally:
-        if tcon is not None:
-            tcon.close()
-
-    if not rows:
-        return 0, None
+    stm_pruned_total = 0
+    prune_cutoff_epoch: float | None = None
     indexed_tids: set[str] = set()
     if vectors_con is not None:
         try:
@@ -416,19 +406,68 @@ def _count_pending_turns_readonly(
             }
         except Exception:
             indexed_tids = set()
+        try:
+            nrem_rows = vectors_con.execute(
+                "SELECT finished_at, started_at, detail_json "
+                "FROM consolidation_runs WHERE stage = 'nrem' AND status = 'completed'"
+            ).fetchall()
+            latest_nrem_epoch: float | None = None
+            for fin_ts, st_ts, det_json in nrem_rows:
+                ref_ts = float(fin_ts or st_ts or 0.0)
+                if ref_ts > 0 and (latest_nrem_epoch is None or ref_ts > latest_nrem_epoch):
+                    latest_nrem_epoch = ref_ts
+                try:
+                    det = json.loads(det_json or "{}")
+                    if isinstance(det, dict):
+                        stm_pruned_total += max(0, int(det.get("stm_pruned") or 0))
+                except ValueError:
+                    pass
+            if latest_nrem_epoch is not None and (stm_pruned_total > 0 or len(nrem_rows) > 0):
+                prune_cutoff_epoch = latest_nrem_epoch - (_NREM_STM_RETENTION_DAYS * 86400.0)
+        except Exception:
+            pass
 
-    pending = 0
+    if not tpath.is_file():
+        return 0, 0, None, stm_pruned_total
+    tcon = None
+    try:
+        tcon = sqlite3.connect(str(tpath), isolation_level=None, timeout=10.0)
+        tcon.execute("PRAGMA busy_timeout=5000")
+        tcon.execute("PRAGMA query_only=ON")
+        rows = tcon.execute(
+            "SELECT turn_id, started_at, LENGTH(COALESCE(content, '')) "
+            "FROM turns WHERE status = 'done'"
+        ).fetchall()
+    except Exception:
+        return 0, 0, None, stm_pruned_total
+    finally:
+        if tcon is not None:
+            tcon.close()
+
+    if not rows:
+        return 0, 0, None, stm_pruned_total
+
+    pending_in_window = 0
+    pruned_or_consolidated = 0
     latest_indexable_ts: float | None = None
     for tid, ts_val, length in rows:
         if int(length or 0) < MIN_INDEX_TEXT_CHARS:
             continue
+        f_ts: float | None = None
         if ts_val is not None:
             f_ts = float(ts_val)
             if latest_indexable_ts is None or f_ts > latest_indexable_ts:
                 latest_indexable_ts = f_ts
         if str(tid) not in indexed_tids:
-            pending += 1
-    return pending, latest_indexable_ts
+            if (
+                prune_cutoff_epoch is not None
+                and f_ts is not None
+                and f_ts < prune_cutoff_epoch
+            ):
+                pruned_or_consolidated += 1
+            else:
+                pending_in_window += 1
+    return pending_in_window, pruned_or_consolidated, latest_indexable_ts, stm_pruned_total
 
 
 def _resolve_embedding_config(
@@ -485,6 +524,8 @@ def _inspect_visible_index_readonly(
     distinct_model_dims: set[tuple[str, int]] = set()
     indexed_dims: set[int] = set()
     pending_turns = 0
+    pruned_or_consolidated_turns = 0
+    stm_pruned_total = 0
     latest_turn_ts: float | None = None
     index_error = ""
     evidence_filtered_all = False
@@ -561,7 +602,12 @@ def _inspect_visible_index_readonly(
                 stm_rows = vis_stm
 
             if speaker.is_primary:
-                pending_turns, latest_turn_ts = _count_pending_turns_readonly(
+                (
+                    pending_turns,
+                    pruned_or_consolidated_turns,
+                    latest_turn_ts,
+                    stm_pruned_total,
+                ) = _count_pending_turns_readonly(
                     turns_db_path=turns_db_path, vectors_con=vcon
                 )
         except Exception as exc:
@@ -570,7 +616,12 @@ def _inspect_visible_index_readonly(
             if vcon is not None:
                 vcon.close()
     elif speaker.is_primary:
-        pending_turns, latest_turn_ts = _count_pending_turns_readonly(
+        (
+            pending_turns,
+            pruned_or_consolidated_turns,
+            latest_turn_ts,
+            stm_pruned_total,
+        ) = _count_pending_turns_readonly(
             turns_db_path=turns_db_path, vectors_con=None
         )
 
@@ -628,6 +679,8 @@ def _inspect_visible_index_readonly(
         "unlabeled_model_rows": unlabeled_model_rows,
         "last_indexed_epoch": last_indexed_epoch,
         "pending_turns": pending_turns,
+        "pruned_or_consolidated_turns": pruned_or_consolidated_turns,
+        "stm_pruned_total": stm_pruned_total,
         "stale": stale,
         "mixed_models": mixed_models,
         "model_mismatch": model_mismatch,
@@ -678,14 +731,27 @@ def _inspect_nrem_consolidation_readonly(
     speaker: SpeakerIdentity,
     companion_cfg_path: str | Path | None = None,
     pulse_cfg_path: str | Path | None = None,
+    switches_dir: str | Path | None = None,
     vectors_db_path: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
 ) -> dict[str, Any] | None:
-    """Plainly report whether 0 NREM runs is expected (`disabled_in_pulse`) or a stoppage/awaiting run.
+    """Plainly report NREM consolidation state without requiring inference from raw zeros.
 
+    Distinguishes:
+    - `disabled_in_pulse`: dream pulse module is disabled in config; 0 runs is expected (not a stoppage)
+    - `enabled_not_yet_run`: dream pulse enabled, awaiting first quiet window (0 runs, 0 failures)
+    - `failing`: dream pulse enabled, latest run failed or runs failed with 0 completions
+    - `stale`: dream pulse enabled, completed runs exist but latest run exceeds 72h (>2x max sleep interval)
+    - `active`: dream pulse enabled with recent successful runs
+
+    Also reports `exercised_paths` honestly so promotion-only runs NEVER imply supersede/link are proven.
     Strictly read-only (`PRAGMA query_only = ON`); returns `None` for non-primary speakers.
     """
     if not speaker.is_primary:
         return None
+
+    now_dt = _now_dt(now_utc)
+    now_epoch = now_dt.timestamp()
 
     dream_enabled: bool | None = None
     pulse_source = "unknown"
@@ -715,26 +781,58 @@ def _inspect_nrem_consolidation_readonly(
             pulse_source = src_label
             break
 
+    stage2_rem_switched_off: bool | None = None
+    try:
+        from companion.guards.workload_budgets import is_workload_switched_off
+
+        stage2_rem_switched_off = bool(
+            is_workload_switched_off("dream_rem", switches_dir=switches_dir)
+        )
+    except Exception:
+        stage2_rem_switched_off = None
+
     runs_completed = 0
     runs_failed = 0
     last_run_utc = ""
+    last_run_epoch: float | None = None
+    latest_run_status = ""
+    total_ltm_created = 0
+    total_ltm_superseded = 0
+    total_links_upserted = 0
+    total_stm_pruned = 0
+
     vpath = resolve_vectors_db_path(vectors_db_path)
     if vpath.is_file():
         con = None
         try:
             con = open_vectors_db_query_only(vpath)
             rows = con.execute(
-                "SELECT status, COUNT(*), MAX(COALESCE(finished_at_utc, started_at_utc, '')) "
-                "FROM consolidation_runs GROUP BY status"
+                "SELECT status, ltm_created, ltm_superseded, links_upserted, "
+                "COALESCE(finished_at, started_at, 0), "
+                "COALESCE(finished_at_utc, started_at_utc, ''), detail_json "
+                "FROM consolidation_runs WHERE stage = 'nrem' "
+                "ORDER BY COALESCE(finished_at, started_at, 0) DESC"
             ).fetchall()
-            for st_val, cnt_val, ts_val in rows:
+            for idx, (st_val, ltm_c, ltm_s, lnk_u, ts_ep, ts_iso, det_json) in enumerate(rows):
                 s_low = str(st_val or "").strip().lower()
+                if idx == 0:
+                    latest_run_status = s_low
+                    if float(ts_ep or 0.0) > 0:
+                        last_run_epoch = float(ts_ep)
+                    last_run_utc = str(ts_iso or "")
                 if s_low == "completed":
-                    runs_completed += int(cnt_val or 0)
+                    runs_completed += 1
+                    total_ltm_created += max(0, int(ltm_c or 0))
+                    total_ltm_superseded += max(0, int(ltm_s or 0))
+                    total_links_upserted += max(0, int(lnk_u or 0))
+                    try:
+                        det = json.loads(det_json or "{}")
+                        if isinstance(det, dict):
+                            total_stm_pruned += max(0, int(det.get("stm_pruned") or 0))
+                    except ValueError:
+                        pass
                 elif s_low in ("failed", "error"):
-                    runs_failed += int(cnt_val or 0)
-                if ts_val and str(ts_val) > last_run_utc:
-                    last_run_utc = str(ts_val)
+                    runs_failed += 1
         except Exception:
             pass
         finally:
@@ -744,27 +842,183 @@ def _inspect_nrem_consolidation_readonly(
     if dream_enabled is False:
         state = "disabled_in_pulse"
         reason = "expected_disabled_in_pulse_config"
+        summary = (
+            "Dream pulse module is disabled in config; 0 NREM runs is expected "
+            "and does not indicate a stoppage or broken memory."
+        )
+    elif latest_run_status in ("failed", "error") or (runs_failed > 0 and runs_completed == 0):
+        state = "failing"
+        reason = "recent_run_failed"
+        summary = "Dream pulse is enabled, but the latest NREM consolidation run failed."
     elif runs_completed > 0:
-        state = "active"
-        reason = "running_normally"
-    elif runs_failed > 0:
-        state = "error"
-        reason = "runs_failed_none_completed"
+        if last_run_epoch is not None and (now_epoch - last_run_epoch) > _NREM_STALE_RUN_SECONDS:
+            state = "stale"
+            reason = "enabled_runs_stale"
+            summary = "Dream pulse is enabled and has prior NREM runs, but no recent run within 72h."
+        else:
+            state = "active"
+            reason = "running_normally"
+            summary = "Dream pulse is enabled with recent completed NREM consolidation runs."
     elif dream_enabled is True:
         state = "enabled_not_yet_run"
         reason = "enabled_awaiting_first_quiet_window"
+        summary = "Dream pulse is enabled and awaiting its first quiet-window NREM run."
     else:
         state = "unknown"
         reason = "pulse_config_unavailable"
+        summary = "Pulse configuration could not be read; NREM enablement state is unknown."
 
     return {
         "state": state,
         "reason": reason,
+        "summary": summary,
         "pulse_dream_enabled": dream_enabled,
         "pulse_config_provenance": pulse_source,
+        "stage2_rem_switched_off": stage2_rem_switched_off,
         "runs_completed": runs_completed,
         "runs_failed": runs_failed,
         "last_run_utc": last_run_utc,
+        "totals": {
+            "ltm_created": total_ltm_created,
+            "ltm_superseded": total_ltm_superseded,
+            "links_upserted": total_links_upserted,
+            "stm_pruned": total_stm_pruned,
+        },
+        "exercised_paths": {
+            "promotion": total_ltm_created > 0,
+            "supersede": total_ltm_superseded > 0,
+            "link": total_links_upserted > 0,
+            "supersede_and_link_status": (
+                "exercised"
+                if (total_ltm_superseded > 0 or total_links_upserted > 0)
+                else "unexercised_not_proven"
+            ),
+        },
+    }
+
+
+def inspect_nrem_supersedes(
+    *,
+    speaker: SpeakerIdentity,
+    vectors_db_path: str | Path | None = None,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """Read-only side-by-side inspection of superseded LTM records (`PRAGMA query_only = ON`).
+
+    Always preserves and shows BOTH `old_record` and `new_record` side by side with
+    provenance, timestamps, reason, and write state — NEVER hides, deletes, or rewrites
+    the superseded record. Primary-only.
+    """
+    if not speaker.is_primary:
+        return {
+            "ok": False,
+            "error_code": "primary_only",
+            "read_only": True,
+            "count": 0,
+            "supersedes": [],
+        }
+
+    vpath = resolve_vectors_db_path(vectors_db_path)
+    if not vpath.is_file():
+        return {"ok": True, "read_only": True, "count": 0, "supersedes": []}
+
+    cap = max(1, min(100, int(limit or 20)))
+    con = None
+    pairs: list[dict[str, Any]] = []
+    try:
+        con = open_vectors_db_query_only(vpath)
+        old_rows = con.execute(
+            "SELECT id, ltm_id, owner_scope, visibility, kind, text, status, superseded_by, "
+            "created_at_utc, updated_at, producer_json, metadata_json "
+            "FROM ltm_memories "
+            "WHERE status = 'superseded' AND superseded_by IS NOT NULL AND superseded_by != '' "
+            "ORDER BY updated_at DESC LIMIT ?",
+            (cap,),
+        ).fetchall()
+
+        for old_r in old_rows:
+            old_id = str(old_r["id"] or old_r["ltm_id"] or "")
+            new_id = str(old_r["superseded_by"] or "")
+            new_r = con.execute(
+                "SELECT id, ltm_id, owner_scope, visibility, kind, text, status, "
+                "created_at_utc, updated_at, producer_json, metadata_json "
+                "FROM ltm_memories WHERE id = ? OR ltm_id = ? LIMIT 1",
+                (new_id, new_id),
+            ).fetchone()
+            link_r = con.execute(
+                "SELECT link_type, weight, created_by, created_at_utc "
+                "FROM ltm_links "
+                "WHERE (src_id = ? OR src_ltm_id = ?) AND (dst_id = ? OR dst_ltm_id = ?) "
+                "AND link_type = 'supersedes' LIMIT 1",
+                (new_id, new_id, old_id, old_id),
+            ).fetchone()
+
+            def _safe_json(raw: Any) -> dict[str, Any]:
+                try:
+                    parsed = json.loads(str(raw or "{}"))
+                    return parsed if isinstance(parsed, dict) else {}
+                except ValueError:
+                    return {}
+
+            old_prod = _safe_json(old_r["producer_json"])
+            new_meta = _safe_json(new_r["metadata_json"]) if new_r is not None else {}
+            new_prod = _safe_json(new_r["producer_json"]) if new_r is not None else {}
+            reason = str(new_meta.get("reason") or "")
+
+            pairs.append(
+                {
+                    "old_record": {
+                        "ltm_id": old_id,
+                        "status": str(old_r["status"] or "superseded"),
+                        "kind": str(old_r["kind"] or ""),
+                        "owner_scope": str(old_r["owner_scope"] or ""),
+                        "visibility": str(old_r["visibility"] or ""),
+                        "text": str(old_r["text"] or ""),
+                        "created_at_utc": str(old_r["created_at_utc"] or ""),
+                        "superseded_at_utc": _fmt_ts(float(old_r["updated_at"] or 0.0)),
+                        "provenance": old_prod,
+                    },
+                    "new_record": (
+                        {
+                            "ltm_id": str(new_r["id"] or new_r["ltm_id"] or ""),
+                            "status": str(new_r["status"] or "active"),
+                            "kind": str(new_r["kind"] or ""),
+                            "owner_scope": str(new_r["owner_scope"] or ""),
+                            "visibility": str(new_r["visibility"] or ""),
+                            "text": str(new_r["text"] or ""),
+                            "created_at_utc": str(new_r["created_at_utc"] or ""),
+                            "provenance": new_prod,
+                        }
+                        if new_r is not None
+                        else {"ltm_id": new_id, "status": "missing"}
+                    ),
+                    "reason": reason,
+                    "link": (
+                        {
+                            "link_type": str(link_r["link_type"]),
+                            "weight": float(link_r["weight"] or 1.0),
+                            "created_by": str(link_r["created_by"] or ""),
+                            "created_at_utc": str(link_r["created_at_utc"] or ""),
+                        }
+                        if link_r is not None
+                        else None
+                    ),
+                    "write_state": (
+                        "superseded_linked_side_by_side"
+                        if link_r is not None
+                        else "superseded_unlinked_side_by_side"
+                    ),
+                }
+            )
+    finally:
+        if con is not None:
+            con.close()
+
+    return {
+        "ok": True,
+        "read_only": True,
+        "count": len(pairs),
+        "supersedes": pairs,
     }
 
 
@@ -775,6 +1029,7 @@ def get_associative_memory_status(
     companion_cfg_path: str | Path | None = None,
     shared_cfg_path: str | Path | None = None,
     pulse_cfg_path: str | Path | None = None,
+    switches_dir: str | Path | None = None,
     models_cfg: ModelsConfig | None = None,
     embedding_client: EmbeddingClient | None = None,
     vectors_db_path: str | Path | None = None,
@@ -866,7 +1121,9 @@ def get_associative_memory_status(
         speaker=speaker,
         companion_cfg_path=companion_cfg_path,
         pulse_cfg_path=pulse_cfg_path,
+        switches_dir=switches_dir,
         vectors_db_path=vectors_db_path,
+        now_utc=now_dt,
     )
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
@@ -906,6 +1163,20 @@ def get_associative_memory_status(
             "unlabeled_model_rows": scan["unlabeled_model_rows"],
             "last_indexed_utc": _fmt_ts(scan["last_indexed_epoch"]),
             "pending_turns_count": pending_turns if speaker.is_primary else 0,
+            "pruned_or_consolidated_turns_count": (
+                scan["pruned_or_consolidated_turns"] if speaker.is_primary else 0
+            ),
+            "stm_pruned_total": scan["stm_pruned_total"] if speaker.is_primary else 0,
+            "stm_retention_window_days": _NREM_STM_RETENTION_DAYS,
+            "stm_coverage_note": (
+                "older_stm_pruned_after_consolidation"
+                if (
+                    speaker.is_primary
+                    and scan["pruned_or_consolidated_turns"] > 0
+                    and (scan["stm_pruned_total"] > 0 or (nrem_status or {}).get("runs_completed", 0) > 0)
+                )
+                else "within_retention_window"
+            ),
             "failed_count": 0,
             "stale": scan["stale"] if speaker.is_primary else False,
             "empty": total_visible == 0,
