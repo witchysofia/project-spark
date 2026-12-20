@@ -558,3 +558,129 @@ def test_gif_contact_sheet_sampling_and_failure_modes(tmp_path: Path) -> None:
         **d,
     )
     assert wr.outcome == "completion_silence"
+
+
+def test_direct_vision_on_demand_no_autoload_no_helper_call_and_summary_separate(tmp_path: Path) -> None:
+    d = _dirs(tmp_path)
+    cfg = _cfg(max_views=3)
+    hf = HouseFilter(cfg)
+    dlog = DoorwayMetadataLog(d["discord_dir"] / "doorway.jsonl")
+    now = dt.datetime(2026, 12, 19, 21, 30, 0, tzinfo=dt.timezone.utc)
+    img_bytes = _png_bytes((200, 100, 50), (80, 60))
+    msg = {
+        "message_id": "m_direct_1",
+        "channel_id": CH_LIVING,
+        "author_id": SOFIA,
+        "author_display_name": "Sofia",
+        "author_kind": "human",
+        "content": "look at this picture",
+        "attachments": [
+            {
+                "id": "d_att_1",
+                "attachment_index": 0,
+                "filename": "sunset.png",
+                "content_type": "image/png",
+                "size": len(img_bytes),
+                "width": 80,
+                "height": 60,
+                "spoiler": False,
+                "url_host": "cdn.discordapp.com",
+            }
+        ],
+    }
+
+    captured_rounds: list[dict[str, Any]] = []
+
+    class _DirectVisionResidentLLM:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def complete(self, tier: ModelTierConfig, **kwargs: Any) -> CompletionResult:
+            self.n += 1
+            captured_rounds.append(kwargs)
+            tool_names = {t["name"] for t in (kwargs.get("tools") or [])}
+            if self.n == 1:
+                assert "discord_view_attachment" in tool_names
+                assert "discord_summarize_attachment" in tool_names
+                # Round 0: ZERO auto-loaded images even though message carries an attachment!
+                assert all(not m.get("images") for m in kwargs["messages"])
+                return CompletionResult(
+                    content="",
+                    tool_calls=(
+                        ToolCall("dv1", "discord_view_attachment", {"message_id": "m_direct_1", "attachment_index": 0}),
+                    ),
+                    chip_id="cheap",
+                    model="deepseek-flash",
+                    endpoint="https://example.invalid/chat/completions",
+                    prompt_tokens=200,
+                    completion_tokens=30,
+                    finish_reason="tool_calls",
+                )
+            # Round 1: EXACTLY the resident's own turn receives the pixels on a role="user" message!
+            user_img_msgs = [m for m in kwargs["messages"] if m.get("role") == "user" and m.get("images")]
+            assert len(user_img_msgs) == 1
+            assert user_img_msgs[0]["images"][0]["mime_type"] == "image/png"
+            assert "DIRECT VISION ATTACHMENT" in user_img_msgs[0]["content"]
+            # Tool JSON must NOT embed base64 image pixels!
+            tool_msgs = [m for m in kwargs["messages"] if m.get("role") == "tool"]
+            assert tool_msgs and '"image"' not in tool_msgs[0]["content"]
+            return CompletionResult(
+                content="",
+                tool_calls=(ToolCall("s1", "discord_silence", {"kind": "completion_silence"}),),
+                chip_id="cheap",
+                model="deepseek-flash",
+                endpoint="https://example.invalid/chat/completions",
+                prompt_tokens=650,
+                completion_tokens=25,
+                finish_reason="tool_calls",
+            )
+
+    llm = _DirectVisionResidentLLM()
+    wr = run_discord_wake(
+        {"wake_id": "w_dv_1", "reason": "direct", "channel_id": CH_LIVING, "guild_id": GUILD, "context": [msg]},
+        cfg=cfg,
+        house_filter=hf,
+        rest_client=None,
+        metadata_log=dlog,
+        client=llm,
+        fetch_attachment_bytes_fn=lambda _a: {"ok": True, "data": img_bytes, "url_host": "cdn.discordapp.com"},
+        models_cfg=_models_cfg(),
+        entity_slug="azoth",
+        now_ts=now.timestamp(),
+        **d,
+    )
+    assert wr.outcome == "completion_silence"
+    # Exactly 2 rounds total — ZERO separate helper LLM call!
+    assert len(captured_rounds) == 2
+    # Metadata log records vision_mode="direct" and zero raw bytes/base64.
+    rows = dlog.tail(10)
+    assert any(r.get("event") == "discord_attachment_view" and r.get("vision_mode") == "direct" and r.get("outcome") == "ok" for r in rows)
+
+    # Next wake with the same message still in rolling history does NOT auto-load pixels!
+    class _NextWakeLLM:
+        def complete(self, tier: ModelTierConfig, **kwargs: Any) -> CompletionResult:
+            assert all(not m.get("images") for m in kwargs["messages"])
+            return CompletionResult(
+                content="",
+                tool_calls=(ToolCall("s2", "discord_silence", {"kind": "completion_silence"}),),
+                chip_id="cheap",
+                model="deepseek-flash",
+                endpoint="https://example.invalid/chat/completions",
+                prompt_tokens=200,
+                completion_tokens=20,
+                finish_reason="tool_calls",
+            )
+
+    wr2 = run_discord_wake(
+        {"wake_id": "w_dv_2", "reason": "ambient", "channel_id": CH_LIVING, "guild_id": GUILD, "context": [msg]},
+        cfg=cfg,
+        house_filter=hf,
+        rest_client=None,
+        metadata_log=dlog,
+        client=_NextWakeLLM(),
+        models_cfg=_models_cfg(),
+        entity_slug="azoth",
+        now_ts=now.timestamp() + 30.0,
+        **d,
+    )
+    assert wr2.outcome == "completion_silence"
