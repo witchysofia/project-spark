@@ -987,3 +987,58 @@ def test_in_memory_ttl_query_embedding_cache_reuses_vector_across_scope_changes(
     assert r2["status"]["embed_cache_hit"] is True
     assert call_count == 1
 
+
+def test_status_reports_nrem_consolidation_state_plainly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clear_query_embedding_cache()
+    monkeypatch.setenv("GEMINI_API_KEY", "test-fake-embed-key")
+    vdb = tmp_path / "vectors.sqlite"
+    open_vectors_db(vdb).close()
+    cfg = _make_comp_cfg(associative_recall_mode="active")
+
+    # 1. Dream module disabled in pulse.json -> 0 runs plainly reported as expected_disabled_in_pulse_config.
+    pulse_off = tmp_path / "pulse_off.json"
+    pulse_off.write_text(json.dumps({"modules": {"dream": {"enabled": False}}}), encoding="utf-8")
+    st_off = get_associative_memory_status(
+        speaker=_primary(),
+        companion_cfg=cfg,
+        pulse_cfg_path=pulse_off,
+        models_cfg=_make_models_cfg(),
+        vectors_db_path=vdb,
+        stats_dir=tmp_path / "stats",
+        logs_dir=tmp_path / "logs",
+    )
+    assert st_off["nrem_consolidation"]["state"] == "disabled_in_pulse"
+    assert st_off["nrem_consolidation"]["reason"] == "expected_disabled_in_pulse_config"
+    assert st_off["nrem_consolidation"]["pulse_dream_enabled"] is False
+    assert st_off["nrem_consolidation"]["runs_completed"] == 0
+
+    # 2. Dream module enabled with 0 runs -> plainly reported as enabled_not_yet_run.
+    pulse_on = tmp_path / "pulse_on.json"
+    pulse_on.write_text(json.dumps({"modules": {"dream": {"enabled": True}}}), encoding="utf-8")
+    st_on = get_associative_memory_status(
+        speaker=_primary(),
+        companion_cfg=cfg,
+        pulse_cfg_path=pulse_on,
+        models_cfg=_make_models_cfg(),
+        vectors_db_path=vdb,
+        stats_dir=tmp_path / "stats",
+        logs_dir=tmp_path / "logs",
+    )
+    assert st_on["nrem_consolidation"]["state"] == "enabled_not_yet_run"
+    assert st_on["nrem_consolidation"]["pulse_dream_enabled"] is True
+
+    # 3. Guest speaker receives None (no internal pulse/consolidation leak).
+    st_guest = get_associative_memory_status(
+        speaker=_guest("sasha"),
+        companion_cfg=cfg,
+        pulse_cfg_path=pulse_off,
+        models_cfg=_make_models_cfg(),
+        vectors_db_path=vdb,
+        stats_dir=tmp_path / "stats",
+        logs_dir=tmp_path / "logs",
+    )
+    assert st_guest["nrem_consolidation"] is None
+
+

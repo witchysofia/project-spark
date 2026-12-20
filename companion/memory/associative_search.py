@@ -673,12 +673,108 @@ def _append_search_audit(
         pass
 
 
+def _inspect_nrem_consolidation_readonly(
+    *,
+    speaker: SpeakerIdentity,
+    companion_cfg_path: str | Path | None = None,
+    pulse_cfg_path: str | Path | None = None,
+    vectors_db_path: str | Path | None = None,
+) -> dict[str, Any] | None:
+    """Plainly report whether 0 NREM runs is expected (`disabled_in_pulse`) or a stoppage/awaiting run.
+
+    Strictly read-only (`PRAGMA query_only = ON`); returns `None` for non-primary speakers.
+    """
+    if not speaker.is_primary:
+        return None
+
+    dream_enabled: bool | None = None
+    pulse_source = "unknown"
+    candidates: list[tuple[str, Path]] = []
+    if pulse_cfg_path is not None:
+        candidates.append(("live_entity_config", Path(pulse_cfg_path)))
+    elif companion_cfg_path is not None:
+        candidates.append(("live_entity_config", Path(companion_cfg_path).parent / "pulse.json"))
+    else:
+        from companion.config import get_base_dir, get_config_dir
+
+        candidates.append(("live_entity_config", get_config_dir() / "pulse.json"))
+        candidates.append(("shared_config", get_base_dir() / "config" / "pulse.json"))
+        candidates.append(("example_template", get_base_dir() / "config" / "pulse.example.json"))
+
+    for src_label, cand_path in candidates:
+        if not cand_path.is_file():
+            continue
+        try:
+            raw_p = json.loads(cand_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        mods = raw_p.get("modules") if isinstance(raw_p, dict) else None
+        dream_mod = mods.get("dream") if isinstance(mods, dict) else None
+        if isinstance(dream_mod, dict) and "enabled" in dream_mod:
+            dream_enabled = bool(dream_mod.get("enabled"))
+            pulse_source = src_label
+            break
+
+    runs_completed = 0
+    runs_failed = 0
+    last_run_utc = ""
+    vpath = resolve_vectors_db_path(vectors_db_path)
+    if vpath.is_file():
+        con = None
+        try:
+            con = open_vectors_db_query_only(vpath)
+            rows = con.execute(
+                "SELECT status, COUNT(*), MAX(COALESCE(finished_at_utc, started_at_utc, '')) "
+                "FROM consolidation_runs GROUP BY status"
+            ).fetchall()
+            for st_val, cnt_val, ts_val in rows:
+                s_low = str(st_val or "").strip().lower()
+                if s_low == "completed":
+                    runs_completed += int(cnt_val or 0)
+                elif s_low in ("failed", "error"):
+                    runs_failed += int(cnt_val or 0)
+                if ts_val and str(ts_val) > last_run_utc:
+                    last_run_utc = str(ts_val)
+        except Exception:
+            pass
+        finally:
+            if con is not None:
+                con.close()
+
+    if dream_enabled is False:
+        state = "disabled_in_pulse"
+        reason = "expected_disabled_in_pulse_config"
+    elif runs_completed > 0:
+        state = "active"
+        reason = "running_normally"
+    elif runs_failed > 0:
+        state = "error"
+        reason = "runs_failed_none_completed"
+    elif dream_enabled is True:
+        state = "enabled_not_yet_run"
+        reason = "enabled_awaiting_first_quiet_window"
+    else:
+        state = "unknown"
+        reason = "pulse_config_unavailable"
+
+    return {
+        "state": state,
+        "reason": reason,
+        "pulse_dream_enabled": dream_enabled,
+        "pulse_config_provenance": pulse_source,
+        "runs_completed": runs_completed,
+        "runs_failed": runs_failed,
+        "last_run_utc": last_run_utc,
+    }
+
+
 def get_associative_memory_status(
     *,
     speaker: SpeakerIdentity,
     companion_cfg: CompanionSettings | None = None,
     companion_cfg_path: str | Path | None = None,
     shared_cfg_path: str | Path | None = None,
+    pulse_cfg_path: str | Path | None = None,
     models_cfg: ModelsConfig | None = None,
     embedding_client: EmbeddingClient | None = None,
     vectors_db_path: str | Path | None = None,
@@ -766,6 +862,12 @@ def get_associative_memory_status(
     last_pre_turn = _read_last_pre_turn_recall_summary(
         stats_dir=stats_dir, recall_mode=mode, speaker=speaker
     )
+    nrem_status = _inspect_nrem_consolidation_readonly(
+        speaker=speaker,
+        companion_cfg_path=companion_cfg_path,
+        pulse_cfg_path=pulse_cfg_path,
+        vectors_db_path=vectors_db_path,
+    )
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
     result: dict[str, Any] = {
@@ -826,6 +928,7 @@ def get_associative_memory_status(
             "adaptive_gating": bool(getattr(cfg, "associative_adaptive_gating", True)),
         },
         "last_pre_turn_recall": last_pre_turn,
+        "nrem_consolidation": nrem_status,
         "notes": {
             "read_only": True,
             "diary_indexed": False,
