@@ -161,6 +161,15 @@ class CompanionSettings:
     associative_cold_min_cosine: float = 0.78
     associative_warm_turns: int = 6
     associative_dim_turns: int = 20
+    associative_deliberate_search_enabled: bool = False
+    associative_status_enabled: bool = True
+    associative_search_max_limit: int = 12
+    associative_search_default_limit: int = 8
+    associative_search_min_cosine_floor: float = 0.55
+    associative_search_include_lexical_default: bool = False
+    associative_log_raw_query: bool = False
+    people_memory_lookup_enabled: bool = False
+    people_memory_proposals_enabled: bool = True
     shadow_claim_anchor_trial: bool = False
     guest_readable_human_profile: bool = False
     typewriter_enabled: bool = True
@@ -397,7 +406,8 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
     ):
         raise ConfigError("companion.json 'max_cue_autoload' must be a non-negative integer")
 
-    assoc_mode_raw = raw.get("associative_recall_mode", "shadow")
+    env_assoc_mode = os.environ.get("COMPANION_ASSOCIATIVE_RECALL_MODE", "").strip().lower()
+    assoc_mode_raw = env_assoc_mode if env_assoc_mode else raw.get("associative_recall_mode", "shadow")
     if (
         not isinstance(assoc_mode_raw, str)
         or assoc_mode_raw.strip().lower() not in VALID_ASSOCIATIVE_MODES
@@ -462,6 +472,66 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         raise ConfigError(
             "companion.json 'associative_dim_turns' must be an integer >= associative_warm_turns"
         )
+
+    env_delib = os.environ.get("COMPANION_ASSOCIATIVE_DELIBERATE_SEARCH_ENABLED", "").strip().lower()
+    if env_delib in ("1", "true", "yes", "on"):
+        assoc_deliberate_search = True
+    elif env_delib in ("0", "false", "no", "off"):
+        assoc_deliberate_search = False
+    else:
+        assoc_deliberate_search = raw.get("associative_deliberate_search_enabled", False)
+    if not isinstance(assoc_deliberate_search, bool):
+        raise ConfigError("companion.json 'associative_deliberate_search_enabled' must be a boolean")
+
+    assoc_status_enabled = raw.get("associative_status_enabled", True)
+    if not isinstance(assoc_status_enabled, bool):
+        raise ConfigError("companion.json 'associative_status_enabled' must be a boolean")
+
+    assoc_search_max_limit = raw.get("associative_search_max_limit", 12)
+    if (
+        not isinstance(assoc_search_max_limit, int)
+        or isinstance(assoc_search_max_limit, bool)
+        or not (1 <= assoc_search_max_limit <= 50)
+    ):
+        raise ConfigError("companion.json 'associative_search_max_limit' must be an integer in [1, 50]")
+
+    assoc_search_default_limit = raw.get("associative_search_default_limit", 8)
+    if (
+        not isinstance(assoc_search_default_limit, int)
+        or isinstance(assoc_search_default_limit, bool)
+        or not (1 <= assoc_search_default_limit <= assoc_search_max_limit)
+    ):
+        raise ConfigError(
+            "companion.json 'associative_search_default_limit' must be an integer in [1, associative_search_max_limit]"
+        )
+
+    assoc_search_floor = raw.get("associative_search_min_cosine_floor", 0.55)
+    if (
+        not isinstance(assoc_search_floor, (int, float))
+        or isinstance(assoc_search_floor, bool)
+        or not (0.0 <= float(assoc_search_floor) <= 1.0)
+    ):
+        raise ConfigError(
+            "companion.json 'associative_search_min_cosine_floor' must be a float in [0.0, 1.0]"
+        )
+
+    assoc_search_inc_lex = raw.get("associative_search_include_lexical_default", False)
+    if not isinstance(assoc_search_inc_lex, bool):
+        raise ConfigError(
+            "companion.json 'associative_search_include_lexical_default' must be a boolean"
+        )
+
+    assoc_log_raw_q = raw.get("associative_log_raw_query", False)
+    if not isinstance(assoc_log_raw_q, bool):
+        raise ConfigError("companion.json 'associative_log_raw_query' must be a boolean")
+
+    people_lookup_enabled = raw.get("people_memory_lookup_enabled", False)
+    if not isinstance(people_lookup_enabled, bool):
+        raise ConfigError("companion.json 'people_memory_lookup_enabled' must be a boolean")
+
+    people_proposals_enabled = raw.get("people_memory_proposals_enabled", True)
+    if not isinstance(people_proposals_enabled, bool):
+        raise ConfigError("companion.json 'people_memory_proposals_enabled' must be a boolean")
 
     cue_semantic_enabled = raw.get("cue_semantic_enabled", True)
     if not isinstance(cue_semantic_enabled, bool):
@@ -705,6 +775,15 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         associative_cold_min_cosine=float(assoc_cold_min_cos),
         associative_warm_turns=assoc_warm_turns,
         associative_dim_turns=assoc_dim_turns,
+        associative_deliberate_search_enabled=assoc_deliberate_search,
+        associative_status_enabled=assoc_status_enabled,
+        associative_search_max_limit=assoc_search_max_limit,
+        associative_search_default_limit=assoc_search_default_limit,
+        associative_search_min_cosine_floor=float(assoc_search_floor),
+        associative_search_include_lexical_default=assoc_search_inc_lex,
+        associative_log_raw_query=assoc_log_raw_q,
+        people_memory_lookup_enabled=people_lookup_enabled,
+        people_memory_proposals_enabled=people_proposals_enabled,
         shadow_claim_anchor_trial=shadow_claim_anchor_trial,
         guest_readable_human_profile=guest_readable_human,
         typewriter_enabled=typewriter_enabled,
@@ -737,6 +816,97 @@ def load_companion_config(cfg_path: str | Path | None = None) -> CompanionSettin
         theme=theme,
         message_portrait_crop=message_portrait_crop,
     )
+
+
+_ASSOCIATIVE_PROVENANCE_KEYS: tuple[str, ...] = (
+    "associative_recall_mode",
+    "associative_deliberate_search_enabled",
+    "associative_status_enabled",
+    "associative_min_cosine",
+    "associative_cold_min_cosine",
+    "associative_search_min_cosine_floor",
+    "associative_search_max_limit",
+    "associative_search_default_limit",
+    "associative_search_include_lexical_default",
+    "people_memory_lookup_enabled",
+    "people_memory_proposals_enabled",
+)
+
+_ASSOCIATIVE_ENV_MAP: dict[str, str] = {
+    "associative_recall_mode": "COMPANION_ASSOCIATIVE_RECALL_MODE",
+    "associative_deliberate_search_enabled": "COMPANION_ASSOCIATIVE_DELIBERATE_SEARCH_ENABLED",
+}
+
+
+def resolve_associative_config_provenance(
+    *,
+    cfg_path: str | Path | None = None,
+    shared_cfg_path: str | Path | None = None,
+) -> dict[str, str]:
+    """Return secret-free, path-free provenance labels for associative memory config keys.
+
+    Labels: `"environment"` | `"live_entity_config"` | `"shared_config"` | `"example_template"` | `"code_default"`.
+    """
+    entity_path: Path | None = None
+    if cfg_path is not None:
+        entity_path = Path(cfg_path)
+    else:
+        cand = get_config_dir() / "companion.json"
+        if cand.is_file():
+            entity_path = cand
+
+    shared_path: Path | None = None
+    if shared_cfg_path is not None:
+        shared_path = Path(shared_cfg_path)
+    else:
+        root_cand = get_base_dir() / "config" / "companion.json"
+        if root_cand.is_file() and (entity_path is None or root_cand.resolve() != entity_path.resolve()):
+            shared_path = root_cand
+
+    def _safe_load(p: Path | None) -> dict[str, Any]:
+        if p is None or not p.is_file():
+            return {}
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    entity_raw = _safe_load(entity_path)
+    shared_raw = _safe_load(shared_path)
+
+    # Distinguish whether `entity_path` is an entity-specific file vs a shared root file or example template.
+    is_example = bool(entity_path is not None and entity_path.name.endswith(".example.json"))
+    is_shared_only = False
+    if entity_path is not None and not is_example:
+        try:
+            r_ent = entity_path.resolve()
+            r_root = (get_base_dir() / "config" / "companion.json").resolve()
+            is_shared_only = r_ent == r_root and not (
+                r_ent.parent.name == "config"
+                and len(r_ent.parents) >= 3
+                and r_ent.parents[2].name == "entities"
+            )
+        except OSError:
+            pass
+
+    out: dict[str, str] = {}
+    for key in _ASSOCIATIVE_PROVENANCE_KEYS:
+        env_name = _ASSOCIATIVE_ENV_MAP.get(key, "")
+        if env_name and os.environ.get(env_name, "").strip():
+            out[key] = "environment"
+        elif key in entity_raw:
+            if is_example:
+                out[key] = "example_template"
+            elif is_shared_only:
+                out[key] = "shared_config"
+            else:
+                out[key] = "live_entity_config"
+        elif key in shared_raw:
+            out[key] = "shared_config"
+        else:
+            out[key] = "code_default"
+    return out
 
 
 def save_companion_config_updates(

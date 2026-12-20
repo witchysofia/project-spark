@@ -296,6 +296,33 @@ def open_vectors_db(
     return con
 
 
+def open_vectors_db_query_only(path: str | Path | None = None) -> sqlite3.Connection:
+    """Open an existing `memory_vectors.sqlite` strictly read-only via `PRAGMA query_only=ON`.
+
+    Safer than URI `?mode=ro` on live Windows WAL databases (avoids `-shm` open races)
+    while enforcing kernel-level read-only protection so any write raises `OperationalError`.
+    """
+    resolved = resolve_vectors_db_path(path)
+    if not resolved.is_file():
+        raise FileNotFoundError(f"vectors database does not exist for read-only open: {resolved}")
+    con = sqlite3.connect(str(resolved), isolation_level=None, timeout=30.0)
+    con.row_factory = sqlite3.Row
+    try:
+        con.execute("PRAGMA busy_timeout=5000")
+        con.execute("PRAGMA query_only=ON")
+        present = _present_user_tables(con)
+        extra = present - VECTORS_EXPECTED_TABLES
+        missing = VECTORS_EXPECTED_TABLES - present
+        if extra or missing:
+            raise SchemaError(
+                f"schema mismatch in read-only {resolved.name}: extra={sorted(extra)} missing={sorted(missing)}"
+            )
+    except Exception:
+        con.close()
+        raise
+    return con
+
+
 # ---------------------------------------------------------------------------
 # Pure-Python IEEE-754 float32 vector packing & unit cosine math
 # ---------------------------------------------------------------------------
