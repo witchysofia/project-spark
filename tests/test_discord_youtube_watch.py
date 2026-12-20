@@ -239,3 +239,129 @@ def test_youtube_watch_whitelist_kill_switch_and_free_key_only(
     pkt = build_resident_inspection_packet(resident_slug="azoth", resident_name="Azoth", cfg=cfg, format_discord_adopted=True)
     assert "youtube_watch_enabled" in pkt
     assert "GEMINI_API_KEY_FREE" in pkt
+
+
+def test_youtube_watch_free_to_paid_escalation_only_on_429(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    d = _dirs(tmp_path)
+    cfg = DiscordDoorwayConfig(
+        enabled=True,
+        chip="cheap",
+        allow_premium_chip=False,
+        bot_user_id=AZOTH,
+        display_name="Azoth",
+        guild_whitelist_ids=(GUILD,),
+        channel_whitelist_ids=(CH_LIVING,),
+        sofia_user_ids=(SOFIA,),
+        resident_bot_user_ids=(AZOTH,),
+        channel_policies={
+            CH_LIVING: ChannelPolicy(
+                channel_id=CH_LIVING,
+                kind="family",
+                author_mode="allowlist",
+                author_allowlist_ids=(SOFIA, AZOTH),
+                youtube_watch_enabled=True,
+                youtube_watch_allow_paid_fallback=True,
+            ),
+        },
+        youtube_watch_enabled=False,
+        youtube_watch_allow_paid_fallback=False,
+    )
+    monkeypatch.setenv("GEMINI_API_KEY_FREE", "fake-free")
+    monkeypatch.setenv("GEMINI_API_KEY_PAID", "fake-paid")
+    dlog = DoorwayMetadataLog(d["discord_dir"] / "doorway.jsonl")
+    now = dt.datetime(2026, 12, 20, 16, 30, 0, tzinfo=dt.timezone.utc)
+
+    class _QuotaErr(RuntimeError):
+        status_code = 429
+
+    calls: list[str] = []
+
+    class _EscalateLLM:
+        def complete(self, tier: ModelTierConfig, **kwargs: Any) -> CompletionResult:
+            calls.append(tier.api_key_env)
+            if len(calls) == 1:
+                return CompletionResult(
+                    content="",
+                    tool_calls=(ToolCall("y1", "watch_youtube", {"url": YT_URL}),),
+                    chip_id=tier.chip_id,
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=100,
+                    completion_tokens=20,
+                    finish_reason="tool_calls",
+                )
+            if tier.api_key_env == "GEMINI_API_KEY_FREE":
+                raise _QuotaErr("RESOURCE_EXHAUSTED: free quota exceeded")
+            assert tier.api_key_env == "GEMINI_API_KEY_PAID"
+            return CompletionResult(
+                content="",
+                tool_calls=(ToolCall("s1", "discord_silence", {"kind": "completion_silence"}),),
+                chip_id=tier.chip_id,
+                model=tier.model,
+                endpoint=tier.endpoint,
+                prompt_tokens=450,
+                completion_tokens=25,
+                finish_reason="tool_calls",
+            )
+
+    wr_ok = run_discord_wake(
+        {"wake_id": "w_esc_ok", "reason": "direct", "channel_id": CH_LIVING, "guild_id": GUILD, "context": []},
+        cfg=cfg,
+        house_filter=HouseFilter(cfg),
+        rest_client=None,
+        metadata_log=dlog,
+        client=_EscalateLLM(),
+        models_cfg=_models_cfg(),
+        entity_slug="azoth",
+        now_ts=now.timestamp(),
+        **d,
+    )
+    assert wr_ok.outcome == "completion_silence"
+    assert calls == ["DUMMY", "GEMINI_API_KEY_FREE", "GEMINI_API_KEY_PAID"]
+    assert any(
+        r.get("event") == "discord_youtube_watch_escalation"
+        and r.get("from_tier") == "free"
+        and r.get("to_tier") == "paid"
+        and r.get("reason") == "quota_429"
+        for r in dlog.tail(20)
+    )
+
+    # Non-quota error (e.g. 400) MUST NOT escalate to GEMINI_API_KEY_PAID!
+    non_quota_calls: list[str] = []
+
+    class _BadUrlErr(RuntimeError):
+        status_code = 400
+
+    class _NoEscalateLLM:
+        def complete(self, tier: ModelTierConfig, **kwargs: Any) -> CompletionResult:
+            non_quota_calls.append(tier.api_key_env)
+            if len(non_quota_calls) == 1:
+                return CompletionResult(
+                    content="",
+                    tool_calls=(ToolCall("y2", "watch_youtube", {"url": YT_URL}),),
+                    chip_id=tier.chip_id,
+                    model=tier.model,
+                    endpoint=tier.endpoint,
+                    prompt_tokens=100,
+                    completion_tokens=20,
+                    finish_reason="tool_calls",
+                )
+            raise _BadUrlErr("400 Invalid video")
+
+    wr_fail = run_discord_wake(
+        {"wake_id": "w_esc_no", "reason": "direct", "channel_id": CH_LIVING, "guild_id": GUILD, "context": []},
+        cfg=cfg,
+        house_filter=HouseFilter(cfg),
+        rest_client=None,
+        metadata_log=dlog,
+        client=_NoEscalateLLM(),
+        models_cfg=_models_cfg(),
+        entity_slug="azoth",
+        now_ts=now.timestamp() + 10.0,
+        **d,
+    )
+    assert wr_fail.outcome == "system_silence"
+    assert non_quota_calls == ["DUMMY", "GEMINI_API_KEY_FREE"]
+    assert "GEMINI_API_KEY_PAID" not in non_quota_calls
