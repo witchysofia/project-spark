@@ -124,7 +124,29 @@ class PulseExitReason(str, Enum):
     EMPTY_SCHEDULED_QUEUE = "empty_scheduled_queue"
     CONTRACT_DENIED = "contract_denied"
     SILENCE_CHOSEN = "silence_chosen"
+    UNMAPPED_REASON = "unmapped_reason"
     ERROR = "error"
+
+
+# Single canonical truth for whether each typed exit reason carries a `due_but_not_fired` row.
+# Every table (`_STATUS_TO_TYPED_EXIT`, `_run_reach_out_pulse_module`, `scheduled_reachout_handled`,
+# `_resolve_typed_pulse_exit_reason`) reads from this one dict — zero divergence on COOLDOWN or any reason.
+_CANONICAL_HAS_DUE_ROW: dict[PulseExitReason, bool] = {
+    PulseExitReason.FIRED: False,
+    PulseExitReason.EMPTY: False,
+    PulseExitReason.NOT_DUE: False,
+    PulseExitReason.DELIBERATE_PAUSE: False,
+    PulseExitReason.BUSY_LOCK: True,
+    PulseExitReason.COOLDOWN: True,
+    PulseExitReason.BUDGET: True,
+    PulseExitReason.SWITCHED_OFF: True,
+    PulseExitReason.NO_ELIGIBLE_KNOCK_MATERIAL: False,
+    PulseExitReason.EMPTY_SCHEDULED_QUEUE: False,
+    PulseExitReason.CONTRACT_DENIED: False,
+    PulseExitReason.SILENCE_CHOSEN: False,
+    PulseExitReason.UNMAPPED_REASON: False,
+    PulseExitReason.ERROR: False,
+}
 
 
 _REACHOUT_REASON_TO_EXIT: dict[str, PulseExitReason] = {
@@ -146,19 +168,67 @@ _REACHOUT_REASON_TO_EXIT: dict[str, PulseExitReason] = {
 }
 
 _STATUS_TO_TYPED_EXIT: dict[str, tuple[PulseExitReason, bool, bool]] = {
-    # status -> (exit_reason, has_due_row, is_due)
-    "disabled": (PulseExitReason.DELIBERATE_PAUSE, False, False),
-    "yielded_busy": (PulseExitReason.BUSY_LOCK, True, True),
-    "suppressed_backoff": (PulseExitReason.COOLDOWN, True, True),
-    "budget_exhausted": (PulseExitReason.BUDGET, True, True),
-    "switched_off": (PulseExitReason.SWITCHED_OFF, True, True),
-    "too_soon": (PulseExitReason.NOT_DUE, False, True),
-    "waiting_for_quiet_window": (PulseExitReason.NOT_DUE, False, True),
-    "outside_active_hours": (PulseExitReason.NOT_DUE, False, True),
-    "paused_host_idle": (PulseExitReason.DELIBERATE_PAUSE, False, True),
-    "paused_presence_override": (PulseExitReason.DELIBERATE_PAUSE, False, True),
-    "deferred_active_conversation": (PulseExitReason.COOLDOWN, False, True),
-    "error": (PulseExitReason.ERROR, False, True),
+    # status -> (exit_reason, canonical has_due_row, is_due)
+    "disabled": (
+        PulseExitReason.DELIBERATE_PAUSE,
+        _CANONICAL_HAS_DUE_ROW[PulseExitReason.DELIBERATE_PAUSE],
+        False,
+    ),
+    "yielded_busy": (
+        PulseExitReason.BUSY_LOCK,
+        _CANONICAL_HAS_DUE_ROW[PulseExitReason.BUSY_LOCK],
+        True,
+    ),
+    "suppressed_backoff": (
+        PulseExitReason.COOLDOWN,
+        _CANONICAL_HAS_DUE_ROW[PulseExitReason.COOLDOWN],
+        True,
+    ),
+    "budget_exhausted": (
+        PulseExitReason.BUDGET,
+        _CANONICAL_HAS_DUE_ROW[PulseExitReason.BUDGET],
+        True,
+    ),
+    "switched_off": (
+        PulseExitReason.SWITCHED_OFF,
+        _CANONICAL_HAS_DUE_ROW[PulseExitReason.SWITCHED_OFF],
+        True,
+    ),
+    "too_soon": (
+        PulseExitReason.NOT_DUE,
+        _CANONICAL_HAS_DUE_ROW[PulseExitReason.NOT_DUE],
+        True,
+    ),
+    "waiting_for_quiet_window": (
+        PulseExitReason.NOT_DUE,
+        _CANONICAL_HAS_DUE_ROW[PulseExitReason.NOT_DUE],
+        True,
+    ),
+    "outside_active_hours": (
+        PulseExitReason.NOT_DUE,
+        _CANONICAL_HAS_DUE_ROW[PulseExitReason.NOT_DUE],
+        True,
+    ),
+    "paused_host_idle": (
+        PulseExitReason.DELIBERATE_PAUSE,
+        _CANONICAL_HAS_DUE_ROW[PulseExitReason.DELIBERATE_PAUSE],
+        True,
+    ),
+    "paused_presence_override": (
+        PulseExitReason.DELIBERATE_PAUSE,
+        _CANONICAL_HAS_DUE_ROW[PulseExitReason.DELIBERATE_PAUSE],
+        True,
+    ),
+    "deferred_active_conversation": (
+        PulseExitReason.COOLDOWN,
+        _CANONICAL_HAS_DUE_ROW[PulseExitReason.COOLDOWN],
+        True,
+    ),
+    "error": (
+        PulseExitReason.ERROR,
+        _CANONICAL_HAS_DUE_ROW[PulseExitReason.ERROR],
+        True,
+    ),
 }
 
 
@@ -286,13 +356,8 @@ def _resolve_typed_pulse_exit_reason(
         typed_reason = None
 
     if typed_reason is not None:
-        default_row = typed_reason in (
-            PulseExitReason.BUSY_LOCK,
-            PulseExitReason.COOLDOWN,
-            PulseExitReason.BUDGET,
-            PulseExitReason.SWITCHED_OFF,
-        )
-        has_row = bool(meta["has_due_row"]) if "has_due_row" in meta else default_row
+        canonical_row = _CANONICAL_HAS_DUE_ROW.get(typed_reason, False)
+        has_row = bool(meta["has_due_row"]) if "has_due_row" in meta else canonical_row
         is_due = bool(meta["is_due"]) if "is_due" in meta else (status != "disabled")
         return typed_reason, has_row, is_due
 
@@ -304,7 +369,7 @@ def _resolve_typed_pulse_exit_reason(
         return PulseExitReason.EMPTY, False, True
     if status == "executed":
         if module_name == "reach_out":
-            return PulseExitReason.NO_ELIGIBLE_KNOCK_MATERIAL, False, True
+            return PulseExitReason.UNMAPPED_REASON, False, True
         return PulseExitReason.SILENCE_CHOSEN, False, True
     return PulseExitReason.ERROR, False, True
 
@@ -1416,14 +1481,17 @@ def _run_reach_out_pulse_module(
         return "error", err_summary, True
 
     typed_exit = _REACHOUT_REASON_TO_EXIT.get(str(res.reason or ""))
-    if isinstance(outcome_meta, dict) and typed_exit is not None:
-        outcome_meta["exit_reason"] = typed_exit.value
-        outcome_meta["has_due_row"] = typed_exit in (
-            PulseExitReason.BUSY_LOCK,
-            PulseExitReason.BUDGET,
-            PulseExitReason.SWITCHED_OFF,
-        )
-        outcome_meta["is_due"] = res.reason != "disabled"
+    if isinstance(outcome_meta, dict):
+        if typed_exit is not None:
+            outcome_meta["exit_reason"] = typed_exit.value
+            outcome_meta["has_due_row"] = _CANONICAL_HAS_DUE_ROW[typed_exit]
+            outcome_meta["is_due"] = res.reason != "disabled"
+        elif res.reason != "reached_out" and res.llm_calls == 0:
+            # Unmapped non-LLM reach_out reason MUST surface typed UNMAPPED_REASON, never silent NO_ELIGIBLE_KNOCK_MATERIAL!
+            outcome_meta["exit_reason"] = PulseExitReason.UNMAPPED_REASON.value
+            outcome_meta["has_due_row"] = _CANONICAL_HAS_DUE_ROW[PulseExitReason.UNMAPPED_REASON]
+            outcome_meta["unmapped_reason"] = str(res.reason or "")
+            outcome_meta["is_due"] = True
 
     if res.reason in ("switched_off", "budget_exhausted"):
         if res.reason == "budget_exhausted" and isinstance(outcome_meta, dict):
@@ -1437,6 +1505,17 @@ def _run_reach_out_pulse_module(
             )
         return res.reason, res.skip_reason or f"reach_out {res.reason}", False
     if res.reason == "deferred_active_conversation":
+        try:
+            record_due_but_not_fired(
+                "reach_out",
+                reason="cooldown",
+                recheck_condition="active_conversation_gap_30m",
+                stats_dir=stats_dir,
+                logs_dir=logs_dir,
+                now_utc=now_fn(),
+            )
+        except Exception:
+            pass
         return "deferred_active_conversation", res.skip_reason or "active conversation guard", False
     if res.reason in ("paused_host_idle", "paused_presence_override"):
         return res.reason, res.skip_reason or "host paused reach-out", False
@@ -1776,9 +1855,8 @@ def run_pulse_tick(
 
     # Canonical scheduled_knocks.json path matching runtime inventory builder & load_scheduled_knocks.
     effective_knocks_path: Path = resolve_scheduled_knocks_path(
-        knocks_path
-        if knocks_path is not None
-        else (base_data_dir / "scheduled_knocks.json" if base_data_dir is not None else None)
+        knocks_path,
+        base_data_dir=base_data_dir,
     )
 
     # Snapshot cumulative denied-tick counters BEFORE this tick (including scheduled reach_out!)
@@ -1969,6 +2047,15 @@ def run_pulse_tick(
                                 logs_dir=pulse_logs_dir,
                                 now_utc=now_dt,
                             )
+                            record_due_but_not_fired(
+                                "reach_out",
+                                reason="cooldown",
+                                due_at_utc=knock_due_dt,
+                                recheck_condition="active_conversation_gap_30m",
+                                stats_dir=pulse_stats_dir,
+                                logs_dir=pulse_logs_dir,
+                                now_utc=now_dt,
+                            )
                         except Exception:
                             pass
                         tick_per_loop["reach_out"] = {
@@ -1976,7 +2063,7 @@ def run_pulse_tick(
                             "due": True,
                             "fired": False,
                             "exit_reason": PulseExitReason.COOLDOWN.value,
-                            "has_due_row": False,
+                            "has_due_row": _CANONICAL_HAS_DUE_ROW[PulseExitReason.COOLDOWN],
                             "scheduled_knock_path": True,
                             **({"recheck_evaluation": ro_recheck_eval} if ro_recheck_eval else {}),
                         }
@@ -2162,16 +2249,32 @@ def run_pulse_tick(
                             if s_fired
                             else _REACHOUT_REASON_TO_EXIT.get(
                                 str(s_res.reason or ""),
-                                PulseExitReason.NO_ELIGIBLE_KNOCK_MATERIAL,
+                                PulseExitReason.UNMAPPED_REASON,
                             )
                         )
+                        if not s_fired and s_typed == PulseExitReason.UNMAPPED_REASON:
+                            try:
+                                record_preflight_skip(
+                                    "reach_out",
+                                    reason=PulseExitReason.UNMAPPED_REASON.value,
+                                    stats_dir=pulse_stats_dir,
+                                    logs_dir=pulse_logs_dir,
+                                    now_utc=now_dt,
+                                )
+                            except Exception:
+                                pass
                         tick_per_loop["reach_out"] = {
                             "status": "executed",
                             "due": True,
                             "fired": s_fired,
                             "exit_reason": s_typed.value,
-                            "has_due_row": False,
+                            "has_due_row": _CANONICAL_HAS_DUE_ROW[s_typed],
                             "scheduled_knock_path": True,
+                            **(
+                                {"unmapped_reason": str(s_res.reason or "")}
+                                if s_typed == PulseExitReason.UNMAPPED_REASON
+                                else {}
+                            ),
                             **({"recheck_evaluation": ro_recheck_eval} if ro_recheck_eval else {}),
                         }
                         results.append(
@@ -2682,6 +2785,11 @@ def run_pulse_tick(
                     "budget_attribution": handler_outcome_meta["budget_attribution"],
                 }
                 if isinstance(handler_outcome_meta.get("budget_attribution"), dict)
+                else {}
+            ),
+            **(
+                {"unmapped_reason": str(handler_outcome_meta["unmapped_reason"])}
+                if handler_outcome_meta.get("unmapped_reason")
                 else {}
             ),
             **({"recheck_evaluation": recheck_eval_record} if recheck_eval_record else {}),

@@ -96,6 +96,7 @@ VALID_SKIP_REASONS: frozenset[str] = frozenset(
         "no_eligible_knock_material",
         "empty_scheduled_queue",
         "contract_denied",
+        "unmapped_reason",
     }
 )
 
