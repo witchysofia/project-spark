@@ -372,6 +372,11 @@ def apply_shelf_proposal(
     backups_dir: str | Path | None = None,
     proposals_dir: str | Path | None = None,
     changelog_path: str | Path | None = None,
+    approvals_dir: str | Path | None = None,
+    approver_username: str = "host",
+    approver_channel: str = "web_host",
+    approver_verified_by: str = "server_session",
+    source_ref: dict[str, Any] | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Host-only action: back up live anchor to `data/backups/shelf/` and write accepted edit."""
@@ -405,22 +410,94 @@ def apply_shelf_proposal(
     ts_iso = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     ts_file = ts_dt.strftime("%Y%m%d_%H%M%SZ")
 
+    from companion.guards.approval_receipts import (
+        abort_approval_receipt,
+        begin_approval_receipt,
+        build_resolved_effective_scope,
+        build_source_ref,
+        commit_approval_receipt,
+        digest_payload,
+        infer_sibling_approvals_dir,
+        render_resident_approval_receipt,
+    )
+    from companion.guards.write_verifier import snapshot_file_sha256_readonly
+
     s_dir = resolve_shelf_dir(shelf_dir)
     live_path = s_dir / fname
-    backup_path_str = ""
-    if live_path.is_file():
-        bdir = resolve_backups_dir(backups_dir) / "shelf" / Path(fname).stem
-        bdir.mkdir(parents=True, exist_ok=True)
-        bpath = bdir / f"{ts_file}_{proposal_id}.md"
-        _atomic_write_text(bpath, live_path.read_text(encoding="utf-8"))
-        backup_path_str = str(bpath)
-
+    eff_approvals = (
+        Path(approvals_dir)
+        if approvals_dir is not None
+        else infer_sibling_approvals_dir(shelf_dir, proposals_dir, backups_dir)
+    )
+    target_rel = f"data/shelf/{fname}"
+    cl_event_id = f"shelf:{Path(fname).stem}:proposal:{proposal_id}"
     written_text = content_to_write.rstrip() + "\n"
-    _atomic_write_text(live_path, written_text)
+    before_sha = snapshot_file_sha256_readonly(live_path) or ""
+    eff_source_ref = (
+        source_ref
+        if isinstance(source_ref, dict)
+        else build_source_ref(ref_type="proposal_id", ref_id=proposal_id)
+    )
+    resolved_scope = build_resolved_effective_scope(
+        surface="shelf_anchor",
+        target_path=target_rel,
+        operation="apply_counter" if use_counter else "apply_proposed",
+        effective_flags={"use_counter": bool(use_counter), "filename": fname},
+        now_utc=ts_dt,
+    )
+    pending_receipt = begin_approval_receipt(
+        op_key=f"shelf_proposal:apply:{proposal_id}",
+        writer_module="companion.memory.shelf_proposals",
+        approver_username=approver_username,
+        approver_channel=approver_channel,
+        approver_verified_by=approver_verified_by,
+        resolved_effective_scope=resolved_scope,
+        payload_sha256=digest_payload(written_text),
+        source_ref=eff_source_ref,
+        record_refs={"proposal_id": proposal_id, "changelog_id": cl_event_id},
+        before_sha256=before_sha,
+        revocable=True,
+        revocable_by="backup_restore",
+        approvals_dir=eff_approvals,
+        now_utc=ts_dt,
+    )
+    receipt_id = str(pending_receipt["receipt_id"])
+    backup_path_str = ""
+    try:
+        if live_path.is_file():
+            bdir = resolve_backups_dir(backups_dir) / "shelf" / Path(fname).stem
+            bdir.mkdir(parents=True, exist_ok=True)
+            bpath = bdir / f"{ts_file}_{proposal_id}.md"
+            _atomic_write_text(bpath, live_path.read_text(encoding="utf-8"))
+            backup_path_str = str(bpath)
+
+        _atomic_write_text(live_path, written_text)
+        committed_receipt = commit_approval_receipt(
+            receipt_id,
+            target_file_path=live_path,
+            backup_path=backup_path_str,
+            changelog_id=cl_event_id,
+            proposal_id=proposal_id,
+            approvals_dir=eff_approvals,
+            now_utc=ts_dt,
+        )
+    except Exception as exc:
+        try:
+            abort_approval_receipt(
+                receipt_id,
+                abort_reason=type(exc).__name__,
+                approvals_dir=eff_approvals,
+                now_utc=ts_dt,
+            )
+        except Exception:
+            pass
+        raise
+
     rec["status"] = "applied"
     rec["applied_at_utc"] = ts_iso
     rec["applied_version"] = "counter" if use_counter else "proposed"
     rec["backup_path"] = backup_path_str
+    rec["approval_receipt_id"] = committed_receipt["receipt_id"]
     _atomic_write_text(path, json.dumps(rec, indent=2, ensure_ascii=False) + "\n")
     try:
         from companion.memory.changelog import record_changelog_event, refresh_shelf_hash
@@ -439,7 +516,7 @@ def apply_shelf_proposal(
         if backup_path_str:
             cl_details.append(f"backup: {Path(backup_path_str).name}")
         record_changelog_event(
-            event_id=f"shelf:{Path(fname).stem}:proposal:{proposal_id}",
+            event_id=cl_event_id,
             source="shelf_update",
             title=f"data/shelf/{fname} updated (Reverse Shelf Proposal applied)",
             details=cl_details,
@@ -452,8 +529,10 @@ def apply_shelf_proposal(
     return {
         "status": "applied",
         "proposal_id": proposal_id,
-        "target_path": f"data/shelf/{fname}",
+        "target_path": target_rel,
         "backup_path": backup_path_str,
+        "approval_receipt_id": committed_receipt["receipt_id"],
+        "approval_receipt": render_resident_approval_receipt(committed_receipt),
     }
 
 

@@ -961,6 +961,10 @@ def approve_people_proposal(
     backups_dir: str | Path | None = None,
     changes_dir: str | Path | None = None,
     stats_dir: str | Path | None = None,
+    approvals_dir: str | Path | None = None,
+    approver_channel: str = "web_host",
+    approver_verified_by: str = "server_session",
+    source_ref: dict[str, Any] | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Approve a pending people proposal, applying non-destructively via `update_person_notes`.
@@ -1021,6 +1025,52 @@ def approve_people_proposal(
     if evidence not in ("TOLD", "READ", "MEASURED"):
         evidence = "TOLD"
 
+    from companion.guards.approval_receipts import (
+        abort_approval_receipt,
+        begin_approval_receipt,
+        build_resolved_effective_scope,
+        build_source_ref,
+        commit_approval_receipt,
+        digest_payload,
+        infer_sibling_approvals_dir,
+        render_resident_approval_receipt,
+    )
+
+    eff_approvals = (
+        Path(approvals_dir)
+        if approvals_dir is not None
+        else infer_sibling_approvals_dir(library_dir, proposals_dir, stats_dir)
+    )
+    target_block_path = f"data/library/people/{slug}.json"
+    eff_source_ref = (
+        source_ref
+        if isinstance(source_ref, dict)
+        else build_source_ref(ref_type="proposal_id", ref_id=proposal_id)
+    )
+    resolved_scope = build_resolved_effective_scope(
+        surface="people_card",
+        target_path=target_block_path,
+        operation="correct_claim" if kind == "correction" else "add_claim",
+        effective_flags={"hallway_indexed": False, "proposal_kind": kind},
+        now_utc=now_dt,
+    )
+    pending_receipt = begin_approval_receipt(
+        op_key=f"people_proposal:approve:{proposal_id}",
+        writer_module="companion.memory.people_lookup",
+        approver_username=str(actor or "host").strip(),
+        approver_channel=approver_channel,
+        approver_verified_by=approver_verified_by,
+        resolved_effective_scope=resolved_scope,
+        payload_sha256=digest_payload(final_text),
+        source_ref=eff_source_ref,
+        record_refs={"proposal_id": proposal_id},
+        revocable=True,
+        revocable_by="revert_change_to_backup",
+        approvals_dir=eff_approvals,
+        now_utc=now_dt,
+    )
+    receipt_id = str(pending_receipt["receipt_id"])
+
     try:
         if kind == "correction":
             applied = update_person_notes(
@@ -1061,6 +1111,15 @@ def approve_people_proposal(
             applied_claim_id = new_cid
     except RuntimeError as exc:
         msg = str(exc)
+        try:
+            abort_approval_receipt(
+                receipt_id,
+                abort_reason=msg[:120],
+                approvals_dir=eff_approvals,
+                now_utc=now_dt,
+            )
+        except Exception:
+            pass
         if msg.startswith("post_write_verification_and_rollback_failed:"):
             return {
                 "ok": False,
@@ -1075,12 +1134,31 @@ def approve_people_proposal(
             }
         raise
     except (PermissionError, ValueError, KeyError) as exc:
+        try:
+            abort_approval_receipt(
+                receipt_id,
+                abort_reason=type(exc).__name__,
+                approvals_dir=eff_approvals,
+                now_utc=now_dt,
+            )
+        except Exception:
+            pass
         return {"ok": False, "error_code": "apply_failed", "error": str(exc)}
 
     verification_receipt = (
         dict(applied["verification_receipt"])
         if isinstance(applied.get("verification_receipt"), dict)
         else None
+    )
+    committed_receipt = commit_approval_receipt(
+        receipt_id,
+        after_sha256=str((verification_receipt or {}).get("observed_sha256") or ""),
+        backup_path=str(applied.get("backup_path") or ""),
+        change_id=str(applied.get("change_id") or ""),
+        proposal_id=proposal_id,
+        revision=int(applied.get("claim_count") or 0),
+        approvals_dir=eff_approvals,
+        now_utc=now_dt,
     )
     rec["status"] = "accepted"
     rec["audit_actor"] = str(actor or "host").strip()
@@ -1090,6 +1168,7 @@ def approve_people_proposal(
         rec["edited_text"] = final_text
     rec["applied_change_id"] = str(applied.get("change_id") or "")
     rec["applied_claim_id"] = applied_claim_id
+    rec["approval_receipt_id"] = committed_receipt["receipt_id"]
     if verification_receipt is not None:
         rec["verification_receipt"] = verification_receipt
     _atomic_write_json(fpath, rec)
@@ -1103,6 +1182,7 @@ def approve_people_proposal(
             "proposal_kind": kind,
             "applied_change_id": rec["applied_change_id"],
             "applied_claim_id": applied_claim_id,
+            "approval_receipt_id": committed_receipt["receipt_id"],
             "actor": rec["audit_actor"],
             "hallway_indexed": False,
             **(
@@ -1124,6 +1204,8 @@ def approve_people_proposal(
         "target_block_id": rec.get("target_block_id") or "",
         "applied_change_id": rec["applied_change_id"],
         "applied_claim_id": applied_claim_id,
+        "approval_receipt_id": committed_receipt["receipt_id"],
+        "approval_receipt": render_resident_approval_receipt(committed_receipt),
         "hallway_indexed": False,
     }
     if verification_receipt is not None:

@@ -718,6 +718,16 @@ def apply_autonomous_library_change(
         if resolution:
             diff_summary["resolution"] = resolution
 
+    from companion.guards.approval_receipts import (
+        abort_approval_receipt,
+        begin_approval_receipt,
+        build_resolved_effective_scope,
+        build_source_ref,
+        commit_approval_receipt,
+        digest_payload,
+        infer_sibling_approvals_dir,
+        render_resident_approval_receipt,
+    )
     from companion.guards.write_verifier import (
         format_verification_failure_message,
         record_typed_write_failure,
@@ -739,9 +749,37 @@ def apply_autonomous_library_change(
         )
         backup_path_val = str(bpath)
 
+    target_path = f"data/library/{norm_block}.json"
+    eff_approvals = infer_sibling_approvals_dir(library_dir, changes_dir, backups_dir)
+    clean_src = str(source or "self_reflection")
+    auto_resolved_scope = build_resolved_effective_scope(
+        surface="home_library_autonomous",
+        target_path=target_path,
+        operation=op,
+        effective_flags={"source": clean_src},
+        now_utc=ts_dt,
+    )
+    pending_receipt = begin_approval_receipt(
+        op_key=f"autonomy:{norm_block}:{cid}",
+        writer_module="companion.memory.autonomy",
+        approver_username=clean_src,
+        approver_channel="autonomous_path",
+        approver_verified_by="autonomous_engine",
+        resolved_effective_scope=auto_resolved_scope,
+        payload_sha256=digest_payload(payload),
+        source_ref=build_source_ref(ref_type="change_id", ref_id=cid),
+        record_refs={"change_id": cid},
+        before_sha256=before_sha256 or "",
+        revocable=True,
+        revocable_by="revert_change_to_backup",
+        caller_source=clean_src,
+        approvals_dir=eff_approvals,
+        now_utc=ts_dt,
+    )
+    auto_receipt_id = str(pending_receipt["receipt_id"])
+
     _atomic_write_text(target_file, after_json)
 
-    target_path = f"data/library/{norm_block}.json"
     verification = verify_written_file(
         target_file,
         after_json,
@@ -765,6 +803,16 @@ def apply_autonomous_library_change(
         )
         eff_stats = sibling_base / "stats" if sibling_base is not None else None
         eff_logs = sibling_base / "logs" if sibling_base is not None else None
+        try:
+            abort_approval_receipt(
+                auto_receipt_id,
+                abort_reason=f"{verification.verdict}:{verification.error_code}",
+                approvals_dir=eff_approvals,
+                logs_dir=eff_logs,
+                now_utc=ts_dt,
+            )
+        except Exception:
+            pass
         record_typed_write_failure(
             engine="autonomy",
             operation=op,
@@ -782,6 +830,15 @@ def apply_autonomous_library_change(
             format_verification_failure_message(verification, rollback_receipt)
         )
 
+    committed_receipt = commit_approval_receipt(
+        auto_receipt_id,
+        after_sha256=verification.observed_sha256,
+        backup_path=backup_path_val or "",
+        change_id=cid,
+        revision=len(validated.claims),
+        approvals_dir=eff_approvals,
+        now_utc=ts_dt,
+    )
     verification_dict = verification.to_dict()
     change_record = build_autonomous_change_record(
         change_id=cid,
@@ -790,7 +847,7 @@ def apply_autonomous_library_change(
         operation=op,
         payload=payload,
         rationale=clean_rationale,
-        source=str(source or "self_reflection"),
+        source=clean_src,
         before_json=before_json,
         after_json=after_json,
         backup_path=backup_path_val,
@@ -799,6 +856,7 @@ def apply_autonomous_library_change(
         verification_receipt=verification_dict,
         now_utc=ts_dt,
     )
+    change_record["approval_receipt_id"] = committed_receipt["receipt_id"]
 
     cdir = resolve_changes_dir(changes_dir)
     cdir.mkdir(parents=True, exist_ok=True)
@@ -817,6 +875,8 @@ def apply_autonomous_library_change(
         "backup_path": backup_path_val,
         "diff": diff_summary,
         "verification_receipt": verification_dict,
+        "approval_receipt_id": committed_receipt["receipt_id"],
+        "approval_receipt": render_resident_approval_receipt(committed_receipt),
     }
     if diff_summary.get("over_soft_cap"):
         out["over_soft_cap"] = True
@@ -1168,6 +1228,31 @@ def revert_change_to_backup(
         }
     )
     rec["history"] = hist
+    orig_rid = str(rec.get("approval_receipt_id") or "").strip()
+    if orig_rid:
+        try:
+            from companion.guards.approval_receipts import (
+                build_source_ref,
+                infer_sibling_approvals_dir,
+                revoke_approval_receipt,
+            )
+
+            eff_approvals = infer_sibling_approvals_dir(library_dir, changes_dir, backups_dir, shelf_dir)
+            rev = revoke_approval_receipt(
+                orig_rid,
+                approver_username="host",
+                approver_channel="web_host",
+                approver_verified_by="server_session",
+                writer_module="companion.memory.autonomy",
+                reason_code="reverted_to_backup",
+                source_ref=build_source_ref(ref_type="change_id", ref_id=change_id),
+                caller_source="host_revert",
+                approvals_dir=eff_approvals,
+                now_utc=ts_dt,
+            )
+            rec["revocation_receipt_id"] = rev["receipt_id"]
+        except Exception:
+            pass
     _atomic_write_text(path, json.dumps(rec, indent=2, ensure_ascii=False) + "\n")
     return rec
 

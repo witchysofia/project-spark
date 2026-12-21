@@ -592,6 +592,9 @@ def approve_memory_proposal(
     archive_dir: str | Path | None = None,
     backups_dir: str | Path | None = None,
     changes_dir: str | Path | None = None,
+    approvals_dir: str | Path | None = None,
+    approver_channel: str = "web_host",
+    approver_verified_by: str = "server_session",
     metadata_log: DoorwayMetadataLog | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -706,6 +709,57 @@ def approve_memory_proposal(
         f"ch={record.get('channel_id')}, msg={record.get('source_message_id')}, "
         f"actor={clean_actor}): {record.get('rationale')}"
     )
+    from companion.guards.approval_receipts import (
+        abort_approval_receipt,
+        begin_approval_receipt,
+        build_resolved_effective_scope,
+        build_source_ref,
+        commit_approval_receipt,
+        digest_payload,
+        infer_sibling_approvals_dir,
+        render_resident_approval_receipt,
+    )
+
+    eff_approvals = (
+        Path(approvals_dir)
+        if approvals_dir is not None
+        else infer_sibling_approvals_dir(library_dir, discord_dir, changes_dir)
+    )
+    is_queued_belief = target == "beliefs" and clean_actor == "self_reflection"
+    discord_receipt_id = ""
+    if not is_queued_belief:
+        msg_id_ref = str(record.get("source_message_id") or "").strip()
+        eff_src_ref = (
+            build_source_ref(ref_type="message_id", ref_id=msg_id_ref)
+            if msg_id_ref
+            else build_source_ref(ref_type="proposal_id", ref_id=proposal_id)
+        )
+        eff_ch_list = [str(record.get("channel_id"))] if record.get("channel_id") else []
+        d_scope = build_resolved_effective_scope(
+            surface="discord_memory_proposal",
+            target_path=f"data/library/{target}.json",
+            operation=operation,
+            effective_channels=eff_ch_list,
+            effective_flags={"audit_tier": str(record.get("audit_tier") or "standard"), "edited": bool(was_edited)},
+            now_utc=ts_dt,
+        )
+        pending_d_receipt = begin_approval_receipt(
+            op_key=f"discord_memory_proposal:approve:{proposal_id}",
+            writer_module="companion.discord.memory_proposals",
+            approver_username=clean_actor,
+            approver_channel=approver_channel,
+            approver_verified_by=approver_verified_by,
+            resolved_effective_scope=d_scope,
+            payload_sha256=digest_payload(applied_text),
+            source_ref=eff_src_ref,
+            record_refs={"proposal_id": proposal_id},
+            revocable=True,
+            revocable_by="revert_change_to_backup",
+            approvals_dir=eff_approvals,
+            now_utc=ts_dt,
+        )
+        discord_receipt_id = str(pending_d_receipt["receipt_id"])
+
     try:
         if target == "beliefs":
             from companion.memory.promotion import promote_draft, propose_memory_update
@@ -762,7 +816,11 @@ def approve_memory_proposal(
                 ops_db_path=eff_ops_db,
                 changelog_path=eff_changelog,
                 logs_dir=eff_logs_dir,
+                approvals_dir=eff_approvals,
                 review_note=rationale,
+                approver_username=clean_actor,
+                approver_channel=approver_channel,
+                approver_verified_by=approver_verified_by,
             )
             res.setdefault("change_id", draft_id)
         else:
@@ -779,11 +837,35 @@ def approve_memory_proposal(
                 now_utc=ts_dt,
             )
     except Exception as exc:
+        if discord_receipt_id:
+            try:
+                abort_approval_receipt(
+                    discord_receipt_id,
+                    abort_reason=type(exc).__name__,
+                    approvals_dir=eff_approvals,
+                    now_utc=ts_dt,
+                )
+            except Exception:
+                pass
         return {
             "ok": False,
             "error_code": "library_write_failed",
             "error": str(exc),
         }
+
+    committed_d_receipt = (
+        commit_approval_receipt(
+            discord_receipt_id,
+            after_sha256=str((res.get("verification_receipt") or {}).get("observed_sha256") or ""),
+            backup_path=str(res.get("backup_path") or ""),
+            change_id=str(res.get("change_id") or ""),
+            proposal_id=proposal_id,
+            approvals_dir=eff_approvals,
+            now_utc=ts_dt,
+        )
+        if discord_receipt_id
+        else None
+    )
 
     final_status = "edited" if was_edited else "approved"
     # Note: 'approved' vs 'edited' — edited-and-approved clearly records library_change_id
@@ -796,6 +878,8 @@ def approve_memory_proposal(
     record["proposal_sha256_prefix"] = _sha256_prefix(applied_text)
     record["library_change_id"] = str(res.get("change_id") or "")
     record["library_claim_id"] = claim_id
+    if committed_d_receipt is not None:
+        record["approval_receipt_id"] = committed_d_receipt["receipt_id"]
     hist = record.get("history") if isinstance(record.get("history"), list) else []
     hist.append(
         {
@@ -810,12 +894,16 @@ def approve_memory_proposal(
     record["history"] = hist
     _atomic_write_json(_proposal_path(proposal_id, discord_dir), record)
     _log_proposal_meta(metadata_log, event="discord_memory_proposal_audit", record=record, actor=clean_actor)
-    return {
+    out_d: dict[str, Any] = {
         "ok": True,
         "proposal": record,
         "library_change_id": record["library_change_id"],
         "library_claim_id": claim_id,
     }
+    if committed_d_receipt is not None:
+        out_d["approval_receipt_id"] = committed_d_receipt["receipt_id"]
+        out_d["approval_receipt"] = render_resident_approval_receipt(committed_d_receipt)
+    return out_d
 
 
 def format_proposals_for_context(

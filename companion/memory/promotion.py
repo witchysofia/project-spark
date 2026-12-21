@@ -1812,10 +1812,15 @@ def promote_draft(
     changelog_path: str | Path | None = None,
     vectors_db_path: str | Path | None = None,
     logs_dir: str | Path | None = None,
+    approvals_dir: str | Path | None = None,
     embedding_client: Any = None,
     review_note: str = "",
     entity_slug: str | None = None,
     policy_path: str | Path | None = None,
+    approver_username: str = "host",
+    approver_channel: str = "web_host",
+    approver_verified_by: str = "server_session",
+    source_ref: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Promote a pending draft atomically through `ops.sqlite`, backing up the original."""
     draft_path, draft = _load_draft_file(draft_id, drafts_dir)
@@ -1852,6 +1857,108 @@ def promote_draft(
     ops_con = open_ops_db(ops_db_path)
     try:
         def _apply() -> dict[str, Any]:
+            from companion.guards.approval_receipts import (
+                abort_approval_receipt,
+                begin_approval_receipt,
+                build_resolved_effective_scope,
+                build_source_ref,
+                commit_approval_receipt,
+                digest_payload,
+                infer_sibling_approvals_dir,
+                render_resident_approval_receipt,
+            )
+            from companion.guards.write_verifier import snapshot_file_sha256_readonly
+
+            backup_path: Path | None = None
+            archived_to: str | None = None
+            archived_claim: dict[str, Any] | None = None
+            eff_approvals = (
+                Path(approvals_dir)
+                if approvals_dir is not None
+                else infer_sibling_approvals_dir(drafts_dir, library_dir, shelf_dir)
+            )
+            eff_target_file: Path | None = None
+            eff_cl_event_id = ""
+            eff_revision: int | str | None = None
+            if target_kind == "cue_index":
+                eff_target_file = resolve_shelf_dir(shelf_dir) / "cue_index.md"
+                eff_cl_event_id = f"shelf:cue_index:draft:{draft_id}"
+            elif target_kind == "format_shelf":
+                eff_target_file = resolve_shelf_dir(shelf_dir) / FORMAT_SHELF_FILENAME
+                eff_cl_event_id = f"shelf:format:draft:{draft_id}"
+            elif target_kind == "tryouts_shelf":
+                eff_target_file = resolve_shelf_dir(shelf_dir) / TRYOUTS_SHELF_FILENAME
+                eff_cl_event_id = f"shelf:tryouts:draft:{draft_id}"
+            elif target_kind == "policy_shelf":
+                eff_target_file = resolve_shelf_dir(shelf_dir) / Path(normalized_target).name
+                eff_cl_event_id = f"shelf:{block_id}:draft:{draft_id}"
+            else:
+                eff_target_file = resolve_library_dir(library_dir) / f"{block_id}.json"
+                eff_cl_event_id = f"memory:{block_id}:draft:{draft_id}"
+
+            pre_write_sha = (
+                snapshot_file_sha256_readonly(eff_target_file) if eff_target_file is not None else None
+            )
+            eff_source_ref = (
+                source_ref
+                if isinstance(source_ref, dict)
+                else build_source_ref(ref_type="draft_id", ref_id=draft_id)
+            )
+            resolved_scope = build_resolved_effective_scope(
+                surface="shelf_draft" if target_kind != "library" else "home_library",
+                target_path=normalized_target,
+                operation=operation,
+                entity_slug=str(entity_slug or ""),
+                effective_flags={"target_kind": target_kind},
+            )
+            pending_receipt = begin_approval_receipt(
+                op_key=f"draft:promote:{draft_id}",
+                writer_module="companion.memory.promotion",
+                approver_username=approver_username,
+                approver_channel=approver_channel,
+                approver_verified_by=approver_verified_by,
+                resolved_effective_scope=resolved_scope,
+                payload_sha256=digest_payload(payload),
+                source_ref=eff_source_ref,
+                record_refs={"draft_id": draft_id, "changelog_id": eff_cl_event_id},
+                before_sha256=pre_write_sha or "",
+                revocable=True,
+                revocable_by="backup_restore",
+                approvals_dir=eff_approvals,
+                logs_dir=logs_dir,
+            )
+            receipt_id = str(pending_receipt["receipt_id"])
+            try:
+                return _apply_inner(
+                    receipt_id=receipt_id,
+                    eff_approvals=eff_approvals,
+                    eff_target_file=eff_target_file,
+                    eff_cl_event_id=eff_cl_event_id,
+                )
+            except Exception as apply_exc:
+                try:
+                    abort_approval_receipt(
+                        receipt_id,
+                        abort_reason=f"{type(apply_exc).__name__}",
+                        approvals_dir=eff_approvals,
+                        logs_dir=logs_dir,
+                    )
+                except Exception:
+                    pass
+                raise
+
+        def _apply_inner(
+            *,
+            receipt_id: str,
+            eff_approvals: Path | None,
+            eff_target_file: Path | None,
+            eff_cl_event_id: str,
+        ) -> dict[str, Any]:
+            from companion.guards.approval_receipts import (
+                commit_approval_receipt,
+                render_resident_approval_receipt,
+            )
+
             backup_path: Path | None = None
             archived_to: str | None = None
             archived_claim: dict[str, Any] | None = None
@@ -2211,9 +2318,19 @@ def promote_draft(
                         except Exception:
                             pass
 
+            committed_receipt = commit_approval_receipt(
+                receipt_id,
+                target_file_path=eff_target_file,
+                backup_path=str(backup_path or ""),
+                changelog_id=eff_cl_event_id,
+                draft_id=draft_id,
+                approvals_dir=eff_approvals,
+                logs_dir=logs_dir,
+            )
             draft["status"] = "promoted"
             draft["reviewed_at"] = time.time()
             draft["review_note"] = review_note.strip()
+            draft["approval_receipt_id"] = committed_receipt["receipt_id"]
             if backup_path is not None:
                 draft["backup_path"] = str(backup_path)
             _atomic_write_text(
@@ -2224,6 +2341,8 @@ def promote_draft(
                 "status": "promoted",
                 "draft_id": draft_id,
                 "target_path": normalized_target,
+                "approval_receipt_id": committed_receipt["receipt_id"],
+                "approval_receipt": render_resident_approval_receipt(committed_receipt),
             }
             if archived_to is not None:
                 out["archived_to"] = archived_to
