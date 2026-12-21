@@ -1059,9 +1059,22 @@ def approve_people_proposal(
                 changes_dir=changes_dir,
             )
             applied_claim_id = new_cid
+    except RuntimeError as exc:
+        if str(exc).startswith("post_write_verification_failed:"):
+            return {
+                "ok": False,
+                "error_code": "post_write_verification_failed",
+                "error": str(exc),
+            }
+        raise
     except (PermissionError, ValueError, KeyError) as exc:
         return {"ok": False, "error_code": "apply_failed", "error": str(exc)}
 
+    verification_receipt = (
+        dict(applied["verification_receipt"])
+        if isinstance(applied.get("verification_receipt"), dict)
+        else None
+    )
     rec["status"] = "accepted"
     rec["audit_actor"] = str(actor or "host").strip()
     rec["audited_at_utc"] = now_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1070,6 +1083,8 @@ def approve_people_proposal(
         rec["edited_text"] = final_text
     rec["applied_change_id"] = str(applied.get("change_id") or "")
     rec["applied_claim_id"] = applied_claim_id
+    if verification_receipt is not None:
+        rec["verification_receipt"] = verification_receipt
     _atomic_write_json(fpath, rec)
 
     _append_people_audit(
@@ -1083,11 +1098,19 @@ def approve_people_proposal(
             "applied_claim_id": applied_claim_id,
             "actor": rec["audit_actor"],
             "hallway_indexed": False,
+            **(
+                {
+                    "verification_verdict": verification_receipt.get("verdict", ""),
+                    "verification_verified": bool(verification_receipt.get("verified", False)),
+                }
+                if verification_receipt is not None
+                else {}
+            ),
         },
         stats_dir=stats_dir,
     )
 
-    return {
+    out_acc: dict[str, Any] = {
         "ok": True,
         "proposal_id": proposal_id,
         "status": "accepted",
@@ -1096,6 +1119,9 @@ def approve_people_proposal(
         "applied_claim_id": applied_claim_id,
         "hallway_indexed": False,
     }
+    if verification_receipt is not None:
+        out_acc["verification_receipt"] = verification_receipt
+    return out_acc
 
 
 # ---------------------------------------------------------------------------

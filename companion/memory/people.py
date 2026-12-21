@@ -76,7 +76,7 @@ def _atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     try:
-        tmp_path.write_text(content, encoding="utf-8")
+        tmp_path.write_bytes(content.encode("utf-8"))
         os.replace(tmp_path, path)
     except Exception:
         if tmp_path.exists():
@@ -599,8 +599,15 @@ def update_person_notes(
         else (sibling_base / "changes" if sibling_base is not None else None)
     )
 
+    from companion.guards.write_verifier import (
+        record_typed_write_failure,
+        snapshot_file_sha256_readonly,
+        verify_written_file,
+    )
+
     before_json = ""
     backup_path_val: str | None = None
+    before_sha256 = snapshot_file_sha256_readonly(target_file)
     if target_file.is_file():
         before_json = target_file.read_text(encoding="utf-8")
         backup_path_val = str(
@@ -614,6 +621,35 @@ def update_person_notes(
         )
 
     _atomic_write_text(target_file, after_json)
+
+    target_path = f"data/library/{block_id}.json"
+    verification = verify_written_file(
+        target_file,
+        after_json,
+        target_label=target_path,
+        before_sha256=before_sha256,
+        require_valid_json=True,
+        now_utc=ts_dt,
+    )
+    if not verification.verified:
+        eff_stats = sibling_base / "stats" if sibling_base is not None else None
+        eff_logs = sibling_base / "logs" if sibling_base is not None else None
+        record_typed_write_failure(
+            engine="people",
+            operation=operation,
+            target_label=target_path,
+            failure_class=verification.verdict,
+            error_code=verification.error_code,
+            expected_sha256=verification.expected_sha256,
+            observed_sha256=verification.observed_sha256,
+            stats_dir=eff_stats,
+            logs_dir=eff_logs,
+            now_utc=ts_dt,
+        )
+        raise RuntimeError(
+            f"post_write_verification_failed:{verification.verdict}:{verification.error_code}"
+        )
+
     if pending_archive_update is not None:
         a_path, a_entries, a_idx, r_iso, r_reason = pending_archive_update
         updated_entry = dict(a_entries[a_idx])
@@ -630,7 +666,7 @@ def update_person_notes(
             + "\n",
         )
 
-    target_path = f"data/library/{block_id}.json"
+    verification_dict = verification.to_dict()
     evicted_info = (
         {
             "evicted_id": diff.get("evicted_id", ""),
@@ -654,6 +690,7 @@ def update_person_notes(
         backup_path=backup_path_val,
         diff=diff,
         evicted=evicted_info,
+        verification_receipt=verification_dict,
         now_utc=ts_dt,
     )
     cdir = resolve_changes_dir(eff_changes)
@@ -672,6 +709,7 @@ def update_person_notes(
         "visibility": visibility_line,
         "claim_count": len(validated.claims),
         "diff": diff,
+        "verification_receipt": verification_dict,
     }
     if archived_to is not None:
         out["archived_to"] = archived_to
@@ -772,6 +810,15 @@ def make_update_person_notes_tool_handler(
                 backups_dir=backups_dir,
                 changes_dir=changes_dir,
             )
+        except RuntimeError as exc:
+            msg = str(exc)
+            if msg.startswith("post_write_verification_failed:"):
+                return {
+                    "status": "error",
+                    "error": msg,
+                    "error_kind": "post_write_verification_failed",
+                }
+            raise
         except (PermissionError, ValueError, KeyError) as exc:
             from companion.engine.tool_ergonomics import classify_tool_error
 

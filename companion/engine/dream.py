@@ -61,6 +61,10 @@ from companion.guards.engine_policy import (
 )
 from companion.guards.host_idle import get_host_idle_seconds
 from companion.guards.workload_budgets import check_workload_budget, record_workload_usage
+from companion.guards.write_verifier import (
+    record_typed_write_failure,
+    verify_sqlite_row_persisted,
+)
 from companion.llm.client import LLMClient
 from companion.logging_store import log_companion_event
 from companion.memory.attribution import build_artifact_header
@@ -758,6 +762,13 @@ def _run_nrem_consolidation(
     }
     redacted_samples: list[dict[str, Any]] = []
     raw_audit_clusters: list[dict[str, Any]] = []
+    verified_writes: dict[str, int] = {
+        "ltm_created_verified": 0,
+        "ltm_superseded_verified": 0,
+        "verification_failures": 0,
+        "independent_connection_checks": 0,
+        "fallback_connection_checks": 0,
+    }
 
     sys_prompt = shelf_text + clock_block + _NREM_SYSTEM_SUFFIX + RETRIEVED_RECORDS_CLOCK_CLAUSE
 
@@ -987,6 +998,33 @@ def _run_nrem_consolidation(
                 )
                 ltm_promoted += 1
                 db_write_effect = f"promoted_{ltm_kind}"
+                ins_check = verify_sqlite_row_persisted(
+                    writer_con=vectors_con,
+                    table="ltm_memories",
+                    id_col="id",
+                    row_id=new_ltm_id,
+                    expected_status="active",
+                    expected_text=summary_text,
+                    now_utc=now_utc,
+                )
+                if ins_check.get("independent_connection"):
+                    verified_writes["independent_connection_checks"] += 1
+                else:
+                    verified_writes["fallback_connection_checks"] += 1
+                if ins_check.get("verified"):
+                    verified_writes["ltm_created_verified"] += 1
+                else:
+                    verified_writes["verification_failures"] += 1
+                    record_typed_write_failure(
+                        engine="dream_nrem",
+                        operation="insert_ltm_memory",
+                        target_label=f"ltm_memories:{new_ltm_id}",
+                        failure_class=str(ins_check.get("verdict") or "verifier_unreadable"),
+                        error_code=str(ins_check.get("error_code") or "sqlite_verify_failed"),
+                        stats_dir=stats_dir,
+                        logs_dir=logs_dir,
+                        now_utc=now_utc,
+                    )
 
                 if relation == "SUPERSEDE":
                     if target_ltm_id:
@@ -1009,6 +1047,37 @@ def _run_nrem_consolidation(
                         if sup_ok:
                             ltm_superseded += 1
                             db_write_effect = f"{db_write_effect}+superseded+link_supersedes"
+                            sup_check = verify_sqlite_row_persisted(
+                                writer_con=vectors_con,
+                                table="ltm_memories",
+                                id_col="id",
+                                row_id=target_ltm_id,
+                                expected_status="superseded",
+                                expected_superseded_by=new_ltm_id,
+                                now_utc=now_utc,
+                            )
+                            if sup_check.get("independent_connection"):
+                                verified_writes["independent_connection_checks"] += 1
+                            else:
+                                verified_writes["fallback_connection_checks"] += 1
+                            if sup_check.get("verified"):
+                                verified_writes["ltm_superseded_verified"] += 1
+                            else:
+                                verified_writes["verification_failures"] += 1
+                                record_typed_write_failure(
+                                    engine="dream_nrem",
+                                    operation="supersede_ltm_memory",
+                                    target_label=f"ltm_memories:{target_ltm_id}",
+                                    failure_class=str(
+                                        sup_check.get("verdict") or "verifier_unreadable"
+                                    ),
+                                    error_code=str(
+                                        sup_check.get("error_code") or "sqlite_verify_failed"
+                                    ),
+                                    stats_dir=stats_dir,
+                                    logs_dir=logs_dir,
+                                    now_utc=now_utc,
+                                )
                         else:
                             drop_reason = "supersede_target_not_updated"
                             db_write_effect = f"{db_write_effect}+link_supersedes_only"
@@ -1137,6 +1206,7 @@ def _run_nrem_consolidation(
             "links_upserted_total": links_upserted_total,
             "stm_pruned": stm_pruned,
         },
+        "verified_writes": verified_writes,
         "redacted_samples": redacted_samples,
     }
 

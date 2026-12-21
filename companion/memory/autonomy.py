@@ -100,7 +100,7 @@ def _atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     try:
-        tmp_path.write_text(content, encoding="utf-8")
+        tmp_path.write_bytes(content.encode("utf-8"))
         os.replace(tmp_path, path)
     except Exception:
         if tmp_path.exists():
@@ -267,9 +267,10 @@ def build_autonomous_change_record(
     backup_path: str | None,
     diff: dict[str, Any],
     evicted: dict[str, Any] | None = None,
+    verification_receipt: dict[str, Any] | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Build the canonical 19-key Soft-Review change record written to `data/changes/`."""
+    """Build the canonical Soft-Review change record written to `data/changes/`."""
     ts_dt = now_utc if now_utc is not None else dt.datetime.now(dt.timezone.utc)
     if ts_dt.tzinfo is None:
         ts_dt = ts_dt.replace(tzinfo=dt.timezone.utc)
@@ -277,7 +278,7 @@ def build_autonomous_change_record(
         ts_dt = ts_dt.astimezone(dt.timezone.utc)
     ts_iso = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     clean_source = str(source or "self_reflection")
-    return {
+    rec: dict[str, Any] = {
         "change_id": change_id,
         "block_id": block_id,
         "target_path": target_path,
@@ -306,6 +307,9 @@ def build_autonomous_change_record(
             }
         ],
     }
+    if verification_receipt is not None:
+        rec["verification_receipt"] = dict(verification_receipt)
+    return rec
 
 
 def _prepare_autonomous_library_change(
@@ -712,8 +716,15 @@ def apply_autonomous_library_change(
         if resolution:
             diff_summary["resolution"] = resolution
 
+    from companion.guards.write_verifier import (
+        record_typed_write_failure,
+        snapshot_file_sha256_readonly,
+        verify_written_file,
+    )
+
     # Always save a pristine out-of-band backup BEFORE touching the live file!
     backup_path_val: str | None = None
+    before_sha256 = snapshot_file_sha256_readonly(target_file)
     if target_file.is_file():
         bpath = _write_backup(
             block_id=norm_block,
@@ -727,6 +738,39 @@ def apply_autonomous_library_change(
     _atomic_write_text(target_file, after_json)
 
     target_path = f"data/library/{norm_block}.json"
+    verification = verify_written_file(
+        target_file,
+        after_json,
+        target_label=target_path,
+        before_sha256=before_sha256,
+        require_valid_json=True,
+        now_utc=ts_dt,
+    )
+    if not verification.verified:
+        sibling_base = (
+            Path(library_dir).parent
+            if library_dir is not None and Path(library_dir).name == "library"
+            else (Path(library_dir) if library_dir is not None else None)
+        )
+        eff_stats = sibling_base / "stats" if sibling_base is not None else None
+        eff_logs = sibling_base / "logs" if sibling_base is not None else None
+        record_typed_write_failure(
+            engine="autonomy",
+            operation=op,
+            target_label=target_path,
+            failure_class=verification.verdict,
+            error_code=verification.error_code,
+            expected_sha256=verification.expected_sha256,
+            observed_sha256=verification.observed_sha256,
+            stats_dir=eff_stats,
+            logs_dir=eff_logs,
+            now_utc=ts_dt,
+        )
+        raise RuntimeError(
+            f"post_write_verification_failed:{verification.verdict}:{verification.error_code}"
+        )
+
+    verification_dict = verification.to_dict()
     change_record = build_autonomous_change_record(
         change_id=cid,
         block_id=norm_block,
@@ -740,6 +784,7 @@ def apply_autonomous_library_change(
         backup_path=backup_path_val,
         diff=diff_summary,
         evicted=evicted_info,
+        verification_receipt=verification_dict,
         now_utc=ts_dt,
     )
 
@@ -759,6 +804,7 @@ def apply_autonomous_library_change(
         "claim_count": len(validated.claims),
         "backup_path": backup_path_val,
         "diff": diff_summary,
+        "verification_receipt": verification_dict,
     }
     if diff_summary.get("over_soft_cap"):
         out["over_soft_cap"] = True
