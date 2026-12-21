@@ -89,10 +89,13 @@ VALID_SKIP_REASONS: frozenset[str] = frozenset(
         "deliberate_pause",
         "busy_lock",
         "switched_off",
-        "paused",  # legacy compatibility bucket only; new callers use deliberate_pause|busy_lock|switched_off
+        "legacy_pre_split_paused",  # compatibility bucket for pre-split historical "paused" counts only
         "dedupe",
         "empty",
         "not_allowed",
+        "no_eligible_knock_material",
+        "empty_scheduled_queue",
+        "contract_denied",
     }
 )
 
@@ -624,9 +627,20 @@ def _sanitize_budget_attribution(
     return out
 
 
+def _normalize_skip_reason(reason: str) -> str:
+    """Normalize skip reason, routing legacy pre-split 'paused' into 'legacy_pre_split_paused'."""
+    raw = str(reason or "").strip()
+    if raw == "paused":
+        return "legacy_pre_split_paused"
+    if raw in VALID_SKIP_REASONS:
+        return raw
+    return "error"
+
+
 def _default_scheduler_state() -> dict[str, Any]:
     return {
         "schema_version": WAKE_RECEIPT_SCHEMA_VERSION,
+        "counting_unit": "denied_ticks",
         "loops": {},
         "due_but_not_fired": {},
         "preflight_skips": {k: 0 for k in sorted(VALID_SKIP_REASONS)},
@@ -650,10 +664,22 @@ def load_scheduler_state(stats_dir: str | Path | None = None) -> dict[str, Any]:
         base["due_but_not_fired"] = dict(data.get("due_but_not_fired") or {})
         skips = dict(base["preflight_skips"])
         for k, v in (data.get("preflight_skips") or {}).items():
-            if k in VALID_SKIP_REASONS:
-                skips[k] = int(v or 0)
+            norm_k = "legacy_pre_split_paused" if k == "paused" else k
+            if norm_k in VALID_SKIP_REASONS:
+                skips[norm_k] = int(skips.get(norm_k, 0)) + int(v or 0)
         base["preflight_skips"] = skips
-        base["preflight_skips_by_loop"] = dict(data.get("preflight_skips_by_loop") or {})
+        raw_by_loop = data.get("preflight_skips_by_loop") or {}
+        norm_by_loop: dict[str, dict[str, int]] = {}
+        for lk, lv in raw_by_loop.items():
+            if not isinstance(lv, dict):
+                continue
+            loop_map: dict[str, int] = {}
+            for rk, rv in lv.items():
+                norm_rk = "legacy_pre_split_paused" if rk == "paused" else rk
+                if norm_rk in VALID_SKIP_REASONS:
+                    loop_map[norm_rk] = int(loop_map.get(norm_rk, 0)) + int(rv or 0)
+            norm_by_loop[str(lk)] = loop_map
+        base["preflight_skips_by_loop"] = norm_by_loop
         base["last_budget_attribution_by_loop"] = dict(
             data.get("last_budget_attribution_by_loop") or {}
         )
@@ -750,8 +776,8 @@ def record_preflight_skip(
     logs_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Increment cumulative preflight skip counters broken down by typed reason & loop."""
-    clean_reason = reason if reason in VALID_SKIP_REASONS else "error"
+    """Increment cumulative denied-tick counters broken down by typed reason & loop."""
+    clean_reason = _normalize_skip_reason(reason)
     clean_loop = _clean_token(loop_id, max_len=64) or "unknown"
     clean_budget = _sanitize_budget_attribution(budget_attribution)
     with _STATE_LOCK:
@@ -1297,6 +1323,7 @@ def list_wake_receipts(
     visible_receipts = (pending_items + closed_items) if include_pending else closed_items
     return {
         "schema_version": WAKE_RECEIPT_SCHEMA_VERSION,
+        "counting_unit": "denied_ticks",
         "receipts": visible_receipts[: max(1, int(limit))],
         "pending_count": len(pending_ids),
         "pending_wake_ids": sorted(pending_ids),
@@ -1304,6 +1331,8 @@ def list_wake_receipts(
         "due_but_not_fired": due_rows,
         "due_but_not_fired_count": len(due_rows),
         "overdue_count": overdue_count,
+        "denied_ticks_cumulative": dict(st["preflight_skips"]),
+        "denied_ticks_by_loop_cumulative": dict(st["preflight_skips_by_loop"]),
         "preflight_skips": dict(st["preflight_skips"]),
         "preflight_skips_cumulative": dict(st["preflight_skips"]),
         "preflight_skips_by_loop": dict(st["preflight_skips_by_loop"]),
