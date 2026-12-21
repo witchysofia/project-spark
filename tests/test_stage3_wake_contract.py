@@ -972,8 +972,10 @@ def test_followup_split_paused_meanings_budget_attribution_and_recheck_evaluatio
         now_fn=lambda: t0,
     )
     snap_busy = list_wake_receipts(stats_dir=sb["stats_dir"], now_utc=t0)
-    assert snap_busy["preflight_skips_cumulative"]["busy_lock"] == 1
-    assert snap_busy["preflight_skips_cumulative"]["paused"] == 0
+    assert snap_busy["counting_unit"] == "denied_ticks"
+    assert snap_busy["denied_ticks_cumulative"]["busy_lock"] == 1
+    assert snap_busy["denied_ticks_cumulative"]["legacy_pre_split_paused"] == 0
+    assert "paused" not in snap_busy["denied_ticks_cumulative"]
     assert snap_busy["due_but_not_fired"][0]["reason"] == "busy_lock"
     assert snap_busy["due_but_not_fired"][0]["recheck_evaluation_mode"] == "machine_evaluable"
 
@@ -1167,14 +1169,341 @@ def test_followup_four_due_zero_fired_per_loop_reconciliation_and_deltas(tmp_pat
     assert pf["per_loop"]["reach_out"]["exit_reason"] == "not_due"
     assert pf["per_loop"]["tune"]["exit_reason"] == "switched_off"
     assert pf["per_loop"]["idle_thoughts"]["exit_reason"] == "cooldown"
-    assert pf["preflight_skips_by_loop_delta"]["tune"]["switched_off"] == 1
-    assert pf["preflight_skips_by_loop_delta"]["idle_thoughts"]["cooldown"] == 1
-    assert pf["preflight_skips_by_loop_delta"]["dream"]["deliberate_pause"] == 1
-    assert pf["preflight_skips_by_loop_delta"]["reach_out"]["not_due"] == 1
-    assert pf["preflight_skips_by_loop_delta"]["self_reflection"]["empty"] == 1
-    assert pf["preflight_skips_cumulative"]["paused"] == 0
-    assert pf["preflight_skips_cumulative"]["deliberate_pause"] == 1
-    assert pf["preflight_skips_cumulative"]["switched_off"] == 1
+    assert pf["counting_unit"] == "denied_ticks"
+    assert pf["denied_ticks_by_loop_delta"]["tune"]["switched_off"] == 1
+    assert pf["denied_ticks_by_loop_delta"]["idle_thoughts"]["cooldown"] == 1
+    assert pf["denied_ticks_by_loop_delta"]["dream"]["deliberate_pause"] == 1
+    assert pf["denied_ticks_by_loop_delta"]["reach_out"]["not_due"] == 1
+    assert pf["denied_ticks_by_loop_delta"]["self_reflection"]["empty"] == 1
+    assert pf["denied_ticks_cumulative"]["legacy_pre_split_paused"] == 0
+    assert "paused" not in pf["denied_ticks_cumulative"]
+    assert pf["denied_ticks_cumulative"]["deliberate_pause"] == 1
+    assert pf["denied_ticks_cumulative"]["switched_off"] == 1
+
+
+def test_followup2_reach_out_typed_attribution_and_overdue_knocks_metadata_no_prose(
+    tmp_path: Path,
+) -> None:
+    sb = _setup_sandbox(tmp_path)
+    t0 = dt.datetime(2026, 12, 21, 23, 0, 0, tzinfo=dt.timezone.utc)
+    sb["pulse_cfg"].write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "tick_interval_seconds": 300,
+                "modules": {
+                    "reach_out": {
+                        "enabled": True,
+                        "min_interval": "1h",
+                        "max_interval": "2h",
+                        "chip": "cheap",
+                    }
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    ro_cfg_path = sb["cfg_dir"] / "reachout.json"
+    ro_cfg_path.write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "scheduled_knocks_enabled": True,
+                "scheduled_overdue_expiry_seconds": 172800,
+                "min_interval_hours": 1,
+                "max_interval_hours": 2,
+                "idle_pause_hours": 24,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    tcon = open_turns_db(sb["turns_db"])
+    try:
+        set_meta(
+            tcon,
+            "pulse:reach_out:next_run_ts",
+            str((t0 - dt.timedelta(seconds=30)).timestamp()),
+        )
+    finally:
+        tcon.close()
+
+    # Case A: due via pulse timer with no material -> typed `no_eligible_knock_material` (NOT bare `empty`).
+    res_a = run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        reachout_cfg_path=ro_cfg_path,
+        client=_FakeLLMClient([]),
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        diary_dir=sb["diary_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        switches_dir=sb["switches_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        now_fn=lambda: t0,
+    )
+    assert len(res_a) == 1
+    pf_a = _read_preflight_logs(sb["logs_dir"])[-1]["detail"]
+    assert "reach_out" in pf_a["per_loop"]
+    assert pf_a["per_loop"]["reach_out"]["exit_reason"] == "no_eligible_knock_material"
+    assert pf_a["reconciliation"]["due_non_row_exits_by_loop"]["reach_out"] == "no_eligible_knock_material"
+    assert pf_a["reconciliation"]["reconciles"] is True
+    assert pf_a["denied_ticks_by_loop_delta"]["reach_out"]["no_eligible_knock_material"] == 1
+    assert pf_a["scheduled_knocks_metadata"] == {
+        "pending_count": 0,
+        "due_count": 0,
+        "overdue_count": 0,
+        "oldest_due_age_seconds": None,
+    }
+
+    # Case B: pending overdue scheduled knock with private prose canary, blocked by active chat lock ->
+    # `per_loop["reach_out"]` populated, reconciles=True, overdue metadata surfaced, ZERO knock prose!
+    knock_canary = "PRIVATE_KNOCK_REASON_CANARY_4455"
+    knocks_path = sb["data_dir"] / "scheduled_knocks.json"
+    due_ts = (t0 - dt.timedelta(minutes=20)).timestamp()
+    knocks_path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "knocks": [
+                    {
+                        "knock_id": "knk_test_overdue_1",
+                        "status": "pending",
+                        "scheduled_for_ts": due_ts,
+                        "scheduled_for_utc": (t0 - dt.timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "reason": knock_canary,
+                        "note": knock_canary,
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    lcon = open_locks_db(sb["locks_db"])
+    try:
+        assert arm_once(lcon, "session:active_chat", now=t0.timestamp(), stale_after_s=3600.0)
+    finally:
+        lcon.close()
+
+    t1 = t0 + dt.timedelta(minutes=1)
+    res_b = run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        reachout_cfg_path=ro_cfg_path,
+        client=_FakeLLMClient([]),
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        diary_dir=sb["diary_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        switches_dir=sb["switches_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        knocks_path=knocks_path,
+        now_fn=lambda: t1,
+    )
+    assert res_b[0].status == "yielded_busy"
+    pf_b = _read_preflight_logs(sb["logs_dir"])[-1]["detail"]
+    assert pf_b["per_loop"]["reach_out"]["scheduled_knock_path"] is True
+    assert pf_b["per_loop"]["reach_out"]["exit_reason"] == "busy_lock"
+    assert pf_b["per_loop"]["reach_out"]["has_due_row"] is True
+    assert pf_b["reconciliation"]["due_count"] == 1
+    assert pf_b["reconciliation"]["due_blocked_with_row_count"] == 1
+    assert pf_b["reconciliation"]["reconciles"] is True
+    kmeta = pf_b["scheduled_knocks_metadata"]
+    assert kmeta["pending_count"] == 1
+    assert kmeta["due_count"] == 1
+    assert kmeta["overdue_count"] == 1
+    assert kmeta["oldest_due_age_seconds"] >= 1200
+
+    # Zero knock prose canary anywhere in logs or scheduler state!
+    for fpath in [
+        sb["stats_dir"] / WAKE_SCHEDULER_STATE_FILENAME,
+        *(sb["logs_dir"].glob("*.jsonl") if sb["logs_dir"].is_dir() else []),
+    ]:
+        assert knock_canary not in fpath.read_text(encoding="utf-8")
+
+
+def test_followup2_live_budget_window_reset_and_switch_file_removed_rechecks(
+    tmp_path: Path,
+) -> None:
+    sb = _setup_sandbox(tmp_path)
+    t_day1 = dt.datetime(2026, 12, 21, 10, 0, 0, tzinfo=dt.timezone.utc)
+    _seed_unreflected_exchange(sb["turns_db"], now_utc=t_day1)
+
+    # Exhaust workload budget on Day 1 -> due row with recheck_condition="budget_window_reset".
+    record_workload_usage(
+        "self_reflection",
+        input_tokens=600_000,
+        output_tokens=100_000,
+        stats_dir=sb["stats_dir"],
+        now_utc=t_day1,
+    )
+    r1 = run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        client=_FakeLLMClient([]),
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        switches_dir=sb["switches_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        now_fn=lambda: t_day1,
+    )
+    assert r1[0].status == "budget_exhausted"
+
+    # Tick 2 still on Day 1 -> budget_window_reset evaluated live as satisfied=False!
+    t_day1_b = t_day1 + dt.timedelta(minutes=10)
+    tcon = open_turns_db(sb["turns_db"])
+    try:
+        set_meta(tcon, "pulse:self_reflection:next_run_ts", str((t_day1_b - dt.timedelta(seconds=30)).timestamp()))
+    finally:
+        tcon.close()
+    run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        client=_FakeLLMClient([]),
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        switches_dir=sb["switches_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        now_fn=lambda: t_day1_b,
+    )
+    pf_still = _read_preflight_logs(sb["logs_dir"])[-1]["detail"]
+    ev_still = pf_still["per_loop"]["self_reflection"]["recheck_evaluation"]
+    assert ev_still["recheck_condition"] == "budget_window_reset"
+    assert ev_still["machine_evaluable"] is True
+    assert ev_still["evaluated"] is True
+    assert ev_still["satisfied"] is False
+
+    # Tick 3 on UTC Day 2 -> daily workload budget resets -> evaluated live as satisfied=True!
+    t_day2 = dt.datetime(2026, 12, 22, 1, 0, 0, tzinfo=dt.timezone.utc)
+    tcon = open_turns_db(sb["turns_db"])
+    try:
+        set_meta(tcon, "pulse:self_reflection:next_run_ts", str((t_day2 - dt.timedelta(seconds=30)).timestamp()))
+    finally:
+        tcon.close()
+    run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        client=_FakeLLMClient(['{"actions": []}']),
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        switches_dir=sb["switches_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        now_fn=lambda: t_day2,
+    )
+    pf_reset = _read_preflight_logs(sb["logs_dir"])[-1]["detail"]
+    ev_reset = pf_reset["per_loop"]["self_reflection"]["recheck_evaluation"]
+    assert ev_reset["recheck_condition"] == "budget_window_reset"
+    assert ev_reset["machine_evaluable"] is True
+    assert ev_reset["evaluated"] is True
+    assert ev_reset["satisfied"] is True
+
+    # Also prove `switch_file_removed` live machine evaluation!
+    sb["switches_dir"].mkdir(parents=True, exist_ok=True)
+    sw_file = sb["switches_dir"] / "self_reflection.OFF"
+    sw_file.write_text("off\n", encoding="utf-8")
+    t_sw1 = t_day2 + dt.timedelta(hours=3)
+    tcon = open_turns_db(sb["turns_db"])
+    try:
+        set_meta(tcon, "pulse:self_reflection:next_run_ts", str((t_sw1 - dt.timedelta(seconds=30)).timestamp()))
+    finally:
+        tcon.close()
+    run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        client=_FakeLLMClient([]),
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        switches_dir=sb["switches_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        now_fn=lambda: t_sw1,
+    )
+    sw_file.unlink()
+    t_sw2 = t_sw1 + dt.timedelta(minutes=5)
+    tcon = open_turns_db(sb["turns_db"])
+    try:
+        set_meta(tcon, "pulse:self_reflection:next_run_ts", str((t_sw2 - dt.timedelta(seconds=30)).timestamp()))
+    finally:
+        tcon.close()
+    run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        client=_FakeLLMClient(['{"actions": []}']),
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        switches_dir=sb["switches_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        now_fn=lambda: t_sw2,
+    )
+    pf_sw = _read_preflight_logs(sb["logs_dir"])[-1]["detail"]
+    ev_sw = pf_sw["per_loop"]["self_reflection"]["recheck_evaluation"]
+    assert ev_sw["recheck_condition"] == "switch_file_removed"
+    assert ev_sw["machine_evaluable"] is True
+    assert ev_sw["evaluated"] is True
+    assert ev_sw["satisfied"] is True
+
+
+def test_followup2_legacy_pre_split_paused_isolated_and_denied_ticks_labelled(
+    tmp_path: Path,
+) -> None:
+    stats_dir = tmp_path / "stats"
+    stats_dir.mkdir(parents=True, exist_ok=True)
+    # Seed a legacy pre-split state file containing historical "paused": 7.
+    (stats_dir / WAKE_SCHEDULER_STATE_FILENAME).write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "loops": {},
+                "due_but_not_fired": {},
+                "preflight_skips": {"paused": 7, "not_due": 2},
+                "preflight_skips_by_loop": {"self_reflection": {"paused": 7}},
+                "seen_dedupe_keys": [],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    snap = list_wake_receipts(stats_dir=stats_dir)
+    assert snap["counting_unit"] == "denied_ticks"
+    assert "paused" not in snap["denied_ticks_cumulative"]
+    assert snap["denied_ticks_cumulative"]["legacy_pre_split_paused"] == 7
+    assert snap["denied_ticks_cumulative"]["deliberate_pause"] == 0
+    assert snap["denied_ticks_cumulative"]["busy_lock"] == 0
+    assert snap["denied_ticks_cumulative"]["switched_off"] == 0
+    assert snap["denied_ticks_by_loop_cumulative"]["self_reflection"]["legacy_pre_split_paused"] == 7
+
+    # New post-split busy_lock increments strictly busy_lock without touching legacy_pre_split_paused.
+    record_preflight_skip("self_reflection", reason="busy_lock", stats_dir=stats_dir)
+    snap2 = list_wake_receipts(stats_dir=stats_dir)
+    assert snap2["denied_ticks_cumulative"]["legacy_pre_split_paused"] == 7
+    assert snap2["denied_ticks_cumulative"]["busy_lock"] == 1
 
 
 def test_stage3_v1_adds_zero_resident_facing_tools_active_tools_remains_54() -> None:
