@@ -1,10 +1,20 @@
 """Stage 4 v1 — Compaction-as-Map & Continuity Repair (`companion/memory/continuity_map.py`).
 
-Descriptive Boundary:
+Descriptive Boundary & Production Wiring Status:
     A continuity map or eviction receipt is strictly a **navigational pointer layer** over
     intact primary records (`turns.sqlite`, allowed Tier 2 files, Stage 1–3 receipts). It
     NEVER replaces the underlying record, NEVER fabricates or guesses dropped topics, and
     NEVER paraphrases commitments/refusals/positions.
+
+    - **Live production callers (`companion/engine/turn_loop.py`):**
+      `record_eviction_receipt`, `list_eviction_receipts`,
+      `resolve_eviction_receipt_with_corrections`, `should_deliver_eviction_receipt`,
+      `render_eviction_map_line`, `record_eviction_delivery`, `record_compaction_telemetry`.
+    - **Descriptive / library-and-test-only primitives (awaiting future resident opt-in wiring):**
+      `build_pointer_row`, `build_verified_quote_row`, `verify_quote_row_against_store`,
+      `build_continuity_map`, `verify_continuity_map_quotes`, `render_continuity_map_generated_notes`,
+      `append_continuity_correction`, `revert_continuity_correction`, `acknowledge_eviction_receipt`.
+      No resident-facing tool is mounted by default (`active_tools` remains exact 54).
 
 Design Invariants (Azoth, Morgana & Sofia Stage 4 v1 Rulings):
 - **Pointer-only default rows:** Default map rows carry only deterministic IDs, source refs
@@ -66,13 +76,16 @@ CONTINUITY_MAPS_SUBDIR = "continuity_maps"
 COMPACTION_TELEMETRY_FILENAME = "compaction_telemetry.jsonl"
 
 DEFAULT_EVICTION_SOURCE_TTL_SECONDS: int = 30 * 86400  # 30 days
+DEFAULT_MAX_UNACKED_DELIVERIES: int = 3  # Bounded Block 3 deliveries before stopping repeat
 
-# Reuses Stage 1 omission vocabulary (`companion/engine/turn_loop.py::build_home_turn_omission_receipt`).
+# Reuses Stage 1 omission vocabulary (`companion/engine/turn_loop.py::build_home_turn_omission_receipt`)
+# plus explicit `unattributed` when neither stepped nor fit count is provided (never guesses).
 VALID_EVICTION_REASONS: frozenset[str] = frozenset(
     {
         "stepped_history_window",
         "context_window_fit",
         "stepped_history_window+context_window_fit",
+        "unattributed",
     }
 )
 
@@ -167,6 +180,19 @@ _SAFE_TOKEN_RE = re.compile(r"[^a-zA-Z0-9_.:@T/+-]+")
 
 _MAP_LOCK = threading.Lock()
 _TELEMETRY_LOCK = threading.Lock()
+_LAST_TELEMETRY_FAILURE: dict[str, Any] | None = None
+
+
+def get_last_compaction_telemetry_error() -> dict[str, Any] | None:
+    """Return the most recent compaction telemetry append failure (never silently swallowed)."""
+    with _TELEMETRY_LOCK:
+        return dict(_LAST_TELEMETRY_FAILURE) if _LAST_TELEMETRY_FAILURE is not None else None
+
+
+def clear_last_compaction_telemetry_error() -> None:
+    global _LAST_TELEMETRY_FAILURE
+    with _TELEMETRY_LOCK:
+        _LAST_TELEMETRY_FAILURE = None
 
 
 def _now_dt(now_utc: dt.datetime | None = None) -> dt.datetime:
@@ -501,23 +527,80 @@ def build_verified_quote_row(
     }
 
 
+def verify_quote_row_against_store(
+    row: Mapping[str, Any],
+    *,
+    turns_db_path: str | Path | None = None,
+    turns_con: Any = None,
+) -> dict[str, Any]:
+    """Re-verify a quote row's verbatim substring & SHA-256 hashes against stored `turns.sqlite`.
+
+    Descriptive/library primitive (called by `build_continuity_map` / `verify_continuity_map_quotes`
+    when a turns DB/connection is supplied). Refuses silently stale, edited, or missing turns.
+    """
+    if str(row.get("row_kind") or "") != "quote" or not row.get("is_quote"):
+        raise ValueError("verify_quote_row_against_store requires a quote row")
+    prov = row.get("provenance") if isinstance(row.get("provenance"), Mapping) else {}
+    sref = row.get("source_ref") if isinstance(row.get("source_ref"), Mapping) else {}
+    tid = str(prov.get("turn_id") or sref.get("turn_id") or "").strip()
+    qtext = str(row.get("verbatim_text") or "")
+    expected_q_sha = str(prov.get("quote_sha256") or "").strip()
+    expected_t_sha = str(prov.get("source_turn_sha256") or "").strip()
+    if not tid or not qtext or not expected_q_sha or not expected_t_sha:
+        raise ValueError("quote_recheck_failed: missing required turn_id/verbatim_text/hash fields")
+
+    own_con = turns_con is None
+    con = open_turns_db(turns_db_path) if own_con else turns_con
+    try:
+        stored = get_turn(con, tid)
+    finally:
+        if own_con:
+            con.close()
+
+    if stored is None or str(stored.get("status") or "") != "done":
+        raise ValueError(f"quote_recheck_failed: stored completed turn {tid!r} missing")
+    stored_content = str(stored.get("content") or "")
+    obs_q_sha = _sha256_text(qtext)
+    obs_t_sha = _sha256_text(stored_content)
+    if obs_q_sha != expected_q_sha:
+        raise ValueError(f"quote_recheck_failed: quote_sha256 mismatch for turn {tid!r}")
+    if obs_t_sha != expected_t_sha:
+        raise ValueError(f"quote_recheck_failed: source_turn_sha256 mismatch for turn {tid!r}")
+    if qtext not in stored_content:
+        raise ValueError(f"quote_recheck_failed: quote no longer substring of turn {tid!r}")
+
+    return {
+        "verified": True,
+        "turn_id": tid,
+        "quote_sha256": obs_q_sha,
+        "source_turn_sha256": obs_t_sha,
+    }
+
+
 def build_continuity_map(
     *,
     session_id: str,
     rows: Sequence[Mapping[str, Any]],
     generated_prose: str = "",
+    turns_db_path: str | Path | None = None,
+    turns_con: Any = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Assemble a deterministic continuity map from verified pointer/quote rows.
 
+    Descriptive/library primitive (no resident-facing tool mounted yet).
     - `provenance` contains strictly deterministic IDs, counts, and hashes (ZERO generated prose).
-    - Optional `generated_prose` is placed strictly outside `provenance` in `generated_notes`
-      explicitly labelled `generated: True, outside_provenance: True`.
+    - Optional `generated_prose` is egress-checked via `assert_egress_safe(...)` and placed
+      strictly outside `provenance` in `generated_notes`.
+    - When `turns_db_path` or `turns_con` is provided, EVERY quote row is rechecked against
+      stored `turns.sqlite` substring + source SHA-256 before surfacing verbatim.
     """
     ts_dt = _now_dt(now_utc)
     clean_rows: list[dict[str, Any]] = []
     pointer_count = 0
     quote_count = 0
+    has_store_for_recheck = turns_db_path is not None or turns_con is not None
+    rechecked_quotes = 0
     for r in rows:
         rd = dict(r)
         rk = str(rd.get("row_kind") or "")
@@ -526,6 +609,11 @@ def build_continuity_map(
         elif rk == "quote":
             if not rd.get("quote_verified_at_write"):
                 raise ValueError("unverified quote row refused in continuity map")
+            if has_store_for_recheck:
+                verify_quote_row_against_store(
+                    rd, turns_db_path=turns_db_path, turns_con=turns_con
+                )
+                rechecked_quotes += 1
             quote_count += 1
         else:
             raise ValueError(f"unsupported continuity map row_kind: {rk!r}")
@@ -537,8 +625,19 @@ def build_continuity_map(
                     assert_compaction_source_allowed(v)
         clean_rows.append(rd)
 
+    clean_gen = str(generated_prose or "").strip()
+    if clean_gen:
+        assert_egress_safe(clean_gen)
+
     row_ids = [str(r["row_id"]) for r in clean_rows]
     rows_digest = _sha256_text(json.dumps(clean_rows, sort_keys=True, ensure_ascii=False))
+    if quote_count == 0:
+        recheck_status = "no_quotes"
+    elif has_store_for_recheck:
+        recheck_status = "verified_against_store"
+    else:
+        recheck_status = "not_run_no_turns_db"
+
     out: dict[str, Any] = {
         "schema_version": CONTINUITY_MAP_SCHEMA_VERSION,
         "map_role": "pointer_layer_over_intact_record",
@@ -548,7 +647,9 @@ def build_continuity_map(
             "total_rows": len(clean_rows),
             "pointer_rows": pointer_count,
             "verified_quote_rows": quote_count,
+            "rechecked_quote_rows": rechecked_quotes,
         },
+        "quote_recheck_at_build": recheck_status,
         "provenance": {
             "deterministic": True,
             "row_ids": row_ids,
@@ -560,13 +661,44 @@ def build_continuity_map(
             {
                 "generated": True,
                 "outside_provenance": True,
-                "text": str(generated_prose).strip(),
+                "egress_checked": True,
+                "text": clean_gen,
             }
-            if str(generated_prose or "").strip()
+            if clean_gen
             else None
         ),
     }
     return out
+
+
+def verify_continuity_map_quotes(
+    cmap: Mapping[str, Any],
+    *,
+    turns_db_path: str | Path | None = None,
+    turns_con: Any = None,
+) -> dict[str, Any]:
+    """Read-time recheck of every quote row in a continuity map against stored `turns.sqlite`."""
+    rows = cmap.get("rows") if isinstance(cmap.get("rows"), Sequence) else ()
+    checked = 0
+    for r in rows:
+        if isinstance(r, Mapping) and str(r.get("row_kind") or "") == "quote":
+            verify_quote_row_against_store(
+                r, turns_db_path=turns_db_path, turns_con=turns_con
+            )
+            checked += 1
+    return {"verified": True, "quotes_verified": checked}
+
+
+def render_continuity_map_generated_notes(cmap: Mapping[str, Any]) -> str:
+    """Egress-check and render optional generated_notes outside provenance, or '' if absent."""
+    gn = cmap.get("generated_notes")
+    if not isinstance(gn, Mapping):
+        return ""
+    txt = str(gn.get("text") or "").strip()
+    if not txt:
+        return ""
+    safe_txt = assert_egress_safe(txt)
+    return f'<generated_map_notes generated="true" outside_provenance="true">{safe_txt}</generated_map_notes>'
 
 
 # ---------------------------------------------------------------------------
@@ -577,9 +709,11 @@ def build_continuity_map(
 def _resolve_eviction_reason(*, stepped_count: int, fit_count: int) -> str:
     if stepped_count > 0 and fit_count > 0:
         return "stepped_history_window+context_window_fit"
+    if stepped_count > 0:
+        return "stepped_history_window"
     if fit_count > 0:
         return "context_window_fit"
-    return "stepped_history_window"
+    return "unattributed"
 
 
 def _intersect_live_recovery_tools(
@@ -667,7 +801,7 @@ def record_eviction_receipt(
     utc_end = str(rows_list[-1].get("created_at_utc") or "").strip()
 
     ev_reason = _resolve_eviction_reason(
-        stepped_count=max(0, int(stepped_evicted_count)) or (dropped_n if dropped_by_fit <= 0 else 0),
+        stepped_count=max(0, int(stepped_evicted_count)),
         fit_count=max(0, int(dropped_by_fit)),
     )
 
@@ -1080,8 +1214,10 @@ def revert_continuity_correction(
             f"revert_authority_refused: actor_role={role!r} cannot revert record_owner={owner!r}"
         )
 
-    # Verify original target receipt integrity via Stage 1 independent disk check before restoring view.
+    # Verify original target receipt integrity AND compare current SHA-256 to stored
+    # `target_receipt_sha256` from the correction record; refuse mismatch loudly!
     target_id = str(orig_corr.get("target_receipt_id") or "")
+    expected_target_sha = str(orig_corr.get("target_receipt_sha256") or "").strip()
     target_path = _safe_artifact_path(target_id, stats_dir)
     if not target_path.is_file():
         raise FileNotFoundError(f"target receipt {target_id!r} missing on disk")
@@ -1095,6 +1231,11 @@ def revert_continuity_correction(
     )
     if not restore_check.verified:
         raise RuntimeError(f"target_receipt_integrity_failed: {restore_check.verdict}")
+    if not expected_target_sha or restore_check.observed_sha256 != expected_target_sha:
+        raise RuntimeError(
+            f"revert_target_sha256_mismatch: expected={expected_target_sha!r} "
+            f"observed={restore_check.observed_sha256!r}"
+        )
 
     rid = f"revcorr_{ts_dt.strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:6]}"
     rev_rec: dict[str, Any] = {
@@ -1234,6 +1375,27 @@ def resolve_eviction_receipt_with_corrections(
 # ---------------------------------------------------------------------------
 
 
+def should_deliver_eviction_receipt(
+    receipt: Mapping[str, Any] | None,
+    *,
+    max_unacked_deliveries: int = DEFAULT_MAX_UNACKED_DELIVERIES,
+    fresh_eviction_this_turn: bool = False,
+) -> tuple[bool, str]:
+    """Decide whether an eviction receipt should render in Block 3 so unacknowledged receipts
+    do not repeat forever while fresh evictions and explicit acknowledgements work cleanly."""
+    if not isinstance(receipt, Mapping) or int(receipt.get("dropped_turns") or 0) <= 0:
+        return False, "no_dropped_turns"
+    if bool(receipt.get("acknowledged")):
+        return False, "acknowledged"
+    delivered_n = len(list(receipt.get("delivered_in_turn_ids") or []))
+    cap = max(1, int(max_unacked_deliveries))
+    if fresh_eviction_this_turn:
+        return True, "fresh_eviction"
+    if delivered_n >= cap:
+        return False, "delivery_cap_reached"
+    return True, "unacknowledged_within_delivery_cap"
+
+
 def render_eviction_map_line(
     receipt: Mapping[str, Any] | None,
     *,
@@ -1256,7 +1418,7 @@ def render_eviction_map_line(
         f'user_dropped="{int(receipt.get("dropped_user_turns") or 0)}"',
         f'assistant_dropped="{int(receipt.get("dropped_assistant_turns") or 0)}"',
         f'any_user_turn_dropped="{"true" if receipt.get("any_user_turn_dropped") else "false"}"',
-        f'eviction_reason="{_clean_token(str(receipt.get("eviction_reason") or "stepped_history_window"), max_len=64)}"',
+        f'eviction_reason="{_clean_token(str(receipt.get("eviction_reason") or "unattributed"), max_len=64)}"',
         f'first_turn_id="{_clean_token(str(receipt.get("first_dropped_turn_id") or ""), max_len=64)}"',
         f'last_turn_id="{_clean_token(str(receipt.get("last_dropped_turn_id") or ""), max_len=64)}"',
         f'utc_start="{_clean_token(str(receipt.get("dropped_utc_start") or ""), max_len=40)}"',
@@ -1288,7 +1450,12 @@ def record_compaction_telemetry(
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Append metadata-only compaction delivery telemetry distinguishing `compaction:none`,
-    `compaction:delivered`, and `compaction:render_failed`."""
+    `compaction:delivered`, and `compaction:render_failed`.
+
+    Append failures are NEVER silently swallowed: they set `telemetry_written=False`,
+    `telemetry_error_code`, update `get_last_compaction_telemetry_error()`, and log a typed error.
+    """
+    global _LAST_TELEMETRY_FAILURE
     st = str(status or "").strip()
     if st not in VALID_COMPACTION_TELEMETRY_STATUSES:
         raise ValueError(
@@ -1303,6 +1470,8 @@ def record_compaction_telemetry(
         "receipt_ids": [_clean_token(str(x), max_len=64) for x in receipt_ids if x],
         "dropped_turns": max(0, int(dropped_turns or 0)),
         "error_code": _clean_token(error_code, max_len=64),
+        "telemetry_written": True,
+        "telemetry_error_code": "",
     }
     try:
         sdir = resolve_stats_dir(stats_dir)
@@ -1312,8 +1481,29 @@ def record_compaction_telemetry(
         with _TELEMETRY_LOCK:
             with tpath.open("a", encoding="utf-8") as fh:
                 fh.write(line)
-    except OSError:
-        pass
+    except OSError as exc:
+        err_code = f"telemetry_append_failed:{type(exc).__name__}"
+        rec["telemetry_written"] = False
+        rec["telemetry_error_code"] = err_code
+        with _TELEMETRY_LOCK:
+            _LAST_TELEMETRY_FAILURE = {
+                "timestamp_utc": rec["timestamp_utc"],
+                "session_id": rec["session_id"],
+                "turn_id": rec["turn_id"],
+                "status": st,
+                "telemetry_error_code": err_code,
+            }
+        try:
+            log_companion_event(
+                category="continuity_map",
+                level="error",
+                message=f"[{rec['turn_id']}] Compaction telemetry append failed ({err_code})",
+                detail=rec,
+                logs_dir=logs_dir,
+                now_utc=ts_dt,
+            )
+        except Exception:
+            pass
     if st == "compaction:render_failed":
         try:
             log_companion_event(

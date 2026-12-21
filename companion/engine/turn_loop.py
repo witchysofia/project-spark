@@ -5264,6 +5264,7 @@ def run_turn(
                     record_eviction_receipt,
                     render_eviction_map_line,
                     resolve_eviction_receipt_with_corrections,
+                    should_deliver_eviction_receipt,
                 )
 
                 live_names_for_map = [str(t["name"]) for t in tool_schemas]
@@ -5276,6 +5277,7 @@ def run_turn(
                     now_utc=now_utc,
                 )
                 active_eviction_rec: dict[str, Any] | None = None
+                fresh_eviction_created = False
                 if evicted_prior_rows:
                     first_ev_id = str(evicted_prior_rows[0].get("turn_id") or "").strip()
                     last_ev_id = str(evicted_prior_rows[-1].get("turn_id") or "").strip()
@@ -5306,6 +5308,7 @@ def run_turn(
                             logs_dir=effective_logs_dir,
                             now_utc=now_utc,
                         )
+                        fresh_eviction_created = True
                         active_eviction_rec = resolve_eviction_receipt_with_corrections(
                             str(created_ev["receipt_id"]),
                             stats_dir=effective_stats_dir,
@@ -5322,7 +5325,11 @@ def run_turn(
                         now_utc=now_utc,
                     )
 
-                if active_eviction_rec is not None:
+                may_deliver_ev, _deliv_reason = should_deliver_eviction_receipt(
+                    active_eviction_rec,
+                    fresh_eviction_this_turn=fresh_eviction_created,
+                )
+                if active_eviction_rec is not None and may_deliver_ev:
                     home_eviction_map_line = render_eviction_map_line(active_eviction_rec)
                     if home_eviction_map_line:
                         trim_parts.append(home_eviction_map_line)
