@@ -1277,8 +1277,16 @@ def _complete_and_apply_json_action(
 
         refl_fail_class = VERDICT_WRITE_NEVER_HAPPENED
         refl_err_code = str(fail_kind)
-        if err_str.startswith("post_write_verification_failed:"):
-            parts = err_str.split(":", 2)
+        if err_str.startswith("post_write_verification_and_rollback_failed:"):
+            head = err_str.split(":", 1)[1].split("|", 1)[0]
+            if head.startswith("original="):
+                orig_parts = head[len("original=") :].split(":", 1)
+                if orig_parts and orig_parts[0] in VALID_VERIFICATION_VERDICTS:
+                    refl_fail_class = orig_parts[0]
+            refl_err_code = "post_write_verification_and_rollback_failed"
+        elif err_str.startswith("post_write_verification_failed:"):
+            head = err_str.split("|", 1)[0]
+            parts = head.split(":", 2)
             if len(parts) >= 2 and parts[1] in VALID_VERIFICATION_VERDICTS:
                 refl_fail_class = parts[1]
             if len(parts) >= 3 and parts[2]:

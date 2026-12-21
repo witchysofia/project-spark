@@ -188,11 +188,13 @@ def _write_backup(
     backups_dir: str | Path | None,
     now_utc: dt.datetime,
 ) -> Path:
+    from companion.guards.write_verifier import _atomic_write_bytes_direct
+
     ts = now_utc.strftime("%Y%m%d_%H%M%SZ")
     bdir = resolve_backups_dir(backups_dir) / _backup_key_for_block(block_id)
     bdir.mkdir(parents=True, exist_ok=True)
     backup_path = bdir / f"{ts}_{change_id}.json"
-    _atomic_write_text(backup_path, original_content)
+    _atomic_write_bytes_direct(backup_path, original_content.encode("utf-8"))
     return backup_path
 
 
@@ -717,7 +719,9 @@ def apply_autonomous_library_change(
             diff_summary["resolution"] = resolution
 
     from companion.guards.write_verifier import (
+        format_verification_failure_message,
         record_typed_write_failure,
+        restore_backup_and_verify,
         snapshot_file_sha256_readonly,
         verify_written_file,
     )
@@ -747,6 +751,13 @@ def apply_autonomous_library_change(
         now_utc=ts_dt,
     )
     if not verification.verified:
+        rollback_receipt = restore_backup_and_verify(
+            target_path=target_file,
+            backup_path=backup_path_val,
+            target_label=target_path,
+            require_valid_json=True,
+            now_utc=ts_dt,
+        )
         sibling_base = (
             Path(library_dir).parent
             if library_dir is not None and Path(library_dir).name == "library"
@@ -762,12 +773,13 @@ def apply_autonomous_library_change(
             error_code=verification.error_code,
             expected_sha256=verification.expected_sha256,
             observed_sha256=verification.observed_sha256,
+            rollback_receipt=rollback_receipt,
             stats_dir=eff_stats,
             logs_dir=eff_logs,
             now_utc=ts_dt,
         )
         raise RuntimeError(
-            f"post_write_verification_failed:{verification.verdict}:{verification.error_code}"
+            format_verification_failure_message(verification, rollback_receipt)
         )
 
     verification_dict = verification.to_dict()

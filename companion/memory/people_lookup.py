@@ -1060,11 +1060,18 @@ def approve_people_proposal(
             )
             applied_claim_id = new_cid
     except RuntimeError as exc:
-        if str(exc).startswith("post_write_verification_failed:"):
+        msg = str(exc)
+        if msg.startswith("post_write_verification_and_rollback_failed:"):
+            return {
+                "ok": False,
+                "error_code": "post_write_verification_and_rollback_failed",
+                "error": msg,
+            }
+        if msg.startswith("post_write_verification_failed:"):
             return {
                 "ok": False,
                 "error_code": "post_write_verification_failed",
-                "error": str(exc),
+                "error": msg,
             }
         raise
     except (PermissionError, ValueError, KeyError) as exc:

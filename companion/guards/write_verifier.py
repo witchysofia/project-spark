@@ -25,8 +25,10 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
 import sqlite3
 import threading
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -40,6 +42,11 @@ VERDICT_VERIFIED = "verified"
 VERDICT_WRITE_NEVER_HAPPENED = "write_never_happened"
 VERDICT_WRITE_LANDED_HASH_MISMATCH = "write_landed_hash_mismatch"
 VERDICT_VERIFIER_UNREADABLE = "verifier_unreadable"
+VERDICT_ROLLBACK_WRITE_ERROR = "rollback_write_error"
+VERDICT_NO_BACKUP = "no_backup"
+
+POST_WRITE_FAILED_PREFIX = "post_write_verification_failed:"
+POST_WRITE_AND_ROLLBACK_FAILED_PREFIX = "post_write_verification_and_rollback_failed:"
 
 VALID_VERIFICATION_VERDICTS: frozenset[str] = frozenset(
     {
@@ -434,6 +441,201 @@ def verify_sqlite_row_persisted(
     }
 
 
+def _atomic_write_bytes_direct(path: Path, data: bytes) -> None:
+    """Atomically write raw bytes to `path` via sibling temp file + `os.replace`."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex}.rb.tmp"
+    try:
+        tmp_path.write_bytes(data)
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def restore_backup_and_verify(
+    *,
+    target_path: str | Path,
+    backup_path: str | Path | None = None,
+    backup_bytes: bytes | None = None,
+    target_label: str = "",
+    require_valid_json: bool | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Restore a failed write target from its backup and independently verify the restored bytes.
+
+    Returns a strictly metadata-only rollback receipt (zero prose/secrets). Never implies
+    nothing changed when no backup exists or when rollback fails.
+    """
+    ts_dt = _now_dt(now_utc)
+    ts_iso = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    tpath = Path(target_path)
+    label = str(target_label or tpath.name or "unknown_target").strip()
+
+    raw_backup: bytes | None = bytes(backup_bytes) if backup_bytes is not None else None
+    b_label = ""
+    if raw_backup is None:
+        if backup_path is None or not str(backup_path).strip():
+            return {
+                "attempted": False,
+                "restored": False,
+                "verified": False,
+                "verdict": VERDICT_NO_BACKUP,
+                "backup_label": "",
+                "expected_sha256_prefix": "",
+                "observed_sha256_prefix": "",
+                "bytes_observed": 0,
+                "independent_reread": False,
+                "error_code": "no_backup_available",
+                "verified_at_utc": ts_iso,
+            }
+        bpath = Path(backup_path)
+        b_label = bpath.name[:120]
+        try:
+            if not bpath.is_file():
+                return {
+                    "attempted": True,
+                    "restored": False,
+                    "verified": False,
+                    "verdict": VERDICT_VERIFIER_UNREADABLE,
+                    "backup_label": b_label,
+                    "expected_sha256_prefix": "",
+                    "observed_sha256_prefix": "",
+                    "bytes_observed": 0,
+                    "independent_reread": False,
+                    "error_code": "backup_file_missing",
+                    "verified_at_utc": ts_iso,
+                }
+            raw_backup = bpath.read_bytes()
+        except OSError as exc:
+            return {
+                "attempted": True,
+                "restored": False,
+                "verified": False,
+                "verdict": VERDICT_VERIFIER_UNREADABLE,
+                "backup_label": b_label,
+                "expected_sha256_prefix": "",
+                "observed_sha256_prefix": "",
+                "bytes_observed": 0,
+                "independent_reread": False,
+                "error_code": f"backup_read_error:{type(exc).__name__}",
+                "verified_at_utc": ts_iso,
+            }
+    else:
+        b_label = (
+            Path(backup_path).name[:120]
+            if backup_path is not None and str(backup_path).strip()
+            else f"in_memory_snapshot:{tpath.name}"[:120]
+        )
+
+    expected_hash = sha256_bytes(raw_backup)
+    before_rb_hash = snapshot_file_sha256_readonly(tpath)
+    try:
+        _atomic_write_bytes_direct(tpath, raw_backup)
+    except Exception as exc:
+        return {
+            "attempted": True,
+            "restored": False,
+            "verified": False,
+            "verdict": VERDICT_ROLLBACK_WRITE_ERROR,
+            "backup_label": b_label,
+            "expected_sha256_prefix": expected_hash[:16],
+            "observed_sha256_prefix": (before_rb_hash or "")[:16],
+            "bytes_observed": 0,
+            "independent_reread": False,
+            "error_code": f"rollback_write_error:{type(exc).__name__}",
+            "verified_at_utc": ts_iso,
+        }
+
+    rb_receipt = verify_written_file(
+        tpath,
+        raw_backup,
+        target_label=f"{label}:rollback",
+        before_sha256=before_rb_hash,
+        require_valid_json=require_valid_json,
+        now_utc=ts_dt,
+    )
+    return {
+        "attempted": True,
+        "restored": bool(rb_receipt.verified),
+        "verified": bool(rb_receipt.verified),
+        "verdict": rb_receipt.verdict,
+        "backup_label": b_label,
+        "expected_sha256_prefix": rb_receipt.expected_sha256[:16],
+        "observed_sha256_prefix": rb_receipt.observed_sha256[:16],
+        "bytes_observed": int(rb_receipt.bytes_observed),
+        "independent_reread": bool(rb_receipt.independent_reread),
+        "error_code": rb_receipt.error_code,
+        "verified_at_utc": rb_receipt.verified_at_utc,
+    }
+
+
+def _sanitize_rollback_metadata(raw: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    return {
+        "attempted": bool(raw.get("attempted", False)),
+        "restored": bool(raw.get("restored", False)),
+        "verified": bool(raw.get("verified", False)),
+        "verdict": str(raw.get("verdict") or "")[:64],
+        "backup_label": str(raw.get("backup_label") or "")[:120],
+        "expected_sha256_prefix": str(raw.get("expected_sha256_prefix") or "")[:16],
+        "observed_sha256_prefix": str(raw.get("observed_sha256_prefix") or "")[:16],
+        "bytes_observed": int(raw.get("bytes_observed") or 0),
+        "independent_reread": bool(raw.get("independent_reread", False)),
+        "error_code": str(raw.get("error_code") or "")[:120],
+        "verified_at_utc": str(raw.get("verified_at_utc") or "")[:40],
+    }
+
+
+def format_verification_failure_message(
+    original: WriteVerificationReceipt,
+    rollback_receipt: dict[str, Any] | None = None,
+    *,
+    secondary_rollback_receipt: dict[str, Any] | None = None,
+) -> str:
+    """Format an honest typed failure exception string naming original and rollback verdicts.
+
+    Never implies nothing changed on disk:
+    - If rollback was attempted and independently verified -> `post_write_verification_failed:<orig>:<err>|rollback=verified`
+    - If rollback (or secondary rollback) was attempted and failed -> compound
+      `post_write_verification_and_rollback_failed:original=<orig>:<err>|rollback=<rb>:<rb_err>`
+    - If no backup existed -> `post_write_verification_failed:<orig>:<err>|rollback=no_backup_available`
+    """
+    rb = rollback_receipt if isinstance(rollback_receipt, dict) else None
+    sec = secondary_rollback_receipt if isinstance(secondary_rollback_receipt, dict) else None
+
+    rb_failed = bool(rb is not None and rb.get("attempted") and not rb.get("verified"))
+    sec_failed = bool(sec is not None and sec.get("attempted") and not sec.get("verified"))
+
+    if rb_failed or sec_failed:
+        parts = [f"original={original.verdict}:{original.error_code}"]
+        if rb is not None and rb.get("attempted"):
+            rb_code = str(rb.get("error_code") or "ok")
+            parts.append(f"rollback={rb.get('verdict', 'unknown')}:{rb_code}")
+        if sec is not None and sec.get("attempted"):
+            sec_code = str(sec.get("error_code") or "ok")
+            parts.append(f"secondary_rollback={sec.get('verdict', 'unknown')}:{sec_code}")
+        return POST_WRITE_AND_ROLLBACK_FAILED_PREFIX + "|".join(parts)
+
+    if rb is not None and rb.get("attempted") and rb.get("verified"):
+        if sec is not None and sec.get("attempted") and sec.get("verified"):
+            return (
+                f"{POST_WRITE_FAILED_PREFIX}{original.verdict}:{original.error_code}"
+                f"|rollback=verified|secondary_rollback=verified"
+            )
+        return (
+            f"{POST_WRITE_FAILED_PREFIX}{original.verdict}:{original.error_code}"
+            f"|rollback=verified"
+        )
+
+    return (
+        f"{POST_WRITE_FAILED_PREFIX}{original.verdict}:{original.error_code}"
+        f"|rollback=no_backup_available"
+    )
+
+
 def record_typed_write_failure(
     *,
     engine: str,
@@ -444,6 +646,8 @@ def record_typed_write_failure(
     expected_sha256: str = "",
     observed_sha256: str = "",
     raw_sha256_prefix: str = "",
+    rollback_receipt: dict[str, Any] | None = None,
+    secondary_rollback_receipt: dict[str, Any] | None = None,
     stats_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
@@ -461,6 +665,12 @@ def record_typed_write_failure(
         "observed_sha256_prefix": str(observed_sha256 or "")[:16],
         "raw_sha256_prefix": str(raw_sha256_prefix or "")[:16],
     }
+    clean_rb = _sanitize_rollback_metadata(rollback_receipt)
+    if clean_rb is not None:
+        rec["rollback"] = clean_rb
+    clean_sec = _sanitize_rollback_metadata(secondary_rollback_receipt)
+    if clean_sec is not None:
+        rec["secondary_rollback"] = clean_sec
     try:
         sdir = resolve_stats_dir(stats_dir)
         sdir.mkdir(parents=True, exist_ok=True)
@@ -471,13 +681,16 @@ def record_typed_write_failure(
                 fh.write(line)
     except OSError:
         pass
+    rb_tag = ""
+    if clean_rb is not None:
+        rb_tag = f" | rollback={clean_rb['verdict']}(verified={clean_rb['verified']})"
     try:
         log_companion_event(
             category="write_verifier",
             level="error",
             message=(
                 f"{rec['engine']}.{rec['operation']} [{rec['target_label']}] -> "
-                f"{rec['failure_class']} ({rec['error_code']})"
+                f"{rec['failure_class']} ({rec['error_code']}){rb_tag}"
             ),
             detail=rec,
             logs_dir=logs_dir,
