@@ -40,7 +40,7 @@ import json
 import re
 import threading
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -86,10 +86,32 @@ VALID_SKIP_REASONS: frozenset[str] = frozenset(
         "silence_chosen",
         "error",
         "cooldown",
-        "paused",
+        "deliberate_pause",
+        "busy_lock",
+        "switched_off",
+        "paused",  # legacy compatibility bucket only; new callers use deliberate_pause|busy_lock|switched_off
         "dedupe",
         "empty",
         "not_allowed",
+    }
+)
+
+VALID_BUDGET_SOURCES: frozenset[str] = frozenset(
+    {
+        "workload_token_budget",
+        "scheduler_per_window_wake_cap",
+    }
+)
+
+# Recheck conditions that the scheduler tick actually evaluates mechanically.
+# Any other condition string is labelled `declared_seam_not_evaluated` (never overclaimed).
+MACHINE_EVALUABLE_RECHECK_CONDITIONS: frozenset[str] = frozenset(
+    {
+        "locks_clear",
+        "suppression_lease_expired",
+        "scheduler_cooldown_expired",
+        "budget_window_reset",
+        "switch_file_removed",
     }
 )
 
@@ -424,7 +446,7 @@ def evaluate_wake_stop_condition(
     if not ok_allow:
         return StopConditionEvaluation(False, "not_allowed", allow_reason)
     if paused_deliberately:
-        return StopConditionEvaluation(False, "paused", "deliberate_pause_active")
+        return StopConditionEvaluation(False, "deliberate_pause", "deliberate_pause_active")
 
     if contract.wake_shape == "cron":
         if not due:
@@ -479,6 +501,129 @@ def _scheduler_state_path(stats_dir: str | Path | None = None) -> Path:
     return resolve_stats_dir(stats_dir) / WAKE_SCHEDULER_STATE_FILENAME
 
 
+def classify_recheck_condition(recheck_condition: str) -> str:
+    """Return 'machine_evaluable' only if scheduler tick actually evaluates this condition,
+    else 'declared_seam_not_evaluated'."""
+    rc = _clean_token(recheck_condition, max_len=96)
+    if rc in MACHINE_EVALUABLE_RECHECK_CONDITIONS:
+        return "machine_evaluable"
+    return "declared_seam_not_evaluated"
+
+
+def evaluate_recheck_condition(
+    recheck_condition: str,
+    *,
+    locks_clear: bool | None = None,
+    suppression_lease_active: bool | None = None,
+    scheduler_cooldown_remaining_s: int | float | None = None,
+    budget_allowed: bool | None = None,
+    switch_present: bool | None = None,
+) -> dict[str, Any]:
+    """Evaluate a recheck condition mechanically where supported, or label honestly as
+    `declared_seam_not_evaluated`."""
+    rc = _clean_token(recheck_condition, max_len=96)
+    mode = classify_recheck_condition(rc)
+    if mode != "machine_evaluable":
+        return {
+            "recheck_condition": rc,
+            "recheck_evaluation_mode": "declared_seam_not_evaluated",
+            "machine_evaluable": False,
+            "evaluated": False,
+            "satisfied": None,
+            "detail": "declared_seam_not_evaluated",
+        }
+
+    if rc == "locks_clear" and locks_clear is not None:
+        sat = bool(locks_clear)
+        return {
+            "recheck_condition": rc,
+            "recheck_evaluation_mode": "machine_evaluable",
+            "machine_evaluable": True,
+            "evaluated": True,
+            "satisfied": sat,
+            "detail": "locks_clear" if sat else "busy_lock_still_active",
+        }
+    if rc == "suppression_lease_expired" and suppression_lease_active is not None:
+        sat = not bool(suppression_lease_active)
+        return {
+            "recheck_condition": rc,
+            "recheck_evaluation_mode": "machine_evaluable",
+            "machine_evaluable": True,
+            "evaluated": True,
+            "satisfied": sat,
+            "detail": "suppression_lease_expired" if sat else "suppression_lease_still_active",
+        }
+    if rc == "scheduler_cooldown_expired" and scheduler_cooldown_remaining_s is not None:
+        sat = float(scheduler_cooldown_remaining_s) <= 0.0
+        return {
+            "recheck_condition": rc,
+            "recheck_evaluation_mode": "machine_evaluable",
+            "machine_evaluable": True,
+            "evaluated": True,
+            "satisfied": sat,
+            "detail": (
+                "scheduler_cooldown_expired"
+                if sat
+                else f"scheduler_cooldown_remaining_s={int(round(float(scheduler_cooldown_remaining_s)))}"
+            ),
+        }
+    if rc == "budget_window_reset" and budget_allowed is not None:
+        sat = bool(budget_allowed)
+        return {
+            "recheck_condition": rc,
+            "recheck_evaluation_mode": "machine_evaluable",
+            "machine_evaluable": True,
+            "evaluated": True,
+            "satisfied": sat,
+            "detail": "budget_allowed" if sat else "budget_still_exhausted",
+        }
+    if rc == "switch_file_removed" and switch_present is not None:
+        sat = not bool(switch_present)
+        return {
+            "recheck_condition": rc,
+            "recheck_evaluation_mode": "machine_evaluable",
+            "machine_evaluable": True,
+            "evaluated": True,
+            "satisfied": sat,
+            "detail": "switch_file_removed" if sat else "switch_file_still_present",
+        }
+
+    return {
+        "recheck_condition": rc,
+        "recheck_evaluation_mode": "declared_seam_not_evaluated",
+        "machine_evaluable": False,
+        "evaluated": False,
+        "satisfied": None,
+        "detail": "missing_live_signal_for_recheck",
+    }
+
+
+def _sanitize_budget_attribution(
+    budget_attribution: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if not isinstance(budget_attribution, Mapping) or not budget_attribution:
+        return None
+    out: dict[str, Any] = {}
+    src = str(budget_attribution.get("budget_source") or "").strip()
+    if src in VALID_BUDGET_SOURCES:
+        out["budget_source"] = src
+    else:
+        out["budget_source"] = _clean_token(src, max_len=48) or "unknown"
+    for k, v in budget_attribution.items():
+        if k == "budget_source":
+            continue
+        ck = _clean_token(str(k), max_len=48)
+        if not ck:
+            continue
+        if isinstance(v, bool):
+            out[ck] = v
+        elif isinstance(v, (int, float)):
+            out[ck] = v
+        elif isinstance(v, str):
+            out[ck] = _clean_token(v, max_len=64)
+    return out
+
+
 def _default_scheduler_state() -> dict[str, Any]:
     return {
         "schema_version": WAKE_RECEIPT_SCHEMA_VERSION,
@@ -486,6 +631,7 @@ def _default_scheduler_state() -> dict[str, Any]:
         "due_but_not_fired": {},
         "preflight_skips": {k: 0 for k in sorted(VALID_SKIP_REASONS)},
         "preflight_skips_by_loop": {},
+        "last_budget_attribution_by_loop": {},
         "seen_dedupe_keys": [],
         "updated_at_utc": "",
     }
@@ -508,6 +654,9 @@ def load_scheduler_state(stats_dir: str | Path | None = None) -> dict[str, Any]:
                 skips[k] = int(v or 0)
         base["preflight_skips"] = skips
         base["preflight_skips_by_loop"] = dict(data.get("preflight_skips_by_loop") or {})
+        base["last_budget_attribution_by_loop"] = dict(
+            data.get("last_budget_attribution_by_loop") or {}
+        )
         base["seen_dedupe_keys"] = list(data.get("seen_dedupe_keys") or [])[-500:]
         base["updated_at_utc"] = str(data.get("updated_at_utc") or "")
         return base
@@ -596,20 +745,51 @@ def record_preflight_skip(
     loop_id: str,
     *,
     reason: str,
+    budget_attribution: Mapping[str, Any] | None = None,
     stats_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Increment aggregate preflight skip counters broken down by typed reason."""
+    """Increment cumulative preflight skip counters broken down by typed reason & loop."""
     clean_reason = reason if reason in VALID_SKIP_REASONS else "error"
     clean_loop = _clean_token(loop_id, max_len=64) or "unknown"
+    clean_budget = _sanitize_budget_attribution(budget_attribution)
     with _STATE_LOCK:
         st = load_scheduler_state(stats_dir)
         st["preflight_skips"][clean_reason] = int(st["preflight_skips"].get(clean_reason, 0)) + 1
         by_loop = st["preflight_skips_by_loop"].setdefault(clean_loop, {})
         by_loop[clean_reason] = int(by_loop.get(clean_reason, 0)) + 1
+        if clean_budget is not None:
+            st["last_budget_attribution_by_loop"][clean_loop] = clean_budget
         _save_scheduler_state(st, stats_dir=stats_dir, logs_dir=logs_dir, now_utc=now_utc)
         return dict(st["preflight_skips"])
+
+
+def _recompute_due_row_overdue(
+    row: Mapping[str, Any],
+    *,
+    now_utc: dt.datetime,
+) -> dict[str, Any]:
+    """Recompute `overdue_seconds` and `overdue` live from immutable `first_due_at_utc`."""
+    out = dict(row)
+    grace_s = max(0, int(out.get("overdue_grace_seconds", DEFAULT_OVERDUE_GRACE_SECONDS)))
+    raw_first = str(out.get("first_due_at_utc") or "")
+    first_dt: dt.datetime | None = None
+    if raw_first:
+        try:
+            first_dt = dt.datetime.fromisoformat(raw_first.replace("Z", "+00:00"))
+        except ValueError:
+            first_dt = None
+    if first_dt is not None:
+        overdue_s = max(0, int((now_utc - first_dt).total_seconds()))
+        out["overdue_seconds"] = overdue_s
+        out["overdue"] = bool(overdue_s >= grace_s)
+    out["overdue_grace_seconds"] = grace_s
+    if "recheck_evaluation_mode" not in out:
+        out["recheck_evaluation_mode"] = classify_recheck_condition(
+            str(out.get("recheck_condition") or "")
+        )
+    return out
 
 
 def record_due_but_not_fired(
@@ -619,39 +799,59 @@ def record_due_but_not_fired(
     due_at_utc: dt.datetime | None = None,
     recheck_condition: str = "",
     overdue_grace_seconds: int = DEFAULT_OVERDUE_GRACE_SECONDS,
+    budget_attribution: Mapping[str, Any] | None = None,
     stats_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Record a loop that was due but could not fire, computing its `overdue` flag."""
+    """Record a loop that was due but could not fire, preserving original `first_due_at_utc`
+    across repeat misses so overdue is never masked by timestamp refresh."""
     ts_dt = _now_dt(now_utc)
     clean_loop = _clean_token(loop_id, max_len=64) or "unknown"
     clean_reason = reason if reason in VALID_SKIP_REASONS else _clean_token(reason, max_len=48) or "error"
+    clean_rc = _clean_token(recheck_condition, max_len=96)
+    clean_budget = _sanitize_budget_attribution(budget_attribution)
+    grace_s = max(0, int(overdue_grace_seconds))
     with _STATE_LOCK:
         st = load_scheduler_state(stats_dir)
         existing = st["due_but_not_fired"].get(clean_loop)
-        if due_at_utc is not None:
-            first_due_dt = _now_dt(due_at_utc)
-        elif isinstance(existing, dict) and existing.get("first_due_at_utc"):
+        existing_first_dt: dt.datetime | None = None
+        if isinstance(existing, dict) and existing.get("first_due_at_utc"):
             try:
                 raw_iso = str(existing["first_due_at_utc"])
-                first_due_dt = dt.datetime.fromisoformat(raw_iso.replace("Z", "+00:00"))
+                existing_first_dt = dt.datetime.fromisoformat(raw_iso.replace("Z", "+00:00"))
             except ValueError:
-                first_due_dt = ts_dt
+                existing_first_dt = None
+
+        # Never push `first_due_at_utc` forward on repeat misses; always anchor at the earliest due timestamp.
+        if existing_first_dt is not None and due_at_utc is not None:
+            cand_dt = _now_dt(due_at_utc)
+            first_due_dt = min(existing_first_dt, cand_dt)
+        elif existing_first_dt is not None:
+            first_due_dt = existing_first_dt
+        elif due_at_utc is not None:
+            first_due_dt = _now_dt(due_at_utc)
         else:
             first_due_dt = ts_dt
+
         overdue_s = max(0, int((ts_dt - first_due_dt).total_seconds()))
-        is_overdue = overdue_s >= max(0, int(overdue_grace_seconds))
-        entry = {
+        is_overdue = overdue_s >= grace_s
+        eff_budget = clean_budget if clean_budget is not None else (existing or {}).get("budget_attribution")
+        entry: dict[str, Any] = {
             "loop_id": clean_loop,
             "first_due_at_utc": _iso(first_due_dt),
             "last_checked_utc": _iso(ts_dt),
+            "overdue_grace_seconds": grace_s,
             "overdue_seconds": overdue_s,
             "overdue": bool(is_overdue),
             "reason": clean_reason,
-            "recheck_condition": _clean_token(recheck_condition, max_len=96),
+            "recheck_condition": clean_rc,
+            "recheck_evaluation_mode": classify_recheck_condition(clean_rc),
             "occurrences": int((existing or {}).get("occurrences", 0)) + 1,
         }
+        if eff_budget is not None:
+            entry["budget_attribution"] = eff_budget
+            st["last_budget_attribution_by_loop"][clean_loop] = eff_budget
         st["due_but_not_fired"][clean_loop] = entry
         _save_scheduler_state(st, stats_dir=stats_dir, logs_dir=logs_dir, now_utc=ts_dt)
         return entry
@@ -988,6 +1188,7 @@ def close_wake_receipt(
             clean_rc = _clean_token(recheck_condition, max_len=96) or f"recheck_after:{clean_outcome}"
             defer_obj = {
                 "recheck_condition": clean_rc,
+                "recheck_evaluation_mode": classify_recheck_condition(clean_rc),
                 "defer_count": cur_defers,
                 "max_defers": max_defers,
                 "defer_cap_reached": cur_defers >= max_defers,
@@ -1088,7 +1289,7 @@ def list_wake_receipts(
     pending_items.sort(key=lambda r: (str(r.get("measured_clock_utc") or ""), str(r.get("wake_id") or "")), reverse=True)
 
     due_rows = sorted(
-        st["due_but_not_fired"].values(),
+        (_recompute_due_row_overdue(r, now_utc=ts_dt) for r in st["due_but_not_fired"].values()),
         key=lambda x: str(x.get("loop_id") or ""),
     )
     overdue_count = sum(1 for r in due_rows if bool(r.get("overdue")))
@@ -1104,7 +1305,10 @@ def list_wake_receipts(
         "due_but_not_fired_count": len(due_rows),
         "overdue_count": overdue_count,
         "preflight_skips": dict(st["preflight_skips"]),
+        "preflight_skips_cumulative": dict(st["preflight_skips"]),
         "preflight_skips_by_loop": dict(st["preflight_skips_by_loop"]),
+        "preflight_skips_by_loop_cumulative": dict(st["preflight_skips_by_loop"]),
+        "last_budget_attribution_by_loop": dict(st.get("last_budget_attribution_by_loop") or {}),
         "read_only": True,
     }
 
@@ -1149,11 +1353,13 @@ def render_wake_provenance_context(
 def render_due_but_not_fired_home_line(
     *,
     stats_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
 ) -> str:
     """Render 1 metadata-only line for home turn context ONLY when due-but-not-fired/overdue exists."""
+    ts_dt = _now_dt(now_utc)
     st = load_scheduler_state(stats_dir)
     due_rows = sorted(
-        st["due_but_not_fired"].values(),
+        (_recompute_due_row_overdue(r, now_utc=ts_dt) for r in st["due_but_not_fired"].values()),
         key=lambda x: str(x.get("loop_id") or ""),
     )
     if not due_rows:
@@ -1178,6 +1384,7 @@ def evaluate_pause_digest(
     *,
     enabled: bool = False,
     deliberate_pause: bool = False,
+    pause_kind: str = "",
     silenced_by_choice: bool = False,
     elapsed_pause_seconds: float = 0.0,
     suppressed_count: int = 0,
@@ -1191,8 +1398,10 @@ def evaluate_pause_digest(
 
     Rules:
     - Disabled (`enabled=False`) -> `emitted=False`, `reason="disabled"`.
-    - Deliberate operator or resident pause (`deliberate_pause=True`) -> NEVER digested
+    - Deliberate operator or resident pause (`deliberate_pause=True` or
+      `pause_kind in ("deliberate_pause", "switched_off")`) -> NEVER digested
       (`emitted=False`, `reason="deliberate_pause_not_digested"`).
+      Transient `busy_lock` / operational suppression is distinct and eligible when enabled.
     - Digest itself is silenceable (`silenced_by_choice=True` -> `emitted=False`, `reason="silenced_by_choice"`).
     - All counts == 0 -> silent (`emitted=False`, `reason="all_counts_zero"`, `rendered=""`).
     - Threshold: `suppressed_count >= suppression_threshold` OR `elapsed_pause_seconds >= pause_threshold_seconds`
@@ -1200,6 +1409,11 @@ def evaluate_pause_digest(
     - Threshold NOT crossed -> writes telemetry record with `emitted=False` and exact counts.
     """
     ts_dt = _now_dt(now_utc)
+    clean_pause_kind = _clean_token(pause_kind, max_len=32)
+    is_deliberate = bool(deliberate_pause) or clean_pause_kind in (
+        "deliberate_pause",
+        "switched_off",
+    )
     clean_counts: dict[str, int] = {}
     for k, v in (counts or {}).items():
         ck = _clean_token(str(k), max_len=48)
@@ -1218,7 +1432,7 @@ def evaluate_pause_digest(
 
     if not enabled:
         reason = "disabled"
-    elif deliberate_pause:
+    elif is_deliberate:
         reason = "deliberate_pause_not_digested"
     elif silenced_by_choice:
         reason = "silenced_by_choice"
@@ -1241,6 +1455,7 @@ def evaluate_pause_digest(
                 f'elapsed_s="{elapsed_s}"',
                 f'suppressed="{sup_n}"',
                 f'trigger="{trigger_met_by}"',
+                *([f'pause_kind="{clean_pause_kind}"'] if clean_pause_kind else []),
                 *[f'{k}="{clean_counts[k]}"' for k in sorted(clean_counts.keys()) if clean_counts[k] > 0],
             ]
             rendered = f"<pause_digest {' '.join(attrs)} />"
@@ -1248,7 +1463,8 @@ def evaluate_pause_digest(
     telemetry_rec: dict[str, Any] = {
         "timestamp_utc": _iso(ts_dt),
         "enabled": bool(enabled),
-        "deliberate_pause": bool(deliberate_pause),
+        "deliberate_pause": bool(is_deliberate),
+        "pause_kind": clean_pause_kind or ("deliberate_pause" if is_deliberate else ""),
         "silenced_by_choice": bool(silenced_by_choice),
         "emitted": bool(emitted),
         "reason": reason,
