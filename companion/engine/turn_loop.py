@@ -5251,6 +5251,17 @@ def run_turn(
             )
         if home_omission_line:
             trim_parts.append(home_omission_line)
+        if active_speaker.is_primary:
+            try:
+                from companion.engine.wake_contract import render_due_but_not_fired_home_line
+
+                due_not_fired_line = render_due_but_not_fired_home_line(
+                    stats_dir=effective_stats_dir
+                )
+                if due_not_fired_line:
+                    trim_parts.append(due_not_fired_line)
+            except Exception:
+                pass
         trim_note = "\n".join(trim_parts)
         assembled = assemble_turn_prompt(
             shelf_text=shelf.rendered_text,

@@ -85,6 +85,18 @@ from companion.engine.reachout import (
     run_reachout_knock,
 )
 from companion.engine.reflection import run_self_reflection
+from companion.engine.wake_contract import (
+    check_scheduler_budget_and_cooldown,
+    clear_due_but_not_fired,
+    close_wake_receipt,
+    evaluate_wake_stop_condition,
+    get_wake_contract,
+    list_wake_receipts,
+    open_pending_wake_receipt,
+    record_due_but_not_fired,
+    record_preflight_skip,
+    render_wake_provenance_context,
+)
 from companion.memory.scheduled_knocks import (
     expire_overdue_scheduled_knocks,
     get_due_scheduled_knock,
@@ -512,9 +524,23 @@ def _run_self_reflection_pulse_module(
     stats_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
+    pulse_cfg_path: str | Path | None = None,
+    wake_source: str = "pulse_timer",
+    is_forced: bool = False,
+    tick_id: str = "",
     **_extra: Any,
 ) -> tuple[str, str, bool]:
-    # Cheap preflight BEFORE any model call: if nothing new AND no pending reviews, skip!
+    # Stage 3 v1 cron loop wired end-to-end through PulseWakeContract:
+    # 1. Mechanical preflight + stop condition evaluated BEFORE any wake or LLM call.
+    # 2. Scheduler-owned budget/cooldown gate checked BEFORE opening pending receipt.
+    # 3. Phase 1 pending wake receipt written & verified BEFORE calling resident turn.
+    # 4. Wake provenance injected into resident prompt context (no new tool required).
+    # 5. Phase 2 receipt closed & verified with typed outcome (`fired`, `silent_by_choice`,
+    #    `deferred_budget`, `deferred_condition`, `error`).
+    contract = get_wake_contract("self_reflection")
+    assert contract is not None
+    now_utc = now_fn()
+
     con = open_turns_db(turns_db_path)
     try:
         unreflected = count_unreflected_turns(con)
@@ -538,7 +564,32 @@ def _run_self_reflection_pulse_module(
     )
     denied_count = len(list_drafts(drafts_dir=drafts_dir, status="denied_justified"))
     flagged_count = len(list_autonomous_changes(changes_dir=eff_changes, awaiting_companion_only=True))
-    if unreflected == 0 and unrecorded_diary == 0 and denied_count == 0 and flagged_count == 0:
+    has_work = not (
+        unreflected == 0 and unrecorded_diary == 0 and denied_count == 0 and flagged_count == 0
+    )
+
+    stop_eval = evaluate_wake_stop_condition(
+        contract,
+        due=True,
+        has_work=has_work,
+    )
+    if not stop_eval.may_wake:
+        try:
+            record_preflight_skip(
+                "self_reflection",
+                reason=str(stop_eval.skip_reason or "empty"),
+                stats_dir=eff_stats,
+                logs_dir=logs_dir,
+                now_utc=now_utc,
+            )
+            clear_due_but_not_fired(
+                "self_reflection",
+                stats_dir=eff_stats,
+                logs_dir=logs_dir,
+                now_utc=now_utc,
+            )
+        except Exception:
+            pass
         record_decision_event(
             kind="self_reflection",
             trigger="pulse",
@@ -551,9 +602,97 @@ def _run_self_reflection_pulse_module(
             llm_calls=0,
             turns_considered=0,
             stats_dir=eff_stats,
-            now_utc=now_fn(),
+            now_utc=now_utc,
         )
         return "skipped_empty", "0 unreflected, 0 unrecorded diary, 0 denied/flagged reviews", False
+
+    if not is_forced:
+        sched_chk = check_scheduler_budget_and_cooldown(
+            contract,
+            stats_dir=eff_stats,
+            now_utc=now_utc,
+        )
+        if not sched_chk["allowed"]:
+            s_reason = str(sched_chk.get("skip_reason") or "budget")
+            try:
+                record_preflight_skip(
+                    "self_reflection",
+                    reason=s_reason,
+                    stats_dir=eff_stats,
+                    logs_dir=logs_dir,
+                    now_utc=now_utc,
+                )
+                record_due_but_not_fired(
+                    "self_reflection",
+                    reason=s_reason,
+                    recheck_condition=f"recheck_after:{s_reason}",
+                    stats_dir=eff_stats,
+                    logs_dir=logs_dir,
+                    now_utc=now_utc,
+                )
+            except Exception:
+                pass
+            if s_reason == "cooldown":
+                return (
+                    "suppressed_backoff",
+                    f"scheduler cooldown active ({sched_chk.get('cooldown_remaining_s', 0)}s remaining)",
+                    False,
+                )
+            return (
+                "budget_exhausted",
+                f"scheduler window wake cap reached ({sched_chk.get('window_used', 0)}/{sched_chk.get('window_cap', 0)})",
+                False,
+            )
+
+    eff_tick_id = tick_id or f"pulse_{now_utc.strftime('%Y%m%dT%H%M%SZ')}_self_reflection"
+    pending_wake = open_pending_wake_receipt(
+        contract,
+        source=wake_source,
+        reason="cron_due_with_unreflected_work",
+        tick_id=eff_tick_id,
+        what_changed_or_due={
+            "unreflected_turns": unreflected,
+            "unrecorded_diary": unrecorded_diary,
+            "denied_drafts": denied_count,
+            "flagged_changes": flagged_count,
+        },
+        source_file_path=pulse_cfg_path,
+        stats_dir=eff_stats,
+        logs_dir=logs_dir,
+        now_utc=now_utc,
+    )
+    wake_id = str(pending_wake["wake_id"])
+    try:
+        due_snapshot = list_wake_receipts(stats_dir=eff_stats, now_utc=now_utc).get(
+            "due_but_not_fired", []
+        )
+    except Exception:
+        due_snapshot = []
+    wake_prov_line = render_wake_provenance_context(
+        pending_wake,
+        due_but_not_fired=due_snapshot,
+    )
+
+    def _safe_close_wake(
+        *,
+        outcome: str,
+        llm_calls: int = 0,
+        error_code: str = "",
+        recheck_condition: str = "",
+    ) -> None:
+        try:
+            close_wake_receipt(
+                wake_id,
+                outcome=outcome,
+                llm_calls=llm_calls,
+                error_code=error_code,
+                recheck_condition=recheck_condition,
+                stats_dir=eff_stats,
+                logs_dir=logs_dir,
+                now_utc=now_fn(),
+            )
+        except Exception:
+            pass
 
     try:
         refl_kwargs = _filter_supported_kwargs(
@@ -579,12 +718,14 @@ def _run_self_reflection_pulse_module(
                 "logs_dir": logs_dir,
                 "switches_dir": switches_dir,
                 "companion_cfg_path": companion_cfg_path,
+                "wake_provenance_line": wake_prov_line,
                 "now_fn": now_fn,
             },
         )
         res = run_self_reflection(**refl_kwargs)
     except Exception as exc:
         err_summary = _format_pulse_exception_detail(exc)
+        _safe_close_wake(outcome="error", llm_calls=0, error_code=type(exc).__name__)
         _record_pulse_outcome_meta(
             turns_db_path,
             "self_reflection",
@@ -595,16 +736,72 @@ def _run_self_reflection_pulse_module(
         )
         return "error", err_summary, True
 
+    res_calls = int(getattr(res, "llm_calls", 0) or 0)
     if res.reason in ("switched_off", "budget_exhausted"):
+        _safe_close_wake(
+            outcome="deferred_budget",
+            llm_calls=res_calls,
+            error_code=res.reason,
+            recheck_condition=f"budget_or_switch_cleared:{res.reason}",
+        )
+        try:
+            record_due_but_not_fired(
+                "self_reflection",
+                reason="paused" if res.reason == "switched_off" else "budget",
+                recheck_condition=f"budget_or_switch_cleared:{res.reason}",
+                stats_dir=eff_stats,
+                logs_dir=logs_dir,
+                now_utc=now_fn(),
+            )
+        except Exception:
+            pass
         return res.reason, f"self_reflection {res.reason}", False
 
     if res.reason == "nothing_new":
+        _safe_close_wake(outcome="silent_by_choice", llm_calls=res_calls)
         return "skipped_empty", "no new messages", False
     if res.reason == "busy":
+        _safe_close_wake(
+            outcome="deferred_condition",
+            llm_calls=res_calls,
+            recheck_condition="recheck_after:busy",
+        )
+        try:
+            record_due_but_not_fired(
+                "self_reflection",
+                reason="paused",
+                recheck_condition="recheck_after:busy",
+                stats_dir=eff_stats,
+                logs_dir=logs_dir,
+                now_utc=now_fn(),
+            )
+        except Exception:
+            pass
         return "yielded_busy", "reflection lock busy", False
     if res.reason == "cooldown":
+        _safe_close_wake(
+            outcome="deferred_condition",
+            llm_calls=res_calls,
+            recheck_condition="recheck_after:cooldown",
+        )
+        try:
+            record_due_but_not_fired(
+                "self_reflection",
+                reason="cooldown",
+                recheck_condition="recheck_after:cooldown",
+                stats_dir=eff_stats,
+                logs_dir=logs_dir,
+                now_utc=now_fn(),
+            )
+        except Exception:
+            pass
         return "executed", f"cooldown ({res.cooldown_remaining_s}s remaining)", False
     if res.reason == "triage_parse_error":
+        _safe_close_wake(
+            outcome="error",
+            llm_calls=max(1, res_calls),
+            error_code="triage_parse_error",
+        )
         err_summary = f"triage parse error; turns kept unreflected (chip={res.chip_id})"
         _record_pulse_outcome_meta(
             turns_db_path,
@@ -635,6 +832,11 @@ def _run_self_reflection_pulse_module(
 
     event_ts = now_fn().timestamp()
     if res.chosen_actions and action_count == 0 and failed_actions:
+        _safe_close_wake(
+            outcome="error",
+            llm_calls=max(1, res_calls),
+            error_code="all_actions_failed",
+        )
         err_summary = f"error: all chosen action(s) failed [{', '.join(failed_actions)}]"
         _record_pulse_outcome_meta(
             turns_db_path,
@@ -666,11 +868,13 @@ def _run_self_reflection_pulse_module(
     )
 
     if not res.chosen_actions:
+        _safe_close_wake(outcome="silent_by_choice", llm_calls=max(1, res_calls))
         return (
             "executed",
             f"triaged {res.turns_reviewed} turn(s); chose no actions (chip={res.chip_id})",
             True,
         )
+    _safe_close_wake(outcome="fired", llm_calls=max(1, res_calls))
     actions_str = ", ".join(succeeded_actions)
     return (
         "executed",
@@ -1469,6 +1673,16 @@ def run_pulse_tick(
             )
             continue
         if not mod_cfg.enabled and force_module is None:
+            try:
+                record_preflight_skip(
+                    name,
+                    reason="paused",
+                    stats_dir=pulse_stats_dir,
+                    logs_dir=pulse_logs_dir,
+                    now_utc=now_dt,
+                )
+            except Exception:
+                pass
             results.append(
                 PulseRunResult(
                     module=name,
@@ -1499,6 +1713,16 @@ def run_pulse_tick(
                 # First boot: schedule randomly inside [min_interval, max_interval].
                 rolled = _roll_next_run_ts(now_epoch, mod_cfg, rand)
                 set_meta(turns_con, _meta_next_key(name), str(rolled))
+                try:
+                    record_preflight_skip(
+                        name,
+                        reason="not_due",
+                        stats_dir=pulse_stats_dir,
+                        logs_dir=pulse_logs_dir,
+                        now_utc=now_dt,
+                    )
+                except Exception:
+                    pass
                 results.append(
                     PulseRunResult(
                         module=name,
@@ -1512,6 +1736,16 @@ def run_pulse_tick(
             turns_con.close()
 
         if force_module is None and next_ts is not None and now_epoch < next_ts:
+            try:
+                record_preflight_skip(
+                    name,
+                    reason="not_due",
+                    stats_dir=pulse_stats_dir,
+                    logs_dir=pulse_logs_dir,
+                    now_utc=now_dt,
+                )
+            except Exception:
+                pass
             results.append(
                 PulseRunResult(
                     module=name,
@@ -1544,6 +1778,24 @@ def run_pulse_tick(
                 set_meta(turns_con, _meta_next_key(name), str(backoff_ts))
             finally:
                 turns_con.close()
+            try:
+                record_preflight_skip(
+                    name,
+                    reason="paused",
+                    stats_dir=pulse_stats_dir,
+                    logs_dir=pulse_logs_dir,
+                    now_utc=now_dt,
+                )
+                record_due_but_not_fired(
+                    name,
+                    reason="paused",
+                    recheck_condition="locks_clear",
+                    stats_dir=pulse_stats_dir,
+                    logs_dir=pulse_logs_dir,
+                    now_utc=now_dt,
+                )
+            except Exception:
+                pass
             results.append(
                 PulseRunResult(
                     module=name,
@@ -1561,6 +1813,24 @@ def run_pulse_tick(
                 set_meta(turns_con, _meta_next_key(name), str(lease_until))
             finally:
                 turns_con.close()
+            try:
+                record_preflight_skip(
+                    name,
+                    reason="cooldown",
+                    stats_dir=pulse_stats_dir,
+                    logs_dir=pulse_logs_dir,
+                    now_utc=now_dt,
+                )
+                record_due_but_not_fired(
+                    name,
+                    reason="cooldown",
+                    recheck_condition="suppression_lease_expired",
+                    stats_dir=pulse_stats_dir,
+                    logs_dir=pulse_logs_dir,
+                    now_utc=now_dt,
+                )
+            except Exception:
+                pass
             results.append(
                 PulseRunResult(
                     module=name,
@@ -1585,6 +1855,25 @@ def run_pulse_tick(
                 now_utc=now_dt,
             )
             if not budget_chk.allowed:
+                skip_r = "paused" if budget_chk.switched_off else "budget"
+                try:
+                    record_preflight_skip(
+                        name,
+                        reason=skip_r,
+                        stats_dir=pulse_stats_dir,
+                        logs_dir=pulse_logs_dir,
+                        now_utc=now_dt,
+                    )
+                    record_due_but_not_fired(
+                        name,
+                        reason=skip_r,
+                        recheck_condition=f"budget_or_switch_cleared:{skip_r}",
+                        stats_dir=pulse_stats_dir,
+                        logs_dir=pulse_logs_dir,
+                        now_utc=now_dt,
+                    )
+                except Exception:
+                    pass
                 results.append(
                     PulseRunResult(
                         module=name,
@@ -1618,6 +1907,10 @@ def run_pulse_tick(
             "reachout_cfg_path": reachout_cfg_path,
             "idle_seconds_fn": idle_seconds_fn,
             "companion_cfg_path": companion_cfg_path,
+            "pulse_cfg_path": pulse_cfg_path,
+            "wake_source": "manual_host_trigger" if force_module is not None else "pulse_timer",
+            "is_forced": force_module is not None,
+            "tick_id": f"pulse_{now_dt.strftime('%Y%m%dT%H%M%SZ')}_{name}",
             "now_fn": clock_fn,
         }
         caught_exc: BaseException | None = None
@@ -1725,6 +2018,37 @@ def run_pulse_tick(
             logs_dir=pulse_logs_dir,
             now_utc=now_dt,
         )
+
+    # Stage 3 preflight summary log: due/fired + aggregate skips by reason (metadata-only).
+    try:
+        wk_snap = list_wake_receipts(stats_dir=pulse_stats_dir, limit=1, now_utc=now_dt)
+        due_modules = [
+            r.module
+            for r in results
+            if r.status not in ("disabled", "not_due", "scheduled", "unknown_module")
+        ]
+        fired_modules = [r.module for r in results if r.llm_called]
+        log_companion_event(
+            category="pulse_preflight",
+            level="info",
+            message=(
+                f"Pulse preflight: due={len(due_modules)} fired={len(fired_modules)} "
+                f"due_not_fired={wk_snap['due_but_not_fired_count']} "
+                f"overdue={wk_snap['overdue_count']}"
+            ),
+            detail={
+                "due_modules": due_modules,
+                "fired_modules": fired_modules,
+                "due_but_not_fired_count": wk_snap["due_but_not_fired_count"],
+                "overdue_count": wk_snap["overdue_count"],
+                "pending_wake_count": wk_snap["pending_count"],
+                "preflight_skips": wk_snap["preflight_skips"],
+            },
+            logs_dir=pulse_logs_dir,
+            now_utc=now_dt,
+        )
+    except Exception:
+        pass
 
     return results
 

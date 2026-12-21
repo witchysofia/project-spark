@@ -3596,6 +3596,7 @@ def run_self_reflection(
     cooldown_seconds: float = AUTO_REFLECTION_COOLDOWN_SECONDS,
     min_new_turns: int = AUTO_REFLECTION_MIN_NEW_TURNS,
     hard_floor_seconds: float = AUTO_REFLECTION_HARD_FLOOR_SECONDS,
+    wake_provenance_line: str = "",
     now_fn: Callable[[], dt.datetime] | None = None,
 ) -> SelfReflectionResult:
     """Run two-phase self-reflection (single-context triage -> selective execution)."""
@@ -3944,6 +3945,13 @@ def run_self_reflection(
             logs_dir=effective_logs_dir,
             now_utc=now_utc,
         )
+        if wake_provenance_line:
+            overview_text = (
+                "=== WAKE PROVENANCE (MEASURED) ===\n"
+                + str(wake_provenance_line).strip()
+                + "\n\n"
+                + overview_text
+            )
         if quarantined_non_primary:
             overview_text = (
                 overview_text
