@@ -26,6 +26,7 @@ Design & Priority Guarantees:
 from __future__ import annotations
 
 import datetime as dt
+from enum import Enum
 import inspect
 import json
 import logging
@@ -103,45 +104,209 @@ from companion.engine.wake_contract import (
 from companion.memory.scheduled_knocks import (
     expire_overdue_scheduled_knocks,
     get_due_scheduled_knock,
-    load_scheduled_knocks,
+    resolve_scheduled_knocks_path,
+    summarize_pending_scheduled_knocks_metadata,
 )
 
 
-def _summarize_pending_scheduled_knocks_metadata(
-    knocks_path: str | Path | None,
-    *,
-    now_utc: dt.datetime,
-    overdue_grace_seconds: int = 300,
-) -> dict[str, Any]:
-    """Metadata-only summary of pending scheduled knocks (counts and oldest due age; zero prose)."""
-    if knocks_path is None:
-        return {
-            "pending_count": 0,
-            "due_count": 0,
-            "overdue_count": 0,
-            "oldest_due_age_seconds": None,
-        }
-    try:
-        pending = load_scheduled_knocks(knocks_path=knocks_path, status="pending")
-    except Exception:
-        pending = []
-    now_ep = now_utc.timestamp()
-    grace = max(0, int(overdue_grace_seconds))
-    due_ages: list[int] = []
-    overdue_n = 0
-    for k in pending:
-        sched_ts = float(k.get("scheduled_for_ts") or 0.0)
-        if sched_ts > 0.0 and sched_ts <= now_ep:
-            age_s = max(0, int(round(now_ep - sched_ts)))
-            due_ages.append(age_s)
-            if age_s >= grace:
-                overdue_n += 1
+class PulseExitReason(str, Enum):
+    """Typed pulse loop exit reasons — never derived by substring-matching prose `detail`."""
+
+    FIRED = "fired"
+    EMPTY = "empty"
+    NOT_DUE = "not_due"
+    DELIBERATE_PAUSE = "deliberate_pause"
+    BUSY_LOCK = "busy_lock"
+    COOLDOWN = "cooldown"
+    BUDGET = "budget"
+    SWITCHED_OFF = "switched_off"
+    NO_ELIGIBLE_KNOCK_MATERIAL = "no_eligible_knock_material"
+    EMPTY_SCHEDULED_QUEUE = "empty_scheduled_queue"
+    CONTRACT_DENIED = "contract_denied"
+    SILENCE_CHOSEN = "silence_chosen"
+    ERROR = "error"
+
+
+_REACHOUT_REASON_TO_EXIT: dict[str, PulseExitReason] = {
+    "switched_off": PulseExitReason.SWITCHED_OFF,
+    "budget_exhausted": PulseExitReason.BUDGET,
+    "deferred_active_conversation": PulseExitReason.COOLDOWN,
+    "cooldown": PulseExitReason.COOLDOWN,
+    "paused_host_idle": PulseExitReason.DELIBERATE_PAUSE,
+    "paused_presence_override": PulseExitReason.DELIBERATE_PAUSE,
+    "disabled": PulseExitReason.DELIBERATE_PAUSE,
+    "empty_scheduled_queue": PulseExitReason.EMPTY_SCHEDULED_QUEUE,
+    "no_material": PulseExitReason.NO_ELIGIBLE_KNOCK_MATERIAL,
+    "skipped_unchanged": PulseExitReason.NO_ELIGIBLE_KNOCK_MATERIAL,
+    "busy": PulseExitReason.BUSY_LOCK,
+    "refused_invalid_grounds": PulseExitReason.CONTRACT_DENIED,
+    "refused_invalid_citation": PulseExitReason.CONTRACT_DENIED,
+    "contract_denied": PulseExitReason.CONTRACT_DENIED,
+    "silence": PulseExitReason.SILENCE_CHOSEN,
+}
+
+_STATUS_TO_TYPED_EXIT: dict[str, tuple[PulseExitReason, bool, bool]] = {
+    # status -> (exit_reason, has_due_row, is_due)
+    "disabled": (PulseExitReason.DELIBERATE_PAUSE, False, False),
+    "yielded_busy": (PulseExitReason.BUSY_LOCK, True, True),
+    "suppressed_backoff": (PulseExitReason.COOLDOWN, True, True),
+    "budget_exhausted": (PulseExitReason.BUDGET, True, True),
+    "switched_off": (PulseExitReason.SWITCHED_OFF, True, True),
+    "too_soon": (PulseExitReason.NOT_DUE, False, True),
+    "waiting_for_quiet_window": (PulseExitReason.NOT_DUE, False, True),
+    "outside_active_hours": (PulseExitReason.NOT_DUE, False, True),
+    "paused_host_idle": (PulseExitReason.DELIBERATE_PAUSE, False, True),
+    "paused_presence_override": (PulseExitReason.DELIBERATE_PAUSE, False, True),
+    "deferred_active_conversation": (PulseExitReason.COOLDOWN, False, True),
+    "error": (PulseExitReason.ERROR, False, True),
+}
+
+
+def _build_workload_budget_attribution(budget_chk: Any) -> dict[str, Any]:
+    """Build complete metadata-only workload token budget attribution (used/cap/remaining/window)."""
     return {
-        "pending_count": len(pending),
-        "due_count": len(due_ages),
-        "overdue_count": overdue_n,
-        "oldest_due_age_seconds": max(due_ages) if due_ages else None,
+        "budget_source": "workload_token_budget",
+        "workload_id": str(budget_chk.workload_id),
+        "window": "daily_and_monthly_utc",
+        "daily_input_used": int(budget_chk.daily_input_used),
+        "daily_input_cap": int(budget_chk.daily_input_cap),
+        "daily_input_remaining": max(
+            0, int(budget_chk.daily_input_cap) - int(budget_chk.daily_input_used)
+        ),
+        "daily_output_used": int(budget_chk.daily_output_used),
+        "daily_output_cap": int(budget_chk.daily_output_cap),
+        "daily_output_remaining": max(
+            0, int(budget_chk.daily_output_cap) - int(budget_chk.daily_output_used)
+        ),
+        "monthly_input_used": int(budget_chk.monthly_input_used),
+        "monthly_input_cap": int(budget_chk.monthly_input_cap),
+        "monthly_output_used": int(budget_chk.monthly_output_used),
+        "monthly_output_cap": int(budget_chk.monthly_output_cap),
     }
+
+
+def _evaluate_pending_recheck_for_loop(
+    name: str,
+    *,
+    prior_due_row: dict[str, Any] | None,
+    any_busy: bool,
+    active_lease: dict[str, Any] | None,
+    pulse_stats_dir: str | Path | None,
+    pulse_switches_dir: str | Path | None,
+    pulse_logs_dir: str | Path | None,
+    now_dt: dt.datetime,
+) -> dict[str, Any] | None:
+    """Evaluate a loop's pending recheck_condition using live scheduler/budget/switch signals."""
+    if not isinstance(prior_due_row, dict) or not prior_due_row.get("recheck_condition"):
+        return None
+    prior_rc = str(prior_due_row.get("recheck_condition") or "")
+    sched_cd_rem: int | None = None
+    live_budget_allowed: bool | None = None
+    live_switch_present: bool | None = None
+    recheck_wl_id = _PULSE_MODULE_TO_WORKLOAD.get(name, name)
+    if prior_rc == "scheduler_cooldown_expired":
+        c_obj = get_wake_contract(name)
+        if c_obj is not None:
+            sc = check_scheduler_budget_and_cooldown(
+                c_obj, stats_dir=pulse_stats_dir, now_utc=now_dt
+            )
+            sched_cd_rem = int(sc.get("cooldown_remaining_s", 0))
+    elif prior_rc == "budget_window_reset":
+        prior_bsrc = str(
+            (prior_due_row.get("budget_attribution") or {}).get("budget_source") or ""
+        )
+        if prior_bsrc == "scheduler_per_window_wake_cap":
+            c_obj = get_wake_contract(name)
+            if c_obj is not None:
+                sc = check_scheduler_budget_and_cooldown(
+                    c_obj, stats_dir=pulse_stats_dir, now_utc=now_dt
+                )
+                live_budget_allowed = bool(
+                    sc.get("allowed") or sc.get("skip_reason") != "budget"
+                )
+        elif recheck_wl_id in WORKLOAD_BUDGETS:
+            wb_live = check_workload_budget(
+                recheck_wl_id,
+                stats_dir=pulse_stats_dir,
+                switches_dir=pulse_switches_dir,
+                now_utc=now_dt,
+            )
+            live_budget_allowed = bool(wb_live.allowed)
+    elif prior_rc == "switch_file_removed":
+        live_switch_present = bool(
+            is_workload_switched_off(recheck_wl_id, switches_dir=pulse_switches_dir)
+        )
+    rec = evaluate_recheck_condition(
+        prior_rc,
+        locks_clear=(not any_busy),
+        suppression_lease_active=(active_lease is not None),
+        scheduler_cooldown_remaining_s=sched_cd_rem,
+        budget_allowed=live_budget_allowed,
+        switch_present=live_switch_present,
+    )
+    if rec.get("satisfied") is True:
+        try:
+            clear_due_but_not_fired(
+                name,
+                stats_dir=pulse_stats_dir,
+                logs_dir=pulse_logs_dir,
+                now_utc=now_dt,
+            )
+        except Exception:
+            pass
+    return rec
+
+
+def _resolve_typed_pulse_exit_reason(
+    *,
+    module_name: str,
+    status: str,
+    llm_called: bool,
+    outcome_meta: dict[str, Any] | None = None,
+) -> tuple[PulseExitReason, bool, bool]:
+    """Classify a dispatched pulse module outcome strictly from typed fields (never prose `detail`).
+
+    Returns `(exit_reason, has_due_row, is_due)`.
+    """
+    if status == "error":
+        return PulseExitReason.ERROR, False, True
+    if llm_called:
+        return PulseExitReason.FIRED, False, True
+
+    meta = outcome_meta if isinstance(outcome_meta, dict) else {}
+    raw_typed = meta.get("exit_reason")
+    if isinstance(raw_typed, PulseExitReason):
+        typed_reason: PulseExitReason | None = raw_typed
+    elif isinstance(raw_typed, str) and raw_typed:
+        try:
+            typed_reason = PulseExitReason(raw_typed)
+        except ValueError:
+            typed_reason = None
+    else:
+        typed_reason = None
+
+    if typed_reason is not None:
+        default_row = typed_reason in (
+            PulseExitReason.BUSY_LOCK,
+            PulseExitReason.COOLDOWN,
+            PulseExitReason.BUDGET,
+            PulseExitReason.SWITCHED_OFF,
+        )
+        has_row = bool(meta["has_due_row"]) if "has_due_row" in meta else default_row
+        is_due = bool(meta["is_due"]) if "is_due" in meta else (status != "disabled")
+        return typed_reason, has_row, is_due
+
+    if status in _STATUS_TO_TYPED_EXIT:
+        return _STATUS_TO_TYPED_EXIT[status]
+    if status == "skipped_empty":
+        if module_name == "reach_out":
+            return PulseExitReason.NO_ELIGIBLE_KNOCK_MATERIAL, False, True
+        return PulseExitReason.EMPTY, False, True
+    if status == "executed":
+        if module_name == "reach_out":
+            return PulseExitReason.NO_ELIGIBLE_KNOCK_MATERIAL, False, True
+        return PulseExitReason.SILENCE_CHOSEN, False, True
+    return PulseExitReason.ERROR, False, True
 
 _DURATION_TOKEN_RE = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
 _LLM_CATEGORY_TAG_RE = re.compile(r"\[llm_category=([a-z0-9_]+)\]", re.IGNORECASE)
@@ -285,6 +450,7 @@ class PulseRunResult:
     detail: str
     next_run_ts: float | None
     llm_called: bool = False
+    exit_reason: str = ""
 
 
 def parse_duration_seconds(raw: str) -> int:
@@ -570,6 +736,7 @@ def _run_self_reflection_pulse_module(
     is_forced: bool = False,
     tick_id: str = "",
     due_at_utc: dt.datetime | None = None,
+    outcome_meta: dict[str, Any] | None = None,
     **_extra: Any,
 ) -> tuple[str, str, bool]:
     # Stage 3 v1 cron loop wired end-to-end through PulseWakeContract:
@@ -802,14 +969,22 @@ def _run_self_reflection_pulse_module(
     if res.reason in ("switched_off", "budget_exhausted"):
         is_sw = res.reason == "switched_off"
         rc_cond = "switch_file_removed" if is_sw else "budget_window_reset"
-        b_attr = (
-            None
-            if is_sw
-            else {
-                "budget_source": "workload_token_budget",
-                "workload_id": "self_reflection",
-            }
-        )
+        if is_sw:
+            b_attr = None
+        else:
+            b_attr = _build_workload_budget_attribution(
+                check_workload_budget(
+                    "self_reflection",
+                    stats_dir=eff_stats,
+                    switches_dir=switches_dir,
+                    now_utc=now_fn(),
+                )
+            )
+        if isinstance(outcome_meta, dict):
+            outcome_meta["exit_reason"] = (
+                PulseExitReason.SWITCHED_OFF.value if is_sw else PulseExitReason.BUDGET.value
+            )
+            outcome_meta["has_due_row"] = True
         _safe_close_wake(
             outcome="deferred_budget",
             llm_calls=res_calls,
@@ -832,9 +1007,15 @@ def _run_self_reflection_pulse_module(
         return res.reason, f"self_reflection {res.reason}", False
 
     if res.reason == "nothing_new":
+        if isinstance(outcome_meta, dict):
+            outcome_meta["exit_reason"] = PulseExitReason.EMPTY.value
+            outcome_meta["has_due_row"] = False
         _safe_close_wake(outcome="silent_by_choice", llm_calls=res_calls)
         return "skipped_empty", "no new messages", False
     if res.reason == "busy":
+        if isinstance(outcome_meta, dict):
+            outcome_meta["exit_reason"] = PulseExitReason.BUSY_LOCK.value
+            outcome_meta["has_due_row"] = True
         _safe_close_wake(
             outcome="deferred_condition",
             llm_calls=res_calls,
@@ -854,6 +1035,9 @@ def _run_self_reflection_pulse_module(
             pass
         return "yielded_busy", "reflection lock busy", False
     if res.reason == "cooldown":
+        if isinstance(outcome_meta, dict):
+            outcome_meta["exit_reason"] = PulseExitReason.COOLDOWN.value
+            outcome_meta["has_due_row"] = True
         _safe_close_wake(
             outcome="deferred_condition",
             llm_calls=res_calls,
@@ -1185,6 +1369,8 @@ def _run_reach_out_pulse_module(
     stats_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
     switches_dir: str | Path | None = None,
+    knocks_path: str | Path | None = None,
+    outcome_meta: dict[str, Any] | None = None,
     **_extra: Any,
 ) -> tuple[str, str, bool]:
     try:
@@ -1207,6 +1393,7 @@ def _run_reach_out_pulse_module(
                 "stats_dir": stats_dir,
                 "logs_dir": logs_dir,
                 "switches_dir": switches_dir,
+                "knocks_path": knocks_path,
                 "companion_cfg_path": companion_cfg_path,
                 "now_fn": now_fn,
                 "idle_seconds_fn": idle_seconds_fn,
@@ -1215,6 +1402,9 @@ def _run_reach_out_pulse_module(
         res = run_reachout_knock(**ro_kwargs)
     except Exception as exc:
         err_summary = _format_pulse_exception_detail(exc)
+        if isinstance(outcome_meta, dict):
+            outcome_meta["exit_reason"] = PulseExitReason.ERROR.value
+            outcome_meta["has_due_row"] = False
         _record_pulse_outcome_meta(
             turns_db_path,
             "reach_out",
@@ -1225,7 +1415,26 @@ def _run_reach_out_pulse_module(
         )
         return "error", err_summary, True
 
+    typed_exit = _REACHOUT_REASON_TO_EXIT.get(str(res.reason or ""))
+    if isinstance(outcome_meta, dict) and typed_exit is not None:
+        outcome_meta["exit_reason"] = typed_exit.value
+        outcome_meta["has_due_row"] = typed_exit in (
+            PulseExitReason.BUSY_LOCK,
+            PulseExitReason.BUDGET,
+            PulseExitReason.SWITCHED_OFF,
+        )
+        outcome_meta["is_due"] = res.reason != "disabled"
+
     if res.reason in ("switched_off", "budget_exhausted"):
+        if res.reason == "budget_exhausted" and isinstance(outcome_meta, dict):
+            outcome_meta["budget_attribution"] = _build_workload_budget_attribution(
+                check_workload_budget(
+                    "reach_out",
+                    stats_dir=stats_dir,
+                    switches_dir=switches_dir,
+                    now_utc=now_fn(),
+                )
+            )
         return res.reason, res.skip_reason or f"reach_out {res.reason}", False
     if res.reason == "deferred_active_conversation":
         return "deferred_active_conversation", res.skip_reason or "active conversation guard", False
@@ -1233,7 +1442,7 @@ def _run_reach_out_pulse_module(
         return res.reason, res.skip_reason or "host paused reach-out", False
     if res.reason == "disabled":
         return "disabled", res.skip_reason or "reachout disabled", False
-    if res.reason in ("no_material", "skipped_unchanged"):
+    if res.reason in ("no_material", "skipped_unchanged", "empty_scheduled_queue"):
         return "skipped_empty", res.skip_reason or "no material for reach-out", False
     if res.reason == "busy":
         return "yielded_busy", "reach_out lock busy", False
@@ -1243,7 +1452,7 @@ def _run_reach_out_pulse_module(
     event_ts = now_fn().timestamp()
     if acted:
         summary = f"reached out ({res.grounds_type}) in session {(res.session_id or '')[:8]}"
-    elif res.reason in ("refused_invalid_grounds", "refused_invalid_citation"):
+    elif res.reason in ("refused_invalid_grounds", "refused_invalid_citation", "contract_denied"):
         summary = f"refused: {res.error[:120]}"
     else:
         summary = f"SILENCE ({res.llm_calls} call): {res.skip_reason}"
@@ -1565,9 +1774,12 @@ def run_pulse_tick(
     target_names = [force_module] if force_module is not None else list(cfg.modules.keys())
     results: list[PulseRunResult] = []
 
-    effective_knocks_path: str | Path | None = knocks_path
-    if effective_knocks_path is None and base_data_dir is not None:
-        effective_knocks_path = base_data_dir / "scheduled_knocks.json"
+    # Canonical scheduled_knocks.json path matching runtime inventory builder & load_scheduled_knocks.
+    effective_knocks_path: Path = resolve_scheduled_knocks_path(
+        knocks_path
+        if knocks_path is not None
+        else (base_data_dir / "scheduled_knocks.json" if base_data_dir is not None else None)
+    )
 
     # Snapshot cumulative denied-tick counters BEFORE this tick (including scheduled reach_out!)
     # so per-loop reconciliation and tick deltas always account for every evaluated loop.
@@ -1632,6 +1844,17 @@ def run_pulse_tick(
                 finally:
                     locks_con.close()
 
+                ro_recheck_eval = _evaluate_pending_recheck_for_loop(
+                    "reach_out",
+                    prior_due_row=existing_due_before.get("reach_out"),
+                    any_busy=any_busy,
+                    active_lease=active_lease,
+                    pulse_stats_dir=pulse_stats_dir,
+                    pulse_switches_dir=pulse_switches_dir,
+                    pulse_logs_dir=pulse_logs_dir,
+                    now_dt=now_dt,
+                )
+
                 if any_busy:
                     try:
                         record_preflight_skip(
@@ -1656,9 +1879,10 @@ def run_pulse_tick(
                         "status": "yielded_busy",
                         "due": True,
                         "fired": False,
-                        "exit_reason": "busy_lock",
+                        "exit_reason": PulseExitReason.BUSY_LOCK.value,
                         "has_due_row": True,
                         "scheduled_knock_path": True,
+                        **({"recheck_evaluation": ro_recheck_eval} if ro_recheck_eval else {}),
                     }
                     results.append(
                         PulseRunResult(
@@ -1667,6 +1891,7 @@ def run_pulse_tick(
                             detail=f"scheduled knock {due_knock['knock_id']} yielded to active lock",
                             next_run_ts=now_epoch + PULSE_YIELD_BACKOFF_SECONDS,
                             llm_called=False,
+                            exit_reason=PulseExitReason.BUSY_LOCK.value,
                         )
                     )
                 elif active_lease is not None:
@@ -1693,9 +1918,10 @@ def run_pulse_tick(
                         "status": "suppressed_backoff",
                         "due": True,
                         "fired": False,
-                        "exit_reason": "cooldown",
+                        "exit_reason": PulseExitReason.COOLDOWN.value,
                         "has_due_row": True,
                         "scheduled_knock_path": True,
+                        **({"recheck_evaluation": ro_recheck_eval} if ro_recheck_eval else {}),
                     }
                     results.append(
                         PulseRunResult(
@@ -1707,6 +1933,7 @@ def run_pulse_tick(
                             ),
                             next_run_ts=float(active_lease["expires_at"]),
                             llm_called=False,
+                            exit_reason=PulseExitReason.COOLDOWN.value,
                         )
                     )
                 else:
@@ -1748,9 +1975,10 @@ def run_pulse_tick(
                             "status": "deferred_active_conversation",
                             "due": True,
                             "fired": False,
-                            "exit_reason": "cooldown",
+                            "exit_reason": PulseExitReason.COOLDOWN.value,
                             "has_due_row": False,
                             "scheduled_knock_path": True,
+                            **({"recheck_evaluation": ro_recheck_eval} if ro_recheck_eval else {}),
                         }
                         results.append(
                             PulseRunResult(
@@ -1759,6 +1987,7 @@ def run_pulse_tick(
                                 detail=s_res.skip_reason or "deferred for 30m active chat gap",
                                 next_run_ts=None,
                                 llm_called=False,
+                                exit_reason=PulseExitReason.COOLDOWN.value,
                             )
                         )
                     elif s_res.reason in ("paused_host_idle", "paused_presence_override"):
@@ -1776,9 +2005,10 @@ def run_pulse_tick(
                             "status": s_res.reason,
                             "due": True,
                             "fired": False,
-                            "exit_reason": "deliberate_pause",
+                            "exit_reason": PulseExitReason.DELIBERATE_PAUSE.value,
                             "has_due_row": False,
                             "scheduled_knock_path": True,
+                            **({"recheck_evaluation": ro_recheck_eval} if ro_recheck_eval else {}),
                         }
                         results.append(
                             PulseRunResult(
@@ -1787,21 +2017,23 @@ def run_pulse_tick(
                                 detail=s_res.skip_reason,
                                 next_run_ts=now_epoch + 900.0,
                                 llm_called=False,
+                                exit_reason=PulseExitReason.DELIBERATE_PAUSE.value,
                             )
                         )
                     elif s_res.reason in ("switched_off", "budget_exhausted", "disabled"):
                         s_is_dis = s_res.reason == "disabled"
                         s_is_sw = s_res.reason == "switched_off"
-                        s_exit = (
-                            "deliberate_pause"
-                            if s_is_dis
-                            else ("switched_off" if s_is_sw else "budget")
-                        )
+                        s_exit_enum = _REACHOUT_REASON_TO_EXIT[s_res.reason]
+                        s_exit = s_exit_enum.value
                         s_battr = (
-                            {
-                                "budget_source": "workload_token_budget",
-                                "workload_id": "reach_out",
-                            }
+                            _build_workload_budget_attribution(
+                                check_workload_budget(
+                                    "reach_out",
+                                    stats_dir=pulse_stats_dir,
+                                    switches_dir=pulse_switches_dir,
+                                    now_utc=now_dt,
+                                )
+                            )
                             if s_res.reason == "budget_exhausted"
                             else None
                         )
@@ -1844,6 +2076,7 @@ def run_pulse_tick(
                                 if s_battr is not None
                                 else {}
                             ),
+                            **({"recheck_evaluation": ro_recheck_eval} if ro_recheck_eval else {}),
                         }
                         results.append(
                             PulseRunResult(
@@ -1852,6 +2085,7 @@ def run_pulse_tick(
                                 detail=s_res.skip_reason or f"reach_out {s_res.reason}",
                                 next_run_ts=None,
                                 llm_called=False,
+                                exit_reason=s_exit,
                             )
                         )
                     elif s_res.reason == "busy":
@@ -1878,9 +2112,10 @@ def run_pulse_tick(
                             "status": "yielded_busy",
                             "due": True,
                             "fired": False,
-                            "exit_reason": "busy_lock",
+                            "exit_reason": PulseExitReason.BUSY_LOCK.value,
                             "has_due_row": True,
                             "scheduled_knock_path": True,
+                            **({"recheck_evaluation": ro_recheck_eval} if ro_recheck_eval else {}),
                         }
                         results.append(
                             PulseRunResult(
@@ -1889,6 +2124,7 @@ def run_pulse_tick(
                                 detail=f"scheduled knock {due_knock['knock_id']} yielded to lock",
                                 next_run_ts=now_epoch + PULSE_YIELD_BACKOFF_SECONDS,
                                 llm_called=False,
+                                exit_reason=PulseExitReason.BUSY_LOCK.value,
                             )
                         )
                     else:
@@ -1921,21 +2157,22 @@ def run_pulse_tick(
                             summary=summary[:120],
                         )
                         s_fired = s_res.llm_calls > 0
+                        s_typed = (
+                            PulseExitReason.FIRED
+                            if s_fired
+                            else _REACHOUT_REASON_TO_EXIT.get(
+                                str(s_res.reason or ""),
+                                PulseExitReason.NO_ELIGIBLE_KNOCK_MATERIAL,
+                            )
+                        )
                         tick_per_loop["reach_out"] = {
                             "status": "executed",
                             "due": True,
                             "fired": s_fired,
-                            "exit_reason": (
-                                "fired"
-                                if s_fired
-                                else (
-                                    "contract_denied"
-                                    if "refused" in str(s_res.reason or "")
-                                    else "no_eligible_knock_material"
-                                )
-                            ),
+                            "exit_reason": s_typed.value,
                             "has_due_row": False,
                             "scheduled_knock_path": True,
+                            **({"recheck_evaluation": ro_recheck_eval} if ro_recheck_eval else {}),
                         }
                         results.append(
                             PulseRunResult(
@@ -1944,6 +2181,7 @@ def run_pulse_tick(
                                 detail=summary,
                                 next_run_ts=new_next_ts,
                                 llm_called=s_fired,
+                                exit_reason=s_typed.value,
                             )
                         )
 
@@ -2103,64 +2341,16 @@ def run_pulse_tick(
 
         # Explicitly evaluate pending recheck conditions (busy, cooldown, budget, switch)
         # on scheduler tick using live signals so every MACHINE_EVALUABLE condition is truly evaluated.
-        prior_due_row = existing_due_before.get(name)
-        recheck_eval_record: dict[str, Any] | None = None
-        if isinstance(prior_due_row, dict) and prior_due_row.get("recheck_condition"):
-            prior_rc = str(prior_due_row.get("recheck_condition") or "")
-            sched_cd_rem: int | None = None
-            live_budget_allowed: bool | None = None
-            live_switch_present: bool | None = None
-            recheck_wl_id = _PULSE_MODULE_TO_WORKLOAD.get(name, name)
-            if prior_rc == "scheduler_cooldown_expired":
-                c_obj = get_wake_contract(name)
-                if c_obj is not None:
-                    sc = check_scheduler_budget_and_cooldown(
-                        c_obj, stats_dir=pulse_stats_dir, now_utc=now_dt
-                    )
-                    sched_cd_rem = int(sc.get("cooldown_remaining_s", 0))
-            elif prior_rc == "budget_window_reset":
-                prior_bsrc = str(
-                    (prior_due_row.get("budget_attribution") or {}).get("budget_source") or ""
-                )
-                if prior_bsrc == "scheduler_per_window_wake_cap":
-                    c_obj = get_wake_contract(name)
-                    if c_obj is not None:
-                        sc = check_scheduler_budget_and_cooldown(
-                            c_obj, stats_dir=pulse_stats_dir, now_utc=now_dt
-                        )
-                        live_budget_allowed = bool(
-                            sc.get("allowed") or sc.get("skip_reason") != "budget"
-                        )
-                elif recheck_wl_id in WORKLOAD_BUDGETS:
-                    wb_live = check_workload_budget(
-                        recheck_wl_id,
-                        stats_dir=pulse_stats_dir,
-                        switches_dir=pulse_switches_dir,
-                        now_utc=now_dt,
-                    )
-                    live_budget_allowed = bool(wb_live.allowed)
-            elif prior_rc == "switch_file_removed":
-                live_switch_present = bool(
-                    is_workload_switched_off(recheck_wl_id, switches_dir=pulse_switches_dir)
-                )
-            recheck_eval_record = evaluate_recheck_condition(
-                prior_rc,
-                locks_clear=(not any_busy),
-                suppression_lease_active=(active_lease is not None),
-                scheduler_cooldown_remaining_s=sched_cd_rem,
-                budget_allowed=live_budget_allowed,
-                switch_present=live_switch_present,
-            )
-            if recheck_eval_record.get("satisfied") is True:
-                try:
-                    clear_due_but_not_fired(
-                        name,
-                        stats_dir=pulse_stats_dir,
-                        logs_dir=pulse_logs_dir,
-                        now_utc=now_dt,
-                    )
-                except Exception:
-                    pass
+        recheck_eval_record = _evaluate_pending_recheck_for_loop(
+            name,
+            prior_due_row=existing_due_before.get(name),
+            any_busy=any_busy,
+            active_lease=active_lease,
+            pulse_stats_dir=pulse_stats_dir,
+            pulse_switches_dir=pulse_switches_dir,
+            pulse_logs_dir=pulse_logs_dir,
+            now_dt=now_dt,
+        )
 
         if any_busy:
             backoff_ts = now_epoch + PULSE_YIELD_BACKOFF_SECONDS
@@ -2269,25 +2459,7 @@ def run_pulse_tick(
                 budget_attr = (
                     None
                     if budget_chk.switched_off
-                    else {
-                        "budget_source": "workload_token_budget",
-                        "workload_id": budget_chk.workload_id,
-                        "window": "daily_and_monthly_utc",
-                        "daily_input_used": int(budget_chk.daily_input_used),
-                        "daily_input_cap": int(budget_chk.daily_input_cap),
-                        "daily_input_remaining": max(
-                            0, int(budget_chk.daily_input_cap) - int(budget_chk.daily_input_used)
-                        ),
-                        "daily_output_used": int(budget_chk.daily_output_used),
-                        "daily_output_cap": int(budget_chk.daily_output_cap),
-                        "daily_output_remaining": max(
-                            0, int(budget_chk.daily_output_cap) - int(budget_chk.daily_output_used)
-                        ),
-                        "monthly_input_used": int(budget_chk.monthly_input_used),
-                        "monthly_input_cap": int(budget_chk.monthly_input_cap),
-                        "monthly_output_used": int(budget_chk.monthly_output_used),
-                        "monthly_output_cap": int(budget_chk.monthly_output_cap),
-                    }
+                    else _build_workload_budget_attribution(budget_chk)
                 )
                 try:
                     record_preflight_skip(
@@ -2338,6 +2510,7 @@ def run_pulse_tick(
                 continue
 
         # Unified handler_kwargs dispatch for ALL pulse modules (including `diary` and plugins).
+        handler_outcome_meta: dict[str, Any] = {}
         handler_kwargs: dict[str, Any] = {
             "mod_cfg": mod_cfg,
             "client": client,
@@ -2357,6 +2530,7 @@ def run_pulse_tick(
             "logs_dir": pulse_logs_dir,
             "switches_dir": pulse_switches_dir,
             "reachout_cfg_path": reachout_cfg_path,
+            "knocks_path": effective_knocks_path,
             "idle_seconds_fn": idle_seconds_fn,
             "companion_cfg_path": companion_cfg_path,
             "pulse_cfg_path": pulse_cfg_path,
@@ -2364,6 +2538,7 @@ def run_pulse_tick(
             "is_forced": force_module is not None,
             "tick_id": f"pulse_{now_dt.strftime('%Y%m%dT%H%M%SZ')}_{name}",
             "due_at_utc": due_at_dt,
+            "outcome_meta": handler_outcome_meta,
             "now_fn": clock_fn,
         }
         caught_exc: BaseException | None = None
@@ -2447,6 +2622,26 @@ def run_pulse_tick(
         finally:
             turns_con.close()
 
+        # Record exact typed per-loop reconciliation outcome (ZERO substring matching on prose `detail`!).
+        _exit_enum, _has_row, _is_due = _resolve_typed_pulse_exit_reason(
+            module_name=name,
+            status=status,
+            llm_called=llm_called,
+            outcome_meta=handler_outcome_meta,
+        )
+        _exit_reason = _exit_enum.value
+        if status == "disabled" or (name == "reach_out" and not llm_called):
+            try:
+                record_preflight_skip(
+                    name,
+                    reason=_exit_reason,
+                    budget_attribution=handler_outcome_meta.get("budget_attribution"),
+                    stats_dir=pulse_stats_dir,
+                    logs_dir=pulse_logs_dir,
+                    now_utc=now_dt,
+                )
+            except Exception:
+                pass
         results.append(
             PulseRunResult(
                 module=name,
@@ -2454,11 +2649,13 @@ def run_pulse_tick(
                 detail=detail,
                 next_run_ts=new_next_ts,
                 llm_called=llm_called,
+                exit_reason=_exit_reason,
             )
         )
         log_detail: dict[str, Any] = {
             "module": name,
             "status": status,
+            "exit_reason": _exit_reason,
             "llm_called": llm_called,
         }
         if caught_tb:
@@ -2471,117 +2668,32 @@ def run_pulse_tick(
             logs_dir=pulse_logs_dir,
             now_utc=now_dt,
         )
-
-        # Record exact per-loop reconciliation outcome for this dispatched module.
-        _non_row_exit_map = {
-            "skipped_empty": "empty",
-            "too_soon": "not_due",
-            "waiting_for_quiet_window": "not_due",
-            "outside_active_hours": "not_due",
-            "paused_host_idle": "deliberate_pause",
-            "paused_presence_override": "deliberate_pause",
-            "deferred_active_conversation": "cooldown",
-        }
-        _row_block_map = {
-            "yielded_busy": "busy_lock",
-            "suppressed_backoff": "cooldown",
-            "budget_exhausted": "budget",
-            "switched_off": "switched_off",
-        }
-        if llm_called:
-            _exit_reason = "fired"
-            _has_row = False
-            _is_due = True
-        elif status == "disabled":
-            _exit_reason = "deliberate_pause"
-            _has_row = False
-            _is_due = False
-            try:
-                record_preflight_skip(
-                    name,
-                    reason="deliberate_pause",
-                    stats_dir=pulse_stats_dir,
-                    logs_dir=pulse_logs_dir,
-                    now_utc=now_dt,
-                )
-            except Exception:
-                pass
-        elif status in _row_block_map:
-            _exit_reason = _row_block_map[status]
-            _has_row = True
-            _is_due = True
-        elif name == "reach_out" and status == "skipped_empty":
-            _kn_meta_ro = _summarize_pending_scheduled_knocks_metadata(
-                effective_knocks_path, now_utc=now_dt
-            )
-            _exit_reason = (
-                "empty_scheduled_queue"
-                if _kn_meta_ro["pending_count"] == 0 and "scheduled" in detail.lower()
-                else "no_eligible_knock_material"
-            )
-            _has_row = False
-            _is_due = True
-            try:
-                record_preflight_skip(
-                    "reach_out",
-                    reason=_exit_reason,
-                    stats_dir=pulse_stats_dir,
-                    logs_dir=pulse_logs_dir,
-                    now_utc=now_dt,
-                )
-            except Exception:
-                pass
-        elif status in _non_row_exit_map:
-            _exit_reason = _non_row_exit_map[status]
-            _has_row = False
-            _is_due = True
-            if name == "reach_out":
-                try:
-                    record_preflight_skip(
-                        "reach_out",
-                        reason=_exit_reason,
-                        stats_dir=pulse_stats_dir,
-                        logs_dir=pulse_logs_dir,
-                        now_utc=now_dt,
-                    )
-                except Exception:
-                    pass
-        elif status == "executed" and "cooldown" in detail.lower():
-            _exit_reason = "cooldown"
-            _has_row = True
-            _is_due = True
-        elif name == "reach_out" and status == "executed":
-            _exit_reason = (
-                "contract_denied"
-                if ("refused" in detail.lower() or "denied" in detail.lower())
-                else "no_eligible_knock_material"
-            )
-            _has_row = False
-            _is_due = True
-        elif status == "error":
-            _exit_reason = "error"
-            _has_row = False
-            _is_due = True
-        else:
-            _exit_reason = status
-            _has_row = False
-            _is_due = True
         tick_per_loop[name] = {
             "status": status,
             "due": _is_due,
             "fired": bool(llm_called),
             "exit_reason": _exit_reason,
             "has_due_row": _has_row,
+            **(
+                {
+                    "budget_source": str(
+                        handler_outcome_meta["budget_attribution"].get("budget_source") or ""
+                    ),
+                    "budget_attribution": handler_outcome_meta["budget_attribution"],
+                }
+                if isinstance(handler_outcome_meta.get("budget_attribution"), dict)
+                else {}
+            ),
             **({"recheck_evaluation": recheck_eval_record} if recheck_eval_record else {}),
         }
 
     # Stage 3 preflight summary log: per-loop split, denied-tick deltas & cumulative counts
-    # clearly labelled as `denied_ticks`, budget sources per loop, metadata-only scheduled-knock
-    # overdue counts, and exact due reconciliation (zero payloads/secrets/knock prose).
+    # clearly labelled as `denied_ticks`, budget sources per loop, canonical metadata-only
+    # scheduled-knock overdue counts, and exact due reconciliation (zero payloads/secrets/knock prose).
     try:
         wk_snap = list_wake_receipts(stats_dir=pulse_stats_dir, limit=1, now_utc=now_dt)
-        knocks_meta = _summarize_pending_scheduled_knocks_metadata(
-            effective_knocks_path, now_utc=now_dt
+        knocks_meta = summarize_pending_scheduled_knocks_metadata(
+            knocks_path=effective_knocks_path, now_utc=now_dt
         )
         if "reach_out" in tick_per_loop:
             tick_per_loop["reach_out"]["scheduled_knocks_metadata"] = knocks_meta
