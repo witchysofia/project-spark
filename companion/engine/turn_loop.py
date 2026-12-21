@@ -5254,6 +5254,119 @@ def run_turn(
             )
         if home_omission_line:
             trim_parts.append(home_omission_line)
+        home_eviction_map_line = ""
+        if active_speaker.is_primary:
+            try:
+                from companion.memory.continuity_map import (
+                    list_eviction_receipts,
+                    record_compaction_telemetry,
+                    record_eviction_delivery,
+                    record_eviction_receipt,
+                    render_eviction_map_line,
+                    resolve_eviction_receipt_with_corrections,
+                )
+
+                live_names_for_map = [str(t["name"]) for t in tool_schemas]
+                unack_evictions = list_eviction_receipts(
+                    session_id=session_id,
+                    unacknowledged_only=True,
+                    stats_dir=effective_stats_dir,
+                    live_tool_names=live_names_for_map,
+                    turns_con=turns_con,
+                    now_utc=now_utc,
+                )
+                active_eviction_rec: dict[str, Any] | None = None
+                if evicted_prior_rows:
+                    first_ev_id = str(evicted_prior_rows[0].get("turn_id") or "").strip()
+                    last_ev_id = str(evicted_prior_rows[-1].get("turn_id") or "").strip()
+                    matching_existing = [
+                        r
+                        for r in unack_evictions
+                        if str(r.get("first_dropped_turn_id") or "") == first_ev_id
+                        and str(r.get("last_dropped_turn_id") or "") == last_ev_id
+                        and str(r.get("eviction_reason") or "") == "stepped_history_window"
+                    ]
+                    if matching_existing:
+                        active_eviction_rec = resolve_eviction_receipt_with_corrections(
+                            str(matching_existing[-1]["receipt_id"]),
+                            stats_dir=effective_stats_dir,
+                            live_tool_names=live_names_for_map,
+                            turns_con=turns_con,
+                            now_utc=now_utc,
+                        )
+                    else:
+                        created_ev = record_eviction_receipt(
+                            session_id=session_id,
+                            dropped_rows=evicted_prior_rows,
+                            stepped_evicted_count=stepped_evicted_count,
+                            dropped_by_fit=0,
+                            live_tool_names=live_names_for_map,
+                            turns_con=turns_con,
+                            stats_dir=effective_stats_dir,
+                            logs_dir=effective_logs_dir,
+                            now_utc=now_utc,
+                        )
+                        active_eviction_rec = resolve_eviction_receipt_with_corrections(
+                            str(created_ev["receipt_id"]),
+                            stats_dir=effective_stats_dir,
+                            live_tool_names=live_names_for_map,
+                            turns_con=turns_con,
+                            now_utc=now_utc,
+                        )
+                elif unack_evictions:
+                    active_eviction_rec = resolve_eviction_receipt_with_corrections(
+                        str(unack_evictions[-1]["receipt_id"]),
+                        stats_dir=effective_stats_dir,
+                        live_tool_names=live_names_for_map,
+                        turns_con=turns_con,
+                        now_utc=now_utc,
+                    )
+
+                if active_eviction_rec is not None:
+                    home_eviction_map_line = render_eviction_map_line(active_eviction_rec)
+                    if home_eviction_map_line:
+                        trim_parts.append(home_eviction_map_line)
+                        record_eviction_delivery(
+                            str(active_eviction_rec["receipt_id"]),
+                            turn_id=turn_id,
+                            stats_dir=effective_stats_dir,
+                            logs_dir=effective_logs_dir,
+                            now_utc=now_utc,
+                        )
+                        record_compaction_telemetry(
+                            status="compaction:delivered",
+                            session_id=session_id,
+                            turn_id=turn_id,
+                            receipt_ids=[str(active_eviction_rec["receipt_id"])],
+                            dropped_turns=int(active_eviction_rec.get("dropped_turns") or 0),
+                            stats_dir=effective_stats_dir,
+                            logs_dir=effective_logs_dir,
+                            now_utc=now_utc,
+                        )
+                else:
+                    record_compaction_telemetry(
+                        status="compaction:none",
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        stats_dir=effective_stats_dir,
+                        logs_dir=effective_logs_dir,
+                        now_utc=now_utc,
+                    )
+            except Exception as exc:
+                try:
+                    from companion.memory.continuity_map import record_compaction_telemetry
+
+                    record_compaction_telemetry(
+                        status="compaction:render_failed",
+                        session_id=session_id,
+                        turn_id=turn_id,
+                        error_code=type(exc).__name__,
+                        stats_dir=effective_stats_dir,
+                        logs_dir=effective_logs_dir,
+                        now_utc=now_utc,
+                    )
+                except Exception:
+                    pass
         if active_speaker.is_primary:
             try:
                 from companion.engine.wake_contract import render_due_but_not_fired_home_line
@@ -5343,6 +5456,74 @@ def run_turn(
                             )
                         else:
                             messages[-1]["content"] = f"{fit_omission_line}\n{last_c}"
+                if active_speaker.is_primary:
+                    try:
+                        from companion.memory.continuity_map import (
+                            record_compaction_telemetry,
+                            record_eviction_delivery,
+                            record_eviction_receipt,
+                            render_eviction_map_line,
+                        )
+
+                        fit_dropped_rows = list(evicted_prior_rows) + list(
+                            prior_done_rows[
+                                stepped_evicted_count : stepped_evicted_count + dropped_by_fit
+                            ]
+                        )
+                        if fit_dropped_rows:
+                            fit_ev_rec = record_eviction_receipt(
+                                session_id=session_id,
+                                dropped_rows=fit_dropped_rows,
+                                stepped_evicted_count=stepped_evicted_count,
+                                dropped_by_fit=dropped_by_fit,
+                                live_tool_names=[str(t["name"]) for t in tool_schemas],
+                                turns_con=turns_con,
+                                stats_dir=effective_stats_dir,
+                                logs_dir=effective_logs_dir,
+                                now_utc=turn_now_utc,
+                            )
+                            fit_ev_line = render_eviction_map_line(fit_ev_rec)
+                            if fit_ev_line and messages and messages[-1].get("role") == "user":
+                                cur_c = messages[-1].get("content")
+                                if isinstance(cur_c, str):
+                                    if home_eviction_map_line and home_eviction_map_line in cur_c:
+                                        messages[-1]["content"] = cur_c.replace(
+                                            home_eviction_map_line, fit_ev_line, 1
+                                        )
+                                    else:
+                                        messages[-1]["content"] = f"{fit_ev_line}\n{cur_c}"
+                                record_eviction_delivery(
+                                    str(fit_ev_rec["receipt_id"]),
+                                    turn_id=turn_id,
+                                    stats_dir=effective_stats_dir,
+                                    logs_dir=effective_logs_dir,
+                                    now_utc=turn_now_utc,
+                                )
+                                record_compaction_telemetry(
+                                    status="compaction:delivered",
+                                    session_id=session_id,
+                                    turn_id=turn_id,
+                                    receipt_ids=[str(fit_ev_rec["receipt_id"])],
+                                    dropped_turns=int(fit_ev_rec.get("dropped_turns") or 0),
+                                    stats_dir=effective_stats_dir,
+                                    logs_dir=effective_logs_dir,
+                                    now_utc=turn_now_utc,
+                                )
+                    except Exception as exc:
+                        try:
+                            from companion.memory.continuity_map import record_compaction_telemetry
+
+                            record_compaction_telemetry(
+                                status="compaction:render_failed",
+                                session_id=session_id,
+                                turn_id=turn_id,
+                                error_code=type(exc).__name__,
+                                stats_dir=effective_stats_dir,
+                                logs_dir=effective_logs_dir,
+                                now_utc=turn_now_utc,
+                            )
+                        except Exception:
+                            pass
                 log_companion_event(
                     category="context_fit",
                     level="info",
