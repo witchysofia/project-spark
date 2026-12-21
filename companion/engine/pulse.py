@@ -147,6 +147,10 @@ _CANONICAL_HAS_DUE_ROW: dict[PulseExitReason, bool] = {
     PulseExitReason.UNMAPPED_REASON: False,
     PulseExitReason.ERROR: False,
 }
+assert set(_CANONICAL_HAS_DUE_ROW.keys()) == set(PulseExitReason), (
+    f"_CANONICAL_HAS_DUE_ROW coverage drift: missing="
+    f"{sorted(r.value for r in set(PulseExitReason) - set(_CANONICAL_HAS_DUE_ROW.keys()))}"
+)
 
 
 _REACHOUT_REASON_TO_EXIT: dict[str, PulseExitReason] = {
@@ -356,7 +360,7 @@ def _resolve_typed_pulse_exit_reason(
         typed_reason = None
 
     if typed_reason is not None:
-        canonical_row = _CANONICAL_HAS_DUE_ROW.get(typed_reason, False)
+        canonical_row = _CANONICAL_HAS_DUE_ROW[typed_reason]
         has_row = bool(meta["has_due_row"]) if "has_due_row" in meta else canonical_row
         is_due = bool(meta["is_due"]) if "is_due" in meta else (status != "disabled")
         return typed_reason, has_row, is_due
