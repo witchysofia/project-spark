@@ -1882,6 +1882,133 @@ def test_followup3_typed_exit_reasons_unaffected_by_reworded_detail_prose(
         assert pf_i["denied_ticks_by_loop_delta"]["reach_out"][want_exit] == 1
 
 
+def test_followup3_cleanup_unmapped_reach_out_canonical_cooldown_row_and_resolver(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from django.test import override_settings
+
+    from companion.engine import pulse as pulse_mod
+    from companion.engine.pulse import (
+        _CANONICAL_HAS_DUE_ROW,
+        _STATUS_TO_TYPED_EXIT,
+        PulseExitReason,
+        _resolve_typed_pulse_exit_reason,
+    )
+    from companion.memory.scheduled_knocks import resolve_scheduled_knocks_path
+
+    # 1. COOLDOWN `has_due_row` agrees across EVERY table on one canonical boolean.
+    canon_cd = _CANONICAL_HAS_DUE_ROW[PulseExitReason.COOLDOWN]
+    assert canon_cd is True
+    assert _STATUS_TO_TYPED_EXIT["suppressed_backoff"] == (PulseExitReason.COOLDOWN, canon_cd, True)
+    assert _STATUS_TO_TYPED_EXIT["deferred_active_conversation"] == (
+        PulseExitReason.COOLDOWN,
+        canon_cd,
+        True,
+    )
+    assert _resolve_typed_pulse_exit_reason(
+        module_name="reach_out",
+        status="deferred_active_conversation",
+        llm_called=False,
+        outcome_meta={"exit_reason": PulseExitReason.COOLDOWN.value},
+    ) == (PulseExitReason.COOLDOWN, canon_cd, True)
+
+    # 2. Unmapped reach_out res.reason surfaces typed UNMAPPED_REASON, NEVER NO_ELIGIBLE_KNOCK_MATERIAL!
+    assert _resolve_typed_pulse_exit_reason(
+        module_name="reach_out",
+        status="executed",
+        llm_called=False,
+        outcome_meta={},
+    ) == (PulseExitReason.UNMAPPED_REASON, False, True)
+
+    sb = _setup_sandbox(tmp_path)
+    t0 = dt.datetime(2026, 12, 22, 18, 0, 0, tzinfo=dt.timezone.utc)
+    sb["pulse_cfg"].write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "tick_interval_seconds": 300,
+                "modules": {
+                    "reach_out": {
+                        "enabled": True,
+                        "min_interval": "1h",
+                        "max_interval": "2h",
+                        "chip": "cheap",
+                    }
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    ro_cfg_path = sb["cfg_dir"] / "reachout.json"
+    ro_cfg_path.write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "scheduled_knocks_enabled": False,
+                "min_interval_hours": 1,
+                "max_interval_hours": 2,
+                "idle_pause_hours": 24,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    tcon = open_turns_db(sb["turns_db"])
+    try:
+        set_meta(tcon, "pulse:reach_out:next_run_ts", str((t0 - dt.timedelta(seconds=30)).timestamp()))
+    finally:
+        tcon.close()
+
+    monkeypatch.setattr(
+        pulse_mod,
+        "run_reachout_knock",
+        lambda *_a, **_kw: SimpleNamespace(
+            ran=False,
+            reason="brand_new_unmapped_reason_xyz",
+            skip_reason="some prose",
+            error="",
+            llm_calls=0,
+            grounds_type="",
+            session_id="",
+        ),
+    )
+    res = run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        reachout_cfg_path=ro_cfg_path,
+        client=_FakeLLMClient([]),
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        switches_dir=sb["switches_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        now_fn=lambda: t0,
+    )
+    assert res[0].exit_reason == "unmapped_reason"
+    pf = _read_preflight_logs(sb["logs_dir"])[-1]["detail"]
+    assert pf["per_loop"]["reach_out"]["exit_reason"] == "unmapped_reason"
+    assert pf["per_loop"]["reach_out"]["unmapped_reason"] == "brand_new_unmapped_reason_xyz"
+    assert pf["denied_ticks_by_loop_delta"]["reach_out"]["unmapped_reason"] == 1
+    assert "no_eligible_knock_material" not in pf["denied_ticks_by_loop_delta"].get("reach_out", {})
+
+    # 3. Canonical resolve_scheduled_knocks_path agrees across explicit path, base_data_dir, and default.
+    with override_settings(COMPANION_DATA_DIR=sb["data_dir"]):
+        assert resolve_scheduled_knocks_path() == sb["data_dir"] / "scheduled_knocks.json"
+        assert (
+            resolve_scheduled_knocks_path(base_data_dir=sb["data_dir"])
+            == sb["data_dir"] / "scheduled_knocks.json"
+        )
+        custom = tmp_path / "custom_knocks.json"
+        assert resolve_scheduled_knocks_path(custom, base_data_dir=sb["data_dir"]) == custom
+
+
 def test_stage3_v1_adds_zero_resident_facing_tools_active_tools_remains_54() -> None:
     saved_free = os.environ.pop("GEMINI_API_KEY_FREE", None)
     try:
