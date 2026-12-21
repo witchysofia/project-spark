@@ -89,9 +89,11 @@ from companion.engine.wake_contract import (
     check_scheduler_budget_and_cooldown,
     clear_due_but_not_fired,
     close_wake_receipt,
+    evaluate_recheck_condition,
     evaluate_wake_stop_condition,
     get_wake_contract,
     list_wake_receipts,
+    load_scheduler_state,
     open_pending_wake_receipt,
     record_due_but_not_fired,
     record_preflight_skip,
@@ -528,6 +530,7 @@ def _run_self_reflection_pulse_module(
     wake_source: str = "pulse_timer",
     is_forced: bool = False,
     tick_id: str = "",
+    due_at_utc: dt.datetime | None = None,
     **_extra: Any,
 ) -> tuple[str, str, bool]:
     # Stage 3 v1 cron loop wired end-to-end through PulseWakeContract:
@@ -614,10 +617,28 @@ def _run_self_reflection_pulse_module(
         )
         if not sched_chk["allowed"]:
             s_reason = str(sched_chk.get("skip_reason") or "budget")
+            recheck_cond = (
+                "scheduler_cooldown_expired"
+                if s_reason == "cooldown"
+                else "budget_window_reset"
+            )
+            budget_attr = (
+                {
+                    "budget_source": "scheduler_per_window_wake_cap",
+                    "workload_id": contract.budget_workload_id,
+                    "window_seconds": int(contract.window_seconds),
+                    "cap": int(sched_chk.get("window_cap", contract.per_window_wake_cap)),
+                    "used": int(sched_chk.get("window_used", 0)),
+                    "remaining": int(sched_chk.get("window_remaining", 0)),
+                }
+                if s_reason == "budget"
+                else None
+            )
             try:
                 record_preflight_skip(
                     "self_reflection",
                     reason=s_reason,
+                    budget_attribution=budget_attr,
                     stats_dir=eff_stats,
                     logs_dir=logs_dir,
                     now_utc=now_utc,
@@ -625,7 +646,9 @@ def _run_self_reflection_pulse_module(
                 record_due_but_not_fired(
                     "self_reflection",
                     reason=s_reason,
-                    recheck_condition=f"recheck_after:{s_reason}",
+                    due_at_utc=due_at_utc,
+                    recheck_condition=recheck_cond,
+                    budget_attribution=budget_attr,
                     stats_dir=eff_stats,
                     logs_dir=logs_dir,
                     now_utc=now_utc,
@@ -738,17 +761,29 @@ def _run_self_reflection_pulse_module(
 
     res_calls = int(getattr(res, "llm_calls", 0) or 0)
     if res.reason in ("switched_off", "budget_exhausted"):
+        is_sw = res.reason == "switched_off"
+        rc_cond = "switch_file_removed" if is_sw else "budget_window_reset"
+        b_attr = (
+            None
+            if is_sw
+            else {
+                "budget_source": "workload_token_budget",
+                "workload_id": "self_reflection",
+            }
+        )
         _safe_close_wake(
             outcome="deferred_budget",
             llm_calls=res_calls,
             error_code=res.reason,
-            recheck_condition=f"budget_or_switch_cleared:{res.reason}",
+            recheck_condition=rc_cond,
         )
         try:
             record_due_but_not_fired(
                 "self_reflection",
-                reason="paused" if res.reason == "switched_off" else "budget",
-                recheck_condition=f"budget_or_switch_cleared:{res.reason}",
+                reason="switched_off" if is_sw else "budget",
+                due_at_utc=due_at_utc,
+                recheck_condition=rc_cond,
+                budget_attribution=b_attr,
                 stats_dir=eff_stats,
                 logs_dir=logs_dir,
                 now_utc=now_fn(),
@@ -764,13 +799,14 @@ def _run_self_reflection_pulse_module(
         _safe_close_wake(
             outcome="deferred_condition",
             llm_calls=res_calls,
-            recheck_condition="recheck_after:busy",
+            recheck_condition="locks_clear",
         )
         try:
             record_due_but_not_fired(
                 "self_reflection",
-                reason="paused",
-                recheck_condition="recheck_after:busy",
+                reason="busy_lock",
+                due_at_utc=due_at_utc,
+                recheck_condition="locks_clear",
                 stats_dir=eff_stats,
                 logs_dir=logs_dir,
                 now_utc=now_fn(),
@@ -782,13 +818,14 @@ def _run_self_reflection_pulse_module(
         _safe_close_wake(
             outcome="deferred_condition",
             llm_calls=res_calls,
-            recheck_condition="recheck_after:cooldown",
+            recheck_condition="scheduler_cooldown_expired",
         )
         try:
             record_due_but_not_fired(
                 "self_reflection",
                 reason="cooldown",
-                recheck_condition="recheck_after:cooldown",
+                due_at_utc=due_at_utc,
+                recheck_condition="scheduler_cooldown_expired",
                 stats_dir=eff_stats,
                 logs_dir=logs_dir,
                 now_utc=now_fn(),
@@ -1658,11 +1695,38 @@ def run_pulse_tick(
                             )
                         )
 
+    # Snapshot cumulative preflight counters BEFORE this tick so we can report exact tick deltas
+    # alongside cumulative counts and per-loop due reconciliation.
+    try:
+        _pre_state = load_scheduler_state(pulse_stats_dir)
+    except Exception:
+        _pre_state = {}
+    skips_before: dict[str, int] = {
+        str(k): int(v or 0) for k, v in (_pre_state.get("preflight_skips") or {}).items()
+    }
+    by_loop_before: dict[str, dict[str, int]] = {
+        str(lk): {str(rk): int(rv or 0) for rk, rv in (lv or {}).items()}
+        for lk, lv in (_pre_state.get("preflight_skips_by_loop") or {}).items()
+    }
+    existing_due_before: dict[str, dict[str, Any]] = {
+        str(lk): dict(lv)
+        for lk, lv in (_pre_state.get("due_but_not_fired") or {}).items()
+        if isinstance(lv, dict)
+    }
+    tick_per_loop: dict[str, dict[str, Any]] = {}
+
     for name in target_names:
         if name == "reach_out" and scheduled_reachout_handled:
             continue
         mod_cfg = cfg.modules.get(name)
         if mod_cfg is None:
+            tick_per_loop[name] = {
+                "status": "unknown_module",
+                "due": False,
+                "fired": False,
+                "exit_reason": "error",
+                "has_due_row": False,
+            }
             results.append(
                 PulseRunResult(
                     module=name,
@@ -1676,13 +1740,20 @@ def run_pulse_tick(
             try:
                 record_preflight_skip(
                     name,
-                    reason="paused",
+                    reason="deliberate_pause",
                     stats_dir=pulse_stats_dir,
                     logs_dir=pulse_logs_dir,
                     now_utc=now_dt,
                 )
             except Exception:
                 pass
+            tick_per_loop[name] = {
+                "status": "disabled",
+                "due": False,
+                "fired": False,
+                "exit_reason": "deliberate_pause",
+                "has_due_row": False,
+            }
             results.append(
                 PulseRunResult(
                     module=name,
@@ -1695,6 +1766,13 @@ def run_pulse_tick(
 
         handler = PULSE_MODULE_REGISTRY.get(name)
         if handler is None:
+            tick_per_loop[name] = {
+                "status": "unknown_module",
+                "due": False,
+                "fired": False,
+                "exit_reason": "error",
+                "has_due_row": False,
+            }
             results.append(
                 PulseRunResult(
                     module=name,
@@ -1723,6 +1801,13 @@ def run_pulse_tick(
                     )
                 except Exception:
                     pass
+                tick_per_loop[name] = {
+                    "status": "scheduled",
+                    "due": False,
+                    "fired": False,
+                    "exit_reason": "not_due",
+                    "has_due_row": False,
+                }
                 results.append(
                     PulseRunResult(
                         module=name,
@@ -1746,6 +1831,13 @@ def run_pulse_tick(
                 )
             except Exception:
                 pass
+            tick_per_loop[name] = {
+                "status": "not_due",
+                "due": False,
+                "fired": False,
+                "exit_reason": "not_due",
+                "has_due_row": False,
+            }
             results.append(
                 PulseRunResult(
                     module=name,
@@ -1755,6 +1847,12 @@ def run_pulse_tick(
                 )
             )
             continue
+
+        due_at_dt = (
+            dt.datetime.fromtimestamp(next_ts, tz=dt.timezone.utc)
+            if (next_ts is not None and next_ts <= now_epoch)
+            else now_dt
+        )
 
         # Pulse is lower priority than active human chat turns or active background/browser locks.
         locks_con = open_locks_db(locks_db_path)
@@ -1771,6 +1869,36 @@ def run_pulse_tick(
         finally:
             locks_con.close()
 
+        # Explicitly evaluate pending busy/cooldown recheck conditions on scheduler tick!
+        prior_due_row = existing_due_before.get(name)
+        recheck_eval_record: dict[str, Any] | None = None
+        if isinstance(prior_due_row, dict) and prior_due_row.get("recheck_condition"):
+            prior_rc = str(prior_due_row.get("recheck_condition") or "")
+            sched_cd_rem: int | None = None
+            if prior_rc == "scheduler_cooldown_expired":
+                c_obj = get_wake_contract(name)
+                if c_obj is not None:
+                    sc = check_scheduler_budget_and_cooldown(
+                        c_obj, stats_dir=pulse_stats_dir, now_utc=now_dt
+                    )
+                    sched_cd_rem = int(sc.get("cooldown_remaining_s", 0))
+            recheck_eval_record = evaluate_recheck_condition(
+                prior_rc,
+                locks_clear=(not any_busy),
+                suppression_lease_active=(active_lease is not None),
+                scheduler_cooldown_remaining_s=sched_cd_rem,
+            )
+            if recheck_eval_record.get("satisfied") is True:
+                try:
+                    clear_due_but_not_fired(
+                        name,
+                        stats_dir=pulse_stats_dir,
+                        logs_dir=pulse_logs_dir,
+                        now_utc=now_dt,
+                    )
+                except Exception:
+                    pass
+
         if any_busy:
             backoff_ts = now_epoch + PULSE_YIELD_BACKOFF_SECONDS
             turns_con = open_turns_db(turns_db_path)
@@ -1781,14 +1909,15 @@ def run_pulse_tick(
             try:
                 record_preflight_skip(
                     name,
-                    reason="paused",
+                    reason="busy_lock",
                     stats_dir=pulse_stats_dir,
                     logs_dir=pulse_logs_dir,
                     now_utc=now_dt,
                 )
                 record_due_but_not_fired(
                     name,
-                    reason="paused",
+                    reason="busy_lock",
+                    due_at_utc=due_at_dt,
                     recheck_condition="locks_clear",
                     stats_dir=pulse_stats_dir,
                     logs_dir=pulse_logs_dir,
@@ -1796,6 +1925,14 @@ def run_pulse_tick(
                 )
             except Exception:
                 pass
+            tick_per_loop[name] = {
+                "status": "yielded_busy",
+                "due": True,
+                "fired": False,
+                "exit_reason": "busy_lock",
+                "has_due_row": True,
+                **({"recheck_evaluation": recheck_eval_record} if recheck_eval_record else {}),
+            }
             results.append(
                 PulseRunResult(
                     module=name,
@@ -1824,6 +1961,7 @@ def run_pulse_tick(
                 record_due_but_not_fired(
                     name,
                     reason="cooldown",
+                    due_at_utc=due_at_dt,
                     recheck_condition="suppression_lease_expired",
                     stats_dir=pulse_stats_dir,
                     logs_dir=pulse_logs_dir,
@@ -1831,6 +1969,14 @@ def run_pulse_tick(
                 )
             except Exception:
                 pass
+            tick_per_loop[name] = {
+                "status": "suppressed_backoff",
+                "due": True,
+                "fired": False,
+                "exit_reason": "cooldown",
+                "has_due_row": True,
+                **({"recheck_evaluation": recheck_eval_record} if recheck_eval_record else {}),
+            }
             results.append(
                 PulseRunResult(
                     module=name,
@@ -1855,11 +2001,36 @@ def run_pulse_tick(
                 now_utc=now_dt,
             )
             if not budget_chk.allowed:
-                skip_r = "paused" if budget_chk.switched_off else "budget"
+                skip_r = "switched_off" if budget_chk.switched_off else "budget"
+                rc_cond = "switch_file_removed" if budget_chk.switched_off else "budget_window_reset"
+                budget_attr = (
+                    None
+                    if budget_chk.switched_off
+                    else {
+                        "budget_source": "workload_token_budget",
+                        "workload_id": budget_chk.workload_id,
+                        "window": "daily_and_monthly_utc",
+                        "daily_input_used": int(budget_chk.daily_input_used),
+                        "daily_input_cap": int(budget_chk.daily_input_cap),
+                        "daily_input_remaining": max(
+                            0, int(budget_chk.daily_input_cap) - int(budget_chk.daily_input_used)
+                        ),
+                        "daily_output_used": int(budget_chk.daily_output_used),
+                        "daily_output_cap": int(budget_chk.daily_output_cap),
+                        "daily_output_remaining": max(
+                            0, int(budget_chk.daily_output_cap) - int(budget_chk.daily_output_used)
+                        ),
+                        "monthly_input_used": int(budget_chk.monthly_input_used),
+                        "monthly_input_cap": int(budget_chk.monthly_input_cap),
+                        "monthly_output_used": int(budget_chk.monthly_output_used),
+                        "monthly_output_cap": int(budget_chk.monthly_output_cap),
+                    }
+                )
                 try:
                     record_preflight_skip(
                         name,
                         reason=skip_r,
+                        budget_attribution=budget_attr,
                         stats_dir=pulse_stats_dir,
                         logs_dir=pulse_logs_dir,
                         now_utc=now_dt,
@@ -1867,13 +2038,31 @@ def run_pulse_tick(
                     record_due_but_not_fired(
                         name,
                         reason=skip_r,
-                        recheck_condition=f"budget_or_switch_cleared:{skip_r}",
+                        due_at_utc=due_at_dt,
+                        recheck_condition=rc_cond,
+                        budget_attribution=budget_attr,
                         stats_dir=pulse_stats_dir,
                         logs_dir=pulse_logs_dir,
                         now_utc=now_dt,
                     )
                 except Exception:
                     pass
+                tick_per_loop[name] = {
+                    "status": "switched_off" if budget_chk.switched_off else "budget_exhausted",
+                    "due": True,
+                    "fired": False,
+                    "exit_reason": skip_r,
+                    "has_due_row": True,
+                    **(
+                        {
+                            "budget_source": "workload_token_budget",
+                            "budget_attribution": budget_attr,
+                        }
+                        if budget_attr is not None
+                        else {}
+                    ),
+                    **({"recheck_evaluation": recheck_eval_record} if recheck_eval_record else {}),
+                }
                 results.append(
                     PulseRunResult(
                         module=name,
@@ -1911,6 +2100,7 @@ def run_pulse_tick(
             "wake_source": "manual_host_trigger" if force_module is not None else "pulse_timer",
             "is_forced": force_module is not None,
             "tick_id": f"pulse_{now_dt.strftime('%Y%m%dT%H%M%SZ')}_{name}",
+            "due_at_utc": due_at_dt,
             "now_fn": clock_fn,
         }
         caught_exc: BaseException | None = None
@@ -2019,30 +2209,136 @@ def run_pulse_tick(
             now_utc=now_dt,
         )
 
-    # Stage 3 preflight summary log: due/fired + aggregate skips by reason (metadata-only).
+        # Record exact per-loop reconciliation outcome for this dispatched module.
+        _non_row_exit_map = {
+            "skipped_empty": "empty",
+            "too_soon": "not_due",
+            "waiting_for_quiet_window": "not_due",
+            "outside_active_hours": "not_due",
+            "paused_host_idle": "deliberate_pause",
+            "paused_presence_override": "deliberate_pause",
+            "deferred_active_conversation": "cooldown",
+        }
+        _row_block_map = {
+            "yielded_busy": "busy_lock",
+            "suppressed_backoff": "cooldown",
+            "budget_exhausted": "budget",
+            "switched_off": "switched_off",
+        }
+        if llm_called:
+            _exit_reason = "fired"
+            _has_row = False
+        elif status in _row_block_map:
+            _exit_reason = _row_block_map[status]
+            _has_row = True
+        elif status in _non_row_exit_map:
+            _exit_reason = _non_row_exit_map[status]
+            _has_row = False
+        elif status == "executed" and "cooldown" in detail.lower():
+            _exit_reason = "cooldown"
+            _has_row = True
+        elif status == "error":
+            _exit_reason = "error"
+            _has_row = False
+        else:
+            _exit_reason = status
+            _has_row = False
+        tick_per_loop[name] = {
+            "status": status,
+            "due": True,
+            "fired": bool(llm_called),
+            "exit_reason": _exit_reason,
+            "has_due_row": _has_row,
+            **({"recheck_evaluation": recheck_eval_record} if recheck_eval_record else {}),
+        }
+
+    # Stage 3 preflight summary log: per-loop split, tick deltas, cumulative counts explicitly
+    # labelled cumulative, budget sources per loop, and exact due reconciliation (metadata-only).
     try:
         wk_snap = list_wake_receipts(stats_dir=pulse_stats_dir, limit=1, now_utc=now_dt)
+        due_row_loops = {
+            str(r.get("loop_id") or "")
+            for r in (wk_snap.get("due_but_not_fired") or [])
+            if isinstance(r, dict)
+        }
+        budget_by_loop = dict(wk_snap.get("last_budget_attribution_by_loop") or {})
+        for lname, linfo in tick_per_loop.items():
+            if lname in due_row_loops:
+                linfo["has_due_row"] = True
+            if linfo.get("exit_reason") == "budget" and "budget_attribution" not in linfo:
+                b_rec = budget_by_loop.get(lname)
+                if isinstance(b_rec, dict):
+                    linfo["budget_source"] = str(b_rec.get("budget_source") or "")
+                    linfo["budget_attribution"] = b_rec
+
         due_modules = [
             r.module
             for r in results
             if r.status not in ("disabled", "not_due", "scheduled", "unknown_module")
         ]
         fired_modules = [r.module for r in results if r.llm_called]
+        due_blocked_with_row = [
+            m
+            for m in due_modules
+            if m not in fired_modules and bool((tick_per_loop.get(m) or {}).get("has_due_row"))
+        ]
+        due_non_row_exits_by_loop = {
+            m: str((tick_per_loop.get(m) or {}).get("exit_reason") or "empty")
+            for m in due_modules
+            if m not in fired_modules and m not in due_blocked_with_row
+        }
+
+        skips_after = dict(wk_snap.get("preflight_skips_cumulative") or {})
+        skips_delta = {
+            k: max(0, int(v or 0) - int(skips_before.get(k, 0)))
+            for k, v in skips_after.items()
+            if int(v or 0) - int(skips_before.get(k, 0)) > 0
+        }
+        by_loop_after = dict(wk_snap.get("preflight_skips_by_loop_cumulative") or {})
+        by_loop_delta: dict[str, dict[str, int]] = {}
+        for lk, lv in by_loop_after.items():
+            prev_l = by_loop_before.get(lk, {})
+            d_map = {
+                rk: max(0, int(rv or 0) - int(prev_l.get(rk, 0)))
+                for rk, rv in (lv or {}).items()
+                if int(rv or 0) - int(prev_l.get(rk, 0)) > 0
+            }
+            if d_map:
+                by_loop_delta[lk] = d_map
+
+        fired_rate = round(len(fired_modules) / len(due_modules), 4) if due_modules else 0.0
+        reconciles = len(due_modules) == (
+            len(fired_modules) + len(due_blocked_with_row) + len(due_non_row_exits_by_loop)
+        )
         log_companion_event(
             category="pulse_preflight",
             level="info",
             message=(
                 f"Pulse preflight: due={len(due_modules)} fired={len(fired_modules)} "
                 f"due_not_fired={wk_snap['due_but_not_fired_count']} "
-                f"overdue={wk_snap['overdue_count']}"
+                f"overdue={wk_snap['overdue_count']} non_row_exits={len(due_non_row_exits_by_loop)}"
             ),
             detail={
                 "due_modules": due_modules,
                 "fired_modules": fired_modules,
+                "fired_rate": fired_rate,
                 "due_but_not_fired_count": wk_snap["due_but_not_fired_count"],
                 "overdue_count": wk_snap["overdue_count"],
                 "pending_wake_count": wk_snap["pending_count"],
-                "preflight_skips": wk_snap["preflight_skips"],
+                "per_loop": tick_per_loop,
+                "reconciliation": {
+                    "evaluated_count": len(results),
+                    "due_count": len(due_modules),
+                    "fired_count": len(fired_modules),
+                    "due_blocked_with_row_count": len(due_blocked_with_row),
+                    "due_non_row_exit_count": len(due_non_row_exits_by_loop),
+                    "due_non_row_exits_by_loop": due_non_row_exits_by_loop,
+                    "reconciles": reconciles,
+                },
+                "preflight_skips_delta": skips_delta,
+                "preflight_skips_by_loop_delta": by_loop_delta,
+                "preflight_skips_cumulative": skips_after,
+                "preflight_skips_by_loop_cumulative": by_loop_after,
             },
             logs_dir=pulse_logs_dir,
             now_utc=now_dt,
