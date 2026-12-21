@@ -45,6 +45,7 @@ from companion.guards.approval_receipts import (
     render_resident_approval_receipt,
     revoke_approval_receipt,
     revoke_autonomous_change_receipt,
+    revoke_host_approval_receipt,
 )
 from companion.guards.engine_policy import ALLOWED_TOOLS
 from companion.guards.tool_manifest import (
@@ -190,7 +191,7 @@ def test_resolved_effective_scope_drift_not_covered_by_old_receipt(tmp_path: Pat
     )
     pending = begin_approval_receipt(
         op_key="doorway:morgana:porch_read",
-        writer_module="companion.guards.approval_receipts",
+        writer_module="companion.guards.approval_receipts.standing_opt_in",
         approver_username="sofia",
         approver_channel="web_host",
         approver_verified_by="server_session",
@@ -317,7 +318,7 @@ def test_revocation_writes_own_receipt_and_review_date_is_prompt_only(tmp_path: 
     )
     pending = begin_approval_receipt(
         op_key="opt_in:azoth:associative_status",
-        writer_module="companion.guards.approval_receipts",
+        writer_module="companion.guards.approval_receipts.standing_opt_in",
         approver_username="sofia",
         approver_channel="web_host",
         approver_verified_by="server_session",
@@ -349,7 +350,7 @@ def test_revocation_writes_own_receipt_and_review_date_is_prompt_only(tmp_path: 
     assert reloaded["review_date_utc"] == "2026-12-20"
 
     # Revocation writes its OWN receipt and takes effect on the VERY NEXT call
-    rev = revoke_approval_receipt(
+    rev = revoke_host_approval_receipt(
         committed["receipt_id"],
         approver_username="sofia",
         approver_channel="web_host",
@@ -374,7 +375,7 @@ def test_revocation_writes_own_receipt_and_review_date_is_prompt_only(tmp_path: 
     # Non-revocable receipt explicitly records revocable=False, revocable_by=None and refuses revoke
     p_nonrev = begin_approval_receipt(
         op_key="one_shot:nonrev",
-        writer_module="companion.guards.approval_receipts",
+        writer_module="companion.guards.approval_receipts.standing_opt_in",
         approver_username="sofia",
         approver_channel="cli_host",
         approver_verified_by="local_cli",
@@ -390,7 +391,7 @@ def test_revocation_writes_own_receipt_and_review_date_is_prompt_only(tmp_path: 
     assert c_nonrev["revocable"] is False
     assert c_nonrev["revocable_by"] is None
     with pytest.raises(ValueError, match="revocable=False"):
-        revoke_approval_receipt(
+        revoke_host_approval_receipt(
             c_nonrev["receipt_id"],
             approver_username="sofia",
             approver_channel="cli_host",
@@ -778,7 +779,7 @@ def test_manifest_drift_check_default_deny_and_secret_hygiene() -> None:
     entry_no_rooms = build_manifest_entry(
         "discord_speak",
         entry_point="discord_doorway:none",
-        enforcement="policy",
+        enforcement="none",
         allowed_rooms=[],
         allowed_room_kinds=[],
     )
@@ -790,7 +791,7 @@ def test_manifest_drift_check_default_deny_and_secret_hygiene() -> None:
     entry_one_room = build_manifest_entry(
         "discord_speak",
         entry_point="discord_doorway:1583886586372948049",
-        enforcement="policy",
+        enforcement="none",
         allowed_rooms=["1583886586372948049"],
         allowed_room_kinds=[],
     )
@@ -799,6 +800,15 @@ def test_manifest_drift_check_default_deny_and_secret_hygiene() -> None:
         False,
         "default_deny_room_not_listed",
     )
+
+    # 3b. Dormant enforcement="policy" raises until a real production guard is registered!
+    with pytest.raises(ValueError, match="policy_enforcement_not_wired"):
+        build_manifest_entry(
+            "discord_speak",
+            entry_point="discord_doorway:1583886586372948049",
+            enforcement="policy",
+            allowed_rooms=["1583886586372948049"],
+        )
 
     # 4. Every tool capability spec uses secret references only (never values)
     for tname, spec in TOOL_CAPABILITY_SPECS.items():
@@ -882,7 +892,7 @@ def test_revocation_crash_window_remains_immediately_effective(tmp_path: Path) -
     )
     pending = begin_approval_receipt(
         op_key="opt_in:crash_rev",
-        writer_module="companion.guards.approval_receipts",
+        writer_module="companion.guards.approval_receipts.standing_opt_in",
         approver_username="sofia",
         approver_channel="web_host",
         approver_verified_by="django_session_auth",
@@ -908,7 +918,7 @@ def test_revocation_crash_window_remains_immediately_effective(tmp_path: Path) -
 
     with patch("companion.guards.approval_receipts._write_and_verify_receipt_file", _crash_on_target_flip):
         with pytest.raises(OSError, match="simulated_crash_before_target_flip"):
-            revoke_approval_receipt(
+            revoke_host_approval_receipt(
                 target_id,
                 approver_username="sofia",
                 approver_channel="web_host",
@@ -978,6 +988,20 @@ def test_no_host_revert_magic_string_bypass_and_narrow_revocation_writer(tmp_pat
             approvals_dir=approvals_dir,
         )
 
+    # Broad wildcard `companion.guards.approval_receipts` is REFUSED for both approval & revocation!
+    with pytest.raises(PermissionError, match="unauthorized_receipt_writer"):
+        begin_approval_receipt(
+            op_key="broad:refused",
+            writer_module="companion.guards.approval_receipts",
+            approver_username="sofia",
+            approver_channel="web_host",
+            approver_verified_by="django_session_auth",
+            resolved_effective_scope=scope,
+            payload_sha256="e" * 64,
+            source_ref=build_source_ref(ref_type="change_id", ref_id="chg_broad"),
+            approvals_dir=approvals_dir,
+        )
+
     # Dedicated revoke_autonomous_change_receipt works cleanly on committed autonomous receipt
     p = begin_approval_receipt(
         op_key="autonomy:real",
@@ -991,6 +1015,15 @@ def test_no_host_revert_magic_string_bypass_and_narrow_revocation_writer(tmp_pat
         approvals_dir=approvals_dir,
     )
     c = commit_approval_receipt(p["receipt_id"], after_sha256="1" * 64, approvals_dir=approvals_dir)
+    # Omitting required writer_module on revoke_approval_receipt raises TypeError
+    with pytest.raises(TypeError):
+        revoke_approval_receipt(  # type: ignore[call-arg]
+            c["receipt_id"],
+            approver_username="sofia",
+            approver_channel="web_host",
+            approver_verified_by="django_session_auth",
+            approvals_dir=approvals_dir,
+        )
     rev = revoke_autonomous_change_receipt(
         c["receipt_id"],
         change_id="chg_real",
@@ -1082,6 +1115,40 @@ def test_web_approver_wiring_no_silent_host_default_and_porch_summary_receipt(tm
     assert acc["approval_receipt"]["scope_fingerprint"]["after_sha256"]
     for fp in approvals_dir.glob("*.json"):
         assert canary not in fp.read_text(encoding="utf-8")
+
+    # Non-web porch_summary without explicit actor MUST NOT default to 'sofia'!
+    prop_no_actor = create_porch_summary_proposal(
+        "1583886586372948049",
+        "# Living Room honest cli default\n",
+        author="azoth",
+        rationale="CLI default actor check",
+        discord_dir=discord_dir,
+    )
+    acc_cli = approve_porch_summary_proposal(
+        "1583886586372948049",
+        prop_no_actor["proposal_id"],
+        discord_dir=discord_dir,
+        approvals_dir=approvals_dir,
+    )
+    assert acc_cli["approval_receipt"]["approver"]["username"] == "unspecified_local_cli"
+    assert acc_cli["approval_receipt"]["approver"]["verified_by"] == "local_cli"
+
+    # Web porch_summary without explicit actor MUST raise PermissionError
+    prop_web_no_actor = create_porch_summary_proposal(
+        "1583886586372948049",
+        "# Living Room web guard check\n",
+        author="morgana",
+        rationale="Web actor guard check",
+        discord_dir=discord_dir,
+    )
+    with pytest.raises(PermissionError, match="web_host approval requires"):
+        approve_porch_summary_proposal(
+            "1583886586372948049",
+            prop_web_no_actor["proposal_id"],
+            approver_channel="web_host",
+            discord_dir=discord_dir,
+            approvals_dir=approvals_dir,
+        )
 
     # Failed porch summary write aborts its pending receipt (never leaves committed receipt)
     prop2 = create_porch_summary_proposal(
