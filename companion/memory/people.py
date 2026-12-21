@@ -600,10 +600,15 @@ def update_person_notes(
     )
 
     from companion.guards.write_verifier import (
+        format_verification_failure_message,
         record_typed_write_failure,
+        restore_backup_and_verify,
         snapshot_file_sha256_readonly,
         verify_written_file,
     )
+
+    eff_stats = sibling_base / "stats" if sibling_base is not None else None
+    eff_logs = sibling_base / "logs" if sibling_base is not None else None
 
     before_json = ""
     backup_path_val: str | None = None
@@ -632,8 +637,13 @@ def update_person_notes(
         now_utc=ts_dt,
     )
     if not verification.verified:
-        eff_stats = sibling_base / "stats" if sibling_base is not None else None
-        eff_logs = sibling_base / "logs" if sibling_base is not None else None
+        rollback_receipt = restore_backup_and_verify(
+            target_path=target_file,
+            backup_path=backup_path_val,
+            target_label=target_path,
+            require_valid_json=True,
+            now_utc=ts_dt,
+        )
         record_typed_write_failure(
             engine="people",
             operation=operation,
@@ -642,29 +652,84 @@ def update_person_notes(
             error_code=verification.error_code,
             expected_sha256=verification.expected_sha256,
             observed_sha256=verification.observed_sha256,
+            rollback_receipt=rollback_receipt,
             stats_dir=eff_stats,
             logs_dir=eff_logs,
             now_utc=ts_dt,
         )
         raise RuntimeError(
-            f"post_write_verification_failed:{verification.verdict}:{verification.error_code}"
+            format_verification_failure_message(verification, rollback_receipt)
         )
 
+    archive_verification_dict: dict[str, Any] | None = None
     if pending_archive_update is not None:
         a_path, a_entries, a_idx, r_iso, r_reason = pending_archive_update
         updated_entry = dict(a_entries[a_idx])
         updated_entry["restored_at_utc"] = r_iso
         updated_entry["restore_reason"] = r_reason
         a_entries[a_idx] = updated_entry
-        _atomic_write_text(
-            a_path,
+        archive_after_json = (
             json.dumps(
                 {"source_block": f"people/{cleaned_user}", "entries": a_entries},
                 indent=2,
                 ensure_ascii=False,
             )
-            + "\n",
+            + "\n"
         )
+        archive_label = f"data/archive/{a_path.name}"
+        archive_before_sha256 = snapshot_file_sha256_readonly(a_path)
+        archive_before_bytes: bytes | None = None
+        if a_path.is_file():
+            try:
+                archive_before_bytes = a_path.read_bytes()
+            except OSError:
+                archive_before_bytes = None
+        _atomic_write_text(a_path, archive_after_json)
+        archive_verification = verify_written_file(
+            a_path,
+            archive_after_json,
+            target_label=archive_label,
+            before_sha256=archive_before_sha256,
+            require_valid_json=True,
+            now_utc=ts_dt,
+        )
+        if not archive_verification.verified:
+            archive_rb = restore_backup_and_verify(
+                target_path=a_path,
+                backup_bytes=archive_before_bytes,
+                target_label=archive_label,
+                require_valid_json=True,
+                now_utc=ts_dt,
+            )
+            card_rb = restore_backup_and_verify(
+                target_path=target_file,
+                backup_path=backup_path_val,
+                target_label=target_path,
+                require_valid_json=True,
+                now_utc=ts_dt,
+            )
+            record_typed_write_failure(
+                engine="people",
+                operation=f"{operation}:archive_update",
+                target_label=archive_label,
+                failure_class=archive_verification.verdict,
+                error_code=archive_verification.error_code,
+                expected_sha256=archive_verification.expected_sha256,
+                observed_sha256=archive_verification.observed_sha256,
+                rollback_receipt=archive_rb,
+                secondary_rollback_receipt=card_rb,
+                stats_dir=eff_stats,
+                logs_dir=eff_logs,
+                now_utc=ts_dt,
+            )
+            raise RuntimeError(
+                format_verification_failure_message(
+                    archive_verification,
+                    archive_rb,
+                    secondary_rollback_receipt=card_rb,
+                )
+            )
+        archive_verification_dict = archive_verification.to_dict()
 
     verification_dict = verification.to_dict()
     evicted_info = (
@@ -693,6 +758,8 @@ def update_person_notes(
         verification_receipt=verification_dict,
         now_utc=ts_dt,
     )
+    if archive_verification_dict is not None:
+        change_record["archive_verification_receipt"] = archive_verification_dict
     cdir = resolve_changes_dir(eff_changes)
     cdir.mkdir(parents=True, exist_ok=True)
     _atomic_write_text(
@@ -711,6 +778,8 @@ def update_person_notes(
         "diff": diff,
         "verification_receipt": verification_dict,
     }
+    if archive_verification_dict is not None:
+        out["archive_verification_receipt"] = archive_verification_dict
     if archived_to is not None:
         out["archived_to"] = archived_to
     return out
@@ -812,6 +881,12 @@ def make_update_person_notes_tool_handler(
             )
         except RuntimeError as exc:
             msg = str(exc)
+            if msg.startswith("post_write_verification_and_rollback_failed:"):
+                return {
+                    "status": "error",
+                    "error": msg,
+                    "error_kind": "post_write_verification_and_rollback_failed",
+                }
             if msg.startswith("post_write_verification_failed:"):
                 return {
                     "status": "error",
