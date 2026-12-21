@@ -24,6 +24,10 @@ from companion.config import CompanionSettings, load_models_config
 from companion.discord.config import ChannelPolicy, DiscordDoorwayConfig
 from companion.discord.decision_loop import build_discord_tool_schemas
 from companion.discord.memory_proposals import approve_memory_proposal, create_memory_proposal
+from companion.discord.porch_summary import (
+    approve_porch_summary_proposal,
+    create_porch_summary_proposal,
+)
 from companion.guards.approval_receipts import (
     CLAUSE_VI_NON_OVERRIDE_STATEMENT,
     REVIEW_DATE_SEMANTICS,
@@ -40,10 +44,12 @@ from companion.guards.approval_receipts import (
     receipt_covers_scope,
     render_resident_approval_receipt,
     revoke_approval_receipt,
+    revoke_autonomous_change_receipt,
 )
 from companion.guards.engine_policy import ALLOWED_TOOLS
 from companion.guards.tool_manifest import (
     TOOL_CAPABILITY_SPECS,
+    _spec,
     assert_manifest_matches_live_tools,
     build_manifest_entry,
     generate_discord_doorway_manifest,
@@ -51,7 +57,7 @@ from companion.guards.tool_manifest import (
     generate_home_chat_manifest,
     is_tool_allowed_in_room,
 )
-from companion.guards.write_verifier import sha256_text
+from companion.guards.write_verifier import WRITE_VERIFICATION_AUDIT_FILENAME, sha256_text
 from companion.memory.autonomy import apply_autonomous_library_change, revert_change_to_backup
 from companion.memory.library import materialize_starter_library
 from companion.memory.people_lookup import approve_people_proposal, create_people_proposal
@@ -112,12 +118,17 @@ def test_approval_receipt_two_phase_boundary_and_crash_safety(tmp_path: Path) ->
     assert pending["expires_at_utc"] is None
     assert pending["review_date_semantics"] == REVIEW_DATE_SEMANTICS
 
-    # Pending receipt is NOT treated as active or committed (crash before commit!)
+    # Pending receipt is NOT treated as active or committed, AND is surfaced for reconciliation!
     active, reason = is_receipt_active(rid, approvals_dir=approvals_dir)
     assert active is False
     assert reason == "receipt_status_pending"
-    assert list_resident_approval_receipts(approvals_dir=approvals_dir, include_incomplete=False) == []
-    assert len(list_resident_approval_receipts(approvals_dir=approvals_dir, include_incomplete=True)) == 1
+    listing_default = list_resident_approval_receipts(approvals_dir=approvals_dir, include_incomplete=False)
+    assert listing_default["receipts"] == []
+    assert listing_default["pending_count"] == 1
+    assert listing_default["pending_receipt_ids"] == [rid]
+    assert listing_default["needs_reconciliation"] is True
+    listing_inc = list_resident_approval_receipts(approvals_dir=approvals_dir, include_incomplete=True)
+    assert len(listing_inc["receipts"]) == 1
 
     # Commit after write lands -> independently reads after_sha256 from disk!
     new_bytes = b'{"id": "project", "claims": [{"id": "c1"}]}\n'
@@ -327,8 +338,10 @@ def test_revocation_writes_own_receipt_and_review_date_is_prompt_only(tmp_path: 
     )
 
     # Prompt-only review date due on 2026-12-21 does NOT auto-expire or auto-renew!
-    due = list_receipts_due_for_review(approvals_dir=approvals_dir, now_utc=_now())
-    assert [r["receipt_id"] for r in due] == [committed["receipt_id"]]
+    due_info = list_receipts_due_for_review(approvals_dir=approvals_dir, now_utc=_now())
+    assert [r["receipt_id"] for r in due_info["due_receipts"]] == [committed["receipt_id"]]
+    assert due_info["pending_count"] == 0
+    assert due_info["needs_reconciliation"] is False
     assert is_receipt_active(committed["receipt_id"], approvals_dir=approvals_dir) == (True, "active")
     reloaded = load_approval_receipt(committed["receipt_id"], approvals_dir=approvals_dir)
     assert reloaded is not None
@@ -438,9 +451,12 @@ def test_end_to_end_approval_boundaries_emit_metadata_only_receipts(tmp_path: Pa
         logs_dir=logs_dir,
         approvals_dir=approvals_dir,
         approver_username="sofia",
+        approver_channel="web_host",
+        approver_verified_by="django_session_auth",
     )
     assert prom["approval_receipt"]["status"] == "committed"
     assert prom["approval_receipt"]["approver"]["channel"] == "web_host"
+    assert prom["approval_receipt"]["clause_vi_enforcement"] == "recorded_statement_only"
     assert prom["approval_receipt"]["scope_fingerprint"]["after_sha256"]
 
     # B. apply_shelf_proposal — Clause VI refusal produces NO receipt; accepted proposal produces receipt
@@ -495,6 +511,7 @@ def test_end_to_end_approval_boundaries_emit_metadata_only_receipts(tmp_path: Pa
         now_utc=_now(),
     )
     assert sp_res["approval_receipt"]["status"] == "committed"
+    assert sp_res["approval_receipt"]["clause_vi_enforcement"] == "checked_by_caller"
     assert sp_res["approval_receipt"]["scope_fingerprint"]["after_sha256"]
 
     # C. approve_people_proposal
@@ -720,7 +737,11 @@ def test_home_chat_all_optins_guest_discord_and_all_engines_zero_drift(tmp_path:
     m_fam = generate_discord_doorway_manifest(
         dcfg, channel_id=family_cid, include_read_tools=True, companion_cfg=cfg_all, now_utc=_now()
     )
-    assert m_fam["enforcement"] == "policy"
+    assert m_fam["enforcement"] == "none"
+    assert m_fam["enforcement_note"] == "describes_not_entitles"
+    assert m_fam["runtime_status"] == "descriptive_test_only"
+    assert m_fam["runtime_enforced_by_manifest"] is False
+    assert "HouseFilter" in m_fam["external_runtime_guard"]
     assert_manifest_matches_live_tools(m_fam, live_fam)
 
     live_hum = [
@@ -736,7 +757,10 @@ def test_home_chat_all_optins_guest_discord_and_all_engines_zero_drift(tmp_path:
     # 4. ALL non-interactive engines in ALLOWED_TOOLS
     for eng_name, expected_tools in ALLOWED_TOOLS.items():
         m_eng = generate_engine_manifest(eng_name, now_utc=_now())
-        assert m_eng["enforcement"] == "policy"
+        assert m_eng["enforcement"] == "none"
+        assert m_eng["enforcement_note"] == "describes_not_entitles"
+        assert m_eng["runtime_enforced_by_manifest"] is False
+        assert "assert_engine_tool_allowlist" in m_eng["external_runtime_guard"]
         assert_manifest_matches_live_tools(m_eng, sorted(expected_tools), entry_point=f"engine:{eng_name}")
 
 
@@ -782,3 +806,304 @@ def test_manifest_drift_check_default_deny_and_secret_hygiene() -> None:
         assert ent["secret_handling"]["exposes_secret_values"] is False
         for sref in ent["secret_handling"]["secret_refs"]:
             assert sref.startswith(("env:", "vault:", "keyring:"))
+
+    # 5. _spec resident_facing fails closed to False by default
+    default_spec = _spec("test.ns", "read_only")
+    assert default_spec.resident_facing is False
+
+
+# ---------------------------------------------------------------------------
+# 3. Stage 2 Follow-Up Hardening Tests (9 Resident Findings)
+# ---------------------------------------------------------------------------
+
+
+def test_receipt_store_post_write_verification_and_rollback(tmp_path: Path) -> None:
+    """Finding #2: receipt writes use Stage 1 post-write verification + rollback on corruption."""
+    approvals_dir = tmp_path / "approvals"
+    stats_dir = tmp_path / "stats"
+    scope = build_resolved_effective_scope(
+        surface="home_library",
+        target_path="data/library/project.json",
+        operation="upsert_claim",
+        now_utc=_now(),
+    )
+    pending = begin_approval_receipt(
+        op_key="draft:promote:dft_verify",
+        writer_module="companion.memory.promotion",
+        approver_username="sofia",
+        approver_channel="web_host",
+        approver_verified_by="django_session_auth",
+        resolved_effective_scope=scope,
+        payload_sha256="a" * 64,
+        source_ref=build_source_ref(ref_type="draft_id", ref_id="dft_verify"),
+        approvals_dir=approvals_dir,
+        now_utc=_now(),
+    )
+    rid = pending["receipt_id"]
+    rpath = approvals_dir / f"{rid}.json"
+    before_bytes = rpath.read_bytes()
+
+    # Corrupt ONLY the commit write (allow rollback direct write to restore cleanly)
+    with patch(
+        "companion.guards.approval_receipts._atomic_write_bytes_direct",
+        lambda p, _data: p.write_bytes(b'{"corrupted_receipt": true}\n'),
+    ):
+        with pytest.raises(
+            RuntimeError,
+            match=r"post_write_verification_failed:write_landed_hash_mismatch:sha256_mismatch\|rollback=verified",
+        ):
+            commit_approval_receipt(
+                rid,
+                after_sha256="b" * 64,
+                approvals_dir=approvals_dir,
+                now_utc=_now(),
+            )
+
+    # Prior pending receipt bytes must be restored intact, and typed failure audited!
+    assert rpath.read_bytes() == before_bytes
+    audit_file = stats_dir / WRITE_VERIFICATION_AUDIT_FILENAME
+    assert audit_file.is_file()
+    last_audit = json.loads(audit_file.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert last_audit["engine"] == "approval_receipts"
+    assert last_audit["operation"] == "commit_approval_receipt"
+    assert last_audit["rollback"]["verified"] is True
+
+
+def test_revocation_crash_window_remains_immediately_effective(tmp_path: Path) -> None:
+    """Finding #3: if process crashes strictly after writing rev_*.json and BEFORE flipping
+    apr_*.json, is_receipt_active / receipt_covers_scope / listings still treat target as revoked."""
+    approvals_dir = tmp_path / "approvals"
+    scope = build_resolved_effective_scope(
+        surface="tool_opt_in",
+        target_path="config/companion.json",
+        operation="enable_status",
+        effective_flags={"associative_status_enabled": True},
+        now_utc=_now(),
+    )
+    pending = begin_approval_receipt(
+        op_key="opt_in:crash_rev",
+        writer_module="companion.guards.approval_receipts",
+        approver_username="sofia",
+        approver_channel="web_host",
+        approver_verified_by="django_session_auth",
+        resolved_effective_scope=scope,
+        payload_sha256="c" * 64,
+        source_ref=build_source_ref(ref_type="turn_id", ref_id="t_10"),
+        review_date_utc="2026-12-20",
+        approvals_dir=approvals_dir,
+        now_utc=_now(),
+    )
+    committed = commit_approval_receipt(pending["receipt_id"], after_sha256="d" * 64, approvals_dir=approvals_dir)
+    target_id = committed["receipt_id"]
+    target_file = (approvals_dir / f"{target_id}.json").resolve()
+
+    from companion.guards import approval_receipts as ar_mod
+
+    real_write = ar_mod._write_and_verify_receipt_file
+
+    def _crash_on_target_flip(rpath: Path, obj: dict[str, Any], **kw: Any) -> dict[str, Any]:
+        if rpath.resolve() == target_file:
+            raise OSError("simulated_crash_before_target_flip")
+        return real_write(rpath, obj, **kw)
+
+    with patch("companion.guards.approval_receipts._write_and_verify_receipt_file", _crash_on_target_flip):
+        with pytest.raises(OSError, match="simulated_crash_before_target_flip"):
+            revoke_approval_receipt(
+                target_id,
+                approver_username="sofia",
+                approver_channel="web_host",
+                approver_verified_by="django_session_auth",
+                reason_code="crash_window_test",
+                approvals_dir=approvals_dir,
+                now_utc=_now(),
+            )
+
+    # Confirm apr_*.json was NOT flipped on disk, yet rev_*.json landed cleanly!
+    raw_target = load_approval_receipt(target_id, approvals_dir=approvals_dir)
+    assert raw_target is not None
+    assert raw_target["revoked_by_receipt_id"] == ""
+    rev_files = list(approvals_dir.glob("rev_*.json"))
+    assert len(rev_files) == 1
+    rev_id = rev_files[0].stem
+
+    # Authoritative revocation MUST still take effect immediately on the very next call!
+    assert is_receipt_active(target_id, approvals_dir=approvals_dir) == (False, f"revoked_by:{rev_id}")
+    assert receipt_covers_scope(target_id, current_resolved_scope=scope, approvals_dir=approvals_dir) == (
+        False,
+        f"revoked_by:{rev_id}",
+    )
+    active_listing = list_resident_approval_receipts(approvals_dir=approvals_dir, include_revoked=False)
+    assert all(r["receipt_id"] != target_id for r in active_listing["receipts"])
+    due_info = list_receipts_due_for_review(approvals_dir=approvals_dir, now_utc=_now())
+    assert due_info["due_count"] == 0
+
+
+def test_no_host_revert_magic_string_bypass_and_narrow_revocation_writer(tmp_path: Path) -> None:
+    """Finding #4: passing caller_source='host_revert' cannot bypass autonomy restriction, and
+    the dedicated host_revert writer can ONLY emit revocations (never approvals)."""
+    approvals_dir = tmp_path / "approvals"
+    scope = build_resolved_effective_scope(
+        surface="home_library_autonomous",
+        target_path="data/library/positions.json",
+        operation="add_claim",
+        now_utc=_now(),
+    )
+
+    # Passing literal caller_source='host_revert' to companion.memory.autonomy on web_host is REFUSED!
+    with pytest.raises(PermissionError, match="autonomous_path_cannot_stamp_host_approval"):
+        begin_approval_receipt(
+            op_key="autonomy:spoof_magic",
+            writer_module="companion.memory.autonomy",
+            approver_username="sofia",
+            approver_channel="web_host",
+            approver_verified_by="django_session_auth",
+            resolved_effective_scope=scope,
+            payload_sha256="e" * 64,
+            source_ref=build_source_ref(ref_type="change_id", ref_id="chg_spoof"),
+            caller_source="host_revert",
+            approvals_dir=approvals_dir,
+        )
+
+    # Narrow host_revert writer is REFUSED for approval receipts!
+    with pytest.raises(PermissionError, match="unauthorized_receipt_writer"):
+        begin_approval_receipt(
+            op_key="narrow:spoof_approval",
+            writer_module="companion.guards.approval_receipts.host_revert",
+            approver_username="sofia",
+            approver_channel="web_host",
+            approver_verified_by="django_session_auth",
+            resolved_effective_scope=scope,
+            payload_sha256="e" * 64,
+            source_ref=build_source_ref(ref_type="change_id", ref_id="chg_spoof2"),
+            approvals_dir=approvals_dir,
+        )
+
+    # Dedicated revoke_autonomous_change_receipt works cleanly on committed autonomous receipt
+    p = begin_approval_receipt(
+        op_key="autonomy:real",
+        writer_module="companion.memory.autonomy",
+        approver_username="self_reflection",
+        approver_channel="autonomous_path",
+        approver_verified_by="autonomous_engine",
+        resolved_effective_scope=scope,
+        payload_sha256="f" * 64,
+        source_ref=build_source_ref(ref_type="change_id", ref_id="chg_real"),
+        approvals_dir=approvals_dir,
+    )
+    c = commit_approval_receipt(p["receipt_id"], after_sha256="1" * 64, approvals_dir=approvals_dir)
+    rev = revoke_autonomous_change_receipt(
+        c["receipt_id"],
+        change_id="chg_real",
+        approver_username="sofia",
+        approver_channel="web_host",
+        approver_verified_by="django_session_auth",
+        approvals_dir=approvals_dir,
+    )
+    assert rev["receipt_kind"] == "revocation"
+    assert rev["approver"]["writer_module"] == "companion.guards.approval_receipts.host_revert"
+
+
+def test_web_approver_wiring_no_silent_host_default_and_porch_summary_receipt(tmp_path: Path) -> None:
+    """Findings #8 & #9: web approver helper forwards authenticated Django username (refuses
+    unauthenticated/empty), direct web_host without username refused, and porch_summary
+    approval emits verified two-phase receipt with zero payload prose."""
+    from types import SimpleNamespace
+    from companion.views import _web_approver_context
+
+    # Web helper with authenticated Django user
+    req_ok = SimpleNamespace(user=SimpleNamespace(username="sofia", is_authenticated=True))
+    ctx_ok = _web_approver_context(req_ok, ref_type="draft_id", ref_id="dft_web_1")
+    assert ctx_ok["approver_username"] == "sofia"
+    assert ctx_ok["approver_channel"] == "web_host"
+    assert ctx_ok["approver_verified_by"] == "django_session_auth"
+    assert ctx_ok["source_ref"] == {
+        "attributed": True,
+        "ref_type": "draft_id",
+        "ref_id": "dft_web_1",
+        "unattributed_reason": "",
+    }
+
+    # Explicit unattributed reason when ref_id is absent on web path
+    ctx_unattr = _web_approver_context(req_ok, unattributed_reason="web_button_without_turn_ref")
+    assert ctx_unattr["source_ref"]["attributed"] is False
+    assert ctx_unattr["source_ref"]["unattributed_reason"] == "web_button_without_turn_ref"
+
+    # Unauthenticated / empty username refused (no silent 'host' fallback!)
+    req_anon = SimpleNamespace(user=SimpleNamespace(username="", is_authenticated=False))
+    with pytest.raises(PermissionError, match="unauthenticated_web_approver"):
+        _web_approver_context(req_anon, ref_type="draft_id", ref_id="dft_web_2")
+
+    # Direct promote_draft with approver_channel='web_host' and no username is refused!
+    lib_dir = tmp_path / "library"
+    drafts_dir = tmp_path / "drafts"
+    materialize_starter_library(lib_dir)
+    d = propose_memory_update(
+        target="project",
+        operation="upsert_claim",
+        payload={"claim": {"id": "p_web_check", "text": "Web check.", "evidence": "MEASURED", "date": "2026-12-21"}},
+        rationale="Check web_host username guard",
+        drafts_dir=drafts_dir,
+        library_dir=lib_dir,
+    )
+    with pytest.raises(PermissionError, match="web_host approval requires"):
+        promote_draft(
+            d["draft_id"],
+            drafts_dir=drafts_dir,
+            library_dir=lib_dir,
+            ops_db_path=tmp_path / "db" / "ops.sqlite",
+            approver_channel="web_host",
+        )
+
+    # Finding #9: porch_summary approval emits verified two-phase receipt inside boundary
+    discord_dir = tmp_path / "discord"
+    approvals_dir = tmp_path / "approvals"
+    canary = "PORCH_SUMMARY_SECRET_CANARY_NEVER_IN_RECEIPT"
+    prop = create_porch_summary_proposal(
+        "1583886586372948049",
+        f"# Living Room\n\n{canary}\n",
+        author="azoth",
+        rationale="Initial living room summary",
+        discord_dir=discord_dir,
+    )
+    acc = approve_porch_summary_proposal(
+        "1583886586372948049",
+        prop["proposal_id"],
+        actor="sofia",
+        approver_channel="cli_host",
+        approver_verified_by="local_cli",
+        discord_dir=discord_dir,
+        approvals_dir=approvals_dir,
+    )
+    assert acc["ok"] is True
+    assert acc["approval_receipt"]["status"] == "committed"
+    assert acc["approval_receipt"]["approver"]["writer_module"] == "companion.discord.porch_summary"
+    assert acc["approval_receipt"]["effective_scope"]["effective_channels"] == ["1583886586372948049"]
+    assert acc["approval_receipt"]["scope_fingerprint"]["revision"] == 1
+    assert acc["approval_receipt"]["scope_fingerprint"]["after_sha256"]
+    for fp in approvals_dir.glob("*.json"):
+        assert canary not in fp.read_text(encoding="utf-8")
+
+    # Failed porch summary write aborts its pending receipt (never leaves committed receipt)
+    prop2 = create_porch_summary_proposal(
+        "1583886586372948049",
+        "# Living Room v2\n",
+        author="morgana",
+        rationale="Second update",
+        discord_dir=discord_dir,
+    )
+    with patch(
+        "companion.discord.porch_summary.write_approved_porch_summary",
+        side_effect=OSError("disk_full"),
+    ):
+        with pytest.raises(OSError, match="disk_full"):
+            approve_porch_summary_proposal(
+                "1583886586372948049",
+                prop2["proposal_id"],
+                actor="sofia",
+                discord_dir=discord_dir,
+                approvals_dir=approvals_dir,
+            )
+    listing = list_resident_approval_receipts(approvals_dir=approvals_dir)
+    assert listing["aborted_count"] == 1
+    assert listing["pending_count"] == 0
+
