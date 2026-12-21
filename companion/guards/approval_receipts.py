@@ -83,8 +83,11 @@ AUTONOMOUS_WRITER_SOURCES: frozenset[str] = frozenset(
 )
 
 # Explicit writer allowlist for APPROVAL receipts (`begin_approval_receipt`).
-# Note: `companion.memory.autonomy` is STRICTLY restricted to `autonomous_path` ONLY
-# (zero host channels; no magic-string bypass).
+# Note:
+# - `companion.memory.autonomy` is STRICTLY restricted to `autonomous_path` ONLY
+#   (zero host channels; no magic-string bypass).
+# - No broad wildcard `ALL_APPROVER_CHANNELS` writer exists; standing host opt-ins use
+#   the narrow host-only writer `companion.guards.approval_receipts.standing_opt_in`.
 AUTHORIZED_APPROVAL_WRITERS: dict[str, frozenset[str]] = {
     "companion.memory.promotion": frozenset({"web_host", "cli_host", "discord_host"}),
     "companion.memory.shelf_proposals": frozenset({"web_host", "cli_host"}),
@@ -92,15 +95,15 @@ AUTHORIZED_APPROVAL_WRITERS: dict[str, frozenset[str]] = {
     "companion.discord.memory_proposals": frozenset({"web_host", "cli_host", "discord_host"}),
     "companion.discord.porch_summary": frozenset({"web_host", "cli_host"}),
     "companion.memory.autonomy": frozenset({"autonomous_path"}),
-    "companion.guards.approval_receipts": ALL_APPROVER_CHANNELS,
+    "companion.guards.approval_receipts.standing_opt_in": frozenset({"web_host", "cli_host"}),
 }
 
-# Separate writer allowlist for REVOCATION receipts (`revoke_approval_receipt`).
-# `companion.guards.approval_receipts.host_revert` is a dedicated narrow-permission writer
-# authorized ONLY to emit host revocations when reverting an autonomous change to backup.
+# Separate narrow writer allowlist for REVOCATION receipts (`revoke_approval_receipt`).
+# None of these writers may emit approval receipts via `begin_approval_receipt`.
 AUTHORIZED_REVOCATION_WRITERS: dict[str, frozenset[str]] = {
-    "companion.guards.approval_receipts": ALL_APPROVER_CHANNELS,
+    "companion.guards.approval_receipts.host_revoke": frozenset({"web_host", "cli_host"}),
     "companion.guards.approval_receipts.host_revert": frozenset({"web_host", "cli_host"}),
+    "companion.guards.approval_receipts.resident_revoke": frozenset({"resident_home"}),
 }
 
 # Backward-compatible read-only alias enumerating all approval writers.
@@ -788,10 +791,10 @@ def load_approval_receipt(
 def revoke_approval_receipt(
     target_receipt_id: str,
     *,
+    writer_module: str,
     approver_username: str,
     approver_channel: str,
     approver_verified_by: str,
-    writer_module: str = "companion.guards.approval_receipts",
     reason_code: str = "host_revoked",
     source_ref: dict[str, Any] | None = None,
     approvals_dir: str | Path | None = None,
@@ -912,6 +915,33 @@ def revoke_approval_receipt(
     except Exception:
         pass
     return rev_receipt
+
+
+def revoke_host_approval_receipt(
+    target_receipt_id: str,
+    *,
+    approver_username: str,
+    approver_channel: str,
+    approver_verified_by: str,
+    reason_code: str = "host_revoked",
+    source_ref: dict[str, Any] | None = None,
+    approvals_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Dedicated narrow-permission entry point for host-initiated revocations (`web_host`/`cli_host` only)."""
+    return revoke_approval_receipt(
+        target_receipt_id,
+        writer_module="companion.guards.approval_receipts.host_revoke",
+        approver_username=approver_username,
+        approver_channel=approver_channel,
+        approver_verified_by=approver_verified_by,
+        reason_code=reason_code,
+        source_ref=source_ref,
+        approvals_dir=approvals_dir,
+        logs_dir=logs_dir,
+        now_utc=now_utc,
+    )
 
 
 def revoke_autonomous_change_receipt(

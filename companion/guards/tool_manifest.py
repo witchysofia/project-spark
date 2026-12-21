@@ -35,6 +35,10 @@ from typing import Any
 TOOL_MANIFEST_SCHEMA_VERSION = 1
 
 VALID_ENFORCEMENT_MODES: frozenset[str] = frozenset({"none", "policy"})
+# Production callers that actually invoke `is_tool_allowed_in_room` at call time.
+# Empty until a real production runtime guard is wired; any attempt to stamp
+# `enforcement="policy"` while empty raises `ValueError("policy_enforcement_not_wired")`.
+REGISTERED_POLICY_GUARDS: frozenset[str] = frozenset()
 _SECRET_REF_RE = re.compile(r"^(env|vault|keyring):[A-Za-z0-9_.:/-]{1,80}$")
 
 REQUIRED_MANIFEST_ENTRY_FIELDS: frozenset[str] = frozenset(
@@ -826,6 +830,14 @@ def build_manifest_entry(
     enf = str(enforcement or "none").strip().lower()
     if enf not in VALID_ENFORCEMENT_MODES:
         raise ValueError(f"invalid enforcement mode {enf!r}; expected 'none' or 'policy'")
+    if enf == "policy":
+        guard_key = str(external_runtime_guard or "").strip()
+        if not guard_key or guard_key not in REGISTERED_POLICY_GUARDS:
+            raise ValueError(
+                "policy_enforcement_not_wired: tool_manifest has no registered production "
+                "policy guard for this entry; use enforcement='none' until a production "
+                "caller actually enforces it at call time"
+            )
 
     spec = TOOL_CAPABILITY_SPECS[tname]
     rooms_list = sorted({str(r).strip() for r in (allowed_rooms or ()) if str(r).strip()})
@@ -933,6 +945,15 @@ def generate_manifest_from_live_schemas(
         ts = ts.replace(tzinfo=dt.timezone.utc)
     else:
         ts = ts.astimezone(dt.timezone.utc)
+
+    enf = str(enforcement or "none").strip().lower()
+    if enf == "policy":
+        guard_key = str(external_runtime_guard or "").strip()
+        if not guard_key or guard_key not in REGISTERED_POLICY_GUARDS:
+            raise ValueError(
+                "policy_enforcement_not_wired: tool_manifest has no registered production "
+                "policy guard; use enforcement='none' until a production caller enforces it"
+            )
 
     by_name: dict[str, dict[str, Any]] = {}
     for sc in schemas:
