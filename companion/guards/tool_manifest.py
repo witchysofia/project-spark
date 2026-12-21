@@ -1,17 +1,21 @@
 """Live-Generated Tool Capability Manifests & Drift Checks (Stage 2 Governance Plumbing).
 
-Design Invariants (Azoth, Morgana & Sofia Stage 2 Rulings):
+Design Invariants (Azoth, Morgana & Sofia Stage 2 Rulings & Follow-Up Hardening):
 - **Generated from live tool registration/schema lists:** Never a hand-maintained prose
   document. Manifests are generated directly from the live schemas mounted at each
   entry point (`turn_loop._make_default_tool_handlers`, `discord.decision_loop.build_discord_tool_schemas`,
   and `engine_policy.ALLOWED_TOOLS`), and verified by `assert_manifest_matches_live_tools(...)`.
-- **Honest enforcement semantics:** Every manifest entry carries `enforcement: "none" | "policy"`.
-  When `enforcement == "none"`, `enforcement_note == "describes_not_entitles"` and `bind_limit_note`
-  states honestly that mounting is decided at turn/daemon bind time and requires config/process reload
-  — this manifest NEVER smuggles a runtime gate through a static data file.
-  When `enforcement == "policy"`, per-room allowlists are checked at call time (`is_tool_allowed_in_room`).
-- **Default-deny rooms:** `per_room_allowlist.default_policy == "deny"`. An empty room/kind list
-  means ZERO rooms allowed — NEVER "all rooms".
+- **Honest enforcement status (descriptive / test-only today):** Currently, NO production
+  runtime caller invokes `assert_manifest_matches_live_tools` or `is_tool_allowed_in_room`.
+  Therefore all live generators emit `enforcement: "none"`,
+  `enforcement_note: "describes_not_entitles"`, `runtime_enforced_by_manifest: False`, and
+  `runtime_status: "descriptive_test_only"`, while naming the separate runtime guard
+  (`external_runtime_guard`) that actually enforces tool mounting/gating at bind or call time.
+  This module NEVER smuggles a runtime gate through a static data file and NEVER claims
+  call-time enforcement where no production caller enforces it.
+- **Default-deny rooms & fail-closed `resident_facing`:** `per_room_allowlist.default_policy == "deny"`
+  (an empty room/kind list means ZERO rooms allowed, NEVER "all rooms"), and `_spec(...)`
+  defaults `resident_facing=False` so every resident-facing tool must opt in explicitly.
 - **Concrete stores & secret references only:** Every tool enumerates concrete stores touched
   (`reads_stores`, `writes_stores`), secret handling by reference token (`env:...` only, NEVER
   secret values), external-content fencing mode, `resident_facing` boolean, and exact
@@ -40,6 +44,9 @@ REQUIRED_MANIFEST_ENTRY_FIELDS: frozenset[str] = frozenset(
         "entry_point",
         "enforcement",
         "enforcement_note",
+        "runtime_status",
+        "runtime_enforced_by_manifest",
+        "external_runtime_guard",
         "bind_limit_note",
         "namespace",
         "schema_summary",
@@ -76,7 +83,7 @@ def _spec(
     secrets: Sequence[str] = (),
     external: bool = False,
     fencing: str = "not_applicable",
-    resident_facing: bool = True,
+    resident_facing: bool = False,
     flag: str = "default_mounted_primary",
     room_kinds: Sequence[str] = (),
 ) -> ToolCapabilitySpec:
@@ -104,57 +111,57 @@ TOOL_CAPABILITY_SPECS: dict[str, ToolCapabilitySpec] = {
     "load_block": _spec(
         "memory.library", "read_only",
         reads=("data/library/*.json", "data/library/people/*.json"),
-        flag="default_mounted_all_speakers", room_kinds=("home_primary", "home_guest"),
+        resident_facing=True, flag="default_mounted_all_speakers", room_kinds=("home_primary", "home_guest"),
     ),
     "search_archive": _spec(
         "memory.archive", "read_only",
         reads=("data/db/turns.sqlite", "data/archive/*.json"),
-        flag="default_mounted_all_speakers", room_kinds=("home_primary", "home_guest"),
+        resident_facing=True, flag="default_mounted_all_speakers", room_kinds=("home_primary", "home_guest"),
     ),
     "list_sessions": _spec(
         "memory.archive", "read_only",
         reads=("data/db/turns.sqlite",),
-        flag="default_mounted_all_speakers", room_kinds=("home_primary", "home_guest"),
+        resident_facing=True, flag="default_mounted_all_speakers", room_kinds=("home_primary", "home_guest"),
     ),
     "read_session_turns": _spec(
         "memory.archive", "read_only",
         reads=("data/db/turns.sqlite",),
-        flag="default_mounted_all_speakers", room_kinds=("home_primary", "home_guest"),
+        resident_facing=True, flag="default_mounted_all_speakers", room_kinds=("home_primary", "home_guest"),
     ),
     "propose_memory_update": _spec(
         "memory.library", "write_pending",
         reads=("data/library/*.json", "data/shelf/*.md"),
         writes=("data/drafts/*.json",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "list_drafts": _spec(
         "memory.library", "read_only",
         reads=("data/drafts/*.json",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "manage_threads": _spec(
         "memory.library", "write_autonomous",
         reads=("data/library/threads.json",),
         writes=("data/library/threads.json", "data/backups/*", "data/changes/*.json", "data/approvals/*.json", "data/archive/*"),
-        flag="default_mounted_all_speakers", room_kinds=("home_primary", "home_guest"),
+        resident_facing=True, flag="default_mounted_all_speakers", room_kinds=("home_primary", "home_guest"),
     ),
     "manage_mistakes": _spec(
         "memory.library", "write_autonomous",
         reads=("data/library/mistakes.json",),
         writes=("data/library/mistakes.json", "data/backups/*", "data/changes/*.json", "data/approvals/*.json", "data/archive/*"),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "update_emotions": _spec(
         "memory.shelf", "write_autonomous",
         reads=("data/shelf/emotions.md",),
         writes=("data/shelf/emotions.md", "data/backups/*", "data/changes/*.json"),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "update_person_notes": _spec(
         "memory.people", "write_autonomous",
         reads=("data/library/people/*.json", "data/archive/people_*_archive.json"),
         writes=("data/library/people/*.json", "data/backups/*", "data/changes/*.json", "data/archive/people_*_archive.json"),
-        flag="default_mounted_all_speakers", room_kinds=("home_primary", "home_guest"),
+        resident_facing=True, flag="default_mounted_all_speakers", room_kinds=("home_primary", "home_guest"),
     ),
     "update_housemate_notes": _spec(
         "memory.people", "write_autonomous",
@@ -165,20 +172,20 @@ TOOL_CAPABILITY_SPECS: dict[str, ToolCapabilitySpec] = {
     "read_recent_changes": _spec(
         "memory.library", "read_only",
         reads=("data/changes/*.json",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     # --- Associative Memory & People Lookup / Proposals (opt-in false by default) ---
     "associative_memory_status": _spec(
         "memory.associative", "read_only",
         reads=("data/db/memory_vectors.sqlite", "data/db/turns.sqlite", "config/companion.json", "config/pulse.json"),
-        flag="companion.associative_status_enabled", room_kinds=("home_primary", "home_guest"),
+        resident_facing=True, flag="companion.associative_status_enabled", room_kinds=("home_primary", "home_guest"),
     ),
     "search_associative_memory": _spec(
         "memory.associative", "read_only",
         reads=("data/db/memory_vectors.sqlite", "data/db/turns.sqlite", "data/archive/*.json"),
         writes=("data/stats/associative_search_audit.jsonl",),
         secrets=("env:GEMINI_API_KEY",),
-        flag="companion.associative_deliberate_search_enabled", room_kinds=("home_primary", "home_guest"),
+        resident_facing=True, flag="companion.associative_deliberate_search_enabled", room_kinds=("home_primary", "home_guest"),
     ),
     "recall_memories": _spec(
         "memory.associative", "read_only",
@@ -194,227 +201,227 @@ TOOL_CAPABILITY_SPECS: dict[str, ToolCapabilitySpec] = {
         "memory.people", "read_only",
         reads=("data/library/people/*.json", "data/people_proposals/*.json"),
         writes=("data/stats/people_memory_audit.jsonl",),
-        flag="companion.people_memory_lookup_enabled", room_kinds=("home_primary", "home_guest"),
+        resident_facing=True, flag="companion.people_memory_lookup_enabled", room_kinds=("home_primary", "home_guest"),
     ),
     "propose_people_memory": _spec(
         "memory.people", "write_pending",
         reads=("data/library/people/*.json", "data/people_proposals/*.json"),
         writes=("data/people_proposals/*.json", "data/stats/people_memory_audit.jsonl"),
-        flag="companion.people_memory_proposals_enabled", room_kinds=("home_primary", "home_guest"),
+        resident_facing=True, flag="companion.people_memory_proposals_enabled", room_kinds=("home_primary", "home_guest"),
     ),
     "list_people_proposals": _spec(
         "memory.people", "read_only",
         reads=("data/people_proposals/*.json",),
-        flag="companion.people_memory_lookup_enabled|companion.people_memory_proposals_enabled",
+        resident_facing=True, flag="companion.people_memory_lookup_enabled|companion.people_memory_proposals_enabled",
         room_kinds=("home_primary", "home_guest"),
     ),
     "audit_people_proposal": _spec(
         "memory.people", "write_autonomous",
         reads=("data/people_proposals/*.json", "data/library/people/*.json"),
         writes=("data/people_proposals/*.json", "data/library/people/*.json", "data/backups/*", "data/changes/*.json", "data/approvals/*.json", "data/stats/people_memory_audit.jsonl"),
-        flag="companion.people_memory_proposals_enabled", room_kinds=("home_primary",),
+        resident_facing=True, flag="companion.people_memory_proposals_enabled", room_kinds=("home_primary",),
     ),
     # --- Diary, Thinking, Scratchpad, Carryover, Dreams ---
     "read_diary": _spec(
         "memory.diary", "read_only",
         reads=("data/diary/*",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "consider_diary": _spec(
         "memory.diary", "write_private",
         reads=("data/diary/*",),
         writes=("data/diary/*",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "attach_thinking": _spec(
         "memory.thinking", "write_private",
         reads=("data/thinking/*.json",),
         writes=("data/thinking/*.json",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "read_session_thinking": _spec(
         "memory.thinking", "read_only",
         reads=("data/thinking/*.json",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "read_mistake_thinking": _spec(
         "memory.thinking", "read_only",
         reads=("data/thinking/*.json", "data/library/mistakes.json"),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "read_watching_thinking": _spec(
         "memory.thinking", "read_only",
         reads=("data/thinking/*.json", "data/library/watching_log.json"),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "manage_scratchpad": _spec(
         "memory.scratchpad", "state_local",
         reads=("data/scratchpad/*.json",),
         writes=("data/scratchpad/*.json",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "resolve_carryover_thought": _spec(
         "memory.carryover", "state_local",
         reads=("data/carryover.json",),
         writes=("data/carryover.json", "data/archive/*"),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "review_dream_candidates": _spec(
         "memory.dreams", "write_autonomous",
         reads=("data/dreams/*.json",),
         writes=("data/dreams/*.json", "data/carryover.json"),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "manage_nightmare_consent": _spec(
         "memory.nightmares", "state_local",
         reads=("data/nightmares/*.json",),
         writes=("data/nightmares/*.json",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     # --- Shelf, Governance, Changelog, Logs, Scaffold Inspection ---
     "review_shelf_proposal": _spec(
         "memory.shelf", "write_pending",
         reads=("data/shelf_proposals/*.json", "data/shelf/*.md"),
         writes=("data/shelf_proposals/*.json",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "read_audit_shelf": _spec(
         "memory.shelf", "read_only",
         reads=("data/shelf/*.md",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "read_changelog": _spec(
         "house.governance", "read_only",
         reads=("data/changelog.json",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "read_logs": _spec(
         "house.governance", "read_only",
         reads=("data/logs/*",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "file_design_objection": _spec(
         "house.governance", "write_pending",
         reads=("data/objections/*.json",),
         writes=("data/objections/*.json",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "read_design_objections": _spec(
         "house.governance", "read_only",
         reads=("data/objections/*.json",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "file_suggestion": _spec(
         "house.governance", "write_pending",
         reads=("data/suggestions/*.json",),
         writes=("data/suggestions/*.json",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "read_suggestions": _spec(
         "house.governance", "read_only",
         reads=("data/suggestions/*.json",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "review_suggestion": _spec(
         "house.governance", "write_pending",
         reads=("data/suggestions/*.json",),
         writes=("data/suggestions/*.json",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "annotate_drift_report": _spec(
         "house.governance", "write_autonomous",
         reads=("data/stats/drift_reports/*.json",),
         writes=("data/stats/drift_reports/*.json",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "self_reflect": _spec(
         "house.engines", "write_autonomous",
         reads=("data/db/turns.sqlite", "data/library/*.json", "data/diary/*"),
         writes=("data/library/*.json", "data/changes/*.json", "data/backups/*", "data/approvals/*.json", "data/stats/*"),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "schedule_knock": _spec(
         "house.schedule", "state_local",
         reads=("data/scheduled_knocks.json",),
         writes=("data/scheduled_knocks.json",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "list_scaffold_files": _spec(
         "house.scaffold", "read_only",
         reads=("repo:tracked_source_files",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "search_scaffold_files": _spec(
         "house.scaffold", "read_only",
         reads=("repo:tracked_source_files",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "read_scaffold_span": _spec(
         "house.scaffold", "read_only",
         reads=("repo:tracked_source_files",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "lookup_scaffold_symbol": _spec(
         "house.scaffold", "read_only",
         reads=("repo:tracked_source_files",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "list_env_var_names": _spec(
         "house.scaffold", "read_only",
         reads=("process:env_var_names_only",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "read_telemetry_summary": _spec(
         "house.scaffold", "read_only",
         reads=("data/stats/*.jsonl",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "verify_plan_citations": _spec(
         "house.scaffold", "read_only",
         reads=("repo:tracked_source_files",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     # --- Shared Store & Mailbox ---
     "read_shared": _spec(
         "house.store", "read_only",
         reads=("data/shared/*",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "store_read": _spec(
         "house.store", "read_only",
         reads=("data/shared_store/*",),
-        flag="multi_entity_shared_store_enabled", room_kinds=("home_primary",),
+        resident_facing=True, flag="multi_entity_shared_store_enabled", room_kinds=("home_primary",),
     ),
     "store_write": _spec(
         "house.store", "write_autonomous",
         reads=("data/shared_store/*",),
         writes=("data/shared_store/*",),
-        flag="multi_entity_shared_store_enabled|engine_policy.ENGINE_SHARED_SURFACE_OPT_IN.reach_out",
+        resident_facing=True, flag="multi_entity_shared_store_enabled|engine_policy.ENGINE_SHARED_SURFACE_OPT_IN.reach_out",
         room_kinds=("home_primary",),
     ),
     "mailbox_list": _spec(
         "house.mailbox", "read_only",
         reads=("data/mailbox/*",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "mailbox_open_letter": _spec(
         "house.mailbox", "state_local",
         reads=("data/mailbox/*",),
         writes=("data/mailbox/*",),
         external=True, fencing="external_data_fenced_told",
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "mailbox_queue_letter": _spec(
         "house.mailbox", "write_pending",
         reads=("data/mailbox/*",),
         writes=("data/mailbox/outbox/*",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "mailbox_withdraw_letter": _spec(
         "house.mailbox", "state_local",
         reads=("data/mailbox/outbox/*",),
         writes=("data/mailbox/outbox/*",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "mailbox_enable_outbound_mode": _spec(
         "house.mailbox", "state_local",
@@ -429,38 +436,38 @@ TOOL_CAPABILITY_SPECS: dict[str, ToolCapabilitySpec] = {
         writes=("data/stats/*",),
         secrets=("env:TAVILY_API_KEY",),
         external=True, fencing="external_data_fenced_told",
-        flag="web_search.enabled", room_kinds=("home_primary",),
+        resident_facing=True, flag="web_search.enabled", room_kinds=("home_primary",),
     ),
     "fetch_webpage": _spec(
         "web.search", "outbound_network",
         reads=("config/web_search.json",),
         writes=("data/cache/web/*", "data/stats/*"),
         external=True, fencing="external_data_fenced_told",
-        flag="web_search.enabled", room_kinds=("home_primary",),
+        resident_facing=True, flag="web_search.enabled", room_kinds=("home_primary",),
     ),
     "read_reading_source": _spec(
         "web.reading", "read_only",
         reads=("data/cache/reading/*", "data/library/reading_log.json"),
         external=True, fencing="external_data_fenced_told",
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "record_reading": _spec(
         "web.reading", "write_autonomous",
         reads=("data/library/reading_log.json",),
         writes=("data/library/reading_log.json", "data/backups/*", "data/changes/*.json", "data/approvals/*.json"),
-        flag="browser.enabled|engine_policy.ALLOWED_TOOLS.permanence", room_kinds=("home_primary",),
+        resident_facing=True, flag="browser.enabled|engine_policy.ALLOWED_TOOLS.permanence", room_kinds=("home_primary",),
     ),
     "manage_reading_queue": _spec(
         "web.reading", "state_local",
         reads=("data/reading_queue.json",),
         writes=("data/reading_queue.json",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "manage_outward_topics": _spec(
         "web.reading", "state_local",
         reads=("data/outward_topics.json",),
         writes=("data/outward_topics.json",),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "discover_rss_feeds": _spec(
         "web.reading", "outbound_network",
@@ -519,7 +526,7 @@ TOOL_CAPABILITY_SPECS: dict[str, ToolCapabilitySpec] = {
         "media.youtube", "outbound_network",
         reads=("config/web_search.json",),
         external=True, fencing="external_data_fenced_told",
-        flag="!switches/watch_youtube.OFF", room_kinds=("home_primary",),
+        resident_facing=True, flag="!switches/watch_youtube.OFF", room_kinds=("home_primary",),
     ),
     "secondhand_youtube_summary": _spec(
         "media.youtube", "outbound_network",
@@ -527,7 +534,7 @@ TOOL_CAPABILITY_SPECS: dict[str, ToolCapabilitySpec] = {
         writes=("data/cache/youtube/*", "data/stats/*"),
         secrets=("env:GEMINI_API_KEY_FREE", "env:GEMINI_API_KEY_PAID"),
         external=True, fencing="external_data_fenced_told",
-        flag="!switches/watch_youtube.OFF", room_kinds=("home_primary",),
+        resident_facing=True, flag="!switches/watch_youtube.OFF", room_kinds=("home_primary",),
     ),
     "watch_youtube": _spec(
         "media.youtube", "outbound_network",
@@ -535,7 +542,7 @@ TOOL_CAPABILITY_SPECS: dict[str, ToolCapabilitySpec] = {
         writes=("data/cache/youtube/*", "data/stats/*"),
         secrets=("env:GEMINI_API_KEY_FREE", "env:GEMINI_API_KEY_PAID"),
         external=True, fencing="external_data_fenced_told",
-        flag="tier.supports_video|env:GEMINI_API_KEY_FREE|discord.channel_policies.<cid>.youtube_watch_enabled + !switches/watch_youtube.OFF",
+        resident_facing=True, flag="tier.supports_video|env:GEMINI_API_KEY_FREE|discord.channel_policies.<cid>.youtube_watch_enabled + !switches/watch_youtube.OFF",
         room_kinds=("home_primary",),
     ),
     "rewatch_youtube": _spec(
@@ -544,7 +551,7 @@ TOOL_CAPABILITY_SPECS: dict[str, ToolCapabilitySpec] = {
         writes=("data/stats/*",),
         secrets=("env:GEMINI_API_KEY_FREE", "env:GEMINI_API_KEY_PAID"),
         external=True, fencing="external_data_fenced_told",
-        flag="tier.supports_video|env:GEMINI_API_KEY_FREE + !switches/watch_youtube.OFF",
+        resident_facing=True, flag="tier.supports_video|env:GEMINI_API_KEY_FREE + !switches/watch_youtube.OFF",
         room_kinds=("home_primary",),
     ),
     "capture_youtube_frame": _spec(
@@ -552,20 +559,20 @@ TOOL_CAPABILITY_SPECS: dict[str, ToolCapabilitySpec] = {
         reads=("data/cache/youtube/*",),
         writes=("data/cache/youtube/*", "data/stats/*"),
         external=True, fencing="external_data_fenced_told",
-        flag="tier.supports_vision + !switches/watch_youtube.OFF + !switches/video_frame.OFF",
+        resident_facing=True, flag="tier.supports_vision + !switches/watch_youtube.OFF + !switches/video_frame.OFF",
         room_kinds=("home_primary",),
     ),
     "record_watching": _spec(
         "media.youtube", "write_autonomous",
         reads=("data/library/watching_log.json",),
         writes=("data/library/watching_log.json", "data/backups/*", "data/changes/*.json", "data/approvals/*.json"),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "read_watching_source": _spec(
         "media.youtube", "read_only",
         reads=("data/cache/youtube/*", "data/library/watching_log.json"),
         external=True, fencing="external_data_fenced_told",
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     # --- Browser tools ---
     **{
@@ -576,7 +583,7 @@ TOOL_CAPABILITY_SPECS: dict[str, ToolCapabilitySpec] = {
             writes=("data/browser/*",) if bname in ("browser_bookmark", "browser_close_tab", "browser_new_tab", "browser_switch_tab", "browser_session_control", "browser_navigate", "browser_open_link", "browser_screenshot") else (),
             external=bname in ("browser_navigate", "browser_open_link", "browser_read_page", "browser_screenshot", "browser_search", "browser_find_in_page"),
             fencing="external_data_fenced_told" if bname in ("browser_navigate", "browser_open_link", "browser_read_page", "browser_screenshot", "browser_search", "browser_find_in_page") else "not_applicable",
-            flag="browser.enabled",
+            resident_facing=True, flag="browser.enabled",
             room_kinds=("home_primary",),
         )
         for bname in (
@@ -606,50 +613,50 @@ TOOL_CAPABILITY_SPECS: dict[str, ToolCapabilitySpec] = {
         "turn.format", "state_local",
         reads=("data/db/turns.sqlite",),
         writes=("data/db/turns.sqlite", "data/stats/*"),
-        flag="default_mounted_primary", room_kinds=("home_primary",),
+        resident_facing=True, flag="default_mounted_primary", room_kinds=("home_primary",),
     ),
     "turn_open": _spec(
         "turn.format", "state_local",
         writes=("data/db/turns.sqlite",),
-        flag="companion.tool_turn_format_enabled", room_kinds=("home_primary",),
+        resident_facing=True, flag="companion.tool_turn_format_enabled", room_kinds=("home_primary",),
     ),
     "turn_close": _spec(
         "turn.format", "state_local",
         writes=("data/db/turns.sqlite",),
-        flag="companion.tool_turn_format_enabled", room_kinds=("home_primary",),
+        resident_facing=True, flag="companion.tool_turn_format_enabled", room_kinds=("home_primary",),
     ),
     "set_turn_emotion": _spec(
         "turn.format", "state_local",
         writes=("data/db/turns.sqlite",),
-        flag="live_voice_call_enabled", room_kinds=("home_primary",),
+        resident_facing=True, flag="live_voice_call_enabled", room_kinds=("home_primary",),
     ),
     "call_open": _spec(
         "turn.live_call", "state_local",
         writes=("data/db/turns.sqlite",),
-        flag="live_voice_call_enabled", room_kinds=("home_primary",),
+        resident_facing=True, flag="live_voice_call_enabled", room_kinds=("home_primary",),
     ),
     "call_close": _spec(
         "turn.live_call", "state_local",
         writes=("data/db/turns.sqlite",),
-        flag="live_voice_call_enabled", room_kinds=("home_primary",),
+        resident_facing=True, flag="live_voice_call_enabled", room_kinds=("home_primary",),
     ),
     # --- Home Discord Readers / Auditors ---
     "read_discord_room": _spec(
         "discord.read", "read_only",
         reads=("data/discord/state.json", "data/discord/attachment_cache.json"),
         external=True, fencing="external_data_fenced_told",
-        flag="discord.channel_policies_non_empty", room_kinds=("home_primary",),
+        resident_facing=True, flag="discord.channel_policies_non_empty", room_kinds=("home_primary",),
     ),
     "list_discord_proposals": _spec(
         "discord.proposals", "read_only",
         reads=("data/discord/memory_proposals/*.json",),
-        flag="discord.channel_policies_non_empty", room_kinds=("home_primary",),
+        resident_facing=True, flag="discord.channel_policies_non_empty", room_kinds=("home_primary",),
     ),
     "audit_discord_proposal": _spec(
         "discord.proposals", "write_autonomous",
         reads=("data/discord/memory_proposals/*.json", "data/library/*.json"),
         writes=("data/discord/memory_proposals/*.json", "data/library/*.json", "data/backups/*", "data/changes/*.json", "data/approvals/*.json"),
-        flag="discord.channel_policies_non_empty", room_kinds=("home_primary",),
+        resident_facing=True, flag="discord.channel_policies_non_empty", room_kinds=("home_primary",),
     ),
     # --- Discord Doorway Closed Toolset (Per-Channel Policy Enforced) ---
     "discord_speak": _spec(
@@ -657,65 +664,65 @@ TOOL_CAPABILITY_SPECS: dict[str, ToolCapabilitySpec] = {
         reads=("data/discord/state.json",),
         writes=("data/discord/state.json", "data/discord/doorway.jsonl"),
         secrets=("env:DISCORD_BOT_TOKEN_ENTITY",),
-        flag="discord.enabled + !channel_policies.<cid>.listen_only",
+        resident_facing=True, flag="discord.enabled + !channel_policies.<cid>.listen_only",
     ),
     "discord_react": _spec(
         "discord.outbound", "outbound_discord",
         reads=("data/discord/state.json",),
         writes=("data/discord/state.json", "data/discord/doorway.jsonl"),
         secrets=("env:DISCORD_BOT_TOKEN_ENTITY",),
-        flag="discord.enabled + (!listen_only | reaction_visibility_enabled)",
+        resident_facing=True, flag="discord.enabled + (!listen_only | reaction_visibility_enabled)",
     ),
     "discord_silence": _spec(
         "discord.outcome", "state_local",
         writes=("data/discord/state.json", "data/discord/doorway.jsonl"),
-        flag="discord.enabled",
+        resident_facing=True, flag="discord.enabled",
     ),
     "discord_sleep": _spec(
         "discord.outcome", "state_local",
         writes=("data/discord/state.json", "data/discord/doorway.jsonl"),
-        flag="discord.enabled",
+        resident_facing=True, flag="discord.enabled",
     ),
     "discord_expect_reply": _spec(
         "discord.outcome", "state_local",
         reads=("data/discord/state.json",),
         writes=("data/discord/state.json", "data/discord/doorway.jsonl"),
-        flag="discord.enabled",
+        resident_facing=True, flag="discord.enabled",
     ),
     "discord_edit_own": _spec(
         "discord.outbound", "outbound_discord",
         reads=("data/discord/state.json",),
         writes=("data/discord/doorway.jsonl",),
         secrets=("env:DISCORD_BOT_TOKEN_ENTITY",),
-        flag="discord.enabled + discord.allow_edit_own + !listen_only",
+        resident_facing=True, flag="discord.enabled + discord.allow_edit_own + !listen_only",
     ),
     "discord_propose_porch_summary": _spec(
         "discord.proposals", "write_pending",
         reads=("data/discord/porch-summary-<cid>.md",),
         writes=("data/discord/porch_summary_proposals/<cid>/*.json", "data/discord/doorway.jsonl"),
-        flag="discord.enabled + channel_policies.<cid>.summary_enabled + !listen_only",
+        resident_facing=True, flag="discord.enabled + channel_policies.<cid>.summary_enabled + !listen_only",
     ),
     "discord_propose_memory": _spec(
         "discord.proposals", "write_pending",
         reads=("data/discord/state.json",),
         writes=("data/discord/memory_proposals/*.json", "data/discord/doorway.jsonl"),
-        flag="discord.enabled + !listen_only",
+        resident_facing=True, flag="discord.enabled + !listen_only",
     ),
     "discord_knock_seed": _spec(
         "discord.outcome", "state_local",
         reads=("data/discord/knock_seeds.json",),
         writes=("data/discord/knock_seeds.json", "data/discord/doorway.jsonl"),
-        flag="discord.enabled + !listen_only",
+        resident_facing=True, flag="discord.enabled + !listen_only",
     ),
     "discord_read_own_actions": _spec(
         "discord.read", "read_only",
         reads=("data/discord/state.json", "data/discord/doorway.jsonl"),
-        flag="discord.enabled",
+        resident_facing=True, flag="discord.enabled",
     ),
     "discord_list_proposals": _spec(
         "discord.proposals", "read_only",
         reads=("data/discord/memory_proposals/*.json",),
-        flag="discord.enabled",
+        resident_facing=True, flag="discord.enabled",
     ),
     "discord_view_attachment": _spec(
         "discord.media", "outbound_network",
@@ -723,7 +730,7 @@ TOOL_CAPABILITY_SPECS: dict[str, ToolCapabilitySpec] = {
         writes=("data/discord/doorway.jsonl",),
         secrets=("env:DISCORD_BOT_TOKEN_ENTITY",),
         external=True, fencing="external_data_fenced_told",
-        flag="discord.enabled + channel_policies.<cid>.attachment_vision_enabled",
+        resident_facing=True, flag="discord.enabled + channel_policies.<cid>.attachment_vision_enabled",
     ),
     "discord_summarize_attachment": _spec(
         "discord.media", "outbound_network",
@@ -731,46 +738,46 @@ TOOL_CAPABILITY_SPECS: dict[str, ToolCapabilitySpec] = {
         writes=("data/discord/attachment_cache.json", "data/discord/doorway.jsonl"),
         secrets=("env:DISCORD_BOT_TOKEN_ENTITY",),
         external=True, fencing="external_data_fenced_told",
-        flag="discord.enabled + channel_policies.<cid>.attachment_vision_enabled",
+        resident_facing=True, flag="discord.enabled + channel_policies.<cid>.attachment_vision_enabled",
     ),
     "discord_read_shelf": _spec(
         "discord.read", "read_only",
         reads=("data/shelf/*.md",),
-        flag="discord.enabled + channel_policies.<cid>.read_access_enabled",
+        resident_facing=True, flag="discord.enabled + channel_policies.<cid>.read_access_enabled",
     ),
     "discord_read_memory": _spec(
         "discord.read", "read_only",
         reads=("data/library/*.json",),
-        flag="discord.enabled + channel_policies.<cid>.read_access_enabled",
+        resident_facing=True, flag="discord.enabled + channel_policies.<cid>.read_access_enabled",
     ),
     "discord_associative_status": _spec(
         "discord.memory", "read_only",
         reads=("data/db/memory_vectors.sqlite", "config/companion.json", "config/pulse.json"),
-        flag="discord.enabled + channel_policies.<cid>.associative_status_enabled",
+        resident_facing=True, flag="discord.enabled + channel_policies.<cid>.associative_status_enabled",
     ),
     "discord_search_associative_memory": _spec(
         "discord.memory", "read_only",
         reads=("data/db/memory_vectors.sqlite", "data/db/turns.sqlite"),
         writes=("data/stats/associative_search_audit.jsonl",),
         secrets=("env:GEMINI_API_KEY",),
-        flag="discord.enabled + channel_policies.<cid>.associative_search_enabled",
+        resident_facing=True, flag="discord.enabled + channel_policies.<cid>.associative_search_enabled",
     ),
     "discord_lookup_people_memory": _spec(
         "discord.memory", "read_only",
         reads=("data/library/people/*.json", "data/people_proposals/*.json"),
         writes=("data/stats/people_memory_audit.jsonl",),
-        flag="discord.enabled + channel_policies.<cid>.people_lookup_enabled",
+        resident_facing=True, flag="discord.enabled + channel_policies.<cid>.people_lookup_enabled",
     ),
     "discord_propose_people_memory": _spec(
         "discord.memory", "write_pending",
         reads=("data/library/people/*.json", "data/people_proposals/*.json"),
         writes=("data/people_proposals/*.json", "data/stats/people_memory_audit.jsonl"),
-        flag="discord.enabled + channel_policies.<cid>.people_proposals_enabled + !listen_only",
+        resident_facing=True, flag="discord.enabled + channel_policies.<cid>.people_proposals_enabled + !listen_only",
     ),
     "discord_list_people_proposals": _spec(
         "discord.memory", "read_only",
         reads=("data/people_proposals/*.json",),
-        flag="discord.enabled + (people_lookup_enabled | people_proposals_enabled)",
+        resident_facing=True, flag="discord.enabled + (people_lookup_enabled | people_proposals_enabled)",
     ),
 }
 
@@ -807,6 +814,7 @@ def build_manifest_entry(
     allowed_rooms: Sequence[str] | None = None,
     allowed_room_kinds: Sequence[str] | None = None,
     enabling_config_flag: str | None = None,
+    external_runtime_guard: str = "",
 ) -> dict[str, Any]:
     """Build one canonical tool capability manifest entry from live registration data."""
     tname = str(tool_name or "").strip()
@@ -829,14 +837,20 @@ def build_manifest_entry(
 
     if enf == "none":
         enforcement_note = "describes_not_entitles"
+        runtime_status = "descriptive_test_only"
+        runtime_enforced = False
         bind_limit_note = (
-            "Descriptive metadata only (does not entitle or gate calls). Tool mounting is "
-            "decided at turn/daemon bind time and changes require config/process reload."
+            "Descriptive/test-only metadata (describes, does not entitle or gate calls). "
+            "No production caller currently invokes tool_manifest.is_tool_allowed_in_room or "
+            "assert_manifest_matches_live_tools; actual mounting/gating happens separately at "
+            "turn/daemon bind time or in the named external_runtime_guard and requires config/process reload."
         )
     else:
         enforcement_note = "enforced_at_call_time"
+        runtime_status = "policy_enforced"
+        runtime_enforced = True
         bind_limit_note = (
-            "Per-room/engine allowlist is checked at call time by runtime policy guards."
+            "Per-room allowlist is enforced at call time via is_tool_allowed_in_room."
         )
 
     return {
@@ -845,6 +859,9 @@ def build_manifest_entry(
         "entry_point": str(entry_point or "unknown").strip(),
         "enforcement": enf,
         "enforcement_note": enforcement_note,
+        "runtime_status": runtime_status,
+        "runtime_enforced_by_manifest": runtime_enforced,
+        "external_runtime_guard": str(external_runtime_guard or "").strip(),
         "bind_limit_note": bind_limit_note,
         "namespace": spec.namespace,
         "schema_summary": _summarize_live_schema(live_schema),
@@ -907,6 +924,7 @@ def generate_manifest_from_live_schemas(
     enforcement: str = "none",
     allowed_rooms: Sequence[str] | None = None,
     allowed_room_kinds: Sequence[str] | None = None,
+    external_runtime_guard: str = "",
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Generate a deterministic tool capability manifest directly from live mounted schemas."""
@@ -933,6 +951,7 @@ def generate_manifest_from_live_schemas(
             enforcement=enforcement,
             allowed_rooms=allowed_rooms,
             allowed_room_kinds=allowed_room_kinds,
+            external_runtime_guard=external_runtime_guard,
         )
         for tname in sorted(by_name.keys())
     ]
@@ -943,6 +962,9 @@ def generate_manifest_from_live_schemas(
         "enforcement_note": (
             "describes_not_entitles" if enforcement == "none" else "enforced_at_call_time"
         ),
+        "runtime_status": "descriptive_test_only" if enforcement == "none" else "policy_enforced",
+        "runtime_enforced_by_manifest": enforcement != "none",
+        "external_runtime_guard": str(external_runtime_guard or "").strip(),
         "default_room_policy": "deny",
         "generated_at_utc": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "tool_count": len(tools_out),
@@ -1048,6 +1070,7 @@ def generate_home_chat_manifest(
         enforcement="none",
         allowed_rooms=[],
         allowed_room_kinds=room_kinds,
+        external_runtime_guard="companion.engine.turn_loop._make_default_tool_handlers",
         now_utc=ts_now,
     )
 
@@ -1061,7 +1084,12 @@ def generate_discord_doorway_manifest(
     companion_cfg: Any = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Generate a live Discord doorway manifest for one channel directly from `build_discord_tool_schemas`."""
+    """Generate a live Discord doorway manifest for one channel directly from `build_discord_tool_schemas`.
+
+    Honesty note: this manifest itself is `enforcement='none'` (`describes_not_entitles`,
+    `runtime_status='descriptive_test_only'`); actual call-time room enforcement lives
+    separately in `companion.discord.filter.HouseFilter` and `build_discord_tool_schemas`.
+    """
     from companion.discord.decision_loop import build_discord_tool_schemas
 
     cid = str(channel_id or "").strip()
@@ -1077,9 +1105,10 @@ def generate_discord_doorway_manifest(
     return generate_manifest_from_live_schemas(
         schemas,
         entry_point=f"discord_doorway:{cid or 'none'}",
-        enforcement="policy",
+        enforcement="none",
         allowed_rooms=allowed_rooms,
         allowed_room_kinds=[],
+        external_runtime_guard="companion.discord.filter.HouseFilter + build_discord_tool_schemas",
         now_utc=now_utc,
     )
 
@@ -1089,7 +1118,12 @@ def generate_engine_manifest(
     *,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Generate a live non-interactive engine manifest directly from `engine_policy.ALLOWED_TOOLS`."""
+    """Generate a live non-interactive engine manifest directly from `engine_policy.ALLOWED_TOOLS`.
+
+    Honesty note: this manifest itself is `enforcement='none'` (`describes_not_entitles`,
+    `runtime_status='descriptive_test_only'`); actual runtime allowlist enforcement lives
+    separately in `companion.guards.engine_policy.assert_engine_tool_allowlist`.
+    """
     from companion.guards.engine_policy import ALLOWED_TOOLS
 
     if engine_name not in ALLOWED_TOOLS:
@@ -1099,9 +1133,10 @@ def generate_engine_manifest(
     return generate_manifest_from_live_schemas(
         pseudo_schemas,
         entry_point=f"engine:{engine_name}",
-        enforcement="policy",
+        enforcement="none",
         allowed_rooms=[],
         allowed_room_kinds=[],
+        external_runtime_guard="companion.guards.engine_policy.assert_engine_tool_allowlist",
         now_utc=now_utc,
     )
 
