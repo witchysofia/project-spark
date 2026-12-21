@@ -35,6 +35,7 @@ from companion.config import (
 from companion.discord.config import DiscordDoorwayConfig
 from companion.discord.context import (
     build_discord_wake_user_message_with_ids,
+    build_discord_wake_user_message_with_receipt,
     load_discord_system_prompt,
 )
 from companion.discord.filter import (
@@ -782,6 +783,7 @@ def run_discord_wake(
     # Populated strictly with the message IDs actually kept inside the wake prompt
     # after context_max_messages and context_max_chars whole-line truncation.
     loaded_message_ids: list[str] = []
+    wake_omission_dict: dict[str, Any] | None = None
     porch_summary = None
     fmt_adopted = False
     reads_used = 0
@@ -856,6 +858,7 @@ def run_discord_wake(
             direct_through_soft_cap=direct_through_soft_cap,
             knock_seed_id=knock_seed_id or None,
             knock_seed_sha256_prefix=knock_seed_sha or None,
+            omission_receipt=wake_omission_dict,
         )
         return DiscordWakeResult(
             outcome="system_silence",
@@ -994,9 +997,11 @@ def run_discord_wake(
                 enriched_ctx.append(raw_m)
         wake_payload = dict(wake_payload, context=enriched_ctx)
 
-    user_msg, loaded_message_ids = build_discord_wake_user_message_with_ids(
+    user_msg, loaded_message_ids, wake_omission = build_discord_wake_user_message_with_receipt(
         wake_payload, cfg=cfg, porch_summary=porch_summary
     )
+    if wake_omission.has_omissions:
+        wake_omission_dict = wake_omission.to_dict()
 
     llm = client if client is not None else LLMClient()
     messages: list[dict[str, Any]] = [{"role": "user", "content": user_msg}]

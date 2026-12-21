@@ -1804,6 +1804,7 @@ def search_associative_memory(
 
     # 6. Exact unit-normalized float32 scoring across visible candidates (ZERO writes!).
     scored_passing: list[dict[str, Any]] = []
+    trimmed_excerpt_ids: set[str] = set()
     compatible_count = 0
     dim_mismatch_count = 0
     model_mismatch_count = 0
@@ -1872,11 +1873,14 @@ def search_associative_memory(
         prov_label = ev_raw.lower() if ev_raw in ("READ", "TOLD", "MEASURED") else (
             "external" if src_kind == "external" else "read"
         )
+        src_id_str = str(row.get("id") or turn_id or clm_id)
+        if len(raw_text) > _MAX_EXCERPT_CHARS:
+            trimmed_excerpt_ids.add(src_id_str)
         scored_passing.append(
             {
                 "match_arm": "semantic",
                 "scope": scope_name,
-                "source_id": str(row.get("id") or turn_id or clm_id),
+                "source_id": src_id_str,
                 "source_kind": str(row.get("kind") or src_kind),
                 "block_id": blk_id,
                 "claim_id": clm_id,
@@ -1969,6 +1973,39 @@ def search_associative_memory(
         out_item["rank"] = len(final_results) + 1
         final_results.append(out_item)
 
+    from companion.memory.omission import OmissionReceipt, render_omission_line
+
+    omitted_by_limit = max(0, len(combined) - eff_limit)
+    omitted_by_char_budget = max(0, min(len(combined), eff_limit) - len(final_results))
+    excerpts_trimmed_count = sum(
+        1 for it in final_results if str(it.get("source_id") or "") in trimmed_excerpt_ids
+    )
+    om_reasons: list[str] = []
+    if omitted_by_limit > 0:
+        om_reasons.append("result_limit")
+    if omitted_by_char_budget > 0:
+        om_reasons.append("total_excerpt_char_budget")
+    if excerpts_trimmed_count > 0:
+        om_reasons.append("per_excerpt_char_cap")
+    search_omission = OmissionReceipt(
+        surface="associative_search",
+        items_total=len(combined),
+        items_kept=len(final_results),
+        items_omitted=omitted_by_limit + omitted_by_char_budget,
+        fields_trimmed_count=excerpts_trimmed_count,
+        budget_chars=_MAX_TOTAL_EXCERPT_CHARS,
+        used_chars=used_chars,
+        max_items_bound=eff_limit,
+        per_field_char_bound=_MAX_EXCERPT_CHARS,
+        trimmed_reasons=tuple(om_reasons),
+        provenance_preserved=True,
+        bounds={
+            "omitted_by_limit": omitted_by_limit,
+            "omitted_by_char_budget": omitted_by_char_budget,
+        },
+    )
+    search_omission_line = render_omission_line(search_omission)
+
     if final_results:
         final_state = "ok"
         final_reason = "results_found"
@@ -2008,6 +2045,8 @@ def search_associative_memory(
             **extra_meta,
             "below_cosine_count": below_cosine_count,
             "total_eligible_matches": len(combined),
+            "omission": search_omission.to_dict(),
+            **({"omission_line": search_omission_line} if search_omission_line else {}),
             "embed_cache_hit": embed_cache_hit,
         },
         arms=arms_summary,

@@ -3907,6 +3907,96 @@ def _auto_pin_watching_thinking_for_turn(
                 pass
 
 
+def build_home_turn_omission_receipt(
+    *,
+    total_prior_rows: int,
+    stepped_evicted_rows: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    dropped_by_fit: int = 0,
+    associative_recall_result: Any = None,
+) -> Any:
+    """Build counts-and-bounds-only `OmissionReceipt` for Block 3 home-turn visibility.
+
+    Privacy invariant: NEVER includes shadow-mode withheld recall counts (`withheld_in_shadow`)
+    and NEVER includes dropped message prose or recall text.
+    """
+    from companion.memory.omission import OmissionReceipt
+
+    evicted_list = list(stepped_evicted_rows or ())
+    evicted_count = len(evicted_list)
+    fit_drop = max(0, int(dropped_by_fit or 0))
+    total_turns_dropped = evicted_count + fit_drop
+
+    stm_clipped = 0
+    ltm_clipped = 0
+    mistakes_clipped = 0
+    recall_candidates_total = 0
+    recall_trimmed_fields = 0
+    if (
+        associative_recall_result is not None
+        and str(getattr(associative_recall_result, "mode", "") or "") == "active"
+    ):
+        cs = getattr(associative_recall_result, "clip_stats", None)
+        if cs is not None:
+            stm_clipped = int(getattr(cs, "stm_clipped", 0) or 0)
+            ltm_clipped = int(getattr(cs, "ltm_clipped", 0) or 0)
+            mistakes_clipped = int(getattr(cs, "mistake_clipped", 0) or 0)
+            recall_candidates_total = (
+                int(getattr(cs, "stm_candidates", 0) or 0)
+                + int(getattr(cs, "ltm_candidates", 0) or 0)
+                + int(getattr(cs, "mistake_candidates", 0) or 0)
+            )
+        recall_trimmed_fields = max(
+            0, int(getattr(associative_recall_result, "token_trimmed_count", 0) or 0)
+        )
+
+    recall_omitted = stm_clipped + ltm_clipped + mistakes_clipped
+    reasons: list[str] = []
+    if evicted_count > 0:
+        reasons.append("stepped_history_window")
+    if fit_drop > 0:
+        reasons.append("context_window_fit")
+    if recall_omitted > 0:
+        reasons.append("associative_recall_cap")
+    if recall_trimmed_fields > 0:
+        reasons.append("associative_token_trim")
+
+    bounds: dict[str, Any] = {
+        "dropped_turns": total_turns_dropped,
+        "recall_clipped_stm": stm_clipped,
+        "recall_clipped_ltm": ltm_clipped,
+        "recall_clipped_mistakes": mistakes_clipped,
+    }
+    if evicted_list:
+        first_id = str(evicted_list[0].get("turn_id") or "").strip()
+        last_id = str(evicted_list[-1].get("turn_id") or "").strip()
+        if first_id:
+            bounds["first_omitted_id"] = first_id
+        if last_id:
+            bounds["last_omitted_id"] = last_id
+        ev_ts = sorted(
+            str(r.get("created_at_utc") or "").strip()
+            for r in evicted_list
+            if str(r.get("created_at_utc") or "").strip()
+        )
+        if ev_ts:
+            bounds["earliest_omitted_utc"] = ev_ts[0]
+            bounds["latest_omitted_utc"] = ev_ts[-1]
+
+    items_total = max(0, int(total_prior_rows)) + recall_candidates_total
+    items_omitted = total_turns_dropped + recall_omitted
+    items_kept = max(0, items_total - items_omitted)
+    return OmissionReceipt(
+        surface="home_turn",
+        items_total=items_total,
+        items_kept=items_kept,
+        items_omitted=items_omitted,
+        fields_trimmed_count=recall_trimmed_fields,
+        trimmed_reasons=tuple(reasons),
+        provenance_preserved=True,
+        bounds=bounds,
+    )
+
+
 def run_turn(
     *,
     session_id: str,
@@ -5142,13 +5232,26 @@ def run_turn(
                 prev_turn_format_directive = ""
 
         # Ontological 4-Block assembly (`A0-2` + `A0-1` instruction_style + `A0-3` trim notice).
-        trim_note = (
-            f"=== HISTORY WINDOW ===\n"
-            f"Earlier {stepped_evicted_count} whole message(s) in this session sit outside the "
-            "active Block 2 window (never summarized; use `read_session_turns` if needed)."
-            if stepped_evicted_count > 0
-            else ""
+        from companion.memory.omission import render_omission_line
+
+        evicted_prior_rows = prior_done_rows[:stepped_evicted_count] if stepped_evicted_count > 0 else []
+        home_omission = build_home_turn_omission_receipt(
+            total_prior_rows=len(prior_done_rows),
+            stepped_evicted_rows=evicted_prior_rows,
+            dropped_by_fit=0,
+            associative_recall_result=associative_recall_result,
         )
+        home_omission_line = render_omission_line(home_omission)
+        trim_parts: list[str] = []
+        if stepped_evicted_count > 0:
+            trim_parts.append(
+                f"=== HISTORY WINDOW ===\n"
+                f"Earlier {stepped_evicted_count} whole message(s) in this session sit outside the "
+                "active Block 2 window (never summarized; use `read_session_turns` if needed)."
+            )
+        if home_omission_line:
+            trim_parts.append(home_omission_line)
+        trim_note = "\n".join(trim_parts)
         assembled = assemble_turn_prompt(
             shelf_text=shelf.rendered_text,
             speaker=active_speaker,
@@ -5209,6 +5312,22 @@ def run_turn(
             if dropped_by_fit > 0:
                 messages = fitted_history + messages[history_msg_count:]
                 history_msg_count = len(fitted_history)
+                fit_omission = build_home_turn_omission_receipt(
+                    total_prior_rows=len(prior_done_rows),
+                    stepped_evicted_rows=evicted_prior_rows,
+                    dropped_by_fit=dropped_by_fit,
+                    associative_recall_result=associative_recall_result,
+                )
+                fit_omission_line = render_omission_line(fit_omission)
+                if fit_omission_line and messages and messages[-1].get("role") == "user":
+                    last_c = messages[-1].get("content")
+                    if isinstance(last_c, str):
+                        if home_omission_line and home_omission_line in last_c:
+                            messages[-1]["content"] = last_c.replace(
+                                home_omission_line, fit_omission_line, 1
+                            )
+                        else:
+                            messages[-1]["content"] = f"{fit_omission_line}\n{last_c}"
                 log_companion_event(
                     category="context_fit",
                     level="info",

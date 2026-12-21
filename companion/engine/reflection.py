@@ -1087,6 +1087,28 @@ def _complete_and_apply_json_action(
             if str(finish_reason or "").strip().lower() == "length"
             else "invalid_json"
         )
+        from companion.guards.write_verifier import (
+            VERDICT_WRITE_NEVER_HAPPENED,
+            record_typed_write_failure,
+            sha256_text,
+        )
+
+        sibling_stats = (
+            Path(logs_dir).parent / "stats"
+            if logs_dir is not None and Path(logs_dir).name == "logs"
+            else None
+        )
+        record_typed_write_failure(
+            engine="self_reflection",
+            operation=action_name,
+            target_label=f"reflection:{action_name}",
+            failure_class=VERDICT_WRITE_NEVER_HAPPENED,
+            error_code=fail_kind,
+            raw_sha256_prefix=sha256_text(raw_text)[:16] if raw_text else "",
+            stats_dir=sibling_stats,
+            logs_dir=logs_dir,
+            now_utc=now_utc,
+        )
         return (
             {
                 "action": action_name,
@@ -1246,6 +1268,37 @@ def _complete_and_apply_json_action(
         err_low = err_str.lower()
         is_cap = ("active claim cap" in err_low) or ("active thread cap" in err_low)
         fail_kind = "cap_refusal" if is_cap else (err_kind or "refused")
+        from companion.guards.write_verifier import (
+            VALID_VERIFICATION_VERDICTS,
+            VERDICT_WRITE_NEVER_HAPPENED,
+            record_typed_write_failure,
+            sha256_text,
+        )
+
+        refl_fail_class = VERDICT_WRITE_NEVER_HAPPENED
+        refl_err_code = str(fail_kind)
+        if err_str.startswith("post_write_verification_failed:"):
+            parts = err_str.split(":", 2)
+            if len(parts) >= 2 and parts[1] in VALID_VERIFICATION_VERDICTS:
+                refl_fail_class = parts[1]
+            if len(parts) >= 3 and parts[2]:
+                refl_err_code = parts[2]
+        sibling_stats = (
+            Path(logs_dir).parent / "stats"
+            if logs_dir is not None and Path(logs_dir).name == "logs"
+            else None
+        )
+        record_typed_write_failure(
+            engine="self_reflection",
+            operation=action_name,
+            target_label=f"reflection:{action_name}",
+            failure_class=refl_fail_class,
+            error_code=refl_err_code,
+            raw_sha256_prefix=sha256_text(raw_text)[:16] if raw_text else "",
+            stats_dir=sibling_stats,
+            logs_dir=logs_dir,
+            now_utc=now_utc,
+        )
         out_refused: dict[str, Any] = {
             "action": action_name,
             "status": "refused",
@@ -1803,6 +1856,54 @@ def _build_compact_memory_overview(
     if nrem_digest_line:
         lines.append(nrem_digest_line)
     lines.append(epistemic_line)
+
+    from companion.memory.omission import OmissionReceipt, render_omission_line
+
+    om_sug = max(0, len(pending_sug_reviews) - 5)
+    om_den = max(0, len(denied_list) - 5)
+    om_flg = max(0, len(flagged_list) - 5)
+    om_drm = max(0, len(pending_dreams) - 5)
+    refl_fields_trimmed = sum(
+        1
+        for sr in pending_sug_reviews[:5]
+        if len(str((sr.get("review_request") or {}).get("request_note") or "").strip()) > 140
+    ) + sum(
+        1
+        for drm in pending_dreams[:5]
+        if len(str(drm.get("synthesis") or "")) > 120
+    )
+    refl_reasons: list[str] = []
+    if om_sug > 0:
+        refl_reasons.append("pending_suggestions_cap")
+    if om_den > 0:
+        refl_reasons.append("denied_drafts_cap")
+    if om_flg > 0:
+        refl_reasons.append("flagged_changes_cap")
+    if om_drm > 0:
+        refl_reasons.append("pending_dreams_cap")
+    if refl_fields_trimmed > 0:
+        refl_reasons.append("overview_field_char_cap")
+    refl_total = len(pending_sug_reviews) + len(denied_list) + len(flagged_list) + len(pending_dreams)
+    refl_omitted = om_sug + om_den + om_flg + om_drm
+    refl_receipt = OmissionReceipt(
+        surface="self_reflection",
+        items_total=refl_total,
+        items_kept=max(0, refl_total - refl_omitted),
+        items_omitted=refl_omitted,
+        fields_trimmed_count=refl_fields_trimmed,
+        max_items_bound=5,
+        trimmed_reasons=tuple(refl_reasons),
+        provenance_preserved=True,
+        bounds={
+            "omitted_suggestions": om_sug,
+            "omitted_denied_drafts": om_den,
+            "omitted_flagged_changes": om_flg,
+            "omitted_dreams": om_drm,
+        },
+    )
+    refl_om_line = render_omission_line(refl_receipt)
+    if refl_om_line:
+        lines.append(refl_om_line)
 
     return "\n".join(lines)
 
@@ -4065,6 +4166,27 @@ def run_self_reflection(
                 model=triage_res.model,
                 finish_reason=triage_res.finish_reason,
                 meta=triage_meta,
+                logs_dir=effective_logs_dir,
+                now_utc=now_utc,
+            )
+            from companion.guards.write_verifier import (
+                VERDICT_WRITE_NEVER_HAPPENED,
+                record_typed_write_failure,
+                sha256_text,
+            )
+
+            record_typed_write_failure(
+                engine="self_reflection",
+                operation="triage",
+                target_label="reflection:triage",
+                failure_class=VERDICT_WRITE_NEVER_HAPPENED,
+                error_code=(
+                    "triage_truncated_json"
+                    if str(triage_res.finish_reason or "").strip().lower() == "length"
+                    else "triage_parse_error"
+                ),
+                raw_sha256_prefix=sha256_text(triage_res.content or "")[:16],
+                stats_dir=effective_stats_dir,
                 logs_dir=effective_logs_dir,
                 now_utc=now_utc,
             )

@@ -18,6 +18,7 @@ from typing import Any
 
 from companion.config import get_data_dir
 from companion.discord.config import DiscordDoorwayConfig
+from companion.memory.omission import OmissionReceipt, render_omission_line
 from companion.security.untrusted import (
     escape_untrusted_tags,
     fence_external_data,
@@ -167,13 +168,13 @@ def _fence_porch_summary(summary: Any) -> str:
     )
 
 
-def build_discord_wake_user_message_with_ids(
+def build_discord_wake_user_message_with_receipt(
     wake_payload: dict[str, Any],
     *,
     cfg: DiscordDoorwayConfig,
     porch_summary: Any = None,
-) -> tuple[str, list[str]]:
-    """Build bounded, EXTERNAL-fenced user prompt and exact loaded message IDs (oldest first)."""
+) -> tuple[str, list[str], OmissionReceipt]:
+    """Build bounded, EXTERNAL-fenced user prompt, exact loaded message IDs, and omission receipt."""
     reason = str(wake_payload.get("reason") or "unknown")
     channel_id = str(wake_payload.get("channel_id") or "")
     guild_id = str(wake_payload.get("guild_id") or "dm")
@@ -225,10 +226,21 @@ def build_discord_wake_user_message_with_ids(
         f"mentions_allowed={bool(cfg.allow_mentions_outbound)}"
     )
 
-    raw_msgs = [
-        m for m in list(wake_payload.get("context") or [])[-cfg.context_max_messages :]
-        if isinstance(m, dict)
-    ]
+    all_ctx_msgs = [m for m in list(wake_payload.get("context") or []) if isinstance(m, dict)]
+    max_msgs = max(1, int(cfg.context_max_messages))
+    dropped_by_max_msgs_list = all_ctx_msgs[:-max_msgs] if len(all_ctx_msgs) > max_msgs else []
+    raw_msgs = all_ctx_msgs[-max_msgs:]
+
+    fields_trimmed = 0
+    for m in raw_msgs:
+        atts = m.get("attachments") or []
+        if len(atts) > 5:
+            fields_trimmed += len(atts) - 5
+        for a in atts[:5]:
+            if isinstance(a, dict) and a.get("cached_description"):
+                if len(str(a["cached_description"])) > 120:
+                    fields_trimmed += 1
+
     rendered_pairs = [
         (str(m.get("message_id") or "").strip(), _format_one_message_line(m, cfg=cfg))
         for m in raw_msgs
@@ -245,11 +257,23 @@ def build_discord_wake_user_message_with_ids(
         used_chars += cost
     kept_pairs.reverse()
 
+    dropped_by_chars_count = max(0, len(rendered_pairs) - len(kept_pairs))
+    dropped_ctx_ids: list[str] = [
+        str(m.get("message_id") or "").strip()
+        for m in dropped_by_max_msgs_list
+        if str(m.get("message_id") or "").strip()
+    ]
+    if dropped_by_chars_count > 0:
+        for mid, _ in rendered_pairs[:dropped_by_chars_count]:
+            if mid:
+                dropped_ctx_ids.append(mid)
+
     loaded_ids = [mid for mid, _ in kept_pairs if mid]
     kept_lines = [line for _, line in kept_pairs]
 
     body = "\n".join(meta_lines) + "\n\nRecent channel messages (oldest first):\n" + ("\n".join(kept_lines) if kept_lines else "(none)")
     recent_rx = [r for r in (wake_payload.get("recent_reactions") or []) if isinstance(r, dict)]
+    dropped_reactions = max(0, len(recent_rx) - 15)
     if recent_rx:
         rx_lines = [
             f"[reaction {r.get('action', 'add')} | {r.get('timestamp') or 'unknown-time'} | "
@@ -276,6 +300,9 @@ def build_discord_wake_user_message_with_ids(
     #    separately fenced per room, strictly AFTER the stable porch summary/instructions and
     #    BEFORE current-room external messages. Strict family privacy boundary preserved.
     warm_rooms = [w for w in (wake_payload.get("warm_room_contexts") or []) if isinstance(w, dict)]
+    total_warm_msgs = 0
+    dropped_warm_msgs = 0
+    warm_channels_clipped = 0
     if warm_rooms:
         max_total = max(500, int(cfg.warm_chair_max_total_chars))
         used_warm = 0
@@ -295,6 +322,7 @@ def build_discord_wake_user_message_with_ids(
             ]
             if not wlines:
                 continue
+            total_warm_msgs += len(wlines)
             kept_w: list[str] = []
             for wl in reversed(wlines):
                 if kept_w and used_warm + len(wl) + 1 > max_total:
@@ -302,6 +330,10 @@ def build_discord_wake_user_message_with_ids(
                 kept_w.append(wl)
                 used_warm += len(wl) + 1
             kept_w.reverse()
+            w_drop = len(wlines) - len(kept_w)
+            if w_drop > 0:
+                dropped_warm_msgs += w_drop
+                warm_channels_clipped += 1
             wbody = (
                 f"channel_id: {wcid} | channel_name: {wname} | room_kind: {wkind} "
                 f"| listen_only: {bool(wr.get('listen_only'))}\n"
@@ -340,9 +372,66 @@ def build_discord_wake_user_message_with_ids(
         )
         sections.append(seed_block)
 
+    dropped_ctx_total = len(dropped_by_max_msgs_list) + dropped_by_chars_count
+    reasons: list[str] = []
+    if dropped_by_max_msgs_list:
+        reasons.append("context_max_messages")
+    if dropped_by_chars_count > 0:
+        reasons.append("context_max_chars")
+    if dropped_warm_msgs > 0:
+        reasons.append("warm_chair_max_total_chars")
+    if dropped_reactions > 0:
+        reasons.append("recent_reactions_cap")
+    if fields_trimmed > 0:
+        reasons.append("attachment_metadata_trimmed")
+
+    items_total = len(all_ctx_msgs) + total_warm_msgs + len(recent_rx)
+    items_omitted = dropped_ctx_total + dropped_warm_msgs + dropped_reactions
+    items_kept = max(0, items_total - items_omitted)
+    bounds: dict[str, Any] = {
+        "dropped_messages": dropped_ctx_total,
+        "dropped_warm_messages": dropped_warm_msgs,
+        "channels_clipped": warm_channels_clipped,
+    }
+    if dropped_ctx_ids:
+        bounds["first_omitted_id"] = dropped_ctx_ids[0]
+        bounds["last_omitted_id"] = dropped_ctx_ids[-1]
+
+    omission_receipt = OmissionReceipt(
+        surface="discord_wake",
+        items_total=items_total,
+        items_kept=items_kept,
+        items_omitted=items_omitted,
+        fields_trimmed_count=fields_trimmed,
+        budget_chars=int(cfg.context_max_chars),
+        used_chars=used_chars,
+        max_items_bound=max_msgs,
+        trimmed_reasons=tuple(reasons),
+        provenance_preserved=True,
+        bounds=bounds,
+    )
+    omission_line = render_omission_line(omission_receipt)
+    if omission_line:
+        sections.append(omission_line)
+
     # 4. Current-room external messages & reactions LAST.
     sections.append(current_room_block)
-    return "\n\n".join(sections), loaded_ids
+    return "\n\n".join(sections), loaded_ids, omission_receipt
+
+
+def build_discord_wake_user_message_with_ids(
+    wake_payload: dict[str, Any],
+    *,
+    cfg: DiscordDoorwayConfig,
+    porch_summary: Any = None,
+) -> tuple[str, list[str]]:
+    """Build bounded, EXTERNAL-fenced user prompt and exact loaded message IDs (oldest first)."""
+    prompt, loaded_ids, _receipt = build_discord_wake_user_message_with_receipt(
+        wake_payload,
+        cfg=cfg,
+        porch_summary=porch_summary,
+    )
+    return prompt, loaded_ids
 
 
 def build_discord_wake_user_message(
