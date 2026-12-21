@@ -61,6 +61,7 @@ from companion.guards.db import (
 from companion.guards.workload_budgets import (
     WORKLOAD_BUDGETS,
     check_workload_budget,
+    is_workload_switched_off,
 )
 from companion.llm.client import LLMClient, LLMError
 from companion.llm.errors import (
@@ -102,7 +103,45 @@ from companion.engine.wake_contract import (
 from companion.memory.scheduled_knocks import (
     expire_overdue_scheduled_knocks,
     get_due_scheduled_knock,
+    load_scheduled_knocks,
 )
+
+
+def _summarize_pending_scheduled_knocks_metadata(
+    knocks_path: str | Path | None,
+    *,
+    now_utc: dt.datetime,
+    overdue_grace_seconds: int = 300,
+) -> dict[str, Any]:
+    """Metadata-only summary of pending scheduled knocks (counts and oldest due age; zero prose)."""
+    if knocks_path is None:
+        return {
+            "pending_count": 0,
+            "due_count": 0,
+            "overdue_count": 0,
+            "oldest_due_age_seconds": None,
+        }
+    try:
+        pending = load_scheduled_knocks(knocks_path=knocks_path, status="pending")
+    except Exception:
+        pending = []
+    now_ep = now_utc.timestamp()
+    grace = max(0, int(overdue_grace_seconds))
+    due_ages: list[int] = []
+    overdue_n = 0
+    for k in pending:
+        sched_ts = float(k.get("scheduled_for_ts") or 0.0)
+        if sched_ts > 0.0 and sched_ts <= now_ep:
+            age_s = max(0, int(round(now_ep - sched_ts)))
+            due_ages.append(age_s)
+            if age_s >= grace:
+                overdue_n += 1
+    return {
+        "pending_count": len(pending),
+        "due_count": len(due_ages),
+        "overdue_count": overdue_n,
+        "oldest_due_age_seconds": max(due_ages) if due_ages else None,
+    }
 
 _DURATION_TOKEN_RE = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
 _LLM_CATEGORY_TAG_RE = re.compile(r"\[llm_category=([a-z0-9_]+)\]", re.IGNORECASE)
@@ -1530,6 +1569,26 @@ def run_pulse_tick(
     if effective_knocks_path is None and base_data_dir is not None:
         effective_knocks_path = base_data_dir / "scheduled_knocks.json"
 
+    # Snapshot cumulative denied-tick counters BEFORE this tick (including scheduled reach_out!)
+    # so per-loop reconciliation and tick deltas always account for every evaluated loop.
+    try:
+        _pre_state = load_scheduler_state(pulse_stats_dir)
+    except Exception:
+        _pre_state = {}
+    skips_before: dict[str, int] = {
+        str(k): int(v or 0) for k, v in (_pre_state.get("preflight_skips") or {}).items()
+    }
+    by_loop_before: dict[str, dict[str, int]] = {
+        str(lk): {str(rk): int(rv or 0) for rk, rv in (lv or {}).items()}
+        for lk, lv in (_pre_state.get("preflight_skips_by_loop") or {}).items()
+    }
+    existing_due_before: dict[str, dict[str, Any]] = {
+        str(lk): dict(lv)
+        for lk, lv in (_pre_state.get("due_but_not_fired") or {}).items()
+        if isinstance(lv, dict)
+    }
+    tick_per_loop: dict[str, dict[str, Any]] = {}
+
     scheduled_reachout_handled = False
     reachout_mod_cfg = cfg.modules.get("reach_out")
     if (
@@ -1555,6 +1614,10 @@ def run_pulse_tick(
             )
             if due_knock is not None:
                 scheduled_reachout_handled = True
+                knock_due_ts = float(due_knock.get("scheduled_for_ts") or now_epoch)
+                knock_due_dt = dt.datetime.fromtimestamp(
+                    min(knock_due_ts, now_epoch), tz=dt.timezone.utc
+                )
                 locks_con = open_locks_db(locks_db_path)
                 try:
                     any_busy = any(
@@ -1570,6 +1633,33 @@ def run_pulse_tick(
                     locks_con.close()
 
                 if any_busy:
+                    try:
+                        record_preflight_skip(
+                            "reach_out",
+                            reason="busy_lock",
+                            stats_dir=pulse_stats_dir,
+                            logs_dir=pulse_logs_dir,
+                            now_utc=now_dt,
+                        )
+                        record_due_but_not_fired(
+                            "reach_out",
+                            reason="busy_lock",
+                            due_at_utc=knock_due_dt,
+                            recheck_condition="locks_clear",
+                            stats_dir=pulse_stats_dir,
+                            logs_dir=pulse_logs_dir,
+                            now_utc=now_dt,
+                        )
+                    except Exception:
+                        pass
+                    tick_per_loop["reach_out"] = {
+                        "status": "yielded_busy",
+                        "due": True,
+                        "fired": False,
+                        "exit_reason": "busy_lock",
+                        "has_due_row": True,
+                        "scheduled_knock_path": True,
+                    }
                     results.append(
                         PulseRunResult(
                             module="reach_out",
@@ -1580,6 +1670,33 @@ def run_pulse_tick(
                         )
                     )
                 elif active_lease is not None:
+                    try:
+                        record_preflight_skip(
+                            "reach_out",
+                            reason="cooldown",
+                            stats_dir=pulse_stats_dir,
+                            logs_dir=pulse_logs_dir,
+                            now_utc=now_dt,
+                        )
+                        record_due_but_not_fired(
+                            "reach_out",
+                            reason="cooldown",
+                            due_at_utc=knock_due_dt,
+                            recheck_condition="suppression_lease_expired",
+                            stats_dir=pulse_stats_dir,
+                            logs_dir=pulse_logs_dir,
+                            now_utc=now_dt,
+                        )
+                    except Exception:
+                        pass
+                    tick_per_loop["reach_out"] = {
+                        "status": "suppressed_backoff",
+                        "due": True,
+                        "fired": False,
+                        "exit_reason": "cooldown",
+                        "has_due_row": True,
+                        "scheduled_knock_path": True,
+                    }
                     results.append(
                         PulseRunResult(
                             module="reach_out",
@@ -1617,6 +1734,24 @@ def run_pulse_tick(
                         knocks_path=effective_knocks_path,
                     )
                     if s_res.reason == "deferred_active_conversation":
+                        try:
+                            record_preflight_skip(
+                                "reach_out",
+                                reason="cooldown",
+                                stats_dir=pulse_stats_dir,
+                                logs_dir=pulse_logs_dir,
+                                now_utc=now_dt,
+                            )
+                        except Exception:
+                            pass
+                        tick_per_loop["reach_out"] = {
+                            "status": "deferred_active_conversation",
+                            "due": True,
+                            "fired": False,
+                            "exit_reason": "cooldown",
+                            "has_due_row": False,
+                            "scheduled_knock_path": True,
+                        }
                         results.append(
                             PulseRunResult(
                                 module="reach_out",
@@ -1627,6 +1762,24 @@ def run_pulse_tick(
                             )
                         )
                     elif s_res.reason in ("paused_host_idle", "paused_presence_override"):
+                        try:
+                            record_preflight_skip(
+                                "reach_out",
+                                reason="deliberate_pause",
+                                stats_dir=pulse_stats_dir,
+                                logs_dir=pulse_logs_dir,
+                                now_utc=now_dt,
+                            )
+                        except Exception:
+                            pass
+                        tick_per_loop["reach_out"] = {
+                            "status": s_res.reason,
+                            "due": True,
+                            "fired": False,
+                            "exit_reason": "deliberate_pause",
+                            "has_due_row": False,
+                            "scheduled_knock_path": True,
+                        }
                         results.append(
                             PulseRunResult(
                                 module="reach_out",
@@ -1637,6 +1790,61 @@ def run_pulse_tick(
                             )
                         )
                     elif s_res.reason in ("switched_off", "budget_exhausted", "disabled"):
+                        s_is_dis = s_res.reason == "disabled"
+                        s_is_sw = s_res.reason == "switched_off"
+                        s_exit = (
+                            "deliberate_pause"
+                            if s_is_dis
+                            else ("switched_off" if s_is_sw else "budget")
+                        )
+                        s_battr = (
+                            {
+                                "budget_source": "workload_token_budget",
+                                "workload_id": "reach_out",
+                            }
+                            if s_res.reason == "budget_exhausted"
+                            else None
+                        )
+                        try:
+                            record_preflight_skip(
+                                "reach_out",
+                                reason=s_exit,
+                                budget_attribution=s_battr,
+                                stats_dir=pulse_stats_dir,
+                                logs_dir=pulse_logs_dir,
+                                now_utc=now_dt,
+                            )
+                            if not s_is_dis:
+                                record_due_but_not_fired(
+                                    "reach_out",
+                                    reason=s_exit,
+                                    due_at_utc=knock_due_dt,
+                                    recheck_condition=(
+                                        "switch_file_removed" if s_is_sw else "budget_window_reset"
+                                    ),
+                                    budget_attribution=s_battr,
+                                    stats_dir=pulse_stats_dir,
+                                    logs_dir=pulse_logs_dir,
+                                    now_utc=now_dt,
+                                )
+                        except Exception:
+                            pass
+                        tick_per_loop["reach_out"] = {
+                            "status": s_res.reason,
+                            "due": not s_is_dis,
+                            "fired": False,
+                            "exit_reason": s_exit,
+                            "has_due_row": not s_is_dis,
+                            "scheduled_knock_path": True,
+                            **(
+                                {
+                                    "budget_source": "workload_token_budget",
+                                    "budget_attribution": s_battr,
+                                }
+                                if s_battr is not None
+                                else {}
+                            ),
+                        }
                         results.append(
                             PulseRunResult(
                                 module="reach_out",
@@ -1647,6 +1855,33 @@ def run_pulse_tick(
                             )
                         )
                     elif s_res.reason == "busy":
+                        try:
+                            record_preflight_skip(
+                                "reach_out",
+                                reason="busy_lock",
+                                stats_dir=pulse_stats_dir,
+                                logs_dir=pulse_logs_dir,
+                                now_utc=now_dt,
+                            )
+                            record_due_but_not_fired(
+                                "reach_out",
+                                reason="busy_lock",
+                                due_at_utc=knock_due_dt,
+                                recheck_condition="locks_clear",
+                                stats_dir=pulse_stats_dir,
+                                logs_dir=pulse_logs_dir,
+                                now_utc=now_dt,
+                            )
+                        except Exception:
+                            pass
+                        tick_per_loop["reach_out"] = {
+                            "status": "yielded_busy",
+                            "due": True,
+                            "fired": False,
+                            "exit_reason": "busy_lock",
+                            "has_due_row": True,
+                            "scheduled_knock_path": True,
+                        }
                         results.append(
                             PulseRunResult(
                                 module="reach_out",
@@ -1685,35 +1920,32 @@ def run_pulse_tick(
                             color=pulse_attention_color(acted),
                             summary=summary[:120],
                         )
+                        s_fired = s_res.llm_calls > 0
+                        tick_per_loop["reach_out"] = {
+                            "status": "executed",
+                            "due": True,
+                            "fired": s_fired,
+                            "exit_reason": (
+                                "fired"
+                                if s_fired
+                                else (
+                                    "contract_denied"
+                                    if "refused" in str(s_res.reason or "")
+                                    else "no_eligible_knock_material"
+                                )
+                            ),
+                            "has_due_row": False,
+                            "scheduled_knock_path": True,
+                        }
                         results.append(
                             PulseRunResult(
                                 module="reach_out",
                                 status="executed",
                                 detail=summary,
                                 next_run_ts=new_next_ts,
-                                llm_called=s_res.llm_calls > 0,
+                                llm_called=s_fired,
                             )
                         )
-
-    # Snapshot cumulative preflight counters BEFORE this tick so we can report exact tick deltas
-    # alongside cumulative counts and per-loop due reconciliation.
-    try:
-        _pre_state = load_scheduler_state(pulse_stats_dir)
-    except Exception:
-        _pre_state = {}
-    skips_before: dict[str, int] = {
-        str(k): int(v or 0) for k, v in (_pre_state.get("preflight_skips") or {}).items()
-    }
-    by_loop_before: dict[str, dict[str, int]] = {
-        str(lk): {str(rk): int(rv or 0) for rk, rv in (lv or {}).items()}
-        for lk, lv in (_pre_state.get("preflight_skips_by_loop") or {}).items()
-    }
-    existing_due_before: dict[str, dict[str, Any]] = {
-        str(lk): dict(lv)
-        for lk, lv in (_pre_state.get("due_but_not_fired") or {}).items()
-        if isinstance(lv, dict)
-    }
-    tick_per_loop: dict[str, dict[str, Any]] = {}
 
     for name in target_names:
         if name == "reach_out" and scheduled_reachout_handled:
@@ -1869,12 +2101,16 @@ def run_pulse_tick(
         finally:
             locks_con.close()
 
-        # Explicitly evaluate pending busy/cooldown recheck conditions on scheduler tick!
+        # Explicitly evaluate pending recheck conditions (busy, cooldown, budget, switch)
+        # on scheduler tick using live signals so every MACHINE_EVALUABLE condition is truly evaluated.
         prior_due_row = existing_due_before.get(name)
         recheck_eval_record: dict[str, Any] | None = None
         if isinstance(prior_due_row, dict) and prior_due_row.get("recheck_condition"):
             prior_rc = str(prior_due_row.get("recheck_condition") or "")
             sched_cd_rem: int | None = None
+            live_budget_allowed: bool | None = None
+            live_switch_present: bool | None = None
+            recheck_wl_id = _PULSE_MODULE_TO_WORKLOAD.get(name, name)
             if prior_rc == "scheduler_cooldown_expired":
                 c_obj = get_wake_contract(name)
                 if c_obj is not None:
@@ -1882,11 +2118,38 @@ def run_pulse_tick(
                         c_obj, stats_dir=pulse_stats_dir, now_utc=now_dt
                     )
                     sched_cd_rem = int(sc.get("cooldown_remaining_s", 0))
+            elif prior_rc == "budget_window_reset":
+                prior_bsrc = str(
+                    (prior_due_row.get("budget_attribution") or {}).get("budget_source") or ""
+                )
+                if prior_bsrc == "scheduler_per_window_wake_cap":
+                    c_obj = get_wake_contract(name)
+                    if c_obj is not None:
+                        sc = check_scheduler_budget_and_cooldown(
+                            c_obj, stats_dir=pulse_stats_dir, now_utc=now_dt
+                        )
+                        live_budget_allowed = bool(
+                            sc.get("allowed") or sc.get("skip_reason") != "budget"
+                        )
+                elif recheck_wl_id in WORKLOAD_BUDGETS:
+                    wb_live = check_workload_budget(
+                        recheck_wl_id,
+                        stats_dir=pulse_stats_dir,
+                        switches_dir=pulse_switches_dir,
+                        now_utc=now_dt,
+                    )
+                    live_budget_allowed = bool(wb_live.allowed)
+            elif prior_rc == "switch_file_removed":
+                live_switch_present = bool(
+                    is_workload_switched_off(recheck_wl_id, switches_dir=pulse_switches_dir)
+                )
             recheck_eval_record = evaluate_recheck_condition(
                 prior_rc,
                 locks_clear=(not any_busy),
                 suppression_lease_active=(active_lease is not None),
                 scheduler_cooldown_remaining_s=sched_cd_rem,
+                budget_allowed=live_budget_allowed,
+                switch_present=live_switch_present,
             )
             if recheck_eval_record.get("satisfied") is True:
                 try:
@@ -2228,34 +2491,101 @@ def run_pulse_tick(
         if llm_called:
             _exit_reason = "fired"
             _has_row = False
+            _is_due = True
+        elif status == "disabled":
+            _exit_reason = "deliberate_pause"
+            _has_row = False
+            _is_due = False
+            try:
+                record_preflight_skip(
+                    name,
+                    reason="deliberate_pause",
+                    stats_dir=pulse_stats_dir,
+                    logs_dir=pulse_logs_dir,
+                    now_utc=now_dt,
+                )
+            except Exception:
+                pass
         elif status in _row_block_map:
             _exit_reason = _row_block_map[status]
             _has_row = True
+            _is_due = True
+        elif name == "reach_out" and status == "skipped_empty":
+            _kn_meta_ro = _summarize_pending_scheduled_knocks_metadata(
+                effective_knocks_path, now_utc=now_dt
+            )
+            _exit_reason = (
+                "empty_scheduled_queue"
+                if _kn_meta_ro["pending_count"] == 0 and "scheduled" in detail.lower()
+                else "no_eligible_knock_material"
+            )
+            _has_row = False
+            _is_due = True
+            try:
+                record_preflight_skip(
+                    "reach_out",
+                    reason=_exit_reason,
+                    stats_dir=pulse_stats_dir,
+                    logs_dir=pulse_logs_dir,
+                    now_utc=now_dt,
+                )
+            except Exception:
+                pass
         elif status in _non_row_exit_map:
             _exit_reason = _non_row_exit_map[status]
             _has_row = False
+            _is_due = True
+            if name == "reach_out":
+                try:
+                    record_preflight_skip(
+                        "reach_out",
+                        reason=_exit_reason,
+                        stats_dir=pulse_stats_dir,
+                        logs_dir=pulse_logs_dir,
+                        now_utc=now_dt,
+                    )
+                except Exception:
+                    pass
         elif status == "executed" and "cooldown" in detail.lower():
             _exit_reason = "cooldown"
             _has_row = True
+            _is_due = True
+        elif name == "reach_out" and status == "executed":
+            _exit_reason = (
+                "contract_denied"
+                if ("refused" in detail.lower() or "denied" in detail.lower())
+                else "no_eligible_knock_material"
+            )
+            _has_row = False
+            _is_due = True
         elif status == "error":
             _exit_reason = "error"
             _has_row = False
+            _is_due = True
         else:
             _exit_reason = status
             _has_row = False
+            _is_due = True
         tick_per_loop[name] = {
             "status": status,
-            "due": True,
+            "due": _is_due,
             "fired": bool(llm_called),
             "exit_reason": _exit_reason,
             "has_due_row": _has_row,
             **({"recheck_evaluation": recheck_eval_record} if recheck_eval_record else {}),
         }
 
-    # Stage 3 preflight summary log: per-loop split, tick deltas, cumulative counts explicitly
-    # labelled cumulative, budget sources per loop, and exact due reconciliation (metadata-only).
+    # Stage 3 preflight summary log: per-loop split, denied-tick deltas & cumulative counts
+    # clearly labelled as `denied_ticks`, budget sources per loop, metadata-only scheduled-knock
+    # overdue counts, and exact due reconciliation (zero payloads/secrets/knock prose).
     try:
         wk_snap = list_wake_receipts(stats_dir=pulse_stats_dir, limit=1, now_utc=now_dt)
+        knocks_meta = _summarize_pending_scheduled_knocks_metadata(
+            effective_knocks_path, now_utc=now_dt
+        )
+        if "reach_out" in tick_per_loop:
+            tick_per_loop["reach_out"]["scheduled_knocks_metadata"] = knocks_meta
+
         due_row_loops = {
             str(r.get("loop_id") or "")
             for r in (wk_snap.get("due_but_not_fired") or [])
@@ -2283,18 +2613,21 @@ def run_pulse_tick(
             if m not in fired_modules and bool((tick_per_loop.get(m) or {}).get("has_due_row"))
         ]
         due_non_row_exits_by_loop = {
-            m: str((tick_per_loop.get(m) or {}).get("exit_reason") or "empty")
+            m: str(
+                (tick_per_loop.get(m) or {}).get("exit_reason")
+                or ("no_eligible_knock_material" if m == "reach_out" else "empty")
+            )
             for m in due_modules
             if m not in fired_modules and m not in due_blocked_with_row
         }
 
-        skips_after = dict(wk_snap.get("preflight_skips_cumulative") or {})
+        skips_after = dict(wk_snap.get("denied_ticks_cumulative") or {})
         skips_delta = {
             k: max(0, int(v or 0) - int(skips_before.get(k, 0)))
             for k, v in skips_after.items()
             if int(v or 0) - int(skips_before.get(k, 0)) > 0
         }
-        by_loop_after = dict(wk_snap.get("preflight_skips_by_loop_cumulative") or {})
+        by_loop_after = dict(wk_snap.get("denied_ticks_by_loop_cumulative") or {})
         by_loop_delta: dict[str, dict[str, int]] = {}
         for lk, lv in by_loop_after.items():
             prev_l = by_loop_before.get(lk, {})
@@ -2310,36 +2643,45 @@ def run_pulse_tick(
         reconciles = len(due_modules) == (
             len(fired_modules) + len(due_blocked_with_row) + len(due_non_row_exits_by_loop)
         )
+        preflight_detail: dict[str, Any] = {
+            "counting_unit": "denied_ticks",
+            "due_modules": due_modules,
+            "fired_modules": fired_modules,
+            "fired_rate": fired_rate,
+            "due_but_not_fired_count": wk_snap["due_but_not_fired_count"],
+            "overdue_count": wk_snap["overdue_count"],
+            "pending_wake_count": wk_snap["pending_count"],
+            "per_loop": tick_per_loop,
+            "reconciliation": {
+                "evaluated_count": len(results),
+                "due_count": len(due_modules),
+                "fired_count": len(fired_modules),
+                "due_blocked_with_row_count": len(due_blocked_with_row),
+                "due_non_row_exit_count": len(due_non_row_exits_by_loop),
+                "due_non_row_exits_by_loop": due_non_row_exits_by_loop,
+                "reconciles": reconciles,
+            },
+            "denied_ticks_delta": skips_delta,
+            "denied_ticks_by_loop_delta": by_loop_delta,
+            "denied_ticks_cumulative": skips_after,
+            "denied_ticks_by_loop_cumulative": by_loop_after,
+            "preflight_skips_delta": skips_delta,
+            "preflight_skips_by_loop_delta": by_loop_delta,
+            "preflight_skips_cumulative": skips_after,
+            "preflight_skips_by_loop_cumulative": by_loop_after,
+        }
+        if "reach_out" in tick_per_loop or knocks_meta["pending_count"] > 0:
+            preflight_detail["scheduled_knocks_metadata"] = knocks_meta
+
         log_companion_event(
             category="pulse_preflight",
             level="info",
             message=(
-                f"Pulse preflight: due={len(due_modules)} fired={len(fired_modules)} "
+                f"Pulse preflight (denied_ticks): due={len(due_modules)} fired={len(fired_modules)} "
                 f"due_not_fired={wk_snap['due_but_not_fired_count']} "
                 f"overdue={wk_snap['overdue_count']} non_row_exits={len(due_non_row_exits_by_loop)}"
             ),
-            detail={
-                "due_modules": due_modules,
-                "fired_modules": fired_modules,
-                "fired_rate": fired_rate,
-                "due_but_not_fired_count": wk_snap["due_but_not_fired_count"],
-                "overdue_count": wk_snap["overdue_count"],
-                "pending_wake_count": wk_snap["pending_count"],
-                "per_loop": tick_per_loop,
-                "reconciliation": {
-                    "evaluated_count": len(results),
-                    "due_count": len(due_modules),
-                    "fired_count": len(fired_modules),
-                    "due_blocked_with_row_count": len(due_blocked_with_row),
-                    "due_non_row_exit_count": len(due_non_row_exits_by_loop),
-                    "due_non_row_exits_by_loop": due_non_row_exits_by_loop,
-                    "reconciles": reconciles,
-                },
-                "preflight_skips_delta": skips_delta,
-                "preflight_skips_by_loop_delta": by_loop_delta,
-                "preflight_skips_cumulative": skips_after,
-                "preflight_skips_by_loop_cumulative": by_loop_after,
-            },
+            detail=preflight_detail,
             logs_dir=pulse_logs_dir,
             now_utc=now_dt,
         )
