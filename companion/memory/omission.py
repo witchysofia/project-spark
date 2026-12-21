@@ -27,6 +27,7 @@ ALLOWED_OMISSION_SURFACES: frozenset[str] = frozenset(
         "discord_wake",
         "associative_search",
         "self_reflection",
+        "door_recall",
     }
 )
 
@@ -52,6 +53,12 @@ ALLOWED_BOUND_KEYS: frozenset[str] = frozenset(
         "omitted_dreams",
         "omitted_turns",
         "channels_clipped",
+        "door_id",
+        "withheld_not_allowlisted",
+        "withheld_other_owner",
+        "withheld_door_closed",
+        "withheld_confidential",
+        "capped_by_door_limit",
     }
 )
 
