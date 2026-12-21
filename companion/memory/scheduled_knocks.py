@@ -60,9 +60,15 @@ _DURATION_TOKEN_RE = re.compile(r"(\d+)\s*([dhms])", re.IGNORECASE)
 _UNIT_SECONDS: dict[str, int] = {"d": 86400, "h": 3600, "m": 60, "s": 1}
 
 
-def resolve_scheduled_knocks_path(knocks_path: str | Path | None = None) -> Path:
+def resolve_scheduled_knocks_path(
+    knocks_path: str | Path | None = None,
+    *,
+    base_data_dir: str | Path | None = None,
+) -> Path:
     if knocks_path is not None:
         return Path(knocks_path)
+    if base_data_dir is not None:
+        return Path(base_data_dir) / SCHEDULED_KNOCKS_FILENAME
     return get_data_dir() / SCHEDULED_KNOCKS_FILENAME
 
 

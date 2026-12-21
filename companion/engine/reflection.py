@@ -3714,10 +3714,11 @@ def run_self_reflection(
             if logs_dir is not None
             else (base_data_dir / "logs" if base_data_dir is not None else None)
         )
-        effective_knocks_path = (
-            Path(scheduled_knocks_path)
-            if scheduled_knocks_path is not None
-            else (base_data_dir / "scheduled_knocks.json" if base_data_dir is not None else None)
+        from companion.memory.scheduled_knocks import resolve_scheduled_knocks_path
+
+        effective_knocks_path = resolve_scheduled_knocks_path(
+            scheduled_knocks_path,
+            base_data_dir=base_data_dir,
         )
         if effective_knocks_path is not None:
             try:

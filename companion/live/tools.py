@@ -27,6 +27,7 @@ from companion.engine.turn_loop import (
 from companion.live.prompt import sanitize_gemini_live_schema
 from companion.llm.client import LLMClient, ToolCall
 from companion.memory.associative import recall_associative_memories
+from companion.memory.scheduled_knocks import resolve_scheduled_knocks_path
 from companion.security.untrusted import (
     SecurityConfig,
     TurnTaintState,
@@ -170,7 +171,7 @@ def build_live_toolset(
         supports_video=False,
         stats_dir=base_data / "stats",
         switches_dir=base_data / "switches",
-        scheduled_knocks_path=base_data / "scheduled_knocks.json",
+        scheduled_knocks_path=resolve_scheduled_knocks_path(base_data_dir=base_data),
         vectors_db_path=base_data / "db" / "memory_vectors.sqlite",
         mailbox_dir=base_data / "mailbox",
         dreams_dir=base_data / "dreams",

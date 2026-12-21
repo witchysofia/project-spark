@@ -4112,9 +4112,12 @@ def run_turn(
     if effective_dreams_dir is None and base_data_dir is not None:
         effective_dreams_dir = base_data_dir / "dreams"
 
-    effective_scheduled_knocks_path: str | Path | None = scheduled_knocks_path
-    if effective_scheduled_knocks_path is None and base_data_dir is not None:
-        effective_scheduled_knocks_path = base_data_dir / "scheduled_knocks.json"
+    from companion.memory.scheduled_knocks import resolve_scheduled_knocks_path
+
+    effective_scheduled_knocks_path: Path = resolve_scheduled_knocks_path(
+        scheduled_knocks_path,
+        base_data_dir=base_data_dir,
+    )
 
     effective_backups_dir: str | Path | None = backups_dir
     if effective_backups_dir is None and base_data_dir is not None:

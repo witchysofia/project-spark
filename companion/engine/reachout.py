@@ -1195,10 +1195,11 @@ def run_reachout_knock(
         if switches_dir is not None
         else (base_data_dir / "switches" if base_data_dir is not None else None)
     )
-    effective_knocks_path = (
-        Path(knocks_path)
-        if knocks_path is not None
-        else (base_data_dir / "scheduled_knocks.json" if base_data_dir is not None else None)
+    from companion.memory.scheduled_knocks import resolve_scheduled_knocks_path
+
+    effective_knocks_path = resolve_scheduled_knocks_path(
+        knocks_path,
+        base_data_dir=base_data_dir,
     )
     sched_knock_id = str((scheduled_knock or {}).get("knock_id") or "")
 

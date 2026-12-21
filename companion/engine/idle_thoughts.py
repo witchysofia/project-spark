@@ -765,10 +765,11 @@ def run_idle_thoughts(
         if intent_path is not None
         else (base_data_dir / IDLE_MODE_INTENT_FILENAME if base_data_dir is not None else None)
     )
-    effective_knocks_path = (
-        Path(scheduled_knocks_path)
-        if scheduled_knocks_path is not None
-        else (base_data_dir / "scheduled_knocks.json" if base_data_dir is not None else None)
+    from companion.memory.scheduled_knocks import resolve_scheduled_knocks_path
+
+    effective_knocks_path = resolve_scheduled_knocks_path(
+        scheduled_knocks_path,
+        base_data_dir=base_data_dir,
     )
     effective_vectors_db = (
         Path(vectors_db_path)
