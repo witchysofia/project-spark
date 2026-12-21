@@ -2402,6 +2402,38 @@ def draft_diff_modal_view(request: HttpRequest, draft_id: str) -> HttpResponse:
     )
 
 
+def _web_approver_context(
+    request: HttpRequest,
+    *,
+    ref_type: str = "",
+    ref_id: str = "",
+    unattributed_reason: str = "",
+) -> dict[str, Any]:
+    """Extract server-verified Django user identity for web approval receipts (no silent 'host' default)."""
+    from companion.guards.approval_receipts import build_source_ref
+
+    user = getattr(request, "user", None)
+    uname = str(getattr(user, "username", "") or "").strip()
+    is_auth = bool(getattr(user, "is_authenticated", False))
+    if not is_auth or not uname:
+        raise PermissionError(
+            "unauthenticated_web_approver: web approval requires an authenticated Django username"
+        )
+    src_ref = (
+        build_source_ref(ref_type=ref_type, ref_id=ref_id)
+        if (ref_type and str(ref_id or "").strip())
+        else build_source_ref(
+            unattributed_reason=unattributed_reason or "web_host_action_without_source_ref"
+        )
+    )
+    return {
+        "approver_username": uname,
+        "approver_channel": "web_host",
+        "approver_verified_by": "django_session_auth",
+        "source_ref": src_ref,
+    }
+
+
 @login_required
 @require_primary_user
 @require_POST
@@ -2410,7 +2442,12 @@ def approve_draft_view(request: HttpRequest, draft_id: str) -> HttpResponse:
     error = ""
     review_note = (request.POST.get("review_note") or "").strip()
     try:
-        res = promote_draft(draft_id, review_note=review_note)
+        approver_ctx = _web_approver_context(
+            request,
+            ref_type="draft_id",
+            ref_id=draft_id,
+        )
+        res = promote_draft(draft_id, review_note=review_note, **approver_ctx)
         backup_note = " (original backed up)" if res.get("backup_path") else ""
         notice = (
             f"Draft {draft_id} -> {res.get('status', 'promoted')} "
@@ -2522,7 +2559,18 @@ def revert_change_view(request: HttpRequest, change_id: str) -> HttpResponse:
     error = ""
     reason = (request.POST.get("reason") or "").strip()
     try:
-        rec = revert_change_to_backup(change_id, reason=reason)
+        approver_ctx = _web_approver_context(
+            request,
+            ref_type="change_id",
+            ref_id=change_id,
+        )
+        rec = revert_change_to_backup(
+            change_id,
+            reason=reason,
+            approver_username=approver_ctx["approver_username"],
+            approver_channel=approver_ctx["approver_channel"],
+            approver_verified_by=approver_ctx["approver_verified_by"],
+        )
         notice = (
             f"Change {rec['change_id']} reverted from backup ({rec['target_path']}); "
             f"reason queued for {load_companion_config().effective_name}'s next reflection."
@@ -2845,7 +2893,12 @@ def apply_shelf_proposal_view(request: HttpRequest, proposal_id: str) -> HttpRes
     error = ""
     use_counter = str(request.POST.get("use_counter") or "").strip().lower() in ("1", "true", "yes")
     try:
-        res = apply_shelf_proposal(proposal_id, use_counter=use_counter)
+        approver_ctx = _web_approver_context(
+            request,
+            ref_type="proposal_id",
+            ref_id=proposal_id,
+        )
+        res = apply_shelf_proposal(proposal_id, use_counter=use_counter, **approver_ctx)
         backup_note = " (previous version backed up in data/backups/shelf/)" if res.get("backup_path") else ""
         notice = f"Applied proposal {proposal_id} to {res['target_path']}{backup_note}."
     except (FileNotFoundError, PermissionError, ValueError) as exc:

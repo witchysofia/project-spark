@@ -962,8 +962,8 @@ def approve_people_proposal(
     changes_dir: str | Path | None = None,
     stats_dir: str | Path | None = None,
     approvals_dir: str | Path | None = None,
-    approver_channel: str = "web_host",
-    approver_verified_by: str = "server_session",
+    approver_channel: str | None = None,
+    approver_verified_by: str | None = None,
     source_ref: dict[str, Any] | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
@@ -1054,12 +1054,22 @@ def approve_people_proposal(
         effective_flags={"hallway_indexed": False, "proposal_kind": kind},
         now_utc=now_dt,
     )
+    eff_approver_chan = str(approver_channel or "cli_host").strip()
+    eff_approver_user = str(actor or "").strip()
+    if not eff_approver_user:
+        if eff_approver_chan == "web_host":
+            raise PermissionError("web_host approval requires an explicit server-verified actor username")
+        eff_approver_user = "unspecified_direct_caller"
+    eff_verified_by = str(
+        approver_verified_by
+        or ("django_session_auth" if eff_approver_chan == "web_host" else "direct_python_call")
+    ).strip()
     pending_receipt = begin_approval_receipt(
         op_key=f"people_proposal:approve:{proposal_id}",
         writer_module="companion.memory.people_lookup",
-        approver_username=str(actor or "host").strip(),
-        approver_channel=approver_channel,
-        approver_verified_by=approver_verified_by,
+        approver_username=eff_approver_user,
+        approver_channel=eff_approver_chan,
+        approver_verified_by=eff_verified_by,
         resolved_effective_scope=resolved_scope,
         payload_sha256=digest_payload(final_text),
         source_ref=eff_source_ref,
@@ -1435,9 +1445,13 @@ def make_audit_people_proposal_tool_handler(
         pid = str(args.get("proposal_id") or "").strip()
         dec = str(args.get("decision") or "").strip().lower()
         rsn = str(args.get("reason") or "").strip()
-        actor = speaker.username or "host"
+        actor = str(speaker.username or "").strip()
+        if not actor:
+            return {"ok": False, "error_code": "missing_actor", "error": "Authenticated speaker username required."}
         ts_now = now_fn() if now_fn is not None else None
         if dec == "approve":
+            from companion.guards.approval_receipts import build_source_ref
+
             return approve_people_proposal(
                 pid,
                 actor=actor,
@@ -1450,6 +1464,9 @@ def make_audit_people_proposal_tool_handler(
                 backups_dir=backups_dir,
                 changes_dir=changes_dir,
                 stats_dir=stats_dir,
+                approver_channel="resident_home",
+                approver_verified_by="primary_speaker_session",
+                source_ref=build_source_ref(ref_type="proposal_id", ref_id=pid) if pid else build_source_ref(unattributed_reason="people_audit_tool_without_proposal_id"),
                 now_utc=ts_now,
             )
         if dec == "reject":

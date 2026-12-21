@@ -310,9 +310,25 @@ def approve_porch_summary_proposal(
     proposal_id: str,
     *,
     actor: str = "sofia",
+    approver_channel: str = "cli_host",
+    approver_verified_by: str = "local_cli",
+    source_ref: dict[str, Any] | None = None,
     discord_dir: str | Path | None = None,
+    approvals_dir: str | Path | None = None,
     metadata_log: DoorwayMetadataLog | None = None,
 ) -> dict[str, Any]:
+    from companion.guards.approval_receipts import (
+        abort_approval_receipt,
+        begin_approval_receipt,
+        build_resolved_effective_scope,
+        build_source_ref,
+        commit_approval_receipt,
+        digest_payload,
+        infer_sibling_approvals_dir,
+        render_resident_approval_receipt,
+    )
+    from companion.guards.write_verifier import snapshot_file_sha256_readonly
+
     cid = _validate_channel_id(channel_id)
     pid = _validate_proposal_id(proposal_id)
     base = resolve_discord_data_dir(discord_dir).resolve()
@@ -322,18 +338,80 @@ def approve_porch_summary_proposal(
     data = json.loads(prop_path.read_text(encoding="utf-8"))
     if data.get("status") != "pending":
         raise ValueError(f"proposal {pid} is already {data.get('status')!r}")
-    summary = write_approved_porch_summary(
-        cid,
-        str(data.get("proposed_content") or ""),
-        actor=actor,
-        note=f"approved proposal {pid}",
-        discord_dir=base,
-        metadata_log=metadata_log,
+
+    eff_approvals = (
+        Path(approvals_dir)
+        if approvals_dir is not None
+        else infer_sibling_approvals_dir(base)
     )
+    eff_actor = str(actor or "").strip()
+    if not eff_actor:
+        if approver_channel == "web_host":
+            raise PermissionError("web_host approval requires an explicit server-verified actor username")
+        eff_actor = "unspecified_direct_caller"
+    proposed_text = str(data.get("proposed_content") or "")
+    summary_md_path, _summary_meta_path = _summary_paths(cid, base)
+    before_sha = snapshot_file_sha256_readonly(summary_md_path) or ""
+    eff_source_ref = (
+        source_ref
+        if isinstance(source_ref, dict)
+        else build_source_ref(ref_type="proposal_id", ref_id=pid)
+    )
+    resolved_scope = build_resolved_effective_scope(
+        surface="discord_porch_summary",
+        target_path=f"data/discord/porch-summary-{cid}.md",
+        operation="approve_porch_summary_proposal",
+        effective_channels=[cid],
+        effective_flags={"base_version": int(data.get("base_version") or 0)},
+    )
+    pending_receipt = begin_approval_receipt(
+        op_key=f"porch_summary:approve:{cid}:{pid}",
+        writer_module="companion.discord.porch_summary",
+        approver_username=eff_actor,
+        approver_channel=approver_channel,
+        approver_verified_by=approver_verified_by,
+        resolved_effective_scope=resolved_scope,
+        payload_sha256=digest_payload(proposed_text),
+        source_ref=eff_source_ref,
+        record_refs={"proposal_id": pid},
+        before_sha256=before_sha,
+        revocable=True,
+        revocable_by="write_approved_porch_summary",
+        approvals_dir=eff_approvals,
+    )
+    receipt_id = str(pending_receipt["receipt_id"])
+    try:
+        summary = write_approved_porch_summary(
+            cid,
+            proposed_text,
+            actor=eff_actor,
+            note=f"approved proposal {pid}",
+            discord_dir=base,
+            metadata_log=metadata_log,
+        )
+        committed_receipt = commit_approval_receipt(
+            receipt_id,
+            target_file_path=summary_md_path,
+            proposal_id=pid,
+            revision=summary.version,
+            approvals_dir=eff_approvals,
+        )
+    except Exception as exc:
+        try:
+            abort_approval_receipt(
+                receipt_id,
+                abort_reason=type(exc).__name__,
+                approvals_dir=eff_approvals,
+            )
+        except Exception:
+            pass
+        raise
+
     data["status"] = "approved"
     data["resolved_at_utc"] = _now_iso()
-    data["resolved_by"] = str(actor or "sofia").strip()[:64]
+    data["resolved_by"] = eff_actor[:64]
     data["applied_version"] = summary.version
+    data["approval_receipt_id"] = committed_receipt["receipt_id"]
     _atomic_write_json(prop_path, data)
     return {
         "ok": True,
@@ -342,6 +420,8 @@ def approve_porch_summary_proposal(
         "status": "approved",
         "version": summary.version,
         "sha256_prefix": summary.sha256_prefix,
+        "approval_receipt_id": committed_receipt["receipt_id"],
+        "approval_receipt": render_resident_approval_receipt(committed_receipt),
     }
 
 

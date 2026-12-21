@@ -1817,9 +1817,9 @@ def promote_draft(
     review_note: str = "",
     entity_slug: str | None = None,
     policy_path: str | Path | None = None,
-    approver_username: str = "host",
-    approver_channel: str = "web_host",
-    approver_verified_by: str = "server_session",
+    approver_username: str | None = None,
+    approver_channel: str | None = None,
+    approver_verified_by: str | None = None,
     source_ref: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Promote a pending draft atomically through `ops.sqlite`, backing up the original."""
@@ -1911,12 +1911,22 @@ def promote_draft(
                 entity_slug=str(entity_slug or ""),
                 effective_flags={"target_kind": target_kind},
             )
+            eff_approver_chan = str(approver_channel or "cli_host").strip()
+            eff_approver_user = str(approver_username or "").strip()
+            if not eff_approver_user:
+                if eff_approver_chan == "web_host":
+                    raise PermissionError("web_host approval requires an explicit server-verified approver_username")
+                eff_approver_user = "unspecified_direct_caller"
+            eff_verified_by = str(
+                approver_verified_by
+                or ("django_session_auth" if eff_approver_chan == "web_host" else "direct_python_call")
+            ).strip()
             pending_receipt = begin_approval_receipt(
                 op_key=f"draft:promote:{draft_id}",
                 writer_module="companion.memory.promotion",
-                approver_username=approver_username,
-                approver_channel=approver_channel,
-                approver_verified_by=approver_verified_by,
+                approver_username=eff_approver_user,
+                approver_channel=eff_approver_chan,
+                approver_verified_by=eff_verified_by,
                 resolved_effective_scope=resolved_scope,
                 payload_sha256=digest_payload(payload),
                 source_ref=eff_source_ref,
