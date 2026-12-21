@@ -33,6 +33,7 @@ from companion.guards.write_verifier import snapshot_file_sha256_readonly
 from companion.memory.continuity_map import (
     COMPACTION_TELEMETRY_FILENAME,
     CONTINUITY_MAPS_SUBDIR,
+    DEFAULT_MAX_UNACKED_DELIVERIES,
     acknowledge_eviction_receipt,
     append_continuity_correction,
     assert_compaction_source_allowed,
@@ -40,16 +41,22 @@ from companion.memory.continuity_map import (
     build_continuity_map,
     build_pointer_row,
     build_verified_quote_row,
+    clear_last_compaction_telemetry_error,
+    get_last_compaction_telemetry_error,
     list_eviction_receipts,
     read_continuity_corrections,
     read_eviction_receipt,
     record_compaction_telemetry,
     record_eviction_delivery,
     record_eviction_receipt,
+    render_continuity_map_generated_notes,
     render_eviction_map_line,
     resolve_eviction_receipt_with_corrections,
     revert_continuity_correction,
     sanitize_compaction_inputs,
+    should_deliver_eviction_receipt,
+    verify_continuity_map_quotes,
+    verify_quote_row_against_store,
 )
 
 
@@ -115,12 +122,18 @@ def test_pointer_only_default_rows_and_generated_prose_outside_provenance() -> N
         now_utc=t0,
     )
     assert cmap["map_role"] == "pointer_layer_over_intact_record"
-    assert cmap["counts"] == {"total_rows": 2, "pointer_rows": 2, "verified_quote_rows": 0}
+    assert cmap["counts"] == {
+        "total_rows": 2,
+        "pointer_rows": 2,
+        "verified_quote_rows": 0,
+        "rechecked_quote_rows": 0,
+    }
     assert cmap["provenance"]["contains_generated_prose"] is False
     assert "Brief optional map orientation note." not in json.dumps(cmap["provenance"])
     assert cmap["generated_notes"] == {
         "generated": True,
         "outside_provenance": True,
+        "egress_checked": True,
         "text": "Brief optional map orientation note.",
     }
 
@@ -541,6 +554,164 @@ def test_privacy_code_path_exclusion_blocks_all_forbidden_stores_and_imports() -
 # ---------------------------------------------------------------------------
 # 7. `_CANONICAL_HAS_DUE_ROW` Coverage & Merge-Neutrality (`active_tools == 54`)
 # ---------------------------------------------------------------------------
+
+
+def test_stage4_followup_unattributed_quote_recheck_egress_telemetry_fail_sha_revert_and_delivery_cap(
+    tmp_path: Path,
+) -> None:
+    turns_db = tmp_path / "turns.sqlite"
+    stats_dir = tmp_path / "stats"
+    logs_dir = tmp_path / "logs"
+    t0 = dt.datetime(2026, 12, 21, 20, 0, 0, tzinfo=dt.timezone.utc)
+    rows = _seed_session_turns(
+        turns_db,
+        session_id="sess_s4_fu",
+        base_utc=t0,
+        specs=[("user", "I commit to keeping Stage 4 merge-neutral.")],
+    )
+
+    # 1. Eviction reason explicit `unattributed` when stepped & fit counts are absent (never guesses!).
+    rec_unattr = record_eviction_receipt(
+        session_id="sess_s4_fu",
+        dropped_rows=rows,
+        stepped_evicted_count=0,
+        dropped_by_fit=0,
+        live_tool_names=["read_session_turns"],
+        turns_db_path=turns_db,
+        stats_dir=stats_dir,
+        now_utc=t0,
+    )
+    assert rec_unattr["eviction_reason"] == "unattributed"
+
+    # 2. Quote row rechecked against stored turns.sqlite at map build & read; tampering fails loudly!
+    qrow = build_verified_quote_row(
+        commitment_kind="commitment",
+        turn_id=rows[0]["turn_id"],
+        quote_text="keeping Stage 4 merge-neutral",
+        turns_db_path=turns_db,
+    )
+    cmap_ok = build_continuity_map(
+        session_id="sess_s4_fu",
+        rows=[qrow],
+        generated_prose="Clean orientation note.",
+        turns_db_path=turns_db,
+        now_utc=t0,
+    )
+    assert cmap_ok["quote_recheck_at_build"] == "verified_against_store"
+    assert cmap_ok["counts"]["rechecked_quote_rows"] == 1
+    assert verify_continuity_map_quotes(cmap_ok, turns_db_path=turns_db)["quotes_verified"] == 1
+    assert 'outside_provenance="true"' in render_continuity_map_generated_notes(cmap_ok)
+
+    # Tamper stored turn content -> build & read recheck MUST refuse!
+    con = open_turns_db(turns_db)
+    try:
+        con.execute(
+            "UPDATE turns SET content = ? WHERE turn_id = ?",
+            ("Completely altered stored turn text.", rows[0]["turn_id"]),
+        )
+        con.commit()
+    finally:
+        con.close()
+    with pytest.raises(ValueError, match="quote_recheck_failed"):
+        verify_quote_row_against_store(qrow, turns_db_path=turns_db)
+    with pytest.raises(ValueError, match="quote_recheck_failed"):
+        build_continuity_map(session_id="sess_s4_fu", rows=[qrow], turns_db_path=turns_db)
+    with pytest.raises(ValueError, match="quote_recheck_failed"):
+        verify_continuity_map_quotes(cmap_ok, turns_db_path=turns_db)
+
+    # 3. `generated_notes` egress-checked before build/render (blocks forbidden store & secret!).
+    with pytest.raises(PermissionError, match="compaction_egress_forbidden_store_refused"):
+        build_continuity_map(
+            session_id="sess_s4_fu",
+            rows=[],
+            generated_prose="See data/diary/2026-12-21.b64 for private entry.",
+        )
+    with pytest.raises(PermissionError, match="compaction_egress_secret_refused"):
+        render_continuity_map_generated_notes(
+            {"generated_notes": {"generated": True, "text": "Key is sk-or-v1-leakedtoken123"}}
+        )
+
+    # 4. Compaction telemetry append failure is visible typed state + error log (NOT swallowed!).
+    clear_last_compaction_telemetry_error()
+    bad_stats_dir = tmp_path / "stats_file_blocker"
+    bad_stats_dir.write_text("not a directory", encoding="utf-8")
+    t_fail = record_compaction_telemetry(
+        status="compaction:none",
+        session_id="sess_s4_fu",
+        turn_id="turn_tfail",
+        stats_dir=bad_stats_dir,
+        logs_dir=logs_dir,
+        now_utc=t0,
+    )
+    assert t_fail["telemetry_written"] is False
+    assert t_fail["telemetry_error_code"].startswith("telemetry_append_failed:")
+    last_err = get_last_compaction_telemetry_error()
+    assert last_err is not None
+    assert last_err["turn_id"] == "turn_tfail"
+    assert (logs_dir / "companion.jsonl").is_file()
+    assert "telemetry_append_failed" in (logs_dir / "companion.jsonl").read_text(encoding="utf-8")
+
+    # 5. Revert compares current target SHA-256 to stored `target_receipt_sha256` and refuses mismatch!
+    corr = append_continuity_correction(
+        target_receipt_id=rec_unattr["receipt_id"],
+        correction_kind="contest",
+        actor_role="resident",
+        record_owner="resident",
+        stats_dir=stats_dir,
+        now_utc=t0 + dt.timedelta(minutes=1),
+    )
+    target_file = stats_dir / CONTINUITY_MAPS_SUBDIR / f"{rec_unattr['receipt_id']}.json"
+    tampered_obj = json.loads(target_file.read_text(encoding="utf-8"))
+    tampered_obj["dropped_turns"] = 999  # mutate target on disk after correction recorded!
+    target_file.write_text(json.dumps(tampered_obj, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="revert_target_sha256_mismatch"):
+        revert_continuity_correction(
+            corr["correction_id"],
+            actor_role="resident",
+            stats_dir=stats_dir,
+        )
+
+    # 6. Acknowledgment & bounded delivery cap: unacknowledged eviction stops after cap (3)
+    # and stops immediately upon explicit acknowledge; contested reaches render!
+    rec_cap = record_eviction_receipt(
+        session_id="sess_cap",
+        dropped_rows=[{"turn_id": "t_cap_1", "role": "user", "created_at_utc": "2026-12-21T19:00:00Z"}],
+        stepped_evicted_count=1,
+        live_tool_names=["read_session_turns"],
+        stats_dir=stats_dir,
+        now_utc=t0,
+    )
+    append_continuity_correction(
+        target_receipt_id=rec_cap["receipt_id"],
+        correction_kind="contest",
+        actor_role="resident",
+        record_owner="resident",
+        stats_dir=stats_dir,
+        now_utc=t0,
+    )
+    resolved_cap = resolve_eviction_receipt_with_corrections(rec_cap["receipt_id"], stats_dir=stats_dir)
+    assert resolved_cap is not None
+    assert 'contested="true"' in render_eviction_map_line(resolved_cap)
+
+    for i in range(DEFAULT_MAX_UNACKED_DELIVERIES):
+        cur = read_eviction_receipt(rec_cap["receipt_id"], stats_dir=stats_dir)
+        assert should_deliver_eviction_receipt(cur)[0] is True
+        record_eviction_delivery(rec_cap["receipt_id"], turn_id=f"turn_d_{i}", stats_dir=stats_dir)
+    cur_after_cap = read_eviction_receipt(rec_cap["receipt_id"], stats_dir=stats_dir)
+    assert should_deliver_eviction_receipt(cur_after_cap) == (False, "delivery_cap_reached")
+
+    rec_ack = record_eviction_receipt(
+        session_id="sess_ack",
+        dropped_rows=[{"turn_id": "t_ack_1", "role": "user", "created_at_utc": "2026-12-21T19:00:00Z"}],
+        stepped_evicted_count=1,
+        stats_dir=stats_dir,
+        now_utc=t0,
+    )
+    acknowledge_eviction_receipt(rec_ack["receipt_id"], stats_dir=stats_dir, now_utc=t0)
+    assert should_deliver_eviction_receipt(read_eviction_receipt(rec_ack["receipt_id"], stats_dir=stats_dir)) == (
+        False,
+        "acknowledged",
+    )
 
 
 def test_canonical_has_due_row_full_coverage_and_active_tools_remains_54() -> None:
