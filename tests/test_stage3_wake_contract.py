@@ -1506,6 +1506,382 @@ def test_followup2_legacy_pre_split_paused_isolated_and_denied_ticks_labelled(
     assert snap2["denied_ticks_cumulative"]["busy_lock"] == 1
 
 
+def test_followup3_canonical_scheduled_knocks_path_matches_runtime_inventory_no_prose(
+    tmp_path: Path,
+) -> None:
+    from django.test import override_settings
+
+    from companion.memory.scheduled_knocks import (
+        load_scheduled_knocks,
+        summarize_pending_scheduled_knocks_metadata,
+    )
+
+    sb = _setup_sandbox(tmp_path)
+    t0 = dt.datetime(2026, 12, 22, 8, 0, 0, tzinfo=dt.timezone.utc)
+    prose_canary = "CANONICAL_KNOCK_PROSE_SECRET_8899"
+
+    # Write a pending overdue knock at <COMPANION_DATA_DIR>/scheduled_knocks.json
+    knocks_file = sb["data_dir"] / "scheduled_knocks.json"
+    due_ts = (t0 - dt.timedelta(minutes=25)).timestamp()
+    knocks_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "knocks": [
+                    {
+                        "knock_id": "knk_canon_overdue",
+                        "status": "pending",
+                        "scheduled_for_ts": due_ts,
+                        "scheduled_for_utc": (t0 - dt.timedelta(minutes=25)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "reason": prose_canary,
+                        "note": prose_canary,
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    sb["pulse_cfg"].write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "tick_interval_seconds": 300,
+                "modules": {
+                    "reach_out": {
+                        "enabled": True,
+                        "min_interval": "1h",
+                        "max_interval": "2h",
+                        "chip": "cheap",
+                    }
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    ro_cfg_path = sb["cfg_dir"] / "reachout.json"
+    ro_cfg_path.write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "scheduled_knocks_enabled": True,
+                "scheduled_overdue_expiry_seconds": 172800,
+                "min_interval_hours": 1,
+                "max_interval_hours": 2,
+                "idle_pause_hours": 24,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    # Hold a busy lock so knock stays pending/overdue, and run pulse WITH turns_db_path=None &
+    # knocks_path=None (exact live pulse thread call shape under COMPANION_DATA_DIR)!
+    lcon = open_locks_db(sb["locks_db"])
+    try:
+        assert arm_once(lcon, "session:active_chat", now=t0.timestamp(), stale_after_s=3600.0)
+    finally:
+        lcon.close()
+
+    with override_settings(COMPANION_DATA_DIR=sb["data_dir"]):
+        inv_pending = load_scheduled_knocks(knocks_path=None, status="pending")
+        direct_meta = summarize_pending_scheduled_knocks_metadata(knocks_path=None, now_utc=t0)
+        assert len(inv_pending) == 1
+        assert direct_meta["pending_count"] == 1
+        assert direct_meta["due_count"] == 1
+        assert direct_meta["overdue_count"] == 1
+        assert direct_meta["oldest_due_age_seconds"] == 1500
+
+        run_pulse_tick(
+            pulse_cfg_path=sb["pulse_cfg"],
+            reachout_cfg_path=ro_cfg_path,
+            client=_FakeLLMClient([]),
+            models_cfg=_fake_models_cfg(),
+            turns_db_path=None,
+            locks_db_path=sb["locks_db"],
+            shelf_dir=sb["shelf_dir"],
+            library_dir=sb["library_dir"],
+            stats_dir=sb["stats_dir"],
+            logs_dir=sb["logs_dir"],
+            switches_dir=sb["switches_dir"],
+            companion_cfg_path=sb["companion_cfg"],
+            knocks_path=None,
+            now_fn=lambda: t0,
+        )
+
+    pf = _read_preflight_logs(sb["logs_dir"])[-1]["detail"]
+    assert pf["scheduled_knocks_metadata"] == direct_meta
+    assert pf["per_loop"]["reach_out"]["scheduled_knocks_metadata"] == direct_meta
+    for fpath in [
+        sb["stats_dir"] / WAKE_SCHEDULER_STATE_FILENAME,
+        *(sb["logs_dir"].glob("*.jsonl") if sb["logs_dir"].is_dir() else []),
+    ]:
+        assert prose_canary not in fpath.read_text(encoding="utf-8")
+
+
+def test_followup3_reach_out_complete_budget_attribution_and_live_budget_recheck(
+    tmp_path: Path,
+) -> None:
+    sb = _setup_sandbox(tmp_path)
+    t_day1 = dt.datetime(2026, 12, 22, 10, 0, 0, tzinfo=dt.timezone.utc)
+    sb["pulse_cfg"].write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "tick_interval_seconds": 300,
+                "modules": {
+                    "reach_out": {
+                        "enabled": True,
+                        "min_interval": "1h",
+                        "max_interval": "2h",
+                        "chip": "cheap",
+                    }
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    ro_cfg_path = sb["cfg_dir"] / "reachout.json"
+    ro_cfg_path.write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "scheduled_knocks_enabled": True,
+                "scheduled_overdue_expiry_seconds": 172800,
+                "min_interval_hours": 1,
+                "max_interval_hours": 2,
+                "idle_pause_hours": 24,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    knocks_file = sb["data_dir"] / "scheduled_knocks.json"
+    knocks_file.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "knocks": [
+                    {
+                        "knock_id": "knk_budget_1",
+                        "status": "pending",
+                        "scheduled_for_ts": (t_day1 - dt.timedelta(minutes=10)).timestamp(),
+                        "scheduled_for_utc": (t_day1 - dt.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "reason": "check in",
+                    }
+                ],
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    # Exhaust `reach_out` daily workload budget (cap=180,000 input / 20,000 output).
+    record_workload_usage(
+        "reach_out",
+        input_tokens=200_000,
+        output_tokens=25_000,
+        stats_dir=sb["stats_dir"],
+        now_utc=t_day1,
+    )
+    r1 = run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        reachout_cfg_path=ro_cfg_path,
+        client=_FakeLLMClient([]),
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        switches_dir=sb["switches_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        knocks_path=knocks_file,
+        now_fn=lambda: t_day1,
+    )
+    assert r1[0].status == "budget_exhausted"
+    pf1 = _read_preflight_logs(sb["logs_dir"])[-1]["detail"]
+    ba = pf1["per_loop"]["reach_out"]["budget_attribution"]
+    assert ba["budget_source"] == "workload_token_budget"
+    assert ba["workload_id"] == "reach_out"
+    assert ba["window"] == "daily_and_monthly_utc"
+    assert ba["daily_input_cap"] == 180_000
+    assert ba["daily_input_used"] >= 200_000
+    assert ba["daily_input_remaining"] == 0
+    assert ba["daily_output_cap"] == 20_000
+    assert ba["daily_output_remaining"] == 0
+    assert "monthly_input_cap" in ba and "monthly_output_cap" in ba
+
+    snap1 = list_wake_receipts(stats_dir=sb["stats_dir"], now_utc=t_day1)
+    row1 = snap1["due_but_not_fired"][0]
+    assert row1["recheck_condition"] == "budget_window_reset"
+    assert row1["recheck_evaluation_mode"] == "machine_evaluable"
+    assert row1["budget_attribution"]["daily_input_cap"] == 180_000
+
+    # Tick 2 still on Day 1 -> recheck_evaluation present, machine_evaluable=True, satisfied=False!
+    t_day1_b = t_day1 + dt.timedelta(minutes=10)
+    run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        reachout_cfg_path=ro_cfg_path,
+        client=_FakeLLMClient([]),
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        switches_dir=sb["switches_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        knocks_path=knocks_file,
+        now_fn=lambda: t_day1_b,
+    )
+    pf2 = _read_preflight_logs(sb["logs_dir"])[-1]["detail"]
+    ev2 = pf2["per_loop"]["reach_out"]["recheck_evaluation"]
+    assert ev2["recheck_condition"] == "budget_window_reset"
+    assert ev2["machine_evaluable"] is True
+    assert ev2["evaluated"] is True
+    assert ev2["satisfied"] is False
+
+    # Tick 3 on UTC Day 2 -> daily workload budget resets -> satisfied=True!
+    t_day2 = dt.datetime(2026, 12, 23, 1, 0, 0, tzinfo=dt.timezone.utc)
+    run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        reachout_cfg_path=ro_cfg_path,
+        client=_FakeLLMClient(['{"decision": "SILENCE", "reason": "quiet"}']),
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        switches_dir=sb["switches_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        knocks_path=knocks_file,
+        now_fn=lambda: t_day2,
+    )
+    pf3 = _read_preflight_logs(sb["logs_dir"])[-1]["detail"]
+    ev3 = pf3["per_loop"]["reach_out"]["recheck_evaluation"]
+    assert ev3["recheck_condition"] == "budget_window_reset"
+    assert ev3["machine_evaluable"] is True
+    assert ev3["evaluated"] is True
+    assert ev3["satisfied"] is True
+
+
+def test_followup3_typed_exit_reasons_unaffected_by_reworded_detail_prose(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from companion.engine import pulse as pulse_mod
+    from companion.engine.pulse import PulseExitReason, _resolve_typed_pulse_exit_reason
+    from companion.engine.reachout import ReachoutResult
+
+    # 1. Pure classifier takes ZERO detail prose — reworded detail cannot shift any reason!
+    for expected in (
+        PulseExitReason.EMPTY_SCHEDULED_QUEUE,
+        PulseExitReason.CONTRACT_DENIED,
+        PulseExitReason.COOLDOWN,
+        PulseExitReason.NO_ELIGIBLE_KNOCK_MATERIAL,
+    ):
+        reason_a, _, _ = _resolve_typed_pulse_exit_reason(
+            module_name="reach_out",
+            status="executed",
+            llm_called=False,
+            outcome_meta={"exit_reason": expected.value},
+        )
+        assert reason_a == expected
+
+    # 2. End-to-end via run_pulse_tick: monkeypatch run_reachout_knock to return typed reason
+    # with completely neutral prose detail (no "refused", "denied", "scheduled", "cooldown" words!).
+    sb = _setup_sandbox(tmp_path)
+    t0 = dt.datetime(2026, 12, 22, 12, 0, 0, tzinfo=dt.timezone.utc)
+    sb["pulse_cfg"].write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "tick_interval_seconds": 300,
+                "modules": {
+                    "reach_out": {
+                        "enabled": True,
+                        "min_interval": "1h",
+                        "max_interval": "2h",
+                        "chip": "cheap",
+                    }
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    ro_cfg_path = sb["cfg_dir"] / "reachout.json"
+    ro_cfg_path.write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "scheduled_knocks_enabled": False,
+                "min_interval_hours": 1,
+                "max_interval_hours": 2,
+                "idle_pause_hours": 24,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    cases = [
+        ("empty_scheduled_queue", "tea and quiet weather", "empty_scheduled_queue"),
+        ("refused_invalid_grounds", "tea and quiet weather", "contract_denied"),
+        ("deferred_active_conversation", "tea and quiet weather", "cooldown"),
+        ("no_material", "scheduled refused denied cooldown", "no_eligible_knock_material"),
+    ]
+    for idx, (ro_reason, neutral_prose, want_exit) in enumerate(cases):
+        ti = t0 + dt.timedelta(hours=idx + 1)
+        tcon = open_turns_db(sb["turns_db"])
+        try:
+            set_meta(tcon, "pulse:reach_out:next_run_ts", str((ti - dt.timedelta(seconds=30)).timestamp()))
+        finally:
+            tcon.close()
+
+        from types import SimpleNamespace
+
+        def _fake_ro(*_a: Any, _r: str = ro_reason, _p: str = neutral_prose, **_kw: Any) -> Any:
+            return SimpleNamespace(
+                ran=False,
+                reason=_r,
+                skip_reason=_p,
+                error=_p,
+                llm_calls=0,
+                grounds_type="",
+                session_id="",
+            )
+
+        monkeypatch.setattr(pulse_mod, "run_reachout_knock", _fake_ro)
+        res_i = run_pulse_tick(
+            pulse_cfg_path=sb["pulse_cfg"],
+            reachout_cfg_path=ro_cfg_path,
+            client=_FakeLLMClient([]),
+            models_cfg=_fake_models_cfg(),
+            turns_db_path=sb["turns_db"],
+            locks_db_path=sb["locks_db"],
+            shelf_dir=sb["shelf_dir"],
+            library_dir=sb["library_dir"],
+            stats_dir=sb["stats_dir"],
+            logs_dir=sb["logs_dir"],
+            switches_dir=sb["switches_dir"],
+            companion_cfg_path=sb["companion_cfg"],
+            now_fn=lambda _t=ti: _t,
+        )
+        assert res_i[0].exit_reason == want_exit
+        pf_i = _read_preflight_logs(sb["logs_dir"])[-1]["detail"]
+        assert pf_i["per_loop"]["reach_out"]["exit_reason"] == want_exit
+        assert pf_i["denied_ticks_by_loop_delta"]["reach_out"][want_exit] == 1
+
+
 def test_stage3_v1_adds_zero_resident_facing_tools_active_tools_remains_54() -> None:
     saved_free = os.environ.pop("GEMINI_API_KEY_FREE", None)
     try:
