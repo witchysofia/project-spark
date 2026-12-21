@@ -587,11 +587,102 @@ def test_allowlist_widening_requires_stage2_approval_receipt_and_blocks_autonomo
 
 
 # ---------------------------------------------------------------------------
-# 5. Merge-Neutrality Proof: `active_tools` remains exact 54
+# 5. Phase 5 Follow-Up Invariants: Zero Phantom Closed Count, Narrowed Defaults,
+#    Unowned Item Default-Deny, Ephemeral HMAC & Isolated 54-Tool Baseline
 # ---------------------------------------------------------------------------
 
 
+def test_phase5_followup_closed_zero_narrowed_defaults_and_unowned_default_deny(
+    tmp_path: Path,
+) -> None:
+    stats_dir = tmp_path / "stats"
+
+    # 1. Closed door with 0 indexed items -> withheld_counts["door_closed"] == 0 (NO phantom 1!).
+    empty_idx = DoorRecallIndex()
+    closed_empty = query_door_recall(
+        index=empty_idx,
+        door_id="discord_humans_general",
+        policy=DEFAULT_DOOR_RECALL_POLICIES["discord_humans_general"],
+        query="hello",
+        resident_id="azoth",
+        actor="azoth",
+        requester="discord_wake",
+        stats_dir=stats_dir,
+        now_utc=_now(),
+    )
+    assert closed_empty["outcome"] == "door_closed"
+    assert closed_empty["withheld_counts"]["door_closed"] == 0
+    assert closed_empty["withheld_total"] == 0
+
+    # 2. Narrowed explicit defaults (all still enabled=False, runtime_loader_wired=False).
+    lr = DEFAULT_DOOR_RECALL_POLICIES["discord_living_room"]
+    assert lr.enabled is False
+    assert lr.allowed_stores == frozenset(
+        {"porch_summary_living_room", "discord_living_room_record", "positions"}
+    )
+    assert lr.resolved_config["runtime_loader_wired"] is False
+
+    mb = DEFAULT_DOOR_RECALL_POLICIES["mailbox_letters"]
+    assert mb.enabled is False
+    assert mb.allowed_stores == frozenset({"mailbox_correspondence", "people"})
+    assert mb.resolved_config["runtime_loader_wired"] is False
+
+    # 3. Unowned items refused in `add_item` AND withheld default-deny if ever injected directly!
+    with pytest.raises(ValueError, match="owner_id must be non-empty"):
+        empty_idx.add_item(
+            door_id="discord_residents",
+            item_id="unowned_bad",
+            store="positions",
+            owner_id="",
+            timestamp_utc="2026-12-21T21:00:00Z",
+            searchable_tokens=["test"],
+        )
+
+    # Defense-in-depth: even if an unowned dict is manually placed in the index, filter withholds it!
+    empty_idx._by_door["discord_residents"].append(
+        {
+            "door_id": "discord_residents",
+            "id": "injected_unowned",
+            "store": "positions",
+            "owner_id": "",
+            "timestamp_utc": "2026-12-21T21:00:00Z",
+            "searchable_tokens": ["test"],
+            "counts": {},
+            "source_ref": {},
+            "quote_row": None,
+            "quote_author_id": "",
+            "generated_summary": "",
+            "third_party_provenance": None,
+            "participants": [],
+            "guest_owner_username": "",
+            "session_id": "",
+            "is_confidential": False,
+        }
+    )
+    open_res_policy = DoorRecallPolicy(
+        door_id="discord_residents",
+        enabled=True,
+        allowed_stores=frozenset({"positions"}),
+        allowed_content_tiers=frozenset({"pointer"}),
+    )
+    res_unowned = query_door_recall(
+        index=empty_idx,
+        door_id="discord_residents",
+        policy=open_res_policy,
+        query="test",
+        resident_id="azoth",
+        actor="azoth",
+        requester="discord_wake",
+        stats_dir=stats_dir,
+        now_utc=_now(),
+    )
+    assert res_unowned["outcome"] == "withheld_all"
+    assert res_unowned["returned_ids"] == []
+    assert res_unowned["withheld_counts"]["other_owner"] == 1
+
+
 def test_phase5_v1_adds_zero_resident_facing_tools_active_tools_remains_54() -> None:
+    """Default isolated scaffold active_tools is exact 54 (live resident inventory may differ by chip/config)."""
     saved_free = os.environ.pop("GEMINI_API_KEY_FREE", None)
     try:
         manifest = generate_home_chat_manifest(is_primary=True)
