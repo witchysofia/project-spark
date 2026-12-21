@@ -151,7 +151,7 @@ class Command(EntityScopedCommandMixin, BaseCommand):
         p_sum.add_argument("--proposal-id", default="")
         p_sum.add_argument("--note", default="")
         p_sum.add_argument("--reason", default="")
-        p_sum.add_argument("--actor", default="sofia")
+        p_sum.add_argument("--actor", default="")
         p_sum.add_argument("--resident-approved", action="store_true")
 
         p_sd = sub.add_parser("seeds", help="List, park, or drop resident-authored proactive knock seeds.")
@@ -446,7 +446,16 @@ class Command(EntityScopedCommandMixin, BaseCommand):
                         self.stdout.write(json.dumps({"entity": slug, "channel_id": cid, "proposals": rows}, indent=2))
                     elif act == "approve":
                         pid = str(options.get("proposal_id") or "").strip()
-                        res = approve_porch_summary_proposal(cid, pid, actor=actor, discord_dir=ddir, metadata_log=dlog)
+                        raw_sum_actor = str(options.get("actor") or "").strip() or None
+                        res = approve_porch_summary_proposal(
+                            cid,
+                            pid,
+                            actor=raw_sum_actor,
+                            approver_channel="cli_host",
+                            approver_verified_by="local_cli",
+                            discord_dir=ddir,
+                            metadata_log=dlog,
+                        )
                         self.stdout.write(json.dumps({"entity": slug, **res}, indent=2))
                     elif act == "reject":
                         pid = str(options.get("proposal_id") or "").strip()

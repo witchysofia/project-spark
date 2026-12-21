@@ -309,9 +309,9 @@ def approve_porch_summary_proposal(
     channel_id: str,
     proposal_id: str,
     *,
-    actor: str = "sofia",
+    actor: str | None = None,
     approver_channel: str = "cli_host",
-    approver_verified_by: str = "local_cli",
+    approver_verified_by: str | None = None,
     source_ref: dict[str, Any] | None = None,
     discord_dir: str | Path | None = None,
     approvals_dir: str | Path | None = None,
@@ -344,11 +344,19 @@ def approve_porch_summary_proposal(
         if approvals_dir is not None
         else infer_sibling_approvals_dir(base)
     )
+    eff_chan = str(approver_channel or "cli_host").strip()
     eff_actor = str(actor or "").strip()
     if not eff_actor:
-        if approver_channel == "web_host":
-            raise PermissionError("web_host approval requires an explicit server-verified actor username")
-        eff_actor = "unspecified_direct_caller"
+        if eff_chan == "web_host":
+            raise PermissionError(
+                "web_host approval requires an explicit server-verified actor username "
+                "(use companion.views._web_approver_context)"
+            )
+        eff_actor = "unspecified_local_cli"
+    eff_verified_by = str(
+        approver_verified_by
+        or ("django_session_auth" if eff_chan == "web_host" else "local_cli")
+    ).strip()
     proposed_text = str(data.get("proposed_content") or "")
     summary_md_path, _summary_meta_path = _summary_paths(cid, base)
     before_sha = snapshot_file_sha256_readonly(summary_md_path) or ""
@@ -368,8 +376,8 @@ def approve_porch_summary_proposal(
         op_key=f"porch_summary:approve:{cid}:{pid}",
         writer_module="companion.discord.porch_summary",
         approver_username=eff_actor,
-        approver_channel=approver_channel,
-        approver_verified_by=approver_verified_by,
+        approver_channel=eff_chan,
+        approver_verified_by=eff_verified_by,
         resolved_effective_scope=resolved_scope,
         payload_sha256=digest_payload(proposed_text),
         source_ref=eff_source_ref,
