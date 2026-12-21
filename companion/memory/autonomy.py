@@ -1096,6 +1096,10 @@ def revert_change_to_backup(
     backups_dir: str | Path | None = None,
     changes_dir: str | Path | None = None,
     changelog_path: str | Path | None = None,
+    approvals_dir: str | Path | None = None,
+    approver_username: str | None = None,
+    approver_channel: str | None = None,
+    approver_verified_by: str | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """1-click restore from out-of-band backup (or remove brand-new file), queuing reason for Azoth."""
@@ -1232,21 +1236,29 @@ def revert_change_to_backup(
     if orig_rid:
         try:
             from companion.guards.approval_receipts import (
-                build_source_ref,
                 infer_sibling_approvals_dir,
-                revoke_approval_receipt,
+                revoke_autonomous_change_receipt,
             )
 
-            eff_approvals = infer_sibling_approvals_dir(library_dir, changes_dir, backups_dir, shelf_dir)
-            rev = revoke_approval_receipt(
+            eff_approvals = (
+                Path(approvals_dir)
+                if approvals_dir is not None
+                else infer_sibling_approvals_dir(library_dir, changes_dir, backups_dir, shelf_dir)
+            )
+            eff_chan = str(approver_channel or "cli_host").strip()
+            eff_user = str(approver_username or "").strip() or (
+                "unspecified_direct_caller" if eff_chan != "web_host" else ""
+            )
+            eff_vby = str(
+                approver_verified_by
+                or ("django_session_auth" if eff_chan == "web_host" else "direct_python_call")
+            ).strip()
+            rev = revoke_autonomous_change_receipt(
                 orig_rid,
-                approver_username="host",
-                approver_channel="web_host",
-                approver_verified_by="server_session",
-                writer_module="companion.memory.autonomy",
-                reason_code="reverted_to_backup",
-                source_ref=build_source_ref(ref_type="change_id", ref_id=change_id),
-                caller_source="host_revert",
+                change_id=change_id,
+                approver_username=eff_user,
+                approver_channel=eff_chan,
+                approver_verified_by=eff_vby,
                 approvals_dir=eff_approvals,
                 now_utc=ts_dt,
             )

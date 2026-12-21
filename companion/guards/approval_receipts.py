@@ -1,31 +1,45 @@
 """Canonical Approval Receipts (Stage 2 Governance Plumbing).
 
-Design Invariants (Azoth, Morgana & Sofia Stage 2 Rulings):
+Design Invariants (Azoth, Morgana & Sofia Stage 2 Rulings & Follow-Up Hardening):
 - **Canonical index, never duplicate truth:** Stores ONLY identifiers (`receipt_id`,
   `op_key`, `draft_id`, `change_id`, `proposal_id`, `suggestion_id`, `changelog_id`),
   cryptographic digests (`payload_sha256`, `before_sha256`, `after_sha256`,
   `fingerprint_sha256`, `resolved_scope_sha256`), and metadata. ZERO payload prose,
   ZERO secrets (secret references `env:...`/`vault:...`/`keyring:...` only).
+- **Stage 1 post-write verification on every receipt write:** `begin_approval_receipt`,
+  `commit_approval_receipt`, `abort_approval_receipt`, and `revoke_approval_receipt`
+  (both new `rev_*.json` and target `apr_*.json` flip) independently re-read persisted
+  bytes via `verify_written_file(...)`, restore prior bytes on failure when updating an
+  existing receipt file, record typed failure diagnostics, and raise typed / compound errors.
 - **Resolved effective scope at approval moment:** Freezes the resolved effective
   channels, flags, target_path, operation, and secret references at the instant of
   approval (`resolved_scope_sha256`). Any later allowlist/scope edit is NOT covered
   by an old receipt (`receipt_covers_scope(...)` returns `(False, "scope_drift_not_covered_by_receipt")`).
-- **Crash-safe two-phase boundary:** `begin_approval_receipt(...)` writes `status="pending"`
-  BEFORE the live write, `commit_approval_receipt(...)` flips to `status="committed"`
-  INSIDE the operation boundary immediately after the live write lands (with disk-measured
-  `after_sha256`), and `abort_approval_receipt(...)` flips to `status="aborted"` on failure.
-  A crash never leaves a committed receipt for a change that did not land.
-- **Approver & writer separation:** Only modules in `AUTHORIZED_RECEIPT_WRITERS` may emit
-  receipts, and ONLY for their permitted channels. An autonomous path (`autonomous_path`)
-  is hard-refused from stamping host approval channels (`web_host`, `discord_host`, `cli_host`).
+- **Crash-safe two-phase boundary & revocation authority:**
+  - `begin_approval_receipt(...)` writes `status="pending"` BEFORE live write;
+    `commit_approval_receipt(...)` flips to `status="committed"` INSIDE the operation
+    boundary after live write; `abort_approval_receipt(...)` flips to `status="aborted"` on failure.
+  - `revoke_approval_receipt(...)` writes & verifies the committed `rev_*.json` FIRST,
+    then updates the target `apr_*.json`. `is_receipt_active(...)` and resident listings
+    check BOTH the target's `revoked_by_receipt_id` field AND any committed `rev_*.json`
+    referencing the target, so a crash strictly between those two writes still renders the
+    committed revocation immediately effective on the very next call.
+- **Strict writer separation (no magic-string bypass):** Approval writers and revocation
+  writers are separately allowlisted. `companion.memory.autonomy` may ONLY emit
+  `autonomous_path` approval receipts and can NEVER stamp host channels under any argument.
+  Host-initiated revocation of an autonomous change uses the dedicated narrow entry point
+  `revoke_autonomous_change_receipt(...)`, which is authorized ONLY for revocations.
 - **Explicit harness-stamped source_ref:** Never allows silent null/empty. Unattributed
   actions must carry `attributed=False`, `ref_type="unattributed"`, and a non-empty
   `unattributed_reason`.
-- **Revocation:** Revocable receipts name their concrete mechanism (`revocable_by`), or
-  `revocable=False, revocable_by=None`. Revocation writes its own committed `revocation`
-  receipt and takes effect immediately on the very next check.
-- **Clause VI / Resident Refusal Non-Override:** Approval receipts NEVER override resident
-  refusal or Clause VI protections (explicitly recorded in schema semantics AND enforced).
+- **Honest Clause VI / Resident Refusal semantics:** Approval receipts NEVER override
+  resident refusal or Clause VI protections. Each receipt records honestly whether the
+  caller actually verified live refusal state (`clause_vi_enforcement`:
+  `"checked_by_caller"` vs `"recorded_statement_only"`). Passing `resident_refused=True`
+  hard-raises `PermissionError("clause_vi_resident_refusal_cannot_be_overridden")`.
+- **Reconciliation visibility:** Default resident listing (`list_resident_approval_receipts`)
+  returns an envelope surfacing `pending_count`, `pending_receipt_ids`, `aborted_count`,
+  and `needs_reconciliation` (metadata only, zero payload/secrets).
 - **No default expiry:** `expires_at_utc` is always `None` by default. Optional
   `review_date_utc` is strictly prompt-only (no auto-expire, no auto-renew).
 """
@@ -43,15 +57,20 @@ from typing import Any
 from companion.config import get_data_dir
 from companion.guards.write_verifier import (
     _atomic_write_bytes_direct,
+    format_verification_failure_message,
+    record_typed_write_failure,
+    restore_backup_and_verify,
     snapshot_file_sha256_readonly,
+    verify_written_file,
 )
 from companion.logging_store import log_companion_event
 
 APPROVAL_RECEIPT_SCHEMA_VERSION = 1
 
 CLAUSE_VI_NON_OVERRIDE_STATEMENT = (
-    "Approval receipts record authorized scope only and NEVER override resident refusal "
-    "or Clause VI protections."
+    "Recorded non-override policy: approval receipts record authorized scope only and NEVER "
+    "override resident refusal or Clause VI protections. Refusal-state enforcement occurs "
+    "only where `clause_vi_enforcement == 'checked_by_caller'`."
 )
 REVIEW_DATE_SEMANTICS = "prompt_only_no_auto_expire_no_auto_renew"
 
@@ -63,16 +82,29 @@ AUTONOMOUS_WRITER_SOURCES: frozenset[str] = frozenset(
     {"self_reflection", "tune", "dreamcycle", "idle_thoughts", "chat_tool", "autonomous"}
 )
 
-# Explicit writer allowlist: maps writer_module -> allowed approver channels.
-AUTHORIZED_RECEIPT_WRITERS: dict[str, frozenset[str]] = {
+# Explicit writer allowlist for APPROVAL receipts (`begin_approval_receipt`).
+# Note: `companion.memory.autonomy` is STRICTLY restricted to `autonomous_path` ONLY
+# (zero host channels; no magic-string bypass).
+AUTHORIZED_APPROVAL_WRITERS: dict[str, frozenset[str]] = {
     "companion.memory.promotion": frozenset({"web_host", "cli_host", "discord_host"}),
     "companion.memory.shelf_proposals": frozenset({"web_host", "cli_host"}),
     "companion.memory.people_lookup": frozenset({"web_host", "cli_host", "resident_home"}),
     "companion.discord.memory_proposals": frozenset({"web_host", "cli_host", "discord_host"}),
     "companion.discord.porch_summary": frozenset({"web_host", "cli_host"}),
-    "companion.memory.autonomy": frozenset({"autonomous_path", "web_host", "cli_host"}),
+    "companion.memory.autonomy": frozenset({"autonomous_path"}),
     "companion.guards.approval_receipts": ALL_APPROVER_CHANNELS,
 }
+
+# Separate writer allowlist for REVOCATION receipts (`revoke_approval_receipt`).
+# `companion.guards.approval_receipts.host_revert` is a dedicated narrow-permission writer
+# authorized ONLY to emit host revocations when reverting an autonomous change to backup.
+AUTHORIZED_REVOCATION_WRITERS: dict[str, frozenset[str]] = {
+    "companion.guards.approval_receipts": ALL_APPROVER_CHANNELS,
+    "companion.guards.approval_receipts.host_revert": frozenset({"web_host", "cli_host"}),
+}
+
+# Backward-compatible read-only alias enumerating all approval writers.
+AUTHORIZED_RECEIPT_WRITERS: dict[str, frozenset[str]] = dict(AUTHORIZED_APPROVAL_WRITERS)
 
 VALID_SOURCE_REF_TYPES: frozenset[str] = frozenset(
     {"turn_id", "message_id", "suggestion_id", "draft_id", "proposal_id", "change_id", "unattributed"}
@@ -137,6 +169,74 @@ def infer_sibling_approvals_dir(*paths: str | Path | None) -> Path | None:
             return pp.parent / "approvals"
         return pp / "approvals"
     return None
+
+
+def _infer_sibling_stats_and_logs(approvals_dir: Path, logs_dir: str | Path | None = None) -> tuple[Path | None, Path | None]:
+    parent = approvals_dir.parent if approvals_dir.name == "approvals" else None
+    eff_stats = (parent / "stats") if parent is not None else None
+    eff_logs = Path(logs_dir) if logs_dir is not None else ((parent / "logs") if parent is not None else None)
+    return eff_stats, eff_logs
+
+
+def _write_and_verify_receipt_file(
+    rpath: Path,
+    receipt_obj: dict[str, Any],
+    *,
+    operation: str,
+    logs_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Atomically write receipt JSON and independently verify persisted bytes via Stage 1 verifier.
+
+    If an existing receipt file was being updated and verification fails, restores the prior
+    bytes and independently verifies the rollback before raising a typed / compound error.
+    """
+    ts_dt = _now_dt(now_utc)
+    payload_bytes = (
+        json.dumps(receipt_obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    ).encode("utf-8")
+    target_label = f"data/approvals/{rpath.name}"
+    before_sha = snapshot_file_sha256_readonly(rpath)
+    before_bytes: bytes | None = None
+    if rpath.is_file():
+        try:
+            before_bytes = rpath.read_bytes()
+        except OSError:
+            before_bytes = None
+
+    _atomic_write_bytes_direct(rpath, payload_bytes)
+    verification = verify_written_file(
+        rpath,
+        payload_bytes,
+        target_label=target_label,
+        before_sha256=before_sha,
+        require_valid_json=True,
+        now_utc=ts_dt,
+    )
+    if not verification.verified:
+        rollback_receipt = restore_backup_and_verify(
+            target_path=rpath,
+            backup_bytes=before_bytes,
+            target_label=target_label,
+            require_valid_json=True,
+            now_utc=ts_dt,
+        )
+        eff_stats, eff_logs = _infer_sibling_stats_and_logs(rpath.parent, logs_dir=logs_dir)
+        record_typed_write_failure(
+            engine="approval_receipts",
+            operation=operation,
+            target_label=target_label,
+            failure_class=verification.verdict,
+            error_code=verification.error_code,
+            expected_sha256=verification.expected_sha256,
+            observed_sha256=verification.observed_sha256,
+            rollback_receipt=rollback_receipt,
+            stats_dir=eff_stats,
+            logs_dir=eff_logs,
+            now_utc=ts_dt,
+        )
+        raise RuntimeError(format_verification_failure_message(verification, rollback_receipt))
+    return verification.to_dict()
 
 
 def _validate_secret_refs(secret_refs: list[str] | tuple[str, ...] | None) -> list[str]:
@@ -281,28 +381,37 @@ def _validate_writer_and_approver(
     approver_username: str,
     approver_channel: str,
     approver_verified_by: str,
+    receipt_kind: str = "approval",
     caller_source: str = "",
 ) -> dict[str, str]:
     wmod = str(writer_module or "").strip()
-    if wmod not in AUTHORIZED_RECEIPT_WRITERS:
-        raise PermissionError(f"unauthorized_receipt_writer: {wmod!r} is not allowed to emit approval receipts")
+    allow_map = (
+        AUTHORIZED_REVOCATION_WRITERS
+        if receipt_kind == "revocation"
+        else AUTHORIZED_APPROVAL_WRITERS
+    )
+    if wmod not in allow_map:
+        raise PermissionError(
+            f"unauthorized_receipt_writer: {wmod!r} is not allowed to emit {receipt_kind!r} receipts"
+        )
 
     chan = str(approver_channel or "").strip().lower()
     if chan not in ALL_APPROVER_CHANNELS:
         raise ValueError(f"invalid approver_channel: {chan!r}")
-    if chan not in AUTHORIZED_RECEIPT_WRITERS[wmod]:
+    if chan not in allow_map[wmod]:
+        if wmod == "companion.memory.autonomy" and chan in HOST_APPROVAL_CHANNELS:
+            raise PermissionError(
+                f"autonomous_path_cannot_stamp_host_approval: writer={wmod!r}, channel={chan!r}"
+            )
         raise PermissionError(
-            f"writer_channel_not_authorized: writer {wmod!r} may not emit receipts on channel {chan!r}"
+            f"writer_channel_not_authorized: writer {wmod!r} may not emit {receipt_kind!r} receipts on channel {chan!r}"
         )
 
     src_low = str(caller_source or "").strip().lower()
-    if (src_low in AUTONOMOUS_WRITER_SOURCES or wmod == "companion.memory.autonomy") and chan in HOST_APPROVAL_CHANNELS:
-        # Only `revert_change_to_backup` (revocation) or explicit host review may use host channels on autonomy;
-        # autonomous writes MUST NEVER stamp their own approval as a host approval!
-        if src_low != "host_revert":
-            raise PermissionError(
-                f"autonomous_path_cannot_stamp_host_approval: writer={wmod!r}, source={src_low!r}, channel={chan!r}"
-            )
+    if src_low in AUTONOMOUS_WRITER_SOURCES and chan in HOST_APPROVAL_CHANNELS:
+        raise PermissionError(
+            f"autonomous_path_cannot_stamp_host_approval: writer={wmod!r}, source={src_low!r}, channel={chan!r}"
+        )
 
     uname = str(approver_username or "").strip()[:64]
     if not uname:
@@ -330,6 +439,51 @@ def _receipt_path(receipt_id: str, approvals_dir: Path) -> Path:
     return target
 
 
+def _find_committed_revocation_for(target_receipt_id: str, approvals_dir: Path) -> str:
+    """Scan committed `rev_*.json` receipts referencing `target_receipt_id`.
+
+    Guarantees that if a process crashes strictly between writing `rev_*.json` and flipping
+    `revoked_by_receipt_id` on `apr_*.json`, the committed revocation STILL takes effect
+    immediately on the very next check.
+    """
+    if not approvals_dir.is_dir():
+        return ""
+    for path in sorted(approvals_dir.glob("rev_*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if (
+            data.get("receipt_kind") == "revocation"
+            and data.get("status") == "committed"
+            and str(data.get("revokes_receipt_id") or "") == target_receipt_id
+        ):
+            return str(data.get("receipt_id") or path.stem)
+    return ""
+
+
+def _build_revocation_index(approvals_dir: Path) -> dict[str, str]:
+    """Map `target_receipt_id -> rev_id` across all committed `rev_*.json` files."""
+    idx: dict[str, str] = {}
+    if not approvals_dir.is_dir():
+        return idx
+    for path in sorted(approvals_dir.glob("rev_*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get("receipt_kind") == "revocation" and data.get("status") == "committed":
+            tgt = str(data.get("revokes_receipt_id") or "").strip()
+            rid = str(data.get("receipt_id") or path.stem).strip()
+            if tgt and rid:
+                idx[tgt] = rid
+    return idx
+
+
 def begin_approval_receipt(
     *,
     op_key: str,
@@ -347,12 +501,13 @@ def begin_approval_receipt(
     revocable_by: str | None = "revoke_approval_receipt",
     review_date_utc: str | None = None,
     resident_refused: bool = False,
+    clause_vi_checked: bool = False,
     caller_source: str = "",
     approvals_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Phase 1 (BEFORE live write): atomically persist a `status='pending'` approval receipt."""
+    """Phase 1 (BEFORE live write): atomically persist and verify a `status='pending'` receipt."""
     if resident_refused:
         raise PermissionError(
             "clause_vi_resident_refusal_cannot_be_overridden: approval receipt cannot override resident refusal"
@@ -363,6 +518,7 @@ def begin_approval_receipt(
         approver_username=approver_username,
         approver_channel=approver_channel,
         approver_verified_by=approver_verified_by,
+        receipt_kind="approval",
         caller_source=caller_source,
     )
 
@@ -370,7 +526,6 @@ def begin_approval_receipt(
     if not clean_op_key:
         raise ValueError("op_key must be non-empty")
 
-    # Re-validate source_ref so callers cannot bypass explicit attribution rules.
     if not isinstance(source_ref, dict):
         raise ValueError("source_ref must be a dict built by build_source_ref()")
     validated_source_ref = build_source_ref(
@@ -393,7 +548,6 @@ def begin_approval_receipt(
             raise ValueError(f"review_date_utc must be YYYY-MM-DD, got {rd!r}")
         clean_review_date = rd
 
-    # Validate secret_refs inside resolved_effective_scope again before persisting.
     _validate_secret_refs(resolved_effective_scope.get("secret_refs"))
 
     ts_dt = _now_dt(now_utc)
@@ -438,6 +592,7 @@ def begin_approval_receipt(
         "revoked_by_receipt_id": "",
         "revoked_at_utc": "",
         "never_overrides_resident_refusal": True,
+        "clause_vi_enforcement": "checked_by_caller" if clause_vi_checked else "recorded_statement_only",
         "clause_vi_non_override": CLAUSE_VI_NON_OVERRIDE_STATEMENT,
         "expires_at_utc": None,
         "review_date_utc": clean_review_date,
@@ -450,9 +605,12 @@ def begin_approval_receipt(
     adir = resolve_approvals_dir(approvals_dir)
     adir.mkdir(parents=True, exist_ok=True)
     rpath = _receipt_path(rid, adir)
-    _atomic_write_bytes_direct(
+    _write_and_verify_receipt_file(
         rpath,
-        (json.dumps(receipt, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"),
+        receipt,
+        operation="begin_approval_receipt",
+        logs_dir=logs_dir,
+        now_utc=ts_dt,
     )
     try:
         log_companion_event(
@@ -490,7 +648,7 @@ def commit_approval_receipt(
     logs_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Phase 2a (INSIDE operation boundary after live write): flip pending receipt to `committed`."""
+    """Phase 2a (INSIDE operation boundary after live write): flip pending receipt to `committed` and verify."""
     adir = resolve_approvals_dir(approvals_dir)
     rpath = _receipt_path(receipt_id, adir)
     if not rpath.is_file():
@@ -534,9 +692,12 @@ def commit_approval_receipt(
     rec["record_refs"] = refs
     rec["scope_fingerprint"] = new_fp
 
-    _atomic_write_bytes_direct(
+    _write_and_verify_receipt_file(
         rpath,
-        (json.dumps(rec, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"),
+        rec,
+        operation="commit_approval_receipt",
+        logs_dir=logs_dir,
+        now_utc=ts_dt,
     )
     try:
         log_companion_event(
@@ -566,7 +727,7 @@ def abort_approval_receipt(
     logs_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Phase 2b (on write/verification failure): flip pending receipt to `aborted` (metadata-only)."""
+    """Phase 2b (on write/verification failure): flip pending receipt to `aborted` and verify."""
     adir = resolve_approvals_dir(approvals_dir)
     rpath = _receipt_path(receipt_id, adir)
     if not rpath.is_file():
@@ -579,9 +740,12 @@ def abort_approval_receipt(
     clean_reason = re.sub(r"[^a-zA-Z0-9_.:|=-]+", "_", str(abort_reason or "aborted").strip())[:120]
     rec["status"] = "aborted"
     rec["abort_reason"] = clean_reason or "aborted"
-    _atomic_write_bytes_direct(
+    _write_and_verify_receipt_file(
         rpath,
-        (json.dumps(rec, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"),
+        rec,
+        operation="abort_approval_receipt",
+        logs_dir=logs_dir,
+        now_utc=ts_dt,
     )
     try:
         log_companion_event(
@@ -630,14 +794,17 @@ def revoke_approval_receipt(
     writer_module: str = "companion.guards.approval_receipts",
     reason_code: str = "host_revoked",
     source_ref: dict[str, Any] | None = None,
-    caller_source: str = "",
     approvals_dir: str | Path | None = None,
     logs_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Revoke a revocable committed approval receipt by writing its own revocation receipt.
+    """Revoke a revocable committed approval receipt by writing & verifying its own revocation receipt.
 
-    Takes effect immediately on the very next `is_receipt_active` / `receipt_covers_scope` call.
+    Write order & crash-window safety:
+    1. Writes and independently verifies the committed `rev_*.json` receipt FIRST.
+    2. Flips `revoked_by_receipt_id` on `apr_*.json` and independently verifies it.
+    Even if step 2 fails or crashes, `rev_*.json` is authoritative and `is_receipt_active`
+    immediately recognizes the revocation on the very next call.
     """
     adir = resolve_approvals_dir(approvals_dir)
     target_path = _receipt_path(target_receipt_id, adir)
@@ -650,9 +817,12 @@ def revoke_approval_receipt(
         raise ValueError(f"cannot revoke non-approval receipt {target_receipt_id!r}")
     if not target.get("revocable"):
         raise ValueError(f"receipt {target_receipt_id!r} is marked revocable=False")
-    if target.get("revoked_by_receipt_id"):
+    existing_rev = str(target.get("revoked_by_receipt_id") or "").strip() or _find_committed_revocation_for(
+        target_receipt_id, adir
+    )
+    if existing_rev:
         raise ValueError(
-            f"receipt {target_receipt_id!r} was already revoked by {target['revoked_by_receipt_id']!r}"
+            f"receipt {target_receipt_id!r} was already revoked by {existing_rev!r}"
         )
 
     approver = _validate_writer_and_approver(
@@ -660,7 +830,7 @@ def revoke_approval_receipt(
         approver_username=approver_username,
         approver_channel=approver_channel,
         approver_verified_by=approver_verified_by,
-        caller_source=caller_source,
+        receipt_kind="revocation",
     )
     eff_source_ref = (
         build_source_ref(
@@ -695,6 +865,7 @@ def revoke_approval_receipt(
         "revoked_at_utc": "",
         "revocation_reason_code": clean_reason or "host_revoked",
         "never_overrides_resident_refusal": True,
+        "clause_vi_enforcement": "recorded_statement_only",
         "clause_vi_non_override": CLAUSE_VI_NON_OVERRIDE_STATEMENT,
         "expires_at_utc": None,
         "review_date_utc": None,
@@ -704,17 +875,25 @@ def revoke_approval_receipt(
         "abort_reason": "",
     }
 
+    # Step 1: Authoritative revocation receipt written & verified FIRST.
     rev_path = _receipt_path(rev_id, adir)
-    _atomic_write_bytes_direct(
+    _write_and_verify_receipt_file(
         rev_path,
-        (json.dumps(rev_receipt, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"),
+        rev_receipt,
+        operation="revoke_approval_receipt:write_revocation",
+        logs_dir=logs_dir,
+        now_utc=ts_dt,
     )
 
+    # Step 2: Denormalized back-pointer on target approval receipt written & verified.
     target["revoked_by_receipt_id"] = rev_id
     target["revoked_at_utc"] = ts_iso
-    _atomic_write_bytes_direct(
+    _write_and_verify_receipt_file(
         target_path,
-        (json.dumps(target, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"),
+        target,
+        operation="revoke_approval_receipt:flip_target",
+        logs_dir=logs_dir,
+        now_utc=ts_dt,
     )
     try:
         log_companion_event(
@@ -735,20 +914,58 @@ def revoke_approval_receipt(
     return rev_receipt
 
 
+def revoke_autonomous_change_receipt(
+    target_receipt_id: str,
+    *,
+    change_id: str,
+    approver_username: str,
+    approver_channel: str,
+    approver_verified_by: str,
+    approvals_dir: str | Path | None = None,
+    logs_dir: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Dedicated narrow-permission entry point for host-initiated revert revocations.
+
+    Uses `companion.guards.approval_receipts.host_revert`, which is authorized ONLY in
+    `AUTHORIZED_REVOCATION_WRITERS` (for `web_host`/`cli_host`) and can NEVER emit
+    approval receipts via `begin_approval_receipt`.
+    """
+    return revoke_approval_receipt(
+        target_receipt_id,
+        approver_username=approver_username,
+        approver_channel=approver_channel,
+        approver_verified_by=approver_verified_by,
+        writer_module="companion.guards.approval_receipts.host_revert",
+        reason_code="reverted_to_backup",
+        source_ref=build_source_ref(ref_type="change_id", ref_id=change_id),
+        approvals_dir=approvals_dir,
+        logs_dir=logs_dir,
+        now_utc=now_utc,
+    )
+
+
 def is_receipt_active(
     receipt_or_id: str | dict[str, Any],
     *,
     approvals_dir: str | Path | None = None,
 ) -> tuple[bool, str]:
-    """Check whether a receipt is committed, an approval, and unrevoked (re-reads disk if dir given)."""
+    """Check whether a receipt is committed, an approval, and unrevoked.
+
+    Checks BOTH the target's `revoked_by_receipt_id` field AND any committed `rev_*.json`
+    referencing the target in `approvals_dir` so revocations are crash-safe.
+    """
+    adir = resolve_approvals_dir(approvals_dir) if approvals_dir is not None else None
     if isinstance(receipt_or_id, str):
         rec = load_approval_receipt(receipt_or_id, approvals_dir=approvals_dir)
+        rid = receipt_or_id
     elif isinstance(receipt_or_id, dict):
         rid = str(receipt_or_id.get("receipt_id") or "")
         reloaded = load_approval_receipt(rid, approvals_dir=approvals_dir) if (rid and approvals_dir is not None) else None
         rec = reloaded if reloaded is not None else receipt_or_id
     else:
         rec = None
+        rid = ""
 
     if rec is None:
         return False, "receipt_not_found"
@@ -758,6 +975,10 @@ def is_receipt_active(
         return False, f"receipt_status_{rec.get('status') or 'unknown'}"
     if rec.get("revoked_by_receipt_id"):
         return False, f"revoked_by:{rec['revoked_by_receipt_id']}"
+    if adir is not None and rid:
+        rev_found = _find_committed_revocation_for(rid, adir)
+        if rev_found:
+            return False, f"revoked_by:{rev_found}"
     return True, "active"
 
 
@@ -789,10 +1010,15 @@ def receipt_covers_scope(
     return True, "covered"
 
 
-def render_resident_approval_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
+def render_resident_approval_receipt(
+    receipt: dict[str, Any],
+    *,
+    effective_revoked_by: str = "",
+) -> dict[str, Any]:
     """Build a strictly read-only, metadata-only resident-facing view showing effective scope."""
     res_scope = dict(receipt.get("resolved_effective_scope") or {})
     fp = dict(receipt.get("scope_fingerprint") or {})
+    rev_by = str(effective_revoked_by or receipt.get("revoked_by_receipt_id") or "")
     return {
         "schema_version": int(receipt.get("schema_version") or APPROVAL_RECEIPT_SCHEMA_VERSION),
         "receipt_id": str(receipt.get("receipt_id") or ""),
@@ -824,8 +1050,9 @@ def render_resident_approval_receipt(receipt: dict[str, Any]) -> dict[str, Any]:
         "revocable": bool(receipt.get("revocable", False)),
         "revocable_by": receipt.get("revocable_by"),
         "revokes_receipt_id": str(receipt.get("revokes_receipt_id") or ""),
-        "revoked_by_receipt_id": str(receipt.get("revoked_by_receipt_id") or ""),
+        "revoked_by_receipt_id": rev_by,
         "never_overrides_resident_refusal": True,
+        "clause_vi_enforcement": str(receipt.get("clause_vi_enforcement") or "recorded_statement_only"),
         "expires_at_utc": receipt.get("expires_at_utc"),
         "review_date_utc": receipt.get("review_date_utc"),
         "review_date_semantics": REVIEW_DATE_SEMANTICS,
@@ -840,12 +1067,26 @@ def list_resident_approval_receipts(
     include_revoked: bool = True,
     include_incomplete: bool = False,
     limit: int = 50,
-) -> list[dict[str, Any]]:
-    """Read-only list of canonical approval/revocation receipts (zero payload text, zero secrets)."""
+) -> dict[str, Any]:
+    """Read-only resident listing surfacing committed receipts AND pending/aborted reconciliation counts.
+
+    Metadata only (identifiers & digests): ZERO payload text, ZERO secrets.
+    """
     adir = resolve_approvals_dir(approvals_dir)
     if not adir.is_dir():
-        return []
+        return {
+            "receipts": [],
+            "pending_count": 0,
+            "pending_receipt_ids": [],
+            "aborted_count": 0,
+            "needs_reconciliation": False,
+            "read_only": True,
+        }
+    rev_index = _build_revocation_index(adir)
     items: list[dict[str, Any]] = []
+    pending_ids: list[str] = []
+    aborted_count = 0
+
     for path in sorted(adir.glob("*.json")):
         try:
             rec = json.loads(path.read_text(encoding="utf-8"))
@@ -854,35 +1095,59 @@ def list_resident_approval_receipts(
         if not isinstance(rec, dict):
             continue
         st = str(rec.get("status") or "")
+        rid = str(rec.get("receipt_id") or path.stem)
+        if st == "pending":
+            pending_ids.append(rid)
+        elif st == "aborted":
+            aborted_count += 1
         if not include_incomplete and st != "committed":
             continue
-        if not include_revoked and rec.get("revoked_by_receipt_id"):
+        eff_rev_by = str(rec.get("revoked_by_receipt_id") or "") or rev_index.get(rid, "")
+        if not include_revoked and eff_rev_by:
             continue
-        items.append(render_resident_approval_receipt(rec))
+        items.append(render_resident_approval_receipt(rec, effective_revoked_by=eff_rev_by))
+
     items.sort(key=lambda r: (str(r.get("committed_at_utc") or ""), str(r.get("receipt_id") or "")), reverse=True)
-    return items[: max(1, int(limit))]
+    return {
+        "receipts": items[: max(1, int(limit))],
+        "pending_count": len(pending_ids),
+        "pending_receipt_ids": sorted(pending_ids),
+        "aborted_count": aborted_count,
+        "needs_reconciliation": len(pending_ids) > 0,
+        "read_only": True,
+    }
 
 
 def list_receipts_due_for_review(
     *,
     approvals_dir: str | Path | None = None,
     now_utc: dt.datetime | None = None,
-) -> list[dict[str, Any]]:
+) -> dict[str, Any]:
     """Prompt-only check for active receipts whose optional review_date_utc has arrived.
 
     Strictly read-only: NEVER auto-expires and NEVER auto-renews any receipt.
+    Also surfaces pending reconciliation counts (zero payload/secrets).
     """
     today_iso = _now_dt(now_utc).date().isoformat()
-    due: list[dict[str, Any]] = []
-    for rec in list_resident_approval_receipts(
+    listing = list_resident_approval_receipts(
         approvals_dir=approvals_dir,
         include_revoked=False,
         include_incomplete=False,
         limit=500,
-    ):
+    )
+    due: list[dict[str, Any]] = []
+    for rec in listing["receipts"]:
         if rec.get("receipt_kind") != "approval":
             continue
         rd = str(rec.get("review_date_utc") or "").strip()
         if rd and rd <= today_iso:
             due.append(rec)
-    return due
+    return {
+        "due_receipts": due,
+        "due_count": len(due),
+        "pending_count": listing["pending_count"],
+        "pending_receipt_ids": listing["pending_receipt_ids"],
+        "needs_reconciliation": listing["needs_reconciliation"],
+        "review_date_semantics": REVIEW_DATE_SEMANTICS,
+        "read_only": True,
+    }
