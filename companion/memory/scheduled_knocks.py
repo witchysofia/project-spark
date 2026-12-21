@@ -167,6 +167,40 @@ def load_scheduled_knocks(
     return items
 
 
+def summarize_pending_scheduled_knocks_metadata(
+    *,
+    knocks_path: str | Path | None = None,
+    now_utc: dt.datetime | None = None,
+    overdue_grace_seconds: int = 300,
+) -> dict[str, Any]:
+    """Canonical metadata-only summary of pending scheduled knocks.
+
+    Uses the exact same `resolve_scheduled_knocks_path` + `load_scheduled_knocks(status="pending")`
+    path/reader as the runtime inventory builder and scheduled-knock dispatcher.
+    Strictly counts & oldest due age — ZERO knock prose, notes, reasons, or turn text.
+    """
+    ts_dt = _ensure_utc(now_utc)
+    resolved = resolve_scheduled_knocks_path(knocks_path)
+    pending = load_scheduled_knocks(knocks_path=resolved, status="pending")
+    now_ep = ts_dt.timestamp()
+    grace = max(0, int(overdue_grace_seconds))
+    due_ages: list[int] = []
+    overdue_n = 0
+    for rec in pending:
+        sched_ts = float(rec.get("scheduled_for_ts") or 0.0)
+        if sched_ts > 0.0 and sched_ts <= now_ep:
+            age_s = max(0, int(round(now_ep - sched_ts)))
+            due_ages.append(age_s)
+            if age_s >= grace:
+                overdue_n += 1
+    return {
+        "pending_count": len(pending),
+        "due_count": len(due_ages),
+        "overdue_count": overdue_n,
+        "oldest_due_age_seconds": max(due_ages) if due_ages else None,
+    }
+
+
 def _verify_anchor_on_disk(
     *,
     anchor_turn_id: str,
