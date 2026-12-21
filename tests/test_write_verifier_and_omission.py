@@ -785,3 +785,353 @@ def test_home_turn_omission_receipt_bounds_and_shadow_privacy() -> None:
     assert 'fields_trimmed="1"' in line
     assert dropped_prose not in line
     assert dropped_prose not in json.dumps(active_rec.to_dict())
+
+
+# ---------------------------------------------------------------------------
+# 5. Stage 1 Follow-Up: people.py archive restore verification + backup rollback
+# ---------------------------------------------------------------------------
+
+
+def test_people_restore_claim_verifies_archive_write_and_rolls_back_on_archive_failure(
+    tmp_path: Path,
+) -> None:
+    """Morgana's follow-up #1: pending_archive_update in people.py is independently verified,
+    and archive verification failure rolls back BOTH the archive file and the person card."""
+    lib_dir = tmp_path / "library"
+    archive_dir = tmp_path / "archive"
+    changes_dir = tmp_path / "changes"
+    stats_dir = tmp_path / "stats"
+    materialize_starter_library(lib_dir)
+
+    # Seed two claims and archive both
+    for cid, txt in (
+        ("p_rest_1", "First restorable note."),
+        ("p_rest_2", "SECOND_SECRET_CLAIM_PROSE_NEVER_IN_AUDIT"),
+    ):
+        update_person_notes(
+            username="mochi",
+            operation="add_claim",
+            payload={"claim": {"id": cid, "text": txt, "evidence": "TOLD", "date": "2026-12-21"}},
+            library_dir=lib_dir,
+            archive_dir=archive_dir,
+            changes_dir=changes_dir,
+        )
+        update_person_notes(
+            username="mochi",
+            operation="archive_claim",
+            payload={"claim_id": cid, "reason": "testing restore verification"},
+            library_dir=lib_dir,
+            archive_dir=archive_dir,
+            changes_dir=changes_dir,
+        )
+
+    # A. Happy path: restore_claim independently verifies BOTH person card AND archive file
+    arch_file = archive_dir / "people_mochi_archive.json"
+    out = update_person_notes(
+        username="mochi",
+        operation="restore_claim",
+        payload={"claim_id": "p_rest_1", "reason": "restoring verified claim"},
+        library_dir=lib_dir,
+        archive_dir=archive_dir,
+        changes_dir=changes_dir,
+    )
+    assert out["verification_receipt"]["verified"] is True
+    assert out["verification_receipt"]["independent_reread"] is True
+    avr = out["archive_verification_receipt"]
+    assert avr["verified"] is True
+    assert avr["verdict"] == VERDICT_VERIFIED
+    assert avr["independent_reread"] is True
+    assert avr["target_label"] == "data/archive/people_mochi_archive.json"
+    assert avr["observed_sha256"] == sha256_text(arch_file.read_bytes().decode("utf-8"))
+
+    chg_doc = json.loads((changes_dir / f"{out['change_id']}.json").read_text(encoding="utf-8"))
+    assert chg_doc["archive_verification_receipt"]["observed_sha256"] == avr["observed_sha256"]
+
+    # B. Failure path: card write succeeds, archive write lands corrupted bytes ->
+    #    both archive AND person card roll back and are independently verified!
+    card_file = lib_dir / "people" / "mochi.json"
+    card_before_bytes = card_file.read_bytes()
+    arch_before_bytes = arch_file.read_bytes()
+
+    from companion.memory import people as people_mod
+
+    real_atomic_write = people_mod._atomic_write_text
+
+    def _corrupt_archive_only(path: Path, content: str) -> None:
+        if path.resolve() == arch_file.resolve():
+            path.write_bytes(b'{"corrupted_archive": true}\n')
+        else:
+            real_atomic_write(path, content)
+
+    with patch("companion.memory.people._atomic_write_text", _corrupt_archive_only):
+        with pytest.raises(
+            RuntimeError,
+            match=r"post_write_verification_failed:write_landed_hash_mismatch:sha256_mismatch\|rollback=verified\|secondary_rollback=verified",
+        ):
+            update_person_notes(
+                username="mochi",
+                operation="restore_claim",
+                payload={"claim_id": "p_rest_2", "reason": "trigger archive failure"},
+                library_dir=lib_dir,
+                archive_dir=archive_dir,
+                changes_dir=changes_dir,
+            )
+
+    # Both archive AND card on disk must be restored to their exact pre-restore bytes!
+    assert arch_file.read_bytes() == arch_before_bytes
+    assert card_file.read_bytes() == card_before_bytes
+
+    audit_file = stats_dir / WRITE_VERIFICATION_AUDIT_FILENAME
+    raw_audit = audit_file.read_text(encoding="utf-8")
+    assert "SECOND_SECRET_CLAIM_PROSE_NEVER_IN_AUDIT" not in raw_audit
+    last_rec = json.loads(raw_audit.strip().splitlines()[-1])
+    assert last_rec["operation"] == "restore_claim:archive_update"
+    assert last_rec["failure_class"] == VERDICT_WRITE_LANDED_HASH_MISMATCH
+    assert last_rec["rollback"]["attempted"] is True
+    assert last_rec["rollback"]["verified"] is True
+    assert last_rec["rollback"]["independent_reread"] is True
+    assert last_rec["secondary_rollback"]["attempted"] is True
+    assert last_rec["secondary_rollback"]["verified"] is True
+
+
+def test_autonomy_verification_failure_restores_backup_and_verifies_restored_bytes(
+    tmp_path: Path,
+) -> None:
+    """Azoth/Morgana follow-up #2: corrupted write triggers backup rollback + independent re-read."""
+    lib_dir = tmp_path / "library"
+    backups_dir = tmp_path / "backups"
+    changes_dir = tmp_path / "changes"
+    stats_dir = tmp_path / "stats"
+    materialize_starter_library(lib_dir)
+
+    pos_file = lib_dir / "positions.json"
+    # Normalize initial file to UTF-8 LF bytes so backup matches byte-for-byte
+    orig_text = pos_file.read_text(encoding="utf-8")
+    pos_file.write_bytes(orig_text.encode("utf-8"))
+    orig_bytes = pos_file.read_bytes()
+
+    def _corrupt_writer(p: Path, _content: str) -> None:
+        p.write_bytes(b'{"corrupted": true}\n')
+
+    with patch("companion.memory.autonomy._atomic_write_text", _corrupt_writer):
+        with pytest.raises(
+            RuntimeError,
+            match=r"post_write_verification_failed:write_landed_hash_mismatch:sha256_mismatch\|rollback=verified",
+        ):
+            apply_autonomous_library_change(
+                block_id="positions",
+                operation="add_claim",
+                payload={
+                    "claim": {
+                        "id": "pos-rollback-ok",
+                        "topic": "rollback",
+                        "text": "Should roll back cleanly.",
+                        "evidence": "MEASURED",
+                        "date": "2026-12-21",
+                    }
+                },
+                rationale="Test backup rollback on mismatch",
+                library_dir=lib_dir,
+                backups_dir=backups_dir,
+                changes_dir=changes_dir,
+                now_utc=_now(),
+            )
+
+    # Corrupted bytes must be healed back to exact original backup bytes on disk!
+    assert pos_file.read_bytes() == orig_bytes
+    audit_file = stats_dir / WRITE_VERIFICATION_AUDIT_FILENAME
+    rec = json.loads(audit_file.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert rec["failure_class"] == VERDICT_WRITE_LANDED_HASH_MISMATCH
+    assert rec["rollback"]["attempted"] is True
+    assert rec["rollback"]["restored"] is True
+    assert rec["rollback"]["verified"] is True
+    assert rec["rollback"]["verdict"] == VERDICT_VERIFIED
+    assert rec["rollback"]["independent_reread"] is True
+
+
+def test_autonomy_compound_typed_failure_when_rollback_write_or_verify_fails(
+    tmp_path: Path,
+) -> None:
+    """Azoth/Morgana follow-up #2: if rollback write or rollback verification fails,
+    raise compound typed failure naming BOTH original verdict and rollback verdict."""
+    lib_dir = tmp_path / "library"
+    backups_dir = tmp_path / "backups"
+    changes_dir = tmp_path / "changes"
+    stats_dir = tmp_path / "stats"
+    materialize_starter_library(lib_dir)
+    orig_pos_bytes = (lib_dir / "positions.json").read_bytes()
+
+    from companion.guards import write_verifier as wv_mod
+
+    real_rb_write = wv_mod._atomic_write_bytes_direct
+
+    def _corrupt_main(p: Path, _content: str) -> None:
+        p.write_bytes(b'{"corrupted_main": true}\n')
+
+    # Case A: rollback write itself raises PermissionError (allow backup write to succeed first!)
+    def _fail_only_on_target(p: Path, data: bytes) -> None:
+        if p.resolve() == (lib_dir / "positions.json").resolve():
+            raise PermissionError("target locked during rollback")
+        real_rb_write(p, data)
+
+    with (
+        patch("companion.memory.autonomy._atomic_write_text", _corrupt_main),
+        patch("companion.guards.write_verifier._atomic_write_bytes_direct", _fail_only_on_target),
+    ):
+        with pytest.raises(
+            RuntimeError,
+            match=r"post_write_verification_and_rollback_failed:original=write_landed_hash_mismatch:sha256_mismatch\|rollback=rollback_write_error:rollback_write_error:PermissionError",
+        ):
+            apply_autonomous_library_change(
+                block_id="positions",
+                operation="add_claim",
+                payload={
+                    "claim": {
+                        "id": "pos-compound-rb-write-err",
+                        "topic": "rollback",
+                        "text": "Compound write error test.",
+                        "evidence": "MEASURED",
+                        "date": "2026-12-21",
+                    }
+                },
+                rationale="Compound failure A",
+                library_dir=lib_dir,
+                backups_dir=backups_dir,
+                changes_dir=changes_dir,
+                now_utc=_now(),
+            )
+
+    # Case B: rollback write lands wrong bytes -> rollback verification fails with hash mismatch!
+    # Reset positions.json cleanly first (Case A intentionally left it corrupted on failed rollback).
+    (lib_dir / "positions.json").write_bytes(orig_pos_bytes)
+
+    def _corrupt_rollback_on_target(p: Path, data: bytes) -> None:
+        if p.resolve() == (lib_dir / "positions.json").resolve():
+            p.write_bytes(b'{"corrupted_rollback": 2}\n')
+        else:
+            real_rb_write(p, data)
+
+    with (
+        patch("companion.memory.autonomy._atomic_write_text", _corrupt_main),
+        patch(
+            "companion.guards.write_verifier._atomic_write_bytes_direct",
+            _corrupt_rollback_on_target,
+        ),
+    ):
+        with pytest.raises(
+            RuntimeError,
+            match=r"post_write_verification_and_rollback_failed:original=write_landed_hash_mismatch:sha256_mismatch\|rollback=write_landed_hash_mismatch:sha256_mismatch",
+        ):
+            apply_autonomous_library_change(
+                block_id="positions",
+                operation="add_claim",
+                payload={
+                    "claim": {
+                        "id": "pos-compound-rb-verify-err",
+                        "topic": "rollback",
+                        "text": "Compound verify error test.",
+                        "evidence": "MEASURED",
+                        "date": "2026-12-21",
+                    }
+                },
+                rationale="Compound failure B",
+                library_dir=lib_dir,
+                backups_dir=backups_dir,
+                changes_dir=changes_dir,
+                now_utc=_now(),
+            )
+
+    audit_file = stats_dir / WRITE_VERIFICATION_AUDIT_FILENAME
+    lines = audit_file.read_text(encoding="utf-8").strip().splitlines()
+    rec_a = json.loads(lines[-2])
+    rec_b = json.loads(lines[-1])
+    assert rec_a["rollback"]["verdict"] == "rollback_write_error"
+    assert rec_a["rollback"]["verified"] is False
+    assert rec_b["rollback"]["verdict"] == VERDICT_WRITE_LANDED_HASH_MISMATCH
+    assert rec_b["rollback"]["verified"] is False
+
+
+def test_people_new_card_no_backup_and_tool_handler_compound_error_kind(tmp_path: Path) -> None:
+    """When no backup exists (brand-new file), exception honestly states rollback=no_backup_available
+    (never implying nothing changed); when rollback fails on existing card, tool handler reports
+    error_kind='post_write_verification_and_rollback_failed'."""
+    lib_dir = tmp_path / "library"
+    stats_dir = tmp_path / "stats"
+    materialize_starter_library(lib_dir)
+
+    def _corrupt_writer(p: Path, _content: str) -> None:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b'{"corrupted_new_card": true}\n')
+
+    # Brand-new person card (no pre-existing file, so no backup)
+    with patch("companion.memory.people._atomic_write_text", _corrupt_writer):
+        with pytest.raises(
+            RuntimeError,
+            match=r"post_write_verification_failed:write_landed_hash_mismatch:sha256_mismatch\|rollback=no_backup_available",
+        ):
+            update_person_notes(
+                username="newguest",
+                operation="add_claim",
+                payload={
+                    "claim": {
+                        "id": "p_new_1",
+                        "text": "Brand new card note.",
+                        "evidence": "TOLD",
+                        "date": "2026-12-21",
+                    }
+                },
+                library_dir=lib_dir,
+            )
+
+    audit_file = stats_dir / WRITE_VERIFICATION_AUDIT_FILENAME
+    rec_nb = json.loads(audit_file.read_text(encoding="utf-8").strip().splitlines()[-1])
+    assert rec_nb["rollback"]["attempted"] is False
+    assert rec_nb["rollback"]["verdict"] == "no_backup"
+
+    # Existing card where BOTH write and rollback fail -> tool handler returns compound error_kind
+    update_person_notes(
+        username="collette",
+        operation="add_claim",
+        payload={
+            "claim": {
+                "id": "p_col_1",
+                "text": "Initial verified note.",
+                "evidence": "TOLD",
+                "date": "2026-12-21",
+            }
+        },
+        library_dir=lib_dir,
+    )
+    from companion.guards import write_verifier as wv_mod
+
+    real_rb_write = wv_mod._atomic_write_bytes_direct
+    col_file = (lib_dir / "people" / "collette.json").resolve()
+
+    def _fail_col_rb(p: Path, data: bytes) -> None:
+        if p.resolve() == col_file:
+            raise OSError("disk full")
+        real_rb_write(p, data)
+
+    handler = make_update_person_notes_tool_handler(_primary(), library_dir=lib_dir)
+    with (
+        patch("companion.memory.people._atomic_write_text", _corrupt_writer),
+        patch("companion.guards.write_verifier._atomic_write_bytes_direct", _fail_col_rb),
+    ):
+        err_res = handler(
+            {
+                "username": "collette",
+                "operation": "add_claim",
+                "payload": {
+                    "claim": {
+                        "id": "p_col_2",
+                        "text": "Triggers compound failure.",
+                        "evidence": "TOLD",
+                    }
+                },
+            }
+        )
+    assert err_res["status"] == "error"
+    assert err_res["error_kind"] == "post_write_verification_and_rollback_failed"
+    assert "original=write_landed_hash_mismatch:sha256_mismatch" in err_res["error"]
+    assert "rollback=rollback_write_error:" in err_res["error"]
+
