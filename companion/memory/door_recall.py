@@ -1,11 +1,22 @@
 """Phase 5 v1 — Multi-Door Recall Tiers & Default-Deny Cross-Door Policy (`companion/memory/door_recall.py`).
 
-Wiring & Merge-Neutrality Status:
-    This module is a merge-neutral **policy, indexing, candidate-ranking, audit, and
-    allowlist-governance layer**. Zero resident-facing tools are mounted by default
-    (`active_tools` remains exact 54). Exposing any cross-door recall helper or widening
-    any door allowlist requires explicit per-resident/Sofia opt-in backed by a Stage 2
-    approval receipt.
+Wiring, Seam & Merge-Neutrality Status (Honest Boundaries):
+    - **Zero production callers today:** `door_recall.py` is a merge-neutral library +
+      test-only policy, indexing, candidate-ranking, audit, and allowlist-governance layer.
+    - **No config loader or channel-to-door mapping yet:** `opt_in_flag` strings recorded in
+      `DEFAULT_DOOR_RECALL_POLICIES[*].resolved_config` are planned flag names ONLY — there
+      is currently no config loader, no Discord/mailbox channel-to-door dispatcher, and no
+      runtime enabling code path. Setting those flag names in live config does nothing yet.
+    - **Zero resident-facing tools mounted:** Default isolated scaffold `active_tools` remains
+      exact `54` (`GEMINI_API_KEY_FREE` unset, default `CompanionSettings`); live resident
+      inventories may differ based on chip, environment, or separately opted-in features.
+    - **Ephemeral per-process HMAC `query_hash`:** Uses an ephemeral per-process key
+      (`os.urandom(32)` generated at import/boot) by default. This supports repeat-query
+      correlation within one process lifetime ONLY and is NOT a stable cross-restart or
+      cross-process dedupe key (deliberate privacy tradeoff vs persisting a long-lived
+      HMAC secret on disk).
+    - Exposing any cross-door recall helper or widening any door allowlist requires explicit
+      per-resident/Sofia opt-in backed by a Stage 2 approval receipt.
 
 Design Invariants (Phase 5 v1 Contract):
 - **Door x content tier separation (default deny):**
@@ -187,7 +198,13 @@ def hash_door_query(
     resident_id: str = "",
     hmac_key: bytes | None = None,
 ) -> str:
-    """Compute keyed HMAC-SHA256 of normalized query (never logs raw query text or unsalted SHA-256)."""
+    """Compute keyed HMAC-SHA256 of normalized query (never logs raw query text or unsalted SHA-256).
+
+    Key scope: defaults to an **ephemeral per-process** key (`os.urandom(32)` at boot).
+    Repeat queries correlate within a single process lifetime only; hashes are NOT stable
+    dedupe identifiers across restarts or separate processes (intentional privacy tradeoff
+    avoiding a persisted long-lived query-correlation key on disk).
+    """
     key = hmac_key if hmac_key is not None else _BOOT_HMAC_KEY
     norm = " ".join(str(query or "").strip().lower().split())
     msg = f"{_clean_token(resident_id, max_len=48)}|{norm}".encode("utf-8")
@@ -306,7 +323,11 @@ DEFAULT_DOOR_RECALL_POLICIES: dict[str, DoorRecallPolicy] = {
         max_returned=8,
         max_chars_per_item=320,
         allow_verbatim_own_words_only=True,
-        resolved_config={"default_policy": True, "opt_in_flag": "door_recall_home_enabled"},
+        resolved_config={
+            "default_policy": True,
+            "opt_in_flag_name_only": "door_recall_home_enabled",
+            "runtime_loader_wired": False,
+        },
     ),
     "discord_living_room": DoorRecallPolicy(
         door_id="discord_living_room",
@@ -316,8 +337,6 @@ DEFAULT_DOOR_RECALL_POLICIES: dict[str, DoorRecallPolicy] = {
                 "porch_summary_living_room",
                 "discord_living_room_record",
                 "positions",
-                "threads",
-                "people",
             }
         ),
         allowed_content_tiers=frozenset({"pointer", "verified_quote"}),
@@ -325,7 +344,11 @@ DEFAULT_DOOR_RECALL_POLICIES: dict[str, DoorRecallPolicy] = {
         max_returned=4,
         max_chars_per_item=200,
         allow_verbatim_own_words_only=True,
-        resolved_config={"default_policy": True, "opt_in_flag": "door_recall_living_room_enabled"},
+        resolved_config={
+            "default_policy": True,
+            "opt_in_flag_name_only": "door_recall_living_room_enabled",
+            "runtime_loader_wired": False,
+        },
     ),
     "discord_residents": DoorRecallPolicy(
         door_id="discord_residents",
@@ -342,7 +365,11 @@ DEFAULT_DOOR_RECALL_POLICIES: dict[str, DoorRecallPolicy] = {
         max_returned=3,
         max_chars_per_item=160,
         allow_verbatim_own_words_only=True,
-        resolved_config={"default_policy": True, "opt_in_flag": "door_recall_residents_enabled"},
+        resolved_config={
+            "default_policy": True,
+            "opt_in_flag_name_only": "door_recall_residents_enabled",
+            "runtime_loader_wired": False,
+        },
     ),
     "discord_humans_general": DoorRecallPolicy(
         door_id="discord_humans_general",
@@ -353,7 +380,11 @@ DEFAULT_DOOR_RECALL_POLICIES: dict[str, DoorRecallPolicy] = {
         max_returned=2,
         max_chars_per_item=120,
         allow_verbatim_own_words_only=True,
-        resolved_config={"default_policy": True, "opt_in_flag": "door_recall_humans_general_enabled"},
+        resolved_config={
+            "default_policy": True,
+            "opt_in_flag_name_only": "door_recall_humans_general_enabled",
+            "runtime_loader_wired": False,
+        },
     ),
     "mailbox_letters": DoorRecallPolicy(
         door_id="mailbox_letters",
@@ -362,8 +393,6 @@ DEFAULT_DOOR_RECALL_POLICIES: dict[str, DoorRecallPolicy] = {
             {
                 "mailbox_correspondence",
                 "people",
-                "positions",
-                "threads",
             }
         ),
         allowed_content_tiers=frozenset({"pointer", "verified_quote"}),
@@ -371,7 +400,11 @@ DEFAULT_DOOR_RECALL_POLICIES: dict[str, DoorRecallPolicy] = {
         max_returned=4,
         max_chars_per_item=240,
         allow_verbatim_own_words_only=True,
-        resolved_config={"default_policy": True, "opt_in_flag": "door_recall_mailbox_enabled"},
+        resolved_config={
+            "default_policy": True,
+            "opt_in_flag_name_only": "door_recall_mailbox_enabled",
+            "runtime_loader_wired": False,
+        },
     ),
 }
 
@@ -544,11 +577,14 @@ class DoorRecallIndex:
     ) -> dict[str, Any]:
         if door_id not in VALID_RECALL_DOORS:
             raise ValueError(f"invalid door_id: {door_id!r}")
+        clean_owner = _clean_token(owner_id, max_len=64)
+        if not clean_owner:
+            raise ValueError("owner_id must be non-empty (unowned items refused default-deny)")
         entry: dict[str, Any] = {
             "door_id": door_id,
             "id": _clean_token(item_id, max_len=64),
             "store": _clean_token(store, max_len=64),
-            "owner_id": _clean_token(owner_id, max_len=64),
+            "owner_id": clean_owner,
             "timestamp_utc": str(timestamp_utc or "").strip(),
             "searchable_tokens": [str(t).strip().lower() for t in searchable_tokens if str(t).strip()],
             "counts": {
@@ -747,7 +783,7 @@ def query_door_recall(
     # Default deny: unknown door, missing policy, or disabled door -> `door_closed` (0 items scored!).
     raw_items = index.items_for_door(clean_door) if clean_door in VALID_RECALL_DOORS else []
     if clean_door not in VALID_RECALL_DOORS or policy is None or not policy.enabled or policy.door_id != clean_door:
-        withheld_counts["door_closed"] = max(1, len(raw_items))
+        withheld_counts["door_closed"] = len(raw_items)
         return _finalize(
             outcome="door_closed",
             candidates=[],
@@ -789,14 +825,14 @@ def query_door_recall(
                 withheld_counts["other_owner"] += 1
                 continue
         else:
-            # 1e. Resident ownership / mailbox correspondence check.
-            item_owner = str(item.get("owner_id") or "")
+            # 1e. Resident ownership / mailbox correspondence check (unowned items ALWAYS withheld default-deny!).
+            item_owner = str(item.get("owner_id") or "").strip()
             participants = set(item.get("participants") or ())
             if clean_door == "mailbox_letters" and store in MAILBOX_ONLY_STORES:
-                if clean_resident not in participants and item_owner != clean_resident:
+                if not item_owner or (clean_resident not in participants and item_owner != clean_resident):
                     withheld_counts["other_owner"] += 1
                     continue
-            elif item_owner and item_owner != clean_resident:
+            elif not item_owner or item_owner != clean_resident:
                 withheld_counts["other_owner"] += 1
                 continue
 
