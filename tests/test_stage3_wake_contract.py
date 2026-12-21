@@ -35,9 +35,11 @@ from companion.engine.wake_contract import (
     assert_loop_allowed_to_wake,
     attempt_wake_rebuild,
     check_scheduler_budget_and_cooldown,
+    classify_recheck_condition,
     clear_due_but_not_fired,
     close_wake_receipt,
     evaluate_pause_digest,
+    evaluate_recheck_condition,
     evaluate_wake_stop_condition,
     get_wake_contract,
     list_wake_receipts,
@@ -54,7 +56,9 @@ from companion.guards.db import (
     open_locks_db,
     open_turns_db,
     set_meta,
+    set_suppression_lease,
 )
+from companion.guards.workload_budgets import record_workload_usage
 from companion.guards.tool_manifest import generate_home_chat_manifest
 from companion.llm.client import CompletionResult, LLMClient
 
@@ -424,8 +428,14 @@ def test_due_but_not_fired_overdue_flag_and_home_context_line(tmp_path: Path) ->
     sb = _setup_sandbox(tmp_path)
     t0 = dt.datetime(2026, 12, 21, 15, 0, 0, tzinfo=dt.timezone.utc)
     _seed_unreflected_exchange(sb["turns_db"], now_utc=t0)
+    # Schedule due 30s before t0 (inside default 300s grace window).
+    tcon = open_turns_db(sb["turns_db"])
+    try:
+        set_meta(tcon, "pulse:self_reflection:next_run_ts", str((t0 - dt.timedelta(seconds=30)).timestamp()))
+    finally:
+        tcon.close()
 
-    # Hold an active chat lock so pulse yields busy -> due_but_not_fired recorded.
+    # Hold an active chat lock so pulse yields busy -> due_but_not_fired recorded as `busy_lock`.
     lcon = open_locks_db(sb["locks_db"])
     try:
         assert arm_once(lcon, "session:active_chat", now=t0.timestamp(), stale_after_s=3600.0)
@@ -450,31 +460,38 @@ def test_due_but_not_fired_overdue_flag_and_home_context_line(tmp_path: Path) ->
     snap0 = list_wake_receipts(stats_dir=sb["stats_dir"], now_utc=t0)
     assert snap0["due_but_not_fired_count"] == 1
     assert snap0["overdue_count"] == 0
-    line0 = render_due_but_not_fired_home_line(stats_dir=sb["stats_dir"])
+    assert snap0["due_but_not_fired"][0]["reason"] == "busy_lock"
+    line0 = render_due_but_not_fired_home_line(stats_dir=sb["stats_dir"], now_utc=t0)
     assert '<background_due_not_fired count="1" overdue="0"' in line0
+    assert "self_reflection:busy_lock" in line0
 
-    # Advance past overdue grace window (30m) and re-check while still blocked -> overdue=True!
+    # Denial sits past grace without even a repeat miss -> live read recomputes overdue=True!
+    t_past_grace = t0 + dt.timedelta(minutes=10)
+    snap_live = list_wake_receipts(stats_dir=sb["stats_dir"], now_utc=t_past_grace)
+    assert snap_live["overdue_count"] == 1
+    assert snap_live["due_but_not_fired"][0]["overdue"] is True
+    line_live = render_due_but_not_fired_home_line(stats_dir=sb["stats_dir"], now_utc=t_past_grace)
+    assert '<background_due_not_fired count="1" overdue="1"' in line_live
+    assert "self_reflection:busy_lock(overdue)" in line_live
+
+    # Repeat miss attempting to pass a newer due_at_utc MUST NOT mask original first_due_at_utc!
     t1 = t0 + dt.timedelta(minutes=45)
     entry = record_due_but_not_fired(
         "self_reflection",
-        reason="paused",
+        reason="busy_lock",
+        due_at_utc=t1,  # newer timestamp must NOT overwrite earlier first_due_at_utc
         recheck_condition="locks_clear",
         overdue_grace_seconds=1800,
         stats_dir=sb["stats_dir"],
         now_utc=t1,
     )
     assert entry["overdue"] is True
-    assert entry["overdue_seconds"] == 2700
-
-    snap1 = list_wake_receipts(stats_dir=sb["stats_dir"], now_utc=t1)
-    assert snap1["overdue_count"] == 1
-    line1 = render_due_but_not_fired_home_line(stats_dir=sb["stats_dir"])
-    assert '<background_due_not_fired count="1" overdue="1"' in line1
-    assert "self_reflection:paused(overdue)" in line1
+    assert entry["first_due_at_utc"] == (t0 - dt.timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert entry["overdue_seconds"] == 2730
 
     # Clearing removes the line completely (zero tokens on clean turns).
     clear_due_but_not_fired("self_reflection", stats_dir=sb["stats_dir"], now_utc=t1)
-    assert render_due_but_not_fired_home_line(stats_dir=sb["stats_dir"]) == ""
+    assert render_due_but_not_fired_home_line(stats_dir=sb["stats_dir"], now_utc=t1) == ""
 
 
 # ---------------------------------------------------------------------------
@@ -861,6 +878,303 @@ def test_self_reflection_fired_outcome_records_closed_fired_receipt(tmp_path: Pa
         *(sb["logs_dir"].glob("*.jsonl") if sb["logs_dir"].is_dir() else []),
     ]:
         assert secret_diary_body not in fpath.read_text(encoding="utf-8")
+
+
+def _read_preflight_logs(logs_dir: Path) -> list[dict[str, Any]]:
+    cpath = logs_dir / "companion.jsonl"
+    if not cpath.is_file():
+        return []
+    out: list[dict[str, Any]] = []
+    for ln in cpath.read_text(encoding="utf-8").splitlines():
+        if not ln.strip():
+            continue
+        rec = json.loads(ln)
+        if rec.get("category") == "pulse_preflight":
+            out.append(rec)
+    return out
+
+
+def test_followup_split_paused_meanings_budget_attribution_and_recheck_evaluation(
+    tmp_path: Path,
+) -> None:
+    sb = _setup_sandbox(tmp_path)
+    t0 = dt.datetime(2026, 12, 21, 20, 0, 0, tzinfo=dt.timezone.utc)
+    _seed_unreflected_exchange(sb["turns_db"], now_utc=t0)
+
+    # Finding 2: deliberate_pause vs busy_lock vs switched_off distinct, and pause digest
+    # refuses deliberate_pause & switched_off while allowing transient busy_lock when enabled.
+    r_dp = evaluate_pause_digest(
+        enabled=True,
+        pause_kind="deliberate_pause",
+        elapsed_pause_seconds=50_000,
+        suppressed_count=10,
+        counts={"self_reflection": 2},
+        stats_dir=sb["stats_dir"],
+        now_utc=t0,
+    )
+    assert r_dp["emitted"] is False
+    assert r_dp["reason"] == "deliberate_pause_not_digested"
+
+    r_sw = evaluate_pause_digest(
+        enabled=True,
+        pause_kind="switched_off",
+        elapsed_pause_seconds=50_000,
+        suppressed_count=10,
+        counts={"self_reflection": 2},
+        stats_dir=sb["stats_dir"],
+        now_utc=t0,
+    )
+    assert r_sw["emitted"] is False
+    assert r_sw["reason"] == "deliberate_pause_not_digested"
+
+    r_busy = evaluate_pause_digest(
+        enabled=True,
+        pause_kind="busy_lock",
+        elapsed_pause_seconds=1200,
+        suppressed_count=DEFAULT_PAUSE_DIGEST_SUPPRESSION_COUNT,
+        counts={"self_reflection": 2},
+        stats_dir=sb["stats_dir"],
+        now_utc=t0,
+    )
+    assert r_busy["emitted"] is True
+    assert 'pause_kind="busy_lock"' in r_busy["rendered"]
+
+    # Finding 5: recheck honesty — machine_evaluable vs declared_seam_not_evaluated.
+    assert classify_recheck_condition("locks_clear") == "machine_evaluable"
+    assert classify_recheck_condition("suppression_lease_expired") == "machine_evaluable"
+    assert classify_recheck_condition("scheduler_cooldown_expired") == "machine_evaluable"
+    assert classify_recheck_condition("turns_stable_60s") == "declared_seam_not_evaluated"
+    ev_custom = evaluate_recheck_condition("turns_stable_60s", locks_clear=True)
+    assert ev_custom["recheck_evaluation_mode"] == "declared_seam_not_evaluated"
+    assert ev_custom["machine_evaluable"] is False
+    assert ev_custom["satisfied"] is None
+
+    # Hold a busy lock -> busy_lock recorded (NOT paused!), then release lock -> scheduler tick
+    # explicitly evaluates `locks_clear` as satisfied!
+    lcon = open_locks_db(sb["locks_db"])
+    try:
+        assert arm_once(lcon, "session:active_chat", now=t0.timestamp(), stale_after_s=3600.0)
+    finally:
+        lcon.close()
+
+    run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        client=_FakeLLMClient([]),
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        switches_dir=sb["switches_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        now_fn=lambda: t0,
+    )
+    snap_busy = list_wake_receipts(stats_dir=sb["stats_dir"], now_utc=t0)
+    assert snap_busy["preflight_skips_cumulative"]["busy_lock"] == 1
+    assert snap_busy["preflight_skips_cumulative"]["paused"] == 0
+    assert snap_busy["due_but_not_fired"][0]["reason"] == "busy_lock"
+    assert snap_busy["due_but_not_fired"][0]["recheck_evaluation_mode"] == "machine_evaluable"
+
+    # Release busy lock, exhaust workload token budget, and run next tick ->
+    # 1. `locks_clear` evaluated as satisfied=True on scheduler tick.
+    # 2. Workload token budget denial recorded with `budget_source="workload_token_budget"`!
+    lcon = open_locks_db(sb["locks_db"])
+    try:
+        lcon.execute("DELETE FROM active_locks WHERE key = ?", ("session:active_chat",))
+        lcon.commit()
+    finally:
+        lcon.close()
+    t1 = t0 + dt.timedelta(minutes=5)
+    tcon = open_turns_db(sb["turns_db"])
+    try:
+        set_meta(tcon, "pulse:self_reflection:next_run_ts", str((t1 - dt.timedelta(seconds=30)).timestamp()))
+    finally:
+        tcon.close()
+    record_workload_usage(
+        "self_reflection",
+        input_tokens=600_000,
+        output_tokens=100_000,
+        stats_dir=sb["stats_dir"],
+        now_utc=t1,
+    )
+    res_b = run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        client=_FakeLLMClient([]),
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        switches_dir=sb["switches_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        now_fn=lambda: t1,
+    )
+    assert res_b[0].status == "budget_exhausted"
+    snap_wb = list_wake_receipts(stats_dir=sb["stats_dir"], now_utc=t1)
+    wb_row = snap_wb["due_but_not_fired"][0]
+    assert wb_row["reason"] == "budget"
+    assert wb_row["budget_attribution"]["budget_source"] == "workload_token_budget"
+    assert wb_row["budget_attribution"]["daily_input_cap"] == 500_000
+    assert wb_row["budget_attribution"]["daily_input_used"] >= 600_000
+    assert wb_row["budget_attribution"]["daily_input_remaining"] == 0
+
+    pf_logs = _read_preflight_logs(sb["logs_dir"])
+    last_pf = pf_logs[-1]["detail"]
+    sr_info = last_pf["per_loop"]["self_reflection"]
+    assert sr_info["recheck_evaluation"]["recheck_condition"] == "locks_clear"
+    assert sr_info["recheck_evaluation"]["satisfied"] is True
+    assert sr_info["budget_source"] == "workload_token_budget"
+
+    # Now test scheduler per-window wake cap attribution on a fresh sandbox.
+    sb2 = _setup_sandbox(tmp_path / "sched_cap")
+    t2 = dt.datetime(2026, 12, 21, 21, 0, 0, tzinfo=dt.timezone.utc)
+    _seed_unreflected_exchange(sb2["turns_db"], now_utc=t2)
+    c_sr = get_wake_contract("self_reflection")
+    assert c_sr is not None
+    # Fill per-window wake cap (12 wakes inside 24h window).
+    for i in range(c_sr.per_window_wake_cap):
+        wk = open_pending_wake_receipt(
+            c_sr,
+            source="pulse_timer",
+            reason="fill_window",
+            tick_id=f"fill_{i}",
+            what_changed_or_due={"unreflected_turns": 1},
+            stats_dir=sb2["stats_dir"],
+            now_utc=t2 - dt.timedelta(minutes=20 + i),
+        )
+        close_wake_receipt(
+            wk["wake_id"],
+            outcome="fired",
+            llm_calls=1,
+            stats_dir=sb2["stats_dir"],
+            now_utc=t2 - dt.timedelta(minutes=20 + i),
+        )
+
+    res_sc = run_pulse_tick(
+        pulse_cfg_path=sb2["pulse_cfg"],
+        client=_FakeLLMClient([]),
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb2["turns_db"],
+        locks_db_path=sb2["locks_db"],
+        shelf_dir=sb2["shelf_dir"],
+        library_dir=sb2["library_dir"],
+        stats_dir=sb2["stats_dir"],
+        logs_dir=sb2["logs_dir"],
+        switches_dir=sb2["switches_dir"],
+        companion_cfg_path=sb2["companion_cfg"],
+        now_fn=lambda: t2,
+    )
+    assert res_sc[0].status == "budget_exhausted"
+    snap_sc = list_wake_receipts(stats_dir=sb2["stats_dir"], now_utc=t2)
+    sc_row = snap_sc["due_but_not_fired"][0]
+    assert sc_row["budget_attribution"]["budget_source"] == "scheduler_per_window_wake_cap"
+    assert sc_row["budget_attribution"]["cap"] == c_sr.per_window_wake_cap
+    assert sc_row["budget_attribution"]["used"] == c_sr.per_window_wake_cap
+    assert sc_row["budget_attribution"]["remaining"] == 0
+    pf_sc = _read_preflight_logs(sb2["logs_dir"])[-1]["detail"]
+    assert pf_sc["per_loop"]["self_reflection"]["budget_source"] == "scheduler_per_window_wake_cap"
+
+
+def test_followup_four_due_zero_fired_per_loop_reconciliation_and_deltas(tmp_path: Path) -> None:
+    sb = _setup_sandbox(tmp_path)
+    t0 = dt.datetime(2026, 12, 21, 22, 0, 0, tzinfo=dt.timezone.utc)
+
+    # Configure 6 modules:
+    # - 4 due: self_reflection (empty), diary (empty), tune (switched_off), idle_thoughts (cooldown lease)
+    # - 1 disabled: dream (deliberate_pause)
+    # - 1 not_due: reach_out (not_due)
+    sb["pulse_cfg"].write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "tick_interval_seconds": 300,
+                "modules": {
+                    "self_reflection": {"enabled": True, "min_interval": "1h", "max_interval": "2h", "chip": "cheap"},
+                    "diary": {"enabled": True, "min_interval": "1h", "max_interval": "2h", "chip": "cheap"},
+                    "tune": {"enabled": True, "min_interval": "1h", "max_interval": "2h", "chip": "cheap"},
+                    "idle_thoughts": {"enabled": True, "min_interval": "1h", "max_interval": "2h", "chip": "cheap"},
+                    "dream": {"enabled": False, "min_interval": "1h", "max_interval": "2h", "chip": "cheap"},
+                    "reach_out": {"enabled": True, "min_interval": "1h", "max_interval": "2h", "chip": "cheap"},
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    tcon = open_turns_db(sb["turns_db"])
+    try:
+        past_ts = str((t0 - dt.timedelta(seconds=30)).timestamp())
+        future_ts = str((t0 + dt.timedelta(hours=2)).timestamp())
+        for m in ("self_reflection", "diary", "tune", "idle_thoughts"):
+            set_meta(tcon, f"pulse:{m}:next_run_ts", past_ts)
+        set_meta(tcon, "pulse:reach_out:next_run_ts", future_ts)
+    finally:
+        tcon.close()
+
+    # Switch off `tune` via .OFF kill switch, and put `idle_thoughts` on suppression lease.
+    sb["switches_dir"].mkdir(parents=True, exist_ok=True)
+    (sb["switches_dir"] / "tune.OFF").write_text("off\n", encoding="utf-8")
+    lcon = open_locks_db(sb["locks_db"])
+    try:
+        set_suppression_lease(
+            lcon,
+            "pulse:idle_thoughts",
+            duration_s=900.0,
+            reason="test_cooldown",
+            source_layer="test",
+            now=t0.timestamp(),
+        )
+    finally:
+        lcon.close()
+
+    res = run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        client=_FakeLLMClient([]),
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        diary_dir=sb["diary_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        switches_dir=sb["switches_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        now_fn=lambda: t0,
+    )
+    assert len(res) == 6
+    assert all(not r.llm_called for r in res)
+
+    pf = _read_preflight_logs(sb["logs_dir"])[-1]["detail"]
+    rec = pf["reconciliation"]
+    assert rec["evaluated_count"] == 6
+    assert rec["due_count"] == 4
+    assert rec["fired_count"] == 0
+    assert rec["due_blocked_with_row_count"] == 2
+    assert rec["due_non_row_exit_count"] == 2
+    assert rec["reconciles"] is True
+    assert rec["due_non_row_exits_by_loop"] == {
+        "self_reflection": "empty",
+        "diary": "empty",
+    }
+
+    # Per-loop split + delta + cumulative clearly labelled!
+    assert pf["per_loop"]["dream"]["exit_reason"] == "deliberate_pause"
+    assert pf["per_loop"]["reach_out"]["exit_reason"] == "not_due"
+    assert pf["per_loop"]["tune"]["exit_reason"] == "switched_off"
+    assert pf["per_loop"]["idle_thoughts"]["exit_reason"] == "cooldown"
+    assert pf["preflight_skips_by_loop_delta"]["tune"]["switched_off"] == 1
+    assert pf["preflight_skips_by_loop_delta"]["idle_thoughts"]["cooldown"] == 1
+    assert pf["preflight_skips_by_loop_delta"]["dream"]["deliberate_pause"] == 1
+    assert pf["preflight_skips_by_loop_delta"]["reach_out"]["not_due"] == 1
+    assert pf["preflight_skips_by_loop_delta"]["self_reflection"]["empty"] == 1
+    assert pf["preflight_skips_cumulative"]["paused"] == 0
+    assert pf["preflight_skips_cumulative"]["deliberate_pause"] == 1
+    assert pf["preflight_skips_cumulative"]["switched_off"] == 1
 
 
 def test_stage3_v1_adds_zero_resident_facing_tools_active_tools_remains_54() -> None:
