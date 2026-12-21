@@ -1,0 +1,883 @@
+"""Offline tests for Stage 3 v1: PulseWakeContract, two-phase verified wake receipts,
+end-to-end `self_reflection` cron wiring, rebuild cap = 1, proactive lookback guard,
+due-but-not-fired/overdue visibility, pause-threshold digest, and metadata-only hygiene.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from companion.config import (
+    CompanionSettings,
+    ModelTierConfig,
+    ModelsConfig,
+    load_models_config,
+)
+from companion.memory.library import materialize_starter_library
+from companion.memory.shelf import materialize_starter_shelf
+from companion.engine.pulse import run_pulse_tick
+from companion.engine.wake_contract import (
+    DEFAULT_PAUSE_DIGEST_SUPPRESSION_COUNT,
+    DEFAULT_PAUSE_DIGEST_THRESHOLD_SECONDS,
+    DEFAULT_WAKE_ALLOWED_LOOPS,
+    PAUSE_DIGEST_TELEMETRY_FILENAME,
+    PULSE_WAKE_CONTRACTS,
+    WAKE_RECEIPTS_SUBDIR,
+    WAKE_SCHEDULER_STATE_FILENAME,
+    PulseWakeContract,
+    assert_can_schedule_wake_from_inside_wake,
+    assert_loop_allowed_to_wake,
+    attempt_wake_rebuild,
+    check_scheduler_budget_and_cooldown,
+    clear_due_but_not_fired,
+    close_wake_receipt,
+    evaluate_pause_digest,
+    evaluate_wake_stop_condition,
+    get_wake_contract,
+    list_wake_receipts,
+    open_pending_wake_receipt,
+    record_due_but_not_fired,
+    record_preflight_skip,
+    render_due_but_not_fired_home_line,
+    render_wake_provenance_context,
+)
+from companion.guards.db import (
+    arm_once,
+    create_session,
+    create_turn,
+    open_locks_db,
+    open_turns_db,
+    set_meta,
+)
+from companion.guards.tool_manifest import generate_home_chat_manifest
+from companion.llm.client import CompletionResult, LLMClient
+
+
+class _FakeLLMClient(LLMClient):
+    """Offline fake LLM client that records captured prompts and runs an optional hook."""
+
+    def __init__(
+        self,
+        responses: list[str],
+        *,
+        on_call: Any = None,
+    ) -> None:
+        super().__init__()
+        self._responses = list(responses)
+        self._on_call = on_call
+        self.calls: list[dict[str, Any]] = []
+
+    def complete(
+        self,
+        tier: ModelTierConfig,
+        *,
+        system_prompt: str,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
+    ) -> CompletionResult:
+        rec = {
+            "tier": tier,
+            "system_prompt": system_prompt,
+            "messages": list(messages),
+            "tools": tools,
+        }
+        self.calls.append(rec)
+        if self._on_call is not None:
+            self._on_call(rec)
+        text = self._responses.pop(0) if self._responses else '{"actions": []}'
+        return CompletionResult(
+            text,
+            (),
+            tier.chip_id,
+            tier.model,
+            tier.endpoint,
+            120,
+            40,
+        )
+
+
+def _fake_models_cfg() -> ModelsConfig:
+    return load_models_config()
+
+
+def _setup_sandbox(tmp_path: Path) -> dict[str, Path]:
+    data_dir = tmp_path / "data"
+    cfg_dir = tmp_path / "config"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+
+    shelf_dir = data_dir / "shelf"
+    library_dir = data_dir / "library"
+    materialize_starter_shelf(shelf_dir)
+    materialize_starter_library(library_dir)
+
+    turns_db = data_dir / "db" / "turns.sqlite"
+    locks_db = data_dir / "db" / "locks.sqlite"
+    turns_db.parent.mkdir(parents=True, exist_ok=True)
+    open_turns_db(turns_db).close()
+    open_locks_db(locks_db).close()
+
+    pulse_cfg = cfg_dir / "pulse.json"
+    pulse_cfg.write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "tick_interval_seconds": 300,
+                "modules": {
+                    "self_reflection": {
+                        "enabled": True,
+                        "min_interval": "1h",
+                        "max_interval": "2h",
+                        "chip": "cheap",
+                    }
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    companion_cfg = cfg_dir / "companion.json"
+    companion_cfg.write_text(
+        json.dumps(
+            {
+                "companion_name": "Azoth",
+                "primary_username": "sofia",
+                "primary_display_name": "Sofia",
+                "timezone": "UTC",
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return {
+        "data_dir": data_dir,
+        "cfg_dir": cfg_dir,
+        "shelf_dir": shelf_dir,
+        "library_dir": library_dir,
+        "turns_db": turns_db,
+        "locks_db": locks_db,
+        "pulse_cfg": pulse_cfg,
+        "companion_cfg": companion_cfg,
+        "stats_dir": data_dir / "stats",
+        "logs_dir": data_dir / "logs",
+        "diary_dir": data_dir / "diary",
+        "drafts_dir": data_dir / "drafts",
+        "changes_dir": data_dir / "changes",
+        "backups_dir": data_dir / "backups",
+        "archive_dir": data_dir / "archive",
+        "objections_dir": data_dir / "objections",
+        "suggestions_dir": data_dir / "suggestions",
+        "switches_dir": data_dir / "switches",
+    }
+
+
+def _seed_unreflected_exchange(turns_db: Path, *, now_utc: dt.datetime, canary: str = "hello") -> None:
+    con = open_turns_db(turns_db)
+    try:
+        try:
+            create_session(con, session_id="sess_stage3", title="Stage 3", owner_username="sofia")
+        except Exception:
+            pass
+        t0_ep = (now_utc - dt.timedelta(minutes=30)).timestamp()
+        t1_ep = (now_utc - dt.timedelta(minutes=29)).timestamp()
+        create_turn(
+            con,
+            session_id="sess_stage3",
+            role="user",
+            status="done",
+            content=f"Checking in about {canary}",
+            started_at=t0_ep,
+            finished_at=t0_ep,
+            speaker_username_at_turn="sofia",
+        )
+        create_turn(
+            con,
+            session_id="sess_stage3",
+            role="assistant",
+            status="done",
+            content="Noted cleanly.",
+            emotion="calm",
+            started_at=t1_ep,
+            finished_at=t1_ep,
+            speaker_username_at_turn="azoth",
+        )
+        # Mark self_reflection as due right now for non-forced pulse ticks.
+        set_meta(con, "pulse:self_reflection:next_run_ts", str((now_utc - dt.timedelta(minutes=5)).timestamp()))
+    finally:
+        con.close()
+
+
+# ---------------------------------------------------------------------------
+# 1. End-to-End Cron Loop (`self_reflection`) Through PulseWakeContract
+# ---------------------------------------------------------------------------
+
+
+def test_self_reflection_preflight_empty_zero_llm_calls_and_skip_breakdown(tmp_path: Path) -> None:
+    sb = _setup_sandbox(tmp_path)
+    t0 = dt.datetime(2026, 12, 21, 12, 0, 0, tzinfo=dt.timezone.utc)
+    con = open_turns_db(sb["turns_db"])
+    try:
+        set_meta(con, "pulse:self_reflection:next_run_ts", str((t0 - dt.timedelta(minutes=1)).timestamp()))
+    finally:
+        con.close()
+
+    client = _FakeLLMClient(['{"actions": []}'])
+    results = run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        client=client,
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        drafts_dir=sb["drafts_dir"],
+        archive_dir=sb["archive_dir"],
+        backups_dir=sb["backups_dir"],
+        changes_dir=sb["changes_dir"],
+        diary_dir=sb["diary_dir"],
+        objections_dir=sb["objections_dir"],
+        suggestions_dir=sb["suggestions_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        switches_dir=sb["switches_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        now_fn=lambda: t0,
+    )
+    assert len(results) == 1
+    assert results[0].status == "skipped_empty"
+    assert results[0].llm_called is False
+    assert len(client.calls) == 0
+
+    snap = list_wake_receipts(stats_dir=sb["stats_dir"], now_utc=t0)
+    assert snap["receipts"] == []
+    assert snap["pending_count"] == 0
+    assert snap["preflight_skips"]["empty"] >= 1
+
+
+def test_self_reflection_end_to_end_pending_before_wake_provenance_and_silence_cooldown(
+    tmp_path: Path,
+) -> None:
+    sb = _setup_sandbox(tmp_path)
+    t0 = dt.datetime(2026, 12, 21, 14, 0, 0, tzinfo=dt.timezone.utc)
+    secret_canary = "SUPER_SECRET_DIARY_CANARY_9911"
+    _seed_unreflected_exchange(sb["turns_db"], now_utc=t0, canary=secret_canary)
+
+    observed_during_llm: dict[str, Any] = {}
+
+    def _on_llm_call(call_kwargs: dict[str, Any]) -> None:
+        # Phase 1 invariant: pending wake receipt MUST ALREADY EXIST on disk BEFORE LLM finishes!
+        mid_snap = list_wake_receipts(stats_dir=sb["stats_dir"], now_utc=t0)
+        observed_during_llm["pending_count"] = mid_snap["pending_count"]
+        observed_during_llm["pending_ids"] = list(mid_snap["pending_wake_ids"])
+        # Capture prompt text to verify wake provenance injection (no new tool required).
+        msgs = call_kwargs.get("messages") or []
+        observed_during_llm["prompt_joined"] = "\n".join(str(m.get("content") or "") for m in msgs)
+
+    client = _FakeLLMClient(['{"actions": []}'], on_call=_on_llm_call)
+    results = run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        client=client,
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        drafts_dir=sb["drafts_dir"],
+        archive_dir=sb["archive_dir"],
+        backups_dir=sb["backups_dir"],
+        changes_dir=sb["changes_dir"],
+        diary_dir=sb["diary_dir"],
+        objections_dir=sb["objections_dir"],
+        suggestions_dir=sb["suggestions_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        switches_dir=sb["switches_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        now_fn=lambda: t0,
+    )
+    assert len(results) == 1
+    assert results[0].status == "executed"
+    assert results[0].llm_called is True
+
+    # Phase 1 verified: receipt was pending on disk when LLM ran.
+    assert observed_during_llm["pending_count"] == 1
+    wid = observed_during_llm["pending_ids"][0]
+    prompt_text = observed_during_llm["prompt_joined"]
+    assert "<wake_provenance " in prompt_text
+    assert f'wake_id="{wid}"' in prompt_text
+    assert 'loop="self_reflection"' in prompt_text
+    assert 'shape="cron"' in prompt_text
+    assert 'source="pulse_timer"' in prompt_text
+    assert 'rebuild_cap="1"' in prompt_text
+    assert 'silence_valid="true"' in prompt_text
+    assert "budget_remaining=" in prompt_text
+
+    # Phase 2 verified: receipt closed as silent_by_choice and cooldown advanced.
+    after_snap = list_wake_receipts(stats_dir=sb["stats_dir"], now_utc=t0)
+    assert after_snap["pending_count"] == 0
+    assert len(after_snap["receipts"]) == 1
+    rec = after_snap["receipts"][0]
+    assert rec["status"] == "closed"
+    assert rec["outcome"] == "silent_by_choice"
+    assert rec["provenance"]["source_file_sha256"]
+    assert after_snap["preflight_skips"]["silence_chosen"] >= 1
+
+    # Next non-forced due tick inside silence cooldown MUST be skipped by scheduler (0 LLM calls)
+    # and recorded in due_but_not_fired!
+    t1 = t0 + dt.timedelta(minutes=5)
+    _seed_unreflected_exchange(sb["turns_db"], now_utc=t1, canary="second_turn")
+    client2 = _FakeLLMClient(['{"actions": []}'])
+    res2 = run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        client=client2,
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        drafts_dir=sb["drafts_dir"],
+        archive_dir=sb["archive_dir"],
+        backups_dir=sb["backups_dir"],
+        changes_dir=sb["changes_dir"],
+        diary_dir=sb["diary_dir"],
+        objections_dir=sb["objections_dir"],
+        suggestions_dir=sb["suggestions_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        switches_dir=sb["switches_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        now_fn=lambda: t1,
+    )
+    assert res2[0].status == "suppressed_backoff"
+    assert res2[0].llm_called is False
+    assert len(client2.calls) == 0
+
+    snap2 = list_wake_receipts(stats_dir=sb["stats_dir"], now_utc=t1)
+    assert snap2["preflight_skips"]["cooldown"] >= 1
+    assert snap2["due_but_not_fired_count"] == 1
+    assert snap2["due_but_not_fired"][0]["loop_id"] == "self_reflection"
+    assert snap2["due_but_not_fired"][0]["reason"] == "cooldown"
+
+    # Metadata-only hygiene: ZERO canary text anywhere in wake receipts, scheduler state, or logs!
+    for fpath in [
+        sb["stats_dir"] / WAKE_SCHEDULER_STATE_FILENAME,
+        *(sb["stats_dir"] / WAKE_RECEIPTS_SUBDIR).glob("*.json"),
+        *(sb["logs_dir"].glob("*.jsonl") if sb["logs_dir"].is_dir() else []),
+    ]:
+        txt = fpath.read_text(encoding="utf-8")
+        assert secret_canary not in txt
+
+
+# ---------------------------------------------------------------------------
+# 2. Pending-Before-Wake Crash Case & Expiry Visibility
+# ---------------------------------------------------------------------------
+
+
+def test_pending_before_wake_crash_remains_visible_and_flags_expiry(tmp_path: Path) -> None:
+    stats_dir = tmp_path / "stats"
+    contract = get_wake_contract("self_reflection")
+    assert contract is not None
+    t0 = dt.datetime(2026, 12, 21, 10, 0, 0, tzinfo=dt.timezone.utc)
+
+    # Open pending receipt, then simulate crash before close_wake_receipt is ever called.
+    rec = open_pending_wake_receipt(
+        contract,
+        source="pulse_timer",
+        reason="cron_due_with_unreflected_work",
+        tick_id="pulse_crash_test",
+        what_changed_or_due={"unreflected_turns": 3},
+        expiry_seconds=600,
+        stats_dir=stats_dir,
+        now_utc=t0,
+    )
+    wid = rec["wake_id"]
+
+    # Immediately visible in default listing (no hidden pending state!).
+    snap_now = list_wake_receipts(stats_dir=stats_dir, now_utc=t0 + dt.timedelta(minutes=2))
+    assert snap_now["pending_count"] == 1
+    assert snap_now["pending_wake_ids"] == [wid]
+    assert snap_now["expired_pending_ids"] == []
+    assert snap_now["receipts"][0]["status"] == "pending"
+    assert snap_now["receipts"][0]["expired"] is False
+
+    # Past expiry -> flagged in expired_pending_ids for reconciliation.
+    snap_exp = list_wake_receipts(stats_dir=stats_dir, now_utc=t0 + dt.timedelta(minutes=15))
+    assert snap_exp["pending_count"] == 1
+    assert snap_exp["expired_pending_ids"] == [wid]
+    assert snap_exp["receipts"][0]["expired"] is True
+
+
+# ---------------------------------------------------------------------------
+# 3. Due-But-Not-Fired, Overdue Flag, and Home Turn Context Reachability
+# ---------------------------------------------------------------------------
+
+
+def test_due_but_not_fired_overdue_flag_and_home_context_line(tmp_path: Path) -> None:
+    sb = _setup_sandbox(tmp_path)
+    t0 = dt.datetime(2026, 12, 21, 15, 0, 0, tzinfo=dt.timezone.utc)
+    _seed_unreflected_exchange(sb["turns_db"], now_utc=t0)
+
+    # Hold an active chat lock so pulse yields busy -> due_but_not_fired recorded.
+    lcon = open_locks_db(sb["locks_db"])
+    try:
+        assert arm_once(lcon, "session:active_chat", now=t0.timestamp(), stale_after_s=3600.0)
+    finally:
+        lcon.close()
+
+    res = run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        client=_FakeLLMClient([]),
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        now_fn=lambda: t0,
+    )
+    assert res[0].status == "yielded_busy"
+
+    snap0 = list_wake_receipts(stats_dir=sb["stats_dir"], now_utc=t0)
+    assert snap0["due_but_not_fired_count"] == 1
+    assert snap0["overdue_count"] == 0
+    line0 = render_due_but_not_fired_home_line(stats_dir=sb["stats_dir"])
+    assert '<background_due_not_fired count="1" overdue="0"' in line0
+
+    # Advance past overdue grace window (30m) and re-check while still blocked -> overdue=True!
+    t1 = t0 + dt.timedelta(minutes=45)
+    entry = record_due_but_not_fired(
+        "self_reflection",
+        reason="paused",
+        recheck_condition="locks_clear",
+        overdue_grace_seconds=1800,
+        stats_dir=sb["stats_dir"],
+        now_utc=t1,
+    )
+    assert entry["overdue"] is True
+    assert entry["overdue_seconds"] == 2700
+
+    snap1 = list_wake_receipts(stats_dir=sb["stats_dir"], now_utc=t1)
+    assert snap1["overdue_count"] == 1
+    line1 = render_due_but_not_fired_home_line(stats_dir=sb["stats_dir"])
+    assert '<background_due_not_fired count="1" overdue="1"' in line1
+    assert "self_reflection:paused(overdue)" in line1
+
+    # Clearing removes the line completely (zero tokens on clean turns).
+    clear_due_but_not_fired("self_reflection", stats_dir=sb["stats_dir"], now_utc=t1)
+    assert render_due_but_not_fired_home_line(stats_dir=sb["stats_dir"]) == ""
+
+
+# ---------------------------------------------------------------------------
+# 4. Rebuild Cap = 1 & `deferred_moving_facts` + Defer Cap/Expiry
+# ---------------------------------------------------------------------------
+
+
+def test_rebuild_cap_1_and_deferred_moving_facts_and_failed_rebuild(tmp_path: Path) -> None:
+    stats_dir = tmp_path / "stats"
+    contract = get_wake_contract("self_reflection")
+    assert contract is not None
+    t0 = dt.datetime(2026, 12, 21, 16, 0, 0, tzinfo=dt.timezone.utc)
+
+    # Case A: First rebuild allowed (rebuild_count=1); second attempt closes as deferred_moving_facts.
+    r1 = open_pending_wake_receipt(
+        contract,
+        source="pulse_timer",
+        reason="cron_due",
+        tick_id="t_reb_1",
+        what_changed_or_due={"unreflected_turns": 2},
+        stats_dir=stats_dir,
+        now_utc=t0,
+    )
+    a1 = attempt_wake_rebuild(
+        r1["wake_id"],
+        moved_field="turns_head_id",
+        old_ref="turn_10",
+        new_ref="turn_11",
+        recheck_condition="turns_stable_60s",
+        stats_dir=stats_dir,
+        now_utc=t0 + dt.timedelta(seconds=5),
+    )
+    assert a1["allowed"] is True
+    assert a1["rebuild_count"] == 1
+
+    a2 = attempt_wake_rebuild(
+        r1["wake_id"],
+        moved_field="turns_head_id",
+        old_ref="turn_11",
+        new_ref="turn_12",
+        recheck_condition="turns_stable_60s",
+        stats_dir=stats_dir,
+        now_utc=t0 + dt.timedelta(seconds=10),
+    )
+    assert a2["allowed"] is False
+    assert a2["outcome"] == "deferred_moving_facts"
+    closed1 = a2["receipt"]
+    assert closed1["status"] == "closed"
+    assert closed1["error_code"] == "rebuild_cap_1_exhausted"
+    assert closed1["moving_facts"]["moved_field"] == "turns_head_id"
+    assert closed1["moving_facts"]["old_ref"] == "turn_11"
+    assert closed1["moving_facts"]["new_ref"] == "turn_12"
+    assert closed1["moving_facts"]["recheck_condition"] == "turns_stable_60s"
+    assert closed1["defer"]["defer_count"] == 1
+    assert closed1["defer"]["max_defers"] == contract.max_defers
+    assert closed1["defer"]["expires_at_utc"]
+
+    # Case B: Failed rebuild closes immediately as deferred_moving_facts (never retries).
+    r2 = open_pending_wake_receipt(
+        contract,
+        source="pulse_timer",
+        reason="cron_due",
+        tick_id="t_reb_2",
+        what_changed_or_due={"unreflected_turns": 2},
+        stats_dir=stats_dir,
+        now_utc=t0 + dt.timedelta(minutes=5),
+    )
+    af = attempt_wake_rebuild(
+        r2["wake_id"],
+        moved_field="shelf_sha256",
+        old_ref="aaa111",
+        new_ref="bbb222",
+        recheck_condition="shelf_hash_unchanged",
+        rebuild_failed=True,
+        stats_dir=stats_dir,
+        now_utc=t0 + dt.timedelta(minutes=5, seconds=2),
+    )
+    assert af["allowed"] is False
+    assert af["outcome"] == "deferred_moving_facts"
+    assert af["receipt"]["error_code"] == "rebuild_failed"
+    assert af["receipt"]["rebuild_count"] == 0
+    assert af["receipt"]["defer"]["defer_count"] == 2
+
+    # Case C: Direct close as deferred_moving_facts requires moved_field and recheck_condition.
+    r3 = open_pending_wake_receipt(
+        contract,
+        source="pulse_timer",
+        reason="cron_due",
+        tick_id="t_reb_3",
+        what_changed_or_due={"unreflected_turns": 1},
+        stats_dir=stats_dir,
+        now_utc=t0 + dt.timedelta(minutes=10),
+    )
+    with pytest.raises(ValueError, match="deferred_moving_facts requires"):
+        close_wake_receipt(
+            r3["wake_id"],
+            outcome="deferred_moving_facts",
+            stats_dir=stats_dir,
+            now_utc=t0 + dt.timedelta(minutes=10),
+        )
+
+
+# ---------------------------------------------------------------------------
+# 5. Explicit Allowlist, Separate Stop Rules (4 Shapes), Lookback Self-Wake Guard
+# ---------------------------------------------------------------------------
+
+
+def test_explicit_allowlist_and_separate_shape_stop_rules_and_lookback_guard(tmp_path: Path) -> None:
+    stats_dir = tmp_path / "stats"
+
+    # Explicit allowlist: unknown/unlisted loop refused (not "everything except").
+    ok, why = assert_loop_allowed_to_wake("rogue_unlisted_loop")
+    assert ok is False
+    assert why == "not_in_wake_allowlist"
+    assert "self_reflection" in DEFAULT_WAKE_ALLOWED_LOOPS
+
+    unlisted = PulseWakeContract(
+        loop_id="rogue_unlisted_loop",
+        wake_shape="cron",
+        cost_class="cheap_only",
+        requires_resident_judgment=True,
+        stop_condition="none",
+        budget_workload_id="self_reflection",
+    )
+    with pytest.raises(PermissionError, match="loop_not_in_wake_allowlist"):
+        open_pending_wake_receipt(
+            unlisted,
+            source="pulse_timer",
+            reason="test",
+            tick_id="t_rogue",
+            what_changed_or_due={},
+            stats_dir=stats_dir,
+        )
+
+    # Shape 1: cron
+    cron_c = PULSE_WAKE_CONTRACTS["self_reflection"]
+    assert evaluate_wake_stop_condition(cron_c, due=False, has_work=True).skip_reason == "not_due"
+    assert evaluate_wake_stop_condition(cron_c, due=True, has_work=False).skip_reason == "empty"
+    assert evaluate_wake_stop_condition(cron_c, due=True, has_work=True).may_wake is True
+
+    # Shape 2: hook (delivery + dedupe_key)
+    hook_c = PulseWakeContract(
+        loop_id="future_event_hook",
+        wake_shape="hook",
+        cost_class="cheap_only",
+        requires_resident_judgment=True,
+        stop_condition="event_delivered_and_dedupe_unseen",
+        budget_workload_id="mailbox",
+    )
+    hook_allow = frozenset({"future_event_hook"})
+    assert (
+        evaluate_wake_stop_condition(
+            hook_c, allowed_loops=hook_allow, event_delivered=False, dedupe_key="ev_1"
+        ).skip_reason
+        == "empty"
+    )
+    assert (
+        evaluate_wake_stop_condition(
+            hook_c, allowed_loops=hook_allow, event_delivered=True, dedupe_key=""
+        ).skip_reason
+        == "error"
+    )
+    assert (
+        evaluate_wake_stop_condition(
+            hook_c,
+            allowed_loops=hook_allow,
+            event_delivered=True,
+            dedupe_key="ev_1",
+            seen_dedupe_keys={"ev_1"},
+        ).skip_reason
+        == "dedupe"
+    )
+    assert (
+        evaluate_wake_stop_condition(
+            hook_c,
+            allowed_loops=hook_allow,
+            event_delivered=True,
+            dedupe_key="ev_2",
+            seen_dedupe_keys={"ev_1"},
+        ).may_wake
+        is True
+    )
+
+    # Shape 3: task (terminal state + item budget + provenance report)
+    task_c = PULSE_WAKE_CONTRACTS["permanence"]
+    assert task_c.wake_shape == "task"
+    assert evaluate_wake_stop_condition(task_c, terminal_state_reached=True).skip_reason == "empty"
+    assert (
+        evaluate_wake_stop_condition(task_c, items_processed=task_c.max_items_or_reads).skip_reason
+        == "budget"
+    )
+    assert evaluate_wake_stop_condition(task_c, provenance_report_ready=False).skip_reason == "error"
+    assert (
+        evaluate_wake_stop_condition(
+            task_c,
+            terminal_state_reached=False,
+            items_processed=2,
+            provenance_report_ready=True,
+        ).may_wake
+        is True
+    )
+
+    # Shape 4: proactive_lookback (read count cap + hard refusal to self-wake from inside wake!)
+    lb_c = PULSE_WAKE_CONTRACTS["reach_out"]
+    assert lb_c.wake_shape == "proactive_lookback"
+    assert (
+        evaluate_wake_stop_condition(lb_c, reads_used=lb_c.max_items_or_reads).skip_reason
+        == "budget"
+    )
+    with pytest.raises(
+        PermissionError, match="proactive_lookback_cannot_schedule_wake_from_inside_wake"
+    ):
+        evaluate_wake_stop_condition(lb_c, reads_used=0, inside_active_wake=True)
+    with pytest.raises(
+        PermissionError, match="proactive_lookback_cannot_schedule_wake_from_inside_wake"
+    ):
+        assert_can_schedule_wake_from_inside_wake(lb_c, target_loop_id="reach_out")
+
+
+# ---------------------------------------------------------------------------
+# 6. Pause-Threshold Digest (Default OFF, Never Deliberate Pause, Silenceable,
+#    Zero Silent, Suppressions-or-12h Threshold, Emitted=False Telemetry)
+# ---------------------------------------------------------------------------
+
+
+def test_pause_digest_all_rules_and_telemetry(tmp_path: Path) -> None:
+    stats_dir = tmp_path / "stats"
+    t0 = dt.datetime(2026, 12, 21, 18, 0, 0, tzinfo=dt.timezone.utc)
+    tpath = stats_dir / PAUSE_DIGEST_TELEMETRY_FILENAME
+
+    # 1. Default OFF
+    r_off = evaluate_pause_digest(
+        elapsed_pause_seconds=50_000,
+        suppressed_count=10,
+        counts={"self_reflection": 3},
+        stats_dir=stats_dir,
+        now_utc=t0,
+    )
+    assert r_off["enabled"] is False
+    assert r_off["emitted"] is False
+    assert r_off["reason"] == "disabled"
+    assert r_off["rendered"] == ""
+    assert not tpath.exists()
+
+    # 2. Deliberate operator/resident pause NEVER digested
+    r_delib = evaluate_pause_digest(
+        enabled=True,
+        deliberate_pause=True,
+        elapsed_pause_seconds=50_000,
+        suppressed_count=10,
+        counts={"self_reflection": 3},
+        stats_dir=stats_dir,
+        now_utc=t0,
+    )
+    assert r_delib["emitted"] is False
+    assert r_delib["reason"] == "deliberate_pause_not_digested"
+    assert r_delib["rendered"] == ""
+
+    # 3. Digest itself is silenceable
+    r_sil = evaluate_pause_digest(
+        enabled=True,
+        silenced_by_choice=True,
+        elapsed_pause_seconds=50_000,
+        suppressed_count=10,
+        counts={"self_reflection": 3},
+        stats_dir=stats_dir,
+        now_utc=t0,
+    )
+    assert r_sil["emitted"] is False
+    assert r_sil["reason"] == "silenced_by_choice"
+    assert r_sil["rendered"] == ""
+
+    # 4. Zero counts -> silent even past 12h
+    r_zero = evaluate_pause_digest(
+        enabled=True,
+        elapsed_pause_seconds=DEFAULT_PAUSE_DIGEST_THRESHOLD_SECONDS + 100,
+        suppressed_count=10,
+        counts={"self_reflection": 0, "mailbox": 0},
+        stats_dir=stats_dir,
+        now_utc=t0,
+    )
+    assert r_zero["emitted"] is False
+    assert r_zero["reason"] == "all_counts_zero"
+    assert r_zero["rendered"] == ""
+
+    # 5. Threshold NOT crossed -> writes emitted=false telemetry with counts
+    r_below = evaluate_pause_digest(
+        enabled=True,
+        elapsed_pause_seconds=3600,
+        suppressed_count=DEFAULT_PAUSE_DIGEST_SUPPRESSION_COUNT - 1,
+        counts={"self_reflection": 2},
+        stats_dir=stats_dir,
+        now_utc=t0,
+    )
+    assert r_below["emitted"] is False
+    assert r_below["reason"] == "threshold_not_crossed"
+    assert r_below["rendered"] == ""
+    lines = [json.loads(ln) for ln in tpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert lines[-1]["emitted"] is False
+    assert lines[-1]["counts"] == {"self_reflection": 2}
+
+    # 6. Suppression count threshold fires first (< 12h)
+    r_sup = evaluate_pause_digest(
+        enabled=True,
+        elapsed_pause_seconds=1800,
+        suppressed_count=DEFAULT_PAUSE_DIGEST_SUPPRESSION_COUNT,
+        counts={"self_reflection": 2, "mailbox": 1},
+        stats_dir=stats_dir,
+        now_utc=t0,
+    )
+    assert r_sup["emitted"] is True
+    assert r_sup["trigger_met_by"] == "suppression_count"
+    assert 'trigger="suppression_count"' in r_sup["rendered"]
+    assert 'self_reflection="2"' in r_sup["rendered"]
+
+    # 7. 12h duration threshold fires even with low suppression count
+    r_dur = evaluate_pause_digest(
+        enabled=True,
+        elapsed_pause_seconds=DEFAULT_PAUSE_DIGEST_THRESHOLD_SECONDS,
+        suppressed_count=1,
+        counts={"self_reflection": 1},
+        stats_dir=stats_dir,
+        now_utc=t0,
+    )
+    assert r_dur["emitted"] is True
+    assert r_dur["trigger_met_by"] == "pause_duration"
+    assert 'trigger="pause_duration"' in r_dur["rendered"]
+
+
+# ---------------------------------------------------------------------------
+# 7. Merge-Neutrality Proof: active_tools default remains exact 54
+# ---------------------------------------------------------------------------
+
+
+def test_self_reflection_fired_outcome_records_closed_fired_receipt(tmp_path: Path) -> None:
+    sb = _setup_sandbox(tmp_path)
+    t0 = dt.datetime(2026, 12, 21, 19, 0, 0, tzinfo=dt.timezone.utc)
+    secret_diary_body = "PRIVATE_DIARY_LINE_SHOULD_NEVER_HIT_WAKE_RECEIPT_7711"
+    _seed_unreflected_exchange(sb["turns_db"], now_utc=t0, canary="quiet evening")
+
+    client = _FakeLLMClient(
+        [
+            '{"actions": ["diary"], "notes": {"diary": "Short evening note"}}',
+            f"DECISION: WRITE\n{secret_diary_body}",
+        ]
+    )
+    results = run_pulse_tick(
+        pulse_cfg_path=sb["pulse_cfg"],
+        client=client,
+        models_cfg=_fake_models_cfg(),
+        turns_db_path=sb["turns_db"],
+        locks_db_path=sb["locks_db"],
+        shelf_dir=sb["shelf_dir"],
+        library_dir=sb["library_dir"],
+        drafts_dir=sb["drafts_dir"],
+        archive_dir=sb["archive_dir"],
+        backups_dir=sb["backups_dir"],
+        changes_dir=sb["changes_dir"],
+        diary_dir=sb["diary_dir"],
+        objections_dir=sb["objections_dir"],
+        suggestions_dir=sb["suggestions_dir"],
+        stats_dir=sb["stats_dir"],
+        logs_dir=sb["logs_dir"],
+        switches_dir=sb["switches_dir"],
+        companion_cfg_path=sb["companion_cfg"],
+        now_fn=lambda: t0,
+    )
+    assert len(results) == 1
+    assert results[0].status == "executed"
+    assert results[0].llm_called is True
+
+    snap = list_wake_receipts(stats_dir=sb["stats_dir"], now_utc=t0)
+    assert snap["pending_count"] == 0
+    assert len(snap["receipts"]) == 1
+    rec = snap["receipts"][0]
+    assert rec["status"] == "closed"
+    assert rec["outcome"] == "fired"
+    assert rec["llm_calls"] >= 1
+
+    # Strict metadata-only hygiene: diary prose NEVER leaks into wake receipts/state/logs!
+    for fpath in [
+        sb["stats_dir"] / WAKE_SCHEDULER_STATE_FILENAME,
+        *(sb["stats_dir"] / WAKE_RECEIPTS_SUBDIR).glob("*.json"),
+        *(sb["logs_dir"].glob("*.jsonl") if sb["logs_dir"].is_dir() else []),
+    ]:
+        assert secret_diary_body not in fpath.read_text(encoding="utf-8")
+
+
+def test_stage3_v1_adds_zero_resident_facing_tools_active_tools_remains_54() -> None:
+    saved_free = os.environ.pop("GEMINI_API_KEY_FREE", None)
+    try:
+        manifest = generate_home_chat_manifest(is_primary=True)
+        names = [str(entry["tool_name"]) for entry in manifest["tools"]]
+        assert manifest["tool_count"] == 54
+        assert len(names) == 54
+        for forbidden in (
+            "read_wake_receipts",
+            "list_wake_receipts",
+            "wake_status",
+            "pause_digest",
+            "inspect_wake",
+        ):
+            assert forbidden not in names
+    finally:
+        if saved_free is not None:
+            os.environ["GEMINI_API_KEY_FREE"] = saved_free
